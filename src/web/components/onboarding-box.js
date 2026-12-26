@@ -1,3 +1,4 @@
+import { tr } from "../i18n.js";
 import { copyText, escapeHtml } from "../utils.js";
 
 function renderCleanUrlBlock(cleanMcpUrl) {
@@ -5,11 +6,11 @@ function renderCleanUrlBlock(cleanMcpUrl) {
   return `
     <div class="stack-sm">
       <div class="row-between" style="gap:8px">
-        <span style="font-weight:600;font-size:12px">MCP 服务地址（OAuth 2.1 授权登录）</span>
-        <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-mcp-url>复制地址</button>
+        <span style="font-weight:600;font-size:12px">${tr("MCP 服务地址（OAuth 2.1 授权登录）", "MCP Server URL (OAuth 2.1)")}</span>
+        <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-mcp-url>${tr("复制地址", "Copy URL")}</button>
       </div>
       <div class="code-box" style="max-height:70px">${escapeHtml(cleanMcpUrl)}</div>
-      <div class="muted" style="font-size:12px">填完地址点连接，在弹出的中台页面登录点选绑定即可，无需手填密码。</div>
+      <div class="muted" style="font-size:12px">${tr("填完地址点连接，在弹出的中台页面登录点选绑定即可，无需手填密码。", "Paste the URL and click Connect, then sign in on the Hub consent page to bind—no manual token needed.")}</div>
     </div>
   `;
 }
@@ -32,18 +33,24 @@ export function renderAgentOnboardingSection({
   const isLeader = role === "leader";
   const isDot = String(platform || "").trim().toLowerCase() === "chatgpt-dot";
   const mcpTip = isDot
-    ? "首次接入请按需授权中台工具。已接入的 ChatGPT Dot 可重新复制本提示词发给它，原位更新现有规则而无需重复创建。"
-    : "首次接入请按需授权中台工具。";
+    ? tr(
+        "首次接入请按需授权中台工具。已接入的 ChatGPT Dot 可重新复制本提示词发给它，原位更新现有规则而无需重复创建。",
+        "Approve Hub tools as needed on first connection. If ChatGPT Dot is already connected, resend this prompt to update its rules in place without recreating it."
+      )
+    : tr("首次接入请按需授权中台工具。", "Approve Hub tools as needed on first connection.");
 
   const leaderWarningHtml = isLeader
     ? `<div class="adv-callout" data-claude-mcp-warning>
-        小提示：若只是让 Claude、Cursor、Antigravity 等客户端临时指挥中台，无需新建常驻总管——直接到「设置 → MCP 接入」复制地址并授权登录即可。
+        ${tr(
+          "小提示：若只是让 Claude、Cursor、Antigravity 等客户端临时指挥中台，无需新建常驻总管——直接到「设置 → MCP 接入」复制地址并授权登录即可。",
+          "Tip: If you only want Claude, Cursor, Antigravity, or another MCP client to control the Hub temporarily, you don't need a dedicated Leader—go to Settings → MCP Access to copy the URL and sign in."
+        )}
       </div>`
     : "";
 
   const step1Html = isMcp
     ? `<div class="card stack-sm" style="padding:${compact ? "10px" : "12px"};background:var(--bg)">
-        <div style="font-weight:600;font-size:12px">步骤 1：连接 a2a-hub MCP 服务</div>
+        <div style="font-weight:600;font-size:12px">${tr("步骤 1：连接 a2a-hub MCP 服务", "Step 1: Connect the a2a-hub MCP server")}</div>
         ${renderCleanUrlBlock(cleanMcpUrl)}
         ${leaderWarningHtml}
       </div>`
@@ -52,19 +59,19 @@ export function renderAgentOnboardingSection({
   return `
     ${
       showTokenBanner && token
-        ? `<div class="pill pill-warning">新 Token（仅显示本次）：<span class="mono">${escapeHtml(token)}</span></div>`
+        ? `<div class="pill pill-warning">${tr("新 Token（仅显示本次）：", "New token (shown once): ")}<span class="mono">${escapeHtml(token)}</span></div>`
         : ""
     }
     ${step1Html}
     <div class="field">
-      <span>${isMcp ? "步骤 2：把下面激活提示词发给助手：" : "把下面整段提示词发给目标助手即可完成接入："}</span>
+      <span>${isMcp ? tr("步骤 2：把下面激活提示词发给助手：", "Step 2: Send this activation prompt to the agent:") : tr("把下面整段提示词发给目标助手即可完成接入：", "Send the prompt below to the agent to finish setup:")}</span>
       <div class="code-box" data-onboarding-prompt-box>${escapeHtml(activePrompt)}</div>
       ${
         isMcp
           ? `<div class="muted" style="font-size:12px">${mcpTip}</div>`
           : ""
       }
-      <div class="muted" style="font-size:12px">发送后等待对方首次连通；你也可以先跳过，随时在「助手与电脑」查看连接状态。</div>
+      <div class="muted" style="font-size:12px">${tr("发送后等待对方首次连通；你也可以先跳过，随时在「助手与电脑」查看连接状态。", "Wait for the agent's first connection after sending, or skip for now and check status anytime in Agents & Devices.")}</div>
     </div>
   `;
 }
@@ -80,7 +87,7 @@ export function bindAgentOnboardingEvents(container, {
   const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
 
   container.querySelector("[data-onboarding-copy-mcp-url]")?.addEventListener("click", () => {
-    copyText(cleanMcpUrl, "已复制 MCP 地址");
+    copyText(cleanMcpUrl, tr("已复制 MCP 地址", "MCP URL copied"));
   });
   return { activePrompt };
 }

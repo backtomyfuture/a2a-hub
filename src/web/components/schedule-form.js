@@ -5,6 +5,7 @@ import {
   humanToCron,
   previewNextRunText,
 } from "../cron-human.js";
+import { isEn, localizeHubSystemText, localizePlaybook, tr } from "../i18n.js";
 import { uiIcon } from "../icons.js";
 import { store } from "../state.js";
 import {
@@ -41,31 +42,35 @@ export function extractCheckParamRefs(sources = []) {
   return [...map.values()];
 }
 
-const FREQ_OPTIONS = [
-  { id: "daily", label: "每天" },
-  { id: "weekdays", label: "工作日" },
-  { id: "weekly", label: "每周" },
-  { id: "monthly", label: "每月" },
-  { id: "interval", label: "固定间隔" },
-  { id: "custom", label: "高级 Cron" },
-];
+function getFreqOptions() {
+  return [
+    { id: "daily", label: tr("每天", "Daily") },
+    { id: "weekdays", label: tr("工作日", "Weekdays") },
+    { id: "weekly", label: tr("每周", "Weekly") },
+    { id: "monthly", label: tr("每月", "Monthly") },
+    { id: "interval", label: tr("固定间隔", "Interval") },
+    { id: "custom", label: tr("高级 Cron", "Cron") },
+  ];
+}
 
-const WEEKDAY_BUTTONS = [
-  { val: 1, label: "一" },
-  { val: 2, label: "二" },
-  { val: 3, label: "三" },
-  { val: 4, label: "四" },
-  { val: 5, label: "五" },
-  { val: 6, label: "六" },
-  { val: 0, label: "日" },
-];
+function getWeekdayButtons() {
+  return [
+    { val: 1, label: tr("一", "Mon") },
+    { val: 2, label: tr("二", "Tue") },
+    { val: 3, label: tr("三", "Wed") },
+    { val: 4, label: tr("四", "Thu") },
+    { val: 5, label: tr("五", "Fri") },
+    { val: 6, label: tr("六", "Sat") },
+    { val: 0, label: tr("日", "Sun") },
+  ];
+}
 
 export const EDGE_EVERY_PRESETS = [
-  { id: "15m", min: 15, label: "每 15 分钟" },
-  { id: "1h", min: 60, label: "每小时" },
-  { id: "1d", min: 1440, label: "每天一次" },
-  { id: "6d", min: 8640, label: "每 6 天一次" },
-  { id: "7d", min: 10080, label: "每周一次" },
+  { id: "15m", min: 15, get label() { return tr("每 15 分钟", "Every 15 minutes"); } },
+  { id: "1h", min: 60, get label() { return tr("每小时", "Every hour"); } },
+  { id: "1d", min: 1440, get label() { return tr("每天一次", "Once a day"); } },
+  { id: "6d", min: 8640, get label() { return tr("每 6 天一次", "Every 6 days"); } },
+  { id: "7d", min: 10080, get label() { return tr("每周一次", "Once a week"); } },
 ];
 
 export function slugifyScheduleId(rawName, fallback = "job") {
@@ -90,11 +95,13 @@ export function buildEdgeQuickSnippets({ hubUrl, schId, schName, every }) {
   const safeName = String(schName || safeId).trim() || safeId;
   const safeEvery = String(every || "1d").trim() || "1d";
 
-  const okJson = JSON.stringify({ name: safeName, every: safeEvery, summary: "简短结果" });
-  const errJson = JSON.stringify({ name: safeName, every: safeEvery, error: "失败原因" });
+  const okJson = JSON.stringify({ name: safeName, every: safeEvery, summary: tr("简短结果", "Brief result") });
+  const errJson = JSON.stringify({ name: safeName, every: safeEvery, error: tr("失败原因", "Failure reason") });
 
-  const botPrompt = `每次执行完「${safeName}」后，顺手用 curl POST 一次 ${base}/api/v1/schedules/${safeId}/runs （带上你原有的 Authorization 头），成功传 ${shellQuote(okJson)}，失败传 ${shellQuote(errJson)}，不用等待或处理返回。`;
-  const cliWrap = `ah schedule run ${safeId} --name ${shellQuote(safeName)} --every ${shellQuote(safeEvery)} -- <你的原命令>`;
+  const botPrompt = isEn()
+    ? `After each run of "${safeName}", POST once with curl to ${base}/api/v1/schedules/${safeId}/runs (with your existing Authorization header). On success send ${shellQuote(okJson)}; on failure send ${shellQuote(errJson)}. No need to wait for or handle the response.`
+    : `每次执行完「${safeName}」后，顺手用 curl POST 一次 ${base}/api/v1/schedules/${safeId}/runs （带上你原有的 Authorization 头），成功传 ${shellQuote(okJson)}，失败传 ${shellQuote(errJson)}，不用等待或处理返回。`;
+  const cliWrap = `ah schedule run ${safeId} --name ${shellQuote(safeName)} --every ${shellQuote(safeEvery)} -- ${tr("<你的原命令>", "<your-original-command>")}`;
   return { botPrompt, cliWrap };
 }
 
@@ -105,11 +112,14 @@ export function isEventSchedule(sch) {
 // 统一通知投递状态解析（列表、抽屉与筛选共用，严禁把静音/未命中/无记录误判为推送失败）
 export function resolveNotifyDeliveryStatus(delivery) {
   const st = String(delivery?.status || "").trim().toLowerCase();
+  const en = isEn();
   if (st === "sent") {
     return {
       status: "sent",
       tone: "ok",
-      label: `已送达 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`,
+      label: en
+        ? `Delivered (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`
+        : `已送达 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`,
       isFailure: false,
     };
   }
@@ -117,7 +127,9 @@ export function resolveNotifyDeliveryStatus(delivery) {
     return {
       status: "partial",
       tone: "warn",
-      label: `部分送达 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`,
+      label: en
+        ? `Partially delivered (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`
+        : `部分送达 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`,
       isFailure: true,
     };
   }
@@ -125,20 +137,20 @@ export function resolveNotifyDeliveryStatus(delivery) {
     return {
       status: "failed",
       tone: "err",
-      label: "通知未送达",
+      label: tr("通知未送达", "Notification Failed"),
       isFailure: true,
     };
   }
   if (st === "muted") {
-    return { status: "muted", tone: "muted", label: "已静音（主动关闭提醒）", isFailure: false };
+    return { status: "muted", tone: "muted", label: tr("已静音（主动关闭提醒）", "Muted (notifications disabled)"), isFailure: false };
   }
   if (st === "no_channels") {
-    return { status: "no_channels", tone: "warn", label: "未配置通知渠道", isFailure: false };
+    return { status: "no_channels", tone: "warn", label: tr("未配置通知渠道", "No notification channels configured"), isFailure: false };
   }
   if (st === "skipped") {
-    return { status: "skipped", tone: "muted", label: "未命中提醒条件", isFailure: false };
+    return { status: "skipped", tone: "muted", label: tr("未命中提醒条件", "Notification condition not met"), isFailure: false };
   }
-  return { status: st || "unknown", tone: "muted", label: "暂无投递记录", isFailure: false };
+  return { status: st || "unknown", tone: "muted", label: tr("暂无投递记录", "No delivery record"), isFailure: false };
 }
 
 export function isScheduleNotifyDeliveryIssue(sch) {
@@ -152,11 +164,12 @@ export function isScheduleNotifyDeliveryIssue(sch) {
 
 export function formatNotifyRuleSummary(draft) {
   const nr = draft?.notifyRule || {};
-  const source = nr.source === "text" ? "回执正文" : "receipt.data";
+  const isText = nr.source === "text";
+  const source = isText ? tr("回执正文", "Receipt text") : "receipt.data";
   const op = String(nr.op || "eq").trim().toLowerCase();
-  const field = source === "回执正文" || op === "always" ? "" : String(nr.field || "").trim();
+  const field = isText || op === "always" ? "" : String(nr.field || "").trim();
   const target = field ? `${source}.${field}` : source;
-  if (op === "always") return "每次完成均匹配";
+  if (op === "always") return tr("每次完成均匹配", "Matches every completion");
   if (NOTIFY_UNARY_OPS.has(op)) return `${target} ${op}`;
   const valText = String(nr.valueText ?? "").trim();
   return valText ? `${target} ${op} ${valText}` : `${target} ${op}`;
@@ -164,30 +177,45 @@ export function formatNotifyRuleSummary(draft) {
 
 const NOTIFY_NUMERIC_OPS = new Set(["gt", "gte", "lt", "lte"]);
 const NOTIFY_UNARY_OPS = new Set(["truthy", "falsy", "non_empty", "always"]);
-const NOTIFY_OP_OPTIONS = [
-  { id: "eq", label: "等于 (eq)" },
-  { id: "ne", label: "不等于 (ne)" },
-  { id: "truthy", label: "为真 (truthy)" },
-  { id: "falsy", label: "为假 (falsy)" },
-  { id: "non_empty", label: "非空 (non_empty)" },
-  { id: "contains", label: "包含文本 (contains)" },
-  { id: "not_contains", label: "不包含文本 (not_contains)" },
-  { id: "gt", label: "大于 (>)" },
-  { id: "gte", label: "大于等于 (>=)" },
-  { id: "lt", label: "小于 (<)" },
-  { id: "lte", label: "小于等于 (<=)" },
-  { id: "always", label: "始终匹配兜底 (always)" },
-];
-const BARK_LEVEL_OPTIONS = [
-  { id: "", label: "默认 (跟随设备)" },
-  { id: "active", label: "普通通知 (active)" },
-  { id: "timeSensitive", label: "专注突破 (timeSensitive)" },
-  { id: "passive", label: "静默收纳 (passive)" },
-  { id: "critical", label: "强提醒响铃 (critical)" },
-];
+function getNotifyOpOptions() {
+  return [
+    { id: "eq", label: tr("等于 (eq)", "Equals (eq)") },
+    { id: "ne", label: tr("不等于 (ne)", "Not equal (ne)") },
+    { id: "truthy", label: tr("为真 (truthy)", "Truthy (truthy)") },
+    { id: "falsy", label: tr("为假 (falsy)", "Falsy (falsy)") },
+    { id: "non_empty", label: tr("非空 (non_empty)", "Non-empty (non_empty)") },
+    { id: "contains", label: tr("包含文本 (contains)", "Contains text (contains)") },
+    { id: "not_contains", label: tr("不包含文本 (not_contains)", "Does not contain (not_contains)") },
+    { id: "gt", label: tr("大于 (>)", "Greater than (>)") },
+    { id: "gte", label: tr("大于等于 (>=)", "Greater than or equal (>=)") },
+    { id: "lt", label: tr("小于 (<)", "Less than (<)") },
+    { id: "lte", label: tr("小于等于 (<=)", "Less than or equal (<=)") },
+    { id: "always", label: tr("始终匹配兜底 (always)", "Always match (always)") },
+  ];
+}
+function getBarkLevelOptions() {
+  return [
+    { id: "", label: tr("默认 (跟随设备)", "Default (device setting)") },
+    { id: "active", label: tr("普通通知 (active)", "Normal (active)") },
+    { id: "timeSensitive", label: tr("专注突破 (timeSensitive)", "Time Sensitive (timeSensitive)") },
+    { id: "passive", label: tr("静默收纳 (passive)", "Silent / Passive (passive)") },
+    { id: "critical", label: tr("强提醒响铃 (critical)", "Critical Alert (critical)") },
+  ];
+}
 
 function formatHumanSeconds(rawSec) {
   const total = Math.max(0, Math.trunc(Number(rawSec) || 0));
+  if (isEn()) {
+    if (total < 60) return `${total}s`;
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const parts = [];
+    if (h > 0) parts.push(`${h}h`);
+    if (m > 0) parts.push(`${m}m`);
+    if (s > 0) parts.push(`${s}s`);
+    return parts.join(" ");
+  }
   if (total < 60) return `${total} 秒`;
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
@@ -219,16 +247,25 @@ function eventTriggerError(trig = {}) {
   const t = readEventTrigger(trig);
   const deb = Number(t.debounceRaw ?? 0);
   if (!Number.isInteger(deb) || deb < 0 || deb > 1800) {
-    return { field: "debounceSec", message: "防抖等待秒数必须是 0 到 1800 之间的整数" };
+    return {
+      field: "debounceSec",
+      message: tr("防抖等待秒数必须是 0 到 1800 之间的整数", "Debounce delay must be an integer between 0 and 1800 seconds"),
+    };
   }
   const dedup = Number(t.dedupRaw ?? 0);
   if (!Number.isInteger(dedup) || dedup < 0 || dedup > 86400) {
-    return { field: "dedupWindowSec", message: "去重窗口秒数必须是 0 到 86400 之间的整数" };
+    return {
+      field: "dedupWindowSec",
+      message: tr("去重窗口秒数必须是 0 到 86400 之间的整数", "Deduplication window must be an integer between 0 and 86400 seconds"),
+    };
   }
   const maxWaitStr = t.maxWaitRaw === undefined || t.maxWaitRaw === null ? "3600" : String(t.maxWaitRaw).trim();
   const maxWait = maxWaitStr === "" ? NaN : Number(maxWaitStr);
   if (!Number.isInteger(maxWait) || maxWait < 30 || maxWait > 86400) {
-    return { field: "maxWaitSec", message: "最长等待秒数必须是 30 到 86400 之间的整数" };
+    return {
+      field: "maxWaitSec",
+      message: tr("最长等待秒数必须是 30 到 86400 之间的整数", "Max wait time must be an integer between 30 and 86400 seconds"),
+    };
   }
   return null;
 }
@@ -242,6 +279,25 @@ export function formatEventTriggerSummary(trig = {}) {
   const debOk = Number.isInteger(deb) && deb >= 0 && deb <= 1800;
   const dedupOk = Number.isInteger(dedup) && dedup >= 0 && dedup <= 86400;
   const maxWaitOk = Number.isInteger(maxWait) && maxWait >= 30 && maxWait <= 86400;
+
+  if (isEn()) {
+    const parts = [
+      !debOk
+        ? "Fix debounce"
+        : deb === 0
+          ? "Run immediately"
+          : `Wait ${formatHumanSeconds(deb)} (${t.debounceMode === "sliding" ? "reset timer on new event" : "from first event"})`,
+      !dedupOk
+        ? "Fix dedup"
+        : dedup === 0
+          ? "No dedup"
+          : `Dedup same key within ${formatHumanSeconds(dedup)}`,
+    ];
+    if (!maxWaitOk) parts.push("Fix max wait");
+    else if (debOk && (deb > 0 || maxWait !== 3600)) parts.push(`Max wait ${formatHumanSeconds(maxWait)}`);
+    parts.push(t.allowCancel ? "Pending events cancelable" : "Not cancelable");
+    return parts.join(" · ");
+  }
 
   const parts = [
     !debOk
@@ -306,6 +362,21 @@ export function revealEventTriggerValidationError(root, draft) {
 // 只接收纯触发参数，从接口契约上杜绝真实令牌、私密地址与用户提示词进入接入说明
 export function buildHookAiGuide({ trigger = null } = {}) {
   const { allowCancel } = readEventTrigger(trigger);
+  if (isEn()) {
+    const lines = [
+      "Please help me integrate an a2a-hub Webhook event trigger on this machine (write a script or configure the sender):",
+      "1. Security: Never ask for, print, or hardcode the real URL or token, and never commit them to Git. Always read them from environment variables AH_HOOK_URL and AH_HOOK_TOKEN (which I will fill in myself).",
+      "2. Request: POST <Your Hook URL> ($AH_HOOK_URL) with headers Content-Type: application/json and Authorization: Bearer <your ah_hk_ token> (X-AH-Hook-Token is also supported; never pass the token in URL query parameters).",
+      '3. Trigger body: {"action":"fire","key":"default","payload":{}} (use a distinct key for different event types to avoid unintended deduplication or cancellation; key must be 1–64 chars of letters/digits/. _ -, no =; payload must be a JSON object <=16 KB with no secrets or execution control fields).',
+    ];
+    if (allowCancel) {
+      lines.push('4. Cancel a pending event: send {"action":"cancel","key":"default"} (same key). Cancels events not yet dispatched, including debouncing and queued events. Cannot stop an already dispatched task.');
+    }
+    lines.push(`${allowCancel ? 5 : 4}. Current trigger policy: ${formatEventTriggerSummary(trigger)}.`);
+    lines.push(`${allowCancel ? 6 : 5}. Safe curl template (confirm with me before sending a test request):`);
+    lines.push(`   curl -sS -X POST "$AH_HOOK_URL" -H 'Content-Type: application/json' -H "Authorization: Bearer $AH_HOOK_TOKEN" -d '{"action":"fire","key":"default","payload":{}}'`);
+    return lines.join("\n");
+  }
   const lines = [
     "请帮我在本机接入一个 a2a-hub Webhook 事件触发器（写脚本或配置触发端即可）：",
     "1. 安全要求：不要索要、打印或硬编码真实 URL 与令牌，也不要提交到 Git；统一从环境变量 AH_HOOK_URL 和 AH_HOOK_TOKEN 读取（由我自行填入）。",
@@ -323,7 +394,7 @@ export function buildHookAiGuide({ trigger = null } = {}) {
 
 export function buildHookQuickSnippets({ hookUrl = "", hookToken = "", allowCancel = true, maskToken = true } = {}) {
   const url = String(hookUrl || "").trim() || "<Hub Hook URL>";
-  const tokDisplay = maskToken || !hookToken ? "<你的 ah_hk_ 令牌>" : String(hookToken).trim();
+  const tokDisplay = maskToken || !hookToken ? tr("<你的 ah_hk_ 令牌>", "<your-ah_hk_-token>") : String(hookToken).trim();
   const fireCurl = `curl -sS -X POST ${shellQuote(url)} -H 'Content-Type: application/json' -H ${shellQuote(`Authorization: Bearer ${tokDisplay}`)} -d '{"action":"fire","key":"default","payload":{}}'`;
   const cancelCurl = allowCancel
     ? `curl -sS -X POST ${shellQuote(url)} -H 'Content-Type: application/json' -H ${shellQuote(`Authorization: Bearer ${tokDisplay}`)} -d '{"action":"cancel","key":"default"}'`
@@ -343,10 +414,10 @@ function parseOptionalJsonObject(rawText, label) {
   try {
     parsed = JSON.parse(s);
   } catch (err) {
-    throw new Error(`${label} 不是合法 JSON：${err.message}`);
+    throw new Error(isEn() ? `${label} is not valid JSON: ${err.message}` : `${label} 不是合法 JSON：${err.message}`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`${label} 必须是 JSON 对象`);
+    throw new Error(isEn() ? `${label} must be a JSON object` : `${label} 必须是 JSON 对象`);
   }
   return parsed;
 }
@@ -377,16 +448,32 @@ function parseNotifyRuleValue(rawText, op) {
   const rawStr = rawText === undefined || rawText === null ? "" : String(rawText);
   const trimmed = rawStr.trim();
   if (NOTIFY_NUMERIC_OPS.has(op)) {
-    if (!trimmed) throw new Error(`notify_rule 条件 "${op}" 需要填写数字阈值`);
+    if (!trimmed) {
+      throw new Error(
+        isEn() ? `notify_rule condition "${op}" requires a numeric threshold` : `notify_rule 条件 "${op}" 需要填写数字阈值`
+      );
+    }
     const n = Number(trimmed);
-    if (!Number.isFinite(n)) throw new Error(`notify_rule 条件 "${op}" 的阈值必须是有限数字`);
+    if (!Number.isFinite(n)) {
+      throw new Error(
+        isEn() ? `notify_rule condition "${op}" threshold must be a finite number` : `notify_rule 条件 "${op}" 的阈值必须是有限数字`
+      );
+    }
     return n;
   }
   if (op === "contains" || op === "not_contains") {
-    if (!rawStr) throw new Error(`notify_rule 条件 "${op}" 需要填写匹配文本`);
+    if (!rawStr) {
+      throw new Error(
+        isEn() ? `notify_rule condition "${op}" requires text to match` : `notify_rule 条件 "${op}" 需要填写匹配文本`
+      );
+    }
     return rawStr;
   }
-  if (!trimmed) throw new Error(`notify_rule 条件 "${op}" 需要填写目标值`);
+  if (!trimmed) {
+    throw new Error(
+      isEn() ? `notify_rule condition "${op}" requires a target value` : `notify_rule 条件 "${op}" 需要填写目标值`
+    );
+  }
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;
   if (trimmed === "null") return null;
@@ -761,10 +848,11 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
 export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false } = {}) {
   const isEvent = draft.triggerMode === "event";
   const trig = draft.eventTrigger || { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "3600", allowCancel: true };
+  const en = isEn();
   const modeTabsHtml = `
     <div class="seg-control" role="tablist" style="margin-bottom:10px">
-      <button type="button" class="seg-btn ${!isEvent ? "active" : ""}" data-sch-trigger-mode="cron">定时排期 (Cron)</button>
-      <button type="button" class="seg-btn ${isEvent ? "active" : ""}" data-sch-trigger-mode="event">事件推送 (Webhook)</button>
+      <button type="button" class="seg-btn ${!isEvent ? "active" : ""}" data-sch-trigger-mode="cron">${tr("定时排期 (Cron)", "Schedule (Cron)")}</button>
+      <button type="button" class="seg-btn ${isEvent ? "active" : ""}" data-sch-trigger-mode="event">${tr("事件推送 (Webhook)", "Event Push (Webhook)")}</button>
     </div>
   `;
 
@@ -779,46 +867,50 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
           ${
             isCreate
               ? `<label class="field">
-                  <span>触发器英文代号（选填，留空自动生成；仅限字母、数字、. _ -）</span>
-                  <input type="text" data-sch-event-id class="mono" value="${escapeHtml(draft.eventId || "")}" placeholder="例如：checkin-evening" />
+                  <span>${tr("触发器英文代号（选填，留空自动生成；仅限字母、数字、. _ -）", "Trigger ID (optional; auto-generated if blank; letters, digits, . _ - only)")}</span>
+                  <input type="text" data-sch-event-id class="mono" value="${escapeHtml(draft.eventId || "")}" placeholder="${tr("例如：checkin-evening", "e.g. checkin-evening")}" />
                 </label>`
               : ""
           }
           <details class="adv-details" data-sch-event-adv ${advOpen ? "open" : ""}>
             <summary>
-              <span>高级触发设置：</span><span class="muted" style="font-weight:400" data-sch-event-adv-summary>${escapeHtml(summaryText)}</span>
+              <span>${tr("高级触发设置：", "Advanced trigger settings: ")}</span><span class="muted" style="font-weight:400" data-sch-event-adv-summary>${escapeHtml(summaryText)}</span>
             </summary>
             <div class="stack-sm" style="margin-top:8px">
               <div class="error-banner ${evErr ? "" : "hidden"}" role="alert" data-sch-event-adv-error style="font-size:12px">${escapeHtml(evErr?.message || "")}</div>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
                 <label class="field">
-                  <span>防抖等待秒数 (0~1800)</span>
+                  <span>${tr("防抖等待秒数 (0~1800)", "Debounce delay in sec (0–1800)")}</span>
                   <input type="number" step="1" data-sch-trigger-field="debounceSec" min="0" max="1800" value="${escapeHtml(trig.debounceSec ?? "0")}" />
                 </label>
                 <label class="field">
-                  <span>防抖策略</span>
+                  <span>${tr("防抖策略", "Debounce mode")}</span>
                   <select data-sch-trigger-field="debounceMode">
-                    <option value="fixed" ${trig.debounceMode !== "sliding" ? "selected" : ""}>固定窗口（从首次收到计时）</option>
-                    <option value="sliding" ${trig.debounceMode === "sliding" ? "selected" : ""}>滑动延后（新事件重新计时）</option>
+                    <option value="fixed" ${trig.debounceMode !== "sliding" ? "selected" : ""}>${tr("固定窗口（从首次收到计时）", "Fixed window (from first event)")}</option>
+                    <option value="sliding" ${trig.debounceMode === "sliding" ? "selected" : ""}>${tr("滑动延后（新事件重新计时）", "Sliding window (reset on new event)")}</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>去重窗口秒数 (0~86400)</span>
+                  <span>${tr("去重窗口秒数 (0~86400)", "Dedup window in sec (0–86400)")}</span>
                   <input type="number" step="1" data-sch-trigger-field="dedupWindowSec" min="0" max="86400" value="${escapeHtml(trig.dedupWindowSec ?? "0")}" />
                 </label>
                 <label class="field">
-                  <span>最长等待秒数 (30~86400)</span>
+                  <span>${tr("最长等待秒数 (30~86400)", "Max wait in sec (30–86400)")}</span>
                   <input type="number" step="1" data-sch-trigger-field="maxWaitSec" min="30" max="86400" value="${escapeHtml(trig.maxWaitSec ?? "3600")}" />
                 </label>
               </div>
               <label class="row" style="gap:8px;cursor:pointer;font-size:12px">
                 <input type="checkbox" data-sch-trigger-allow-cancel ${trig.allowCancel !== false ? "checked" : ""} />
-                <span>允许外部请求传入 action="cancel" 撤回待派事件（可撤回尚未派发的事件，包括防抖等待和排队中的事件。不能停止已派发任务）</span>
+                <span>${tr('允许外部请求传入 action="cancel" 撤回待派事件（可撤回尚未派发的事件，包括防抖等待和排队中的事件。不能停止已派发任务）', 'Allow external requests with action="cancel" to cancel pending events (cancels events still debouncing or queued; cannot stop already dispatched tasks)')}</span>
               </label>
             </div>
           </details>
           <div class="muted" style="font-size:11px">
-            保存后将自动签发专属 Hook URL 与 <code class="mono">ah_hk_*</code> 令牌（供 iPhone 快捷指令 / 脚本 POST 调用）；不产生定时排期，也不会误报「超时未收到结果」。
+            ${
+              en
+                ? 'Saving issues a dedicated Hook URL and <code class="mono">ah_hk_*</code> token (for Apple Shortcuts or scripts via POST). Event triggers have no fixed schedule and will not raise overdue alerts.'
+                : '保存后将自动签发专属 Hook URL 与 <code class="mono">ah_hk_*</code> 令牌（供 iPhone 快捷指令 / 脚本 POST 调用）；不产生定时排期，也不会误报「超时未收到结果」。'
+            }
           </div>
         </div>
       </div>
@@ -830,22 +922,22 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
   const cronCfg = humanToCron(h);
   const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
   const preview = previewNextRunText(cronCfg, tz);
-  const isInvalid = preview === "Cron 表达式格式有误";
+  const isInvalid = preview === "Cron 表达式格式有误" || preview === "Invalid Cron expression";
 
   const hoursOpts = Array.from({ length: 24 }, (_, i) => {
     const val = String(i).padStart(2, "0");
-    return `<option value="${i}" ${Number(h.hour) === i ? "selected" : ""}>${val} 时</option>`;
+    return `<option value="${i}" ${Number(h.hour) === i ? "selected" : ""}>${en ? val : `${val} 时`}</option>`;
   }).join("");
   const minOpts = Array.from({ length: 60 }, (_, i) => {
     const val = String(i).padStart(2, "0");
-    return `<option value="${i}" ${Number(h.minute) === i ? "selected" : ""}>${val} 分</option>`;
+    return `<option value="${i}" ${Number(h.minute) === i ? "selected" : ""}>${en ? val : `${val} 分`}</option>`;
   }).join("");
 
   return `
     <div class="sch-time-picker" data-time-picker="${escapeHtml(prefix)}">
       ${modeTabsHtml}
       <div class="seg-control sch-freq-tabs" role="tablist">
-        ${FREQ_OPTIONS.map(
+        ${getFreqOptions().map(
           (f) => `<button type="button" class="seg-btn ${h.freq === f.id ? "active" : ""}" data-sch-freq="${f.id}">${f.label}</button>`
         ).join("")}
       </div>
@@ -854,7 +946,7 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
         ${
           showClock
             ? `<div class="sch-clock-pair">
-                <span class="muted" style="font-size:12px">触发时刻</span>
+                <span class="muted" style="font-size:12px">${tr("触发时刻", "Time")}</span>
                 <select name="human_hour" data-sch-hour style="width:auto">${hoursOpts}</select>
                 <span>:</span>
                 <select name="human_minute" data-sch-minute style="width:auto">${minOpts}</select>
@@ -864,8 +956,8 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
         ${
           h.freq === "weekly"
             ? `<div class="sch-weekday-row" data-sch-weekdays>
-                <span class="muted" style="font-size:12px">星期</span>
-                ${WEEKDAY_BUTTONS.map((w) => {
+                <span class="muted" style="font-size:12px">${tr("星期", "Days")}</span>
+                ${getWeekdayButtons().map((w) => {
                   const active = (h.weekdays || []).includes(w.val);
                   return `<button type="button" class="sch-day-btn ${active ? "active" : ""}" data-sch-dow="${w.val}">${w.label}</button>`;
                 }).join("")}
@@ -875,21 +967,21 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
         ${
           h.freq === "monthly"
             ? `<label class="row" style="gap:6px;font-size:12px">
-                <span class="muted">每月</span>
+                <span class="muted">${tr("每月", "Day")}</span>
                 <input type="number" name="human_month_day" data-sch-month-day min="1" max="31" value="${escapeHtml(h.monthDay)}" style="width:74px" />
-                <span class="muted">日</span>
+                <span class="muted">${tr("日", "of month")}</span>
               </label>`
             : ""
         }
         ${
           h.freq === "interval"
             ? `<div class="row" style="gap:8px;flex-wrap:wrap">
-                <span class="muted" style="font-size:12px">每隔</span>
+                <span class="muted" style="font-size:12px">${tr("每隔", "Every")}</span>
                 <input type="number" name="human_interval_val" data-sch-interval-val min="1" max="9999" value="${escapeHtml(h.intervalVal)}" style="width:82px" />
                 <select name="human_interval_unit" data-sch-interval-unit style="width:auto">
-                  <option value="m" ${h.intervalUnit === "m" ? "selected" : ""}>分钟</option>
-                  <option value="h" ${h.intervalUnit === "h" ? "selected" : ""}>小时</option>
-                  <option value="d" ${h.intervalUnit === "d" ? "selected" : ""}>天</option>
+                  <option value="m" ${h.intervalUnit === "m" ? "selected" : ""}>${tr("分钟", "minutes")}</option>
+                  <option value="h" ${h.intervalUnit === "h" ? "selected" : ""}>${tr("小时", "hours")}</option>
+                  <option value="d" ${h.intervalUnit === "d" ? "selected" : ""}>${tr("天", "days")}</option>
                 </select>
               </div>`
             : ""
@@ -897,8 +989,8 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
         ${
           h.freq === "custom"
             ? `<label class="field" style="flex:1;min-width:210px">
-                <span>5 段 Cron 表达式（分 时 日 月 周）</span>
-                <input type="text" name="cron_expr" data-sch-raw-cron class="mono" value="${escapeHtml(h.rawCron)}" placeholder="例如：30 8 * * 1,3,5" />
+                <span>${tr("5 段 Cron 表达式（分 时 日 月 周）", "5-field Cron expression (min hour day month weekday)")}</span>
+                <input type="text" name="cron_expr" data-sch-raw-cron class="mono" value="${escapeHtml(h.rawCron)}" placeholder="${tr("例如：30 8 * * 1,3,5", "e.g. 30 8 * * 1,3,5")}" />
               </label>`
             : ""
         }
@@ -934,14 +1026,16 @@ function renderStepScriptInputsHtml(idx, st, agentMap) {
   if (!targetAgent) {
     const preservedKeys = st?.inputs && typeof st.inputs === "object" ? Object.keys(st.inputs) : [];
     if (!preservedKeys.length) return "";
-    return `<div class="muted" style="font-size:11px;padding:6px 8px;background:var(--bg);border-radius:6px">已保留 ${preservedKeys.length} 个快捷命令参数（${escapeHtml(preservedKeys.join(", "))}；对应节点暂离线或未在列表中，保存时将原样保留）</div>`;
+    return isEn()
+      ? `<div class="muted" style="font-size:11px;padding:6px 8px;background:var(--bg);border-radius:6px">Preserved ${preservedKeys.length} quick-script parameter(s) (${escapeHtml(preservedKeys.join(", "))}; agent is offline or unavailable, kept as-is on save)</div>`
+      : `<div class="muted" style="font-size:11px;padding:6px 8px;background:var(--bg);border-radius:6px">已保留 ${preservedKeys.length} 个快捷命令参数（${escapeHtml(preservedKeys.join(", "))}；对应节点暂离线或未在列表中，保存时将原样保留）</div>`;
   }
   if (!isScriptAgent(targetAgent)) return "";
   const rendered = renderScriptInputsFields(targetAgent, st?.inputs || {}, {
     namePrefix: `step_${idx}_input__`,
     stepIndex: idx,
     allowFromBinding: true,
-    emptyText: "此快捷命令无需参数，零 Token 直跑。",
+    emptyText: tr("此快捷命令无需参数，零 Token 直跑。", "This quick script needs no parameters and runs directly with 0 tokens."),
   });
   return rendered.html;
 }
@@ -952,15 +1046,22 @@ function renderStepModelThinkingHtml(idx, st, agentMap) {
     const fixedModel = String(st?.model || "").trim();
     const fixedThinking = String(st?.thinking_level || "").trim();
     if (fixedModel || fixedThinking) {
-      const desc = [fixedModel ? `模型 ${fixedModel}` : "", fixedThinking ? `思考 ${fixedThinking}` : ""].filter(Boolean).join(" · ");
+      const desc = [
+        fixedModel ? `${tr("模型", "Model")} ${fixedModel}` : "",
+        fixedThinking ? `${tr("思考", "Thinking")} ${fixedThinking}` : "",
+      ].filter(Boolean).join(" · ");
       return `
         <div class="row-between dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px;gap:8px;flex-wrap:wrap">
-          <span>当前并行步已统一指定：<strong>${escapeHtml(desc)}</strong>（将同步下发给本步全部 Agent）</span>
-          <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-step-clear-model="${idx}">清除为各自默认</button>
+          <span>${
+            isEn()
+              ? `Shared override for this parallel step: <strong>${escapeHtml(desc)}</strong> (sent to all agents in this step)`
+              : `当前并行步已统一指定：<strong>${escapeHtml(desc)}</strong>（将同步下发给本步全部 Agent）`
+          }</span>
+          <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-step-clear-model="${idx}">${tr("清除为各自默认", "Reset to Defaults")}</button>
         </div>
       `;
     }
-    return `<div class="muted dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px">多位并行将各自使用自身默认模型与思考等级</div>`;
+    return `<div class="muted dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px">${tr("多位并行将各自使用自身默认模型与思考等级", "Parallel agents will each use their own default model and thinking level")}</div>`;
   }
   if (stepAgents.length !== 1) return "";
   const targetAgent = agentMap.get(stepAgents[0]) || null;
@@ -994,8 +1095,8 @@ function renderSummarizeModelSlotHtml(draft, agentMap) {
     thinkingSelectId: "sch-summarize-thinking",
     thinkingName: "summarize_thinking_level",
     warnId: "sch-summarize-model-warn",
-    modelLabel: "收尾模型（可选）",
-    thinkingLabel: "收尾思考等级（可选）",
+    modelLabel: tr("收尾模型（可选）", "Summary model (optional)"),
+    thinkingLabel: tr("收尾思考等级（可选）", "Summary thinking level (optional)"),
   });
 }
 
@@ -1021,37 +1122,50 @@ export function renderHubCoordinatorSection(draft, agents = []) {
     (a) => a.id !== leader.id && a.kind !== "controller" && (a.enabled || c.allowedAgents.includes(a.id))
   );
   const allowedSet = new Set((c.allowedAgents || []).filter((id) => id !== leader.id));
+  const en = isEn();
+  const isDefaultGuardrails =
+    !checkEnabled && Number(c.maxRounds ?? 8) === 8 && Number(c.maxSubtasks ?? 12) === 12 && allowedSet.size === 0;
   return `
     <div class="summarize-box" data-sch-coordinator-box>
       <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
         <input type="checkbox" data-sch-coord-enabled ${c.enabled ? "checked" : ""} />
-        <span>让总管自己拆分任务并等待结果</span>
-        <span class="muted" style="font-weight:400">（自主派发子任务，全部完成后自动汇总闭环）</span>
+        <span>${tr("让总管自己拆分任务并等待结果", "Let the leader break down tasks and wait for results")}</span>
+        <span class="muted" style="font-weight:400">${tr("（自主派发子任务，全部完成后自动汇总闭环）", " (autonomously dispatches subtasks and synthesizes once all finish)")}</span>
       </label>
       <div class="stack-sm ${c.enabled ? "" : "hidden"}" data-sch-coord-opts style="padding-top:4px">
         <div class="muted" style="font-size:12px">${
-          !checkEnabled && Number(c.maxRounds ?? 8) === 8 && Number(c.maxSubtasks ?? 12) === 12 && allowedSet.size === 0
-            ? "已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"
-            : `已启用安全护栏：最多 ${escapeHtml(c.maxRounds ?? 8)} 轮 · ${escapeHtml(c.maxSubtasks ?? 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : checkEnabled ? " · 请在下方勾选允许调用的 Agent" : ""}`
+          isDefaultGuardrails
+            ? tr("已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起", "Default guardrails active: up to 8 rounds · 12 subtasks")
+            : en
+              ? `Guardrails active: up to ${escapeHtml(c.maxRounds ?? 8)} rounds · ${escapeHtml(c.maxSubtasks ?? 12)} subtasks${allowedSet.size ? ` · limited to ${allowedSet.size} agent(s)` : checkEnabled ? " · select allowed agents below" : ""}`
+              : `已启用安全护栏：最多 ${escapeHtml(c.maxRounds ?? 8)} 轮 · ${escapeHtml(c.maxSubtasks ?? 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : checkEnabled ? " · 请在下方勾选允许调用的 Agent" : ""}`
         }</div>
         <div data-sch-coord-adv-wrap>
           <details class="adv-details" ${checkEnabled || Number(c.maxRounds ?? 8) !== 8 || Number(c.maxSubtasks ?? 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
-          <summary>${checkEnabled ? "高级护栏与必填白名单（轮次上限 / 子任务上限 / 允许调用的 Agent）" : "高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用 Agent）"}</summary>
+          <summary>${
+            checkEnabled
+              ? tr("高级护栏与必填白名单（轮次上限 / 子任务上限 / 允许调用的 Agent）", "Advanced guardrails & required allowlist (rounds / subtasks / allowed agents)")
+              : tr("高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用 Agent）", "Advanced guardrails & allowlist (rounds / subtasks / allowed agents)")
+          }</summary>
           <div class="stack-sm" style="margin-top:8px">
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label class="field">
-                <span>最多自动唤醒轮次 (2-20)</span>
+                <span>${tr("最多自动唤醒轮次 (2-20)", "Max auto-wakeup rounds (2–20)")}</span>
                 <input type="number" data-sch-coord-max-rounds min="2" max="20" value="${escapeHtml(c.maxRounds ?? 8)}" />
               </label>
               <label class="field">
-                <span>累计子任务上限 (1-50)</span>
+                <span>${tr("累计子任务上限 (1-50)", "Max total subtasks (1–50)")}</span>
                 <input type="number" data-sch-coord-max-subtasks min="1" max="50" value="${escapeHtml(c.maxSubtasks ?? 12)}" />
               </label>
             </div>
             ${
               subAgents.length
                 ? `<div class="field">
-                    <span>${checkEnabled ? "允许总管调用的 Agent *（开启数据源检查或事件推送时必选，防止外部内容越权调度）" : "限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）"}</span>
+                    <span>${
+                      checkEnabled
+                        ? tr("允许总管调用的 Agent *（开启数据源检查或事件推送时必选，防止外部内容越权调度）", "Allowed agents * (required when pre-check or event trigger is enabled to prevent untrusted dispatch)")
+                        : tr("限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）", "Restrict allowed agents (leave unchecked to allow all enabled agents)")
+                    }</span>
                     <div class="step-agent-pills">
                       ${subAgents
                         .map((a) => {
@@ -1062,14 +1176,14 @@ export function renderHubCoordinatorSection(draft, agents = []) {
                             : "";
                           return `<label class="step-agent-pill">
                             <input type="checkbox" data-sch-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
-                            <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}${modelBadge}</span>
+                            <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? tr("（已暂停）", " (paused)") : ""}${modelBadge}</span>
                           </label>`;
                         })
                         .join("")}
                     </div>
                   </div>`
                 : checkEnabled
-                  ? `<div class="error-banner" style="font-size:12px">当前暂无其他可被调用的 Agent；开启数据源检查或事件推送且启用负责人自主协作时，需要至少 1 位白名单 Agent。</div>`
+                  ? `<div class="error-banner" style="font-size:12px">${tr("当前暂无其他可被调用的 Agent；开启数据源检查或事件推送且启用负责人自主协作时，需要至少 1 位白名单 Agent。", "No other agents available. At least 1 allowlisted agent is required when combining pre-check or event trigger with autonomous leader coordination.")}</div>`
                   : ""
             }
           </div>
@@ -1089,20 +1203,27 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
   const hasSummarize = !coordOn && Boolean(String(draft.summarizeBy || "").trim());
   const sortedAgents = sortAgentsForDisplay(agents);
   const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
+  const en = isEn();
 
   return `
     <div class="stack-sm" data-sch-steps-editor>
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span class="muted" style="font-size:12px">${coordOn ? "负责人异步协作模式（固定由该总管担任第 1 步负责人）" : `1~${MAX_HUB_SCHEDULE_STEPS} 步顺序执行；同一步选多位即自动并行`}</span>
+        <span class="muted" style="font-size:12px">${
+          coordOn
+            ? tr("负责人异步协作模式（固定由该总管担任第 1 步负责人）", "Leader autonomous mode (this leader acts as the Step 1 coordinator)")
+            : en
+              ? `1–${MAX_HUB_SCHEDULE_STEPS} sequential steps; select multiple agents in one step to run in parallel`
+              : `1~${MAX_HUB_SCHEDULE_STEPS} 步顺序执行；同一步选多位即自动并行`
+        }</span>
         ${
           !coordOn && Array.isArray(playbooks) && playbooks.length
-            ? `<select data-sch-import-playbook class="sch-import-select" title="从协作模板预填步骤">
-                <option value="">从协作模板导入步骤...</option>
+            ? `<select data-sch-import-playbook class="sch-import-select" title="${tr("从协作模板预填步骤", "Prefill steps from a playbook")}">
+                <option value="">${tr("从协作模板导入步骤...", "Import steps from playbook...")}</option>
                 ${playbooks
-                  .map(
-                    (pb) =>
-                      `<option value="${escapeHtml(pb.id)}">${escapeHtml(pb.icon || "✨")} ${escapeHtml(pb.name)} (${(pb.steps || []).length} 步)</option>`
-                  )
+                  .map((pb) => {
+                    const lpb = localizePlaybook(pb);
+                    return `<option value="${escapeHtml(lpb.id)}">${escapeHtml(lpb.icon || "✨")} ${escapeHtml(lpb.name)} (${en ? `${(lpb.steps || []).length} steps` : `${(lpb.steps || []).length} 步`})</option>`;
+                  })
                   .join("")}
               </select>`
             : ""
@@ -1122,19 +1243,19 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
               <div class="step-editor-card sch-step-card" data-sch-step-card="${idx}">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
                   <div class="row" style="gap:6px;flex:1;min-width:180px;flex-wrap:wrap">
-                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}" data-sch-step-badge="${idx}">第 ${idx + 1} 步</span>
+                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}" data-sch-step-badge="${idx}">${en ? `Step ${idx + 1}` : `第 ${idx + 1} 步`}</span>
                     <input
                       type="text"
                       data-sch-step-name="${idx}"
-                      value="${escapeHtml(st.name || "")}"
-                      placeholder="步骤名称（选填，如：搜集资料）"
+                      value="${escapeHtml(st.name ? localizeHubSystemText(st.name) : "")}"
+                      placeholder="${tr("步骤名称（选填，如：搜集资料）", "Step name (optional, e.g. Gather info)")}"
                       style="max-width:210px"
                     />
-                    <span class="tag-subtle ${selectedSet.size > 1 ? "" : "hidden"}" data-sch-step-parallel-hint="${idx}">自动并行 ×${selectedSet.size}</span>
+                    <span class="tag-subtle ${selectedSet.size > 1 ? "" : "hidden"}" data-sch-step-parallel-hint="${idx}">${tr("自动并行 ×", "Parallel ×")}${selectedSet.size}</span>
                   </div>
                   ${
                     steps.length > 1
-                      ? `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-sch-step-remove="${idx}">删除</button>`
+                      ? `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-sch-step-remove="${idx}">${tr("删除", "Remove")}</button>`
                       : ""
                   }
                 </div>
@@ -1147,7 +1268,7 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   dataValue: idx,
                   includeDisabledSelected: true,
                   showPausedSuffix: true,
-                  emptyHtml: `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`,
+                  emptyHtml: `<div class="error-banner">${tr("暂无可用的 Agent，请先接入或恢复 Agent。", "No agents available. Add or resume an agent first.")}</div>`,
                 })}
 
                 <div data-sch-step-model-slot="${idx}">
@@ -1163,27 +1284,27 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   class="${isSingleScript ? "hidden" : ""}"
                   data-sch-step-instr="${idx}"
                   value="${escapeHtml(st.instruction || "")}"
-                  placeholder="本步做什么（选填，留空沿用任务目标或上一步结果）"
+                  placeholder="${tr("本步做什么（选填，留空沿用任务目标或上一步结果）", "Step instructions (optional; defaults to goal or previous step output)")}"
                 />
                 ${
                   hasNextStep
                     ? `<label class="row" style="font-size:12px;gap:6px;cursor:pointer;margin-top:2px">
                         <input type="checkbox" data-sch-step-gate="${idx}" ${st.gate ? "checked" : ""} />
-                        <span class="muted">检查关卡（需明确放行才继续）</span>
+                        <span class="muted">${tr("检查关卡（需明确放行才继续）", "Check gate (requires explicit pass to continue)")}</span>
                       </label>`
                     : ""
                 }
                 <details class="adv-details" data-sch-step-adv="${idx}" style="margin-top:4px" ${hasStepAdv ? "open" : ""}>
-                  <summary style="font-size:12px">步骤契约与门控条件（可选 JSON：receipt_schema${showGateRule ? " / gate_rule" : ""}）</summary>
+                  <summary style="font-size:12px">${tr("步骤契约与门控条件（可选 JSON：receipt_schema", "Step schema & gate rule (optional JSON: receipt_schema")}${showGateRule ? " / gate_rule" : ""}${tr("）", ")")}</summary>
                   <div class="stack-sm" style="margin-top:8px">
                     <label class="field">
-                      <span>回执结构校验 receipt_schema（JSON 对象；AI 工具启用 data 门控/提醒时必填，快捷命令可留空）</span>
+                      <span>${tr("回执结构校验 receipt_schema（JSON 对象；AI 工具启用 data 门控/提醒时必填，快捷命令可留空）", "Receipt schema validation receipt_schema (JSON object; required for data gate/notify rules on AI agents, optional for quick scripts)")}</span>
                       <textarea class="mono" rows="3" data-sch-step-schema="${idx}" placeholder='{"type":"object","required":["need_checkin","reason"],"properties":{"need_checkin":{"type":"boolean"},"reason":{"type":"string"}}}'>${escapeHtml(st.receiptSchemaText || "")}</textarea>
                     </label>
                     ${
                       showGateRule
                         ? `<label class="field">
-                            <span>条件门控 gate_rule（JSON 对象，不满足则早退跳过后续步骤）</span>
+                            <span>${tr("条件门控 gate_rule（JSON 对象，不满足则早退跳过后续步骤）", "Conditional gate gate_rule (JSON object; skips remaining steps if not matched)")}</span>
                             <textarea class="mono" rows="2" data-sch-step-gate-rule="${idx}" placeholder='{"source":"data","field":"need_checkin","op":"eq","value":true}'>${escapeHtml(st.gateRuleText || "")}</textarea>
                           </label>`
                         : ""
@@ -1197,9 +1318,13 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
       </div>
 
       <div class="row-between ${coordOn ? "hidden" : ""}" style="flex-wrap:wrap;gap:8px;padding-top:2px" data-sch-add-step-row>
-        <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step ${atLimit ? "disabled" : ""}>+ 添加一步</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step ${atLimit ? "disabled" : ""}>${tr("+ 添加一步", "+ Add Step")}</button>
         <span class="muted" style="font-size:11px" data-sch-steps-limit-hint>
-          ${atLimit ? `已达上限 ${MAX_HUB_SCHEDULE_STEPS} 步（如需收尾可在下方指定）` : `当前 ${steps.length}/${MAX_HUB_SCHEDULE_STEPS} 步`}
+          ${
+            atLimit
+              ? (en ? `Limit reached: ${MAX_HUB_SCHEDULE_STEPS} steps (add a summary agent below if needed)` : `已达上限 ${MAX_HUB_SCHEDULE_STEPS} 步（如需收尾可在下方指定）`)
+              : (en ? `${steps.length}/${MAX_HUB_SCHEDULE_STEPS} steps` : `当前 ${steps.length}/${MAX_HUB_SCHEDULE_STEPS} 步`)
+          }
         </span>
       </div>
     </div>
@@ -1209,23 +1334,25 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
 function renderCustomCheckParamsHtml(c) {
   const refs = extractCheckParamRefs([c.url, c.headersText, c.method === "POST" ? c.bodyText : ""]);
   if (!refs.length) {
-    return `<div class="muted" style="font-size:11px">如需鉴权密钥或动态参数，可在 URL / Headers / Body 中写入 <code class="mono">{secret:params.api_key}</code> 或 <code class="mono">{params.team_id}</code>，下方会自动出现对应输入框。</div>`;
+    return isEn()
+      ? `<div class="muted" style="font-size:11px">For auth secrets or dynamic values, write <code class="mono">{secret:params.api_key}</code> or <code class="mono">{params.team_id}</code> in URL / Headers / Body — input fields will appear automatically below.</div>`
+      : `<div class="muted" style="font-size:11px">如需鉴权密钥或动态参数，可在 URL / Headers / Body 中写入 <code class="mono">{secret:params.api_key}</code> 或 <code class="mono">{params.team_id}</code>，下方会自动出现对应输入框。</div>`;
   }
   const vals = c.customParams && typeof c.customParams === "object" ? c.customParams : {};
   return `
     <div class="stack-sm" data-sch-check-params-list>
-      <div style="font-size:12px;font-weight:600">参数与密钥（自动识别占位符）</div>
+      <div style="font-size:12px;font-weight:600">${tr("参数与密钥（自动识别占位符）", "Parameters & Secrets (auto-detected placeholders)")}</div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
         ${refs
           .map(
             (ref) => `
               <label class="field">
-                <span>${escapeHtml(ref.key)}${ref.isSecret ? "（密钥，自动脱敏）" : "（参数）"} *</span>
+                <span>${escapeHtml(ref.key)}${ref.isSecret ? tr("（密钥，自动脱敏）", " (secret, auto-masked)") : tr("（参数）", " (param)")} *</span>
                 <input
                   type="${ref.isSecret ? "password" : "text"}"
                   data-sch-check-param="${escapeHtml(ref.key)}"
                   value="${escapeHtml(vals[ref.key] ?? "")}"
-                  placeholder="${ref.isSecret ? "已保存显示为 ***，保持不变或输入新密钥" : "填入参数值"}"
+                  placeholder="${ref.isSecret ? tr("已保存显示为 ***，保持不变或输入新密钥", "Saved secrets show as ***; keep as-is or enter a new value") : tr("填入参数值", "Enter value")}"
                   autocomplete="off"
                 />
               </label>
@@ -1263,16 +1390,16 @@ export function renderHubCheckSection(draft) {
     <div class="summarize-box sch-check-box" data-sch-check-box>
       <label class="row" style="gap:8px;cursor:pointer;font-size:13px;font-weight:600">
         <input type="checkbox" data-sch-check-enabled ${c.enabled ? "checked" : ""} />
-        <span>执行前先检查数据源（零 LLM 巡检）</span>
+        <span>${tr("执行前先检查数据源（零 LLM 巡检）", "Pre-check data source before running (0 LLM tokens)")}</span>
       </label>
-      <div class="muted" style="font-size:11px;margin-top:2px">无新内容时静默跳过，不唤醒 Agent、不产生空任务记录。</div>
+      <div class="muted" style="font-size:11px;margin-top:2px">${tr("无新内容时静默跳过，不唤醒 Agent、不产生空任务记录。", "Silently skips when there are no new items — no agent wakeup and no empty task logs.")}</div>
 
       ${
         c.enabled
           ? `<div class="stack-sm" style="margin-top:10px" data-sch-check-body>
               <div class="seg-control" role="tablist">
-                <button type="button" class="seg-btn ${isGithub ? "active" : ""}" data-sch-check-mode="github_issues">GitHub 新 Issue</button>
-                <button type="button" class="seg-btn ${!isGithub ? "active" : ""}" data-sch-check-mode="custom">自定义 HTTPS JSON</button>
+                <button type="button" class="seg-btn ${isGithub ? "active" : ""}" data-sch-check-mode="github_issues">${tr("GitHub 新 Issue", "GitHub New Issues")}</button>
+                <button type="button" class="seg-btn ${!isGithub ? "active" : ""}" data-sch-check-mode="custom">${tr("自定义 HTTPS JSON", "Custom HTTPS JSON")}</button>
               </div>
 
               ${
@@ -1280,60 +1407,60 @@ export function renderHubCheckSection(draft) {
                   ? `<div class="stack-sm" data-sch-check-preset="github_issues">
                       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
                         <label class="field">
-                          <span>GitHub 仓库 (owner/repo) *</span>
-                          <input type="text" data-sch-check-field="ghRepo" value="${escapeHtml(c.ghRepo || "")}" placeholder="例如：backtomyfuture/a2a-hub" />
+                          <span>${tr("GitHub 仓库 (owner/repo) *", "GitHub Repository (owner/repo) *")}</span>
+                          <input type="text" data-sch-check-field="ghRepo" value="${escapeHtml(c.ghRepo || "")}" placeholder="${tr("例如：backtomyfuture/a2a-hub", "e.g. backtomyfuture/a2a-hub")}" />
                         </label>
                         <label class="field">
-                          <span>触发标签（选填）</span>
-                          <input type="text" data-sch-check-field="ghLabel" value="${escapeHtml(c.ghLabel || "")}" placeholder="例如：ai-todo，留空监听全部新 Issue" />
+                          <span>${tr("触发标签（选填）", "Filter label (optional)")}</span>
+                          <input type="text" data-sch-check-field="ghLabel" value="${escapeHtml(c.ghLabel || "")}" placeholder="${tr("例如：ai-todo，留空监听全部新 Issue", "e.g. ai-todo; leave blank for all new issues")}" />
                         </label>
                       </div>
                       <label class="field">
-                        <span>GitHub Token（私有库必填，公开库可留空）</span>
-                        <input type="password" data-sch-check-field="ghToken" value="${escapeHtml(c.ghToken || "")}" placeholder="已保存的密钥显示为 ***；保持 *** 不变，清空将移除 Token" autocomplete="off" />
+                        <span>${tr("GitHub Token（私有库必填，公开库可留空）", "GitHub Token (required for private repos, optional for public)")}</span>
+                        <input type="password" data-sch-check-field="ghToken" value="${escapeHtml(c.ghToken || "")}" placeholder="${tr("已保存的密钥显示为 ***；保持 *** 不变，清空将移除 Token", "Saved token shows as ***; leave *** unchanged, or clear to remove")}" autocomplete="off" />
                       </label>
-                      <div class="muted" style="font-size:11px">自动使用 GitHub Search API 过滤 PR，拉取最新 30 条未关闭 Issue 按 ID 去重并优先处理最新未处理项（首次启用会按新旧顺序逐条消化窗口内未关闭 Issue）；公开仓库 Issue 正文属于外部不可信内容，请谨慎授予自动执行写权限。</div>
+                      <div class="muted" style="font-size:11px">${tr("自动使用 GitHub Search API 过滤 PR，拉取最新 30 条未关闭 Issue 按 ID 去重并优先处理最新未处理项（首次启用会按新旧顺序逐条消化窗口内未关闭 Issue）；公开仓库 Issue 正文属于外部不可信内容，请谨慎授予自动执行写权限。", "Uses GitHub Search API to exclude PRs, fetches the 30 newest open issues, deduplicates by ID, and processes the latest unseen item first. Public issue bodies are untrusted external input — grant write permissions cautiously.")}</div>
                     </div>`
                   : `<div class="stack-sm" data-sch-check-preset="custom">
                       <div style="display:grid;grid-template-columns:110px 1fr;gap:10px">
                         <label class="field">
-                          <span>请求方式</span>
+                          <span>${tr("请求方式", "Method")}</span>
                           <select data-sch-check-field="method">
                             <option value="GET" ${c.method !== "POST" ? "selected" : ""}>GET</option>
                             <option value="POST" ${c.method === "POST" ? "selected" : ""}>POST</option>
                           </select>
                         </label>
                         <label class="field">
-                          <span>HTTPS 接口地址 *</span>
+                          <span>${tr("HTTPS 接口地址 *", "HTTPS Endpoint URL *")}</span>
                           <input type="text" class="mono" data-sch-check-field="url" value="${escapeHtml(c.url || "")}" placeholder="https://api.linear.app/graphql" />
                         </label>
                       </div>
                       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
                         <label class="field">
-                          <span>取值路径 (pick)</span>
-                          <input type="text" class="mono" data-sch-check-field="pick" value="${escapeHtml(c.pick || "")}" placeholder="$.items 或 $.data.issues.nodes" />
+                          <span>${tr("取值路径 (pick)", "Extract path (pick)")}</span>
+                          <input type="text" class="mono" data-sch-check-field="pick" value="${escapeHtml(c.pick || "")}" placeholder="${tr("$.items 或 $.data.issues.nodes", "$.items or $.data.issues.nodes")}" />
                         </label>
                         <label class="field">
-                          <span>去重键 (dedup_key)</span>
-                          <input type="text" class="mono" data-sch-check-field="dedupKey" value="${escapeHtml(c.dedupKey || "")}" placeholder="例如：$.id（建议填写防重复派单）" />
+                          <span>${tr("去重键 (dedup_key)", "Dedup key (dedup_key)")}</span>
+                          <input type="text" class="mono" data-sch-check-field="dedupKey" value="${escapeHtml(c.dedupKey || "")}" placeholder="${tr("例如：$.id（建议填写防重复派单）", "e.g. $.id (recommended to avoid duplicate runs)")}" />
                         </label>
                       </div>
                       <label class="field">
-                        <span>注入字段（选填，逗号分隔，支持嵌套路径）</span>
-                        <input type="text" class="mono" data-sch-check-field="injectFieldsText" value="${escapeHtml(c.injectFieldsText || "")}" placeholder="例如：title, url, state.name, description" />
+                        <span>${tr("注入字段（选填，逗号分隔，支持嵌套路径）", "Injected fields (optional, comma-separated, nested paths supported)")}</span>
+                        <input type="text" class="mono" data-sch-check-field="injectFieldsText" value="${escapeHtml(c.injectFieldsText || "")}" placeholder="${tr("例如：title, url, state.name, description", "e.g. title, url, state.name, description")}" />
                       </label>
                       <div data-sch-check-extra-adv-wrap>
                         <details class="adv-details" ${hasCustomExtra ? "open" : ""}>
-                        <summary>Headers 与 POST Body（可选 JSON）</summary>
+                        <summary>${tr("Headers 与 POST Body（可选 JSON）", "Headers & POST Body (optional JSON)")}</summary>
                         <div class="stack-sm" style="margin-top:8px">
                           <label class="field">
-                            <span>Headers（JSON 键值对象，支持 {secret:params.key}）</span>
+                            <span>${tr("Headers（JSON 键值对象，支持 {secret:params.key}）", "Headers (JSON key-value object, supports {secret:params.key})")}</span>
                             <textarea class="mono" rows="2" data-sch-check-field="headersText" placeholder='{ "Authorization": "Bearer {secret:params.api_key}" }'>${escapeHtml(c.headersText || "")}</textarea>
                           </label>
                           ${
                             c.method === "POST"
                               ? `<label class="field">
-                                  <span>POST Body（JSON 对象或数组，支持 GraphQL 与 Notion Query）</span>
+                                  <span>${tr("POST Body（JSON 对象或数组，支持 GraphQL 与 Notion Query）", "POST Body (JSON object or array, supports GraphQL & Notion Query)")}</span>
                                   <textarea class="mono" rows="3" data-sch-check-field="bodyText" placeholder='{ "query": "{ issues(first: 1) { nodes { id title url } } }" }'>${escapeHtml(c.bodyText || "")}</textarea>
                                 </label>`
                               : ""
@@ -1361,33 +1488,33 @@ export function renderHubSummarizeSection(draft, agents) {
   const agentMap = new Map(selectableAgents.map((a) => [a.id, a]));
   const allPureScript = areAllStepsPureScript(draft, allAgentsMap);
   const noneLabel = allPureScript
-    ? "无需收尾（由下方通知规则自动提醒）"
-    : "无需收尾（静默完成，仅出错提醒）";
+    ? tr("无需收尾（由下方通知规则自动提醒）", "No summary (notified by rule below)")
+    : tr("无需收尾（静默完成，仅出错提醒）", "No summary (silent on success, alert on error)");
   return `
     <div class="summarize-box sch-summarize-box ${coordOn ? "hidden" : ""}" data-sch-summarize-box>
-      <div style="font-size:12px;font-weight:600">收尾与通知（可选）</div>
-      <div class="muted" style="font-size:11px">全部步骤完成后可交给任意一位 Agent 汇总并通知你；默认静默完成，仅出错提醒。</div>
+      <div style="font-size:12px;font-weight:600">${tr("收尾与通知（可选）", "Final Summary & Notification (optional)")}</div>
+      <div class="muted" style="font-size:11px">${tr("全部步骤完成后可交给任意一位 Agent 汇总并通知你；默认静默完成，仅出错提醒。", "Optionally hand off all step results to an agent to summarize and notify you; silent on success by default.")}</div>
       <div class="sch-summarize-grid">
         <label class="field">
-          <span>收尾 Agent</span>
+          <span>${tr("收尾 Agent", "Summary Agent")}</span>
           <select name="summarize_by" data-sch-summarize-by>
             <option value="" ${!draft.summarizeBy ? "selected" : ""}>${noneLabel}</option>
             ${selectableAgents
               .map(
                 (a) =>
-                  `<option value="${escapeHtml(a.id)}" ${draft.summarizeBy === a.id ? "selected" : ""}>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}</option>`
+                  `<option value="${escapeHtml(a.id)}" ${draft.summarizeBy === a.id ? "selected" : ""}>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? tr("（已暂停）", " (paused)") : ""}</option>`
               )
               .join("")}
           </select>
         </label>
         <label class="field ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-prompt-wrap>
-          <span>收尾要求（选填）</span>
+          <span>${tr("收尾要求（选填）", "Summary instructions (optional)")}</span>
           <input
             type="text"
             name="summarize_prompt"
             data-sch-summarize-prompt
             value="${escapeHtml(draft.summarizePrompt || "")}"
-            placeholder="汇总前面结果并通知我"
+            placeholder="${tr("汇总前面结果并通知我", "Summarize previous results and notify me")}"
           />
         </label>
       </div>
@@ -1395,10 +1522,10 @@ export function renderHubSummarizeSection(draft, agents) {
         ${renderSummarizeModelSlotHtml(draft, agentMap)}
       </div>
       <details class="adv-details ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-adv style="margin-top:4px" ${String(draft.summarizeReceiptSchemaText || "").trim() ? "open" : ""}>
-        <summary style="font-size:12px">汇总格式要求（可选 JSON：summarize_receipt_schema）</summary>
+        <summary style="font-size:12px">${tr("汇总格式要求（可选 JSON：summarize_receipt_schema）", "Summary output schema (optional JSON: summarize_receipt_schema)")}</summary>
         <div class="stack-sm" style="margin-top:6px">
           <label class="field">
-            <span>汇总步骤回执结构校验 summarize_receipt_schema（JSON 对象）</span>
+            <span>${tr("汇总步骤回执结构校验 summarize_receipt_schema（JSON 对象）", "Summary step schema validation summarize_receipt_schema (JSON object)")}</span>
             <textarea class="mono" rows="3" data-sch-summarize-schema placeholder='{"type":"object","required":["summary"]}'>${escapeHtml(draft.summarizeReceiptSchemaText || "")}</textarea>
           </label>
         </div>
@@ -1414,30 +1541,31 @@ export function summarizeHubAdvancedConfig(draft, agents = []) {
   const agentMap = new Map((Array.isArray(agents) ? agents : []).map((a) => [a.id, a]));
   const coordEligible = resolveScheduleCoordinatorEligibility(draft, agents).eligible;
   const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
+  const en = isEn();
 
-  if (steps.length > 1) items.push(`${steps.length} 个步骤`);
+  if (steps.length > 1) items.push(en ? `${steps.length} steps` : `${steps.length} 个步骤`);
   if (steps.some((st) => (Array.isArray(st?.agents) ? st.agents.filter(Boolean).length : 0) > 1)) {
-    items.push("并行执行");
+    items.push(tr("并行执行", "Parallel"));
   }
   const hasStepExtras = steps.some((st) => {
     const singleAg = Array.isArray(st?.agents) && st.agents.length === 1 ? agentMap.get(st.agents[0]) || null : null;
     const hasInstr = !isScriptAgent(singleAg) && Boolean(String(st?.instruction || "").trim());
     return Boolean(String(st?.name || "").trim() || hasInstr || st?.gate || String(st?.workspace || "").trim());
   });
-  if (hasStepExtras && steps.length <= 1) items.push("步骤细则");
-  if (steps.some((st) => Boolean(String(st?.receiptSchemaText || "").trim()))) items.push("格式校验");
-  if (steps.some((st) => Boolean(String(st?.gateRuleText || "").trim()))) items.push("条件门控");
+  if (hasStepExtras && steps.length <= 1) items.push(tr("步骤细则", "Step options"));
+  if (steps.some((st) => Boolean(String(st?.receiptSchemaText || "").trim()))) items.push(tr("格式校验", "Receipt schema"));
+  if (steps.some((st) => Boolean(String(st?.gateRuleText || "").trim()))) items.push(tr("条件门控", "Gate rule"));
   if (
     steps.some((st) => Boolean(String(st?.model || "").trim() || String(st?.thinking_level || "").trim())) ||
     Boolean(draft?.summarizeBy && (String(draft?.summarizeModel || "").trim() || String(draft?.summarizeThinkingLevel || "").trim()))
   ) {
-    items.push("指定模型");
+    items.push(tr("指定模型", "Custom model"));
   }
-  if (coordOn) items.push("负责人协作");
-  if (draft?.triggerMode !== "event" && draft?.check?.enabled) items.push("数据源检查");
-  if (!coordOn && String(draft?.summarizeBy || "").trim()) items.push("收尾汇总");
+  if (coordOn) items.push(tr("负责人协作", "Leader mode"));
+  if (draft?.triggerMode !== "event" && draft?.check?.enabled) items.push(tr("数据源检查", "Pre-check"));
+  if (!coordOn && String(draft?.summarizeBy || "").trim()) items.push(tr("收尾汇总", "Summary step"));
   if (!coordOn && String(draft?.summarizeBy || "").trim() && String(draft?.summarizeReceiptSchemaText || "").trim()) {
-    items.push("汇总格式校验");
+    items.push(tr("汇总格式校验", "Summary schema"));
   }
   const notifyMode =
     draft?.notifyMode === "always" || draft?.notifyMode === "receipt" || draft?.notifyMode === "rule" || draft?.notifyMode === "errors_only"
@@ -1448,18 +1576,18 @@ export function summarizeHubAdvancedConfig(draft, agents = []) {
   if (notifyMode === "rule") {
     const bk = draft?.notifyRule?.bark || {};
     const hasBark = Boolean(bk.level || bk.sound || bk.call || bk.group || (bk.volume !== undefined && bk.volume !== null && String(bk.volume).trim() !== ""));
-    items.push(hasBark ? "条件提醒（含 Bark）" : "条件提醒");
+    items.push(hasBark ? tr("条件提醒（含 Bark）", "Conditional alert (Bark)") : tr("条件提醒", "Conditional alert"));
   }
   if (draft?.timezone && String(draft.timezone).trim() && String(draft.timezone).trim() !== defaultTz) {
-    items.push("自定义时区");
+    items.push(tr("自定义时区", "Custom timezone"));
   }
-  if (String(draft?.timeoutSec || "").trim()) items.push("自定义超时");
+  if (String(draft?.timeoutSec || "").trim()) items.push(tr("自定义超时", "Custom timeout"));
 
   return {
     items,
     summaryText: items.length
-      ? `已启用：${items.join("、")}`
-      : "默认单步、仅出错提醒、无数据源检查（按需展开）",
+      ? (en ? `Enabled: ${items.join(", ")}` : `已启用：${items.join("、")}`)
+      : tr("默认单步、仅出错提醒、无数据源检查（按需展开）", "Single step, errors-only alerts, no pre-check (expand as needed)"),
   };
 }
 
@@ -1470,22 +1598,23 @@ export function renderHubWhoSection(draft, agents = [], _devices = [], playbooks
   const steps = Array.isArray(draft?.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   const sortedAgents = sortAgentsForDisplay(agents);
   const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
+  const en = isEn();
 
   if (steps.length > 1) {
     const names = steps.map((st, idx) => {
       const ids = (Array.isArray(st?.agents) ? st.agents : []).map(String).filter(Boolean);
-      if (!ids.length) return `第 ${idx + 1} 步(未选)`;
+      if (!ids.length) return en ? `Step ${idx + 1} (unset)` : `第 ${idx + 1} 步(未选)`;
       return ids.map((id) => agentDisplayName(agentMap.get(id) || { id }, id)).join("+");
     });
     const sumBy = !draft?.coordinator?.enabled ? String(draft?.summarizeBy || "").trim() : "";
-    if (sumBy) names.push(`${agentDisplayName(agentMap.get(sumBy) || { id: sumBy }, sumBy)}(收尾)`);
+    if (sumBy) names.push(`${agentDisplayName(agentMap.get(sumBy) || { id: sumBy }, sumBy)}${tr("(收尾)", " (Summary)")}`);
     return `
       <div class="auto-who-summary" data-sch-who-multi>
         <div style="min-width:0;flex:1">
-          <strong>当前已配置 ${steps.length} 个步骤</strong>
+          <strong>${en ? `${steps.length} steps configured` : `当前已配置 ${steps.length} 个步骤`}</strong>
           <div class="muted" style="font-size:12px;margin-top:2px;overflow-wrap:anywhere">${escapeHtml(names.join(" → "))}</div>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="steps">调整步骤</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="steps">${tr("调整步骤", "Edit Steps")}</button>
       </div>
     `;
   }
@@ -1502,10 +1631,10 @@ export function renderHubWhoSection(draft, agents = [], _devices = [], playbooks
         dataValue: 0,
         includeDisabledSelected: true,
         showPausedSuffix: true,
-        emptyHtml: `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`,
+        emptyHtml: `<div class="error-banner">${tr("暂无可用的 Agent，请先接入或恢复 Agent。", "No agents available. Add or resume an agent first.")}</div>`,
       })}
       <div class="tag-subtle ${selectedIds.length > 1 ? "" : "hidden"}" data-sch-step-parallel-hint="0" style="align-self:flex-start">
-        自动并行 ×${selectedIds.length}
+        ${tr("自动并行 ×", "Parallel ×")}${selectedIds.length}
       </div>
       <div data-sch-step-inputs-slot="0">
         ${renderStepScriptInputsHtml(0, st, agentMap)}
@@ -1531,20 +1660,25 @@ export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = []
   const hasSummarize = !coordOn && Boolean(String(draft?.summarizeBy || "").trim());
   const showGateRule = hasSummarize || Boolean((st.gateRuleText || "").trim());
   const hasStepAdv = Boolean((st.receiptSchemaText || "").trim() || (st.gateRuleText || "").trim());
+  const en = isEn();
 
   return `
     <div class="stack-sm" data-sch-steps-editor>
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span class="muted" style="font-size:12px">${coordOn ? "负责人异步协作模式（由第 1 步总管自行拆分）" : "当前为单步任务；如需多步协作、指定模型或校验回执格式可在此配置"}</span>
+        <span class="muted" style="font-size:12px">${
+          coordOn
+            ? tr("负责人异步协作模式（由第 1 步总管自行拆分）", "Leader autonomous mode (Step 1 leader delegates tasks)")
+            : tr("当前为单步任务；如需多步协作、指定模型或校验回执格式可在此配置", "Single-step task; configure multi-step workflows, custom models, or receipt schemas here")
+        }</span>
         ${
           !coordOn && Array.isArray(playbooks) && playbooks.length
-            ? `<select data-sch-import-playbook class="sch-import-select" title="从协作模板预填步骤">
-                <option value="">从协作模板导入步骤...</option>
+            ? `<select data-sch-import-playbook class="sch-import-select" title="${tr("从协作模板预填步骤", "Prefill steps from a playbook")}">
+                <option value="">${tr("从协作模板导入步骤...", "Import steps from playbook...")}</option>
                 ${playbooks
-                  .map(
-                    (pb) =>
-                      `<option value="${escapeHtml(pb.id)}">${escapeHtml(pb.icon || "✨")} ${escapeHtml(pb.name)} (${(pb.steps || []).length} 步)</option>`
-                  )
+                  .map((pb) => {
+                    const lpb = localizePlaybook(pb);
+                    return `<option value="${escapeHtml(lpb.id)}">${escapeHtml(lpb.icon || "✨")} ${escapeHtml(lpb.name)} (${en ? `${(lpb.steps || []).length} steps` : `${(lpb.steps || []).length} 步`})</option>`;
+                  })
                   .join("")}
               </select>`
             : ""
@@ -1552,8 +1686,8 @@ export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = []
       </div>
 
       <label class="field">
-        <span>步骤名称（选填）</span>
-        <input type="text" data-sch-step-name="0" value="${escapeHtml(st.name || "")}" placeholder="例如：搜集资料" />
+        <span>${tr("步骤名称（选填）", "Step name (optional)")}</span>
+        <input type="text" data-sch-step-name="0" value="${escapeHtml(st.name ? localizeHubSystemText(st.name) : "")}" placeholder="${tr("例如：搜集资料", "e.g. Gather info")}" />
       </label>
 
       <div data-sch-step-model-slot="0">
@@ -1561,30 +1695,30 @@ export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = []
       </div>
 
       <label class="field ${isSingleScript ? "hidden" : ""}">
-        <span>补充指令（选填，留空直接使用上方任务目标）</span>
-        <input type="text" data-sch-step-instr="0" value="${escapeHtml(st.instruction || "")}" placeholder="本步额外说明（选填）" />
+        <span>${tr("补充指令（选填，留空直接使用上方任务目标）", "Extra instructions (optional; uses task goal above if blank)")}</span>
+        <input type="text" data-sch-step-instr="0" value="${escapeHtml(st.instruction || "")}" placeholder="${tr("本步额外说明（选填）", "Additional notes for this step (optional)")}" />
       </label>
 
       ${
         hasSummarize
           ? `<label class="row" style="font-size:12px;gap:6px;cursor:pointer">
               <input type="checkbox" data-sch-step-gate="0" ${st.gate ? "checked" : ""} />
-              <span class="muted">检查关卡（需明确放行才进入收尾汇总）</span>
+              <span class="muted">${tr("检查关卡（需明确放行才进入收尾汇总）", "Check gate (requires explicit pass before summary)")}</span>
             </label>`
           : ""
       }
 
       <details class="adv-details" data-sch-step-adv="0" ${hasStepAdv ? "open" : ""}>
-        <summary style="font-size:12px">步骤契约与门控条件（可选 JSON：receipt_schema${showGateRule ? " / gate_rule" : ""}）</summary>
+        <summary style="font-size:12px">${tr("步骤契约与门控条件（可选 JSON：receipt_schema", "Step schema & gate rule (optional JSON: receipt_schema")}${showGateRule ? " / gate_rule" : ""}${tr("）", ")")}</summary>
         <div class="stack-sm" style="margin-top:8px">
           <label class="field">
-            <span>回执结构校验 receipt_schema（JSON 对象；AI 工具启用 data 门控/提醒时必填，快捷命令可留空）</span>
+            <span>${tr("回执结构校验 receipt_schema（JSON 对象；AI 工具启用 data 门控/提醒时必填，快捷命令可留空）", "Receipt schema validation receipt_schema (JSON object; required for data gate/notify rules on AI agents, optional for quick scripts)")}</span>
             <textarea class="mono" rows="3" data-sch-step-schema="0" placeholder='{"type":"object","required":["need_checkin","reason"],"properties":{"need_checkin":{"type":"boolean"},"reason":{"type":"string"}}}'>${escapeHtml(st.receiptSchemaText || "")}</textarea>
           </label>
           ${
             showGateRule
               ? `<label class="field">
-                  <span>条件门控 gate_rule（JSON 对象，不满足则早退跳过后续步骤）</span>
+                  <span>${tr("条件门控 gate_rule（JSON 对象，不满足则早退跳过后续步骤）", "Conditional gate gate_rule (JSON object; skips remaining steps if not matched)")}</span>
                   <textarea class="mono" rows="2" data-sch-step-gate-rule="0" placeholder='{"source":"data","field":"need_checkin","op":"eq","value":true}'>${escapeHtml(st.gateRuleText || "")}</textarea>
                 </label>`
               : ""
@@ -1593,8 +1727,8 @@ export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = []
       </details>
 
       <div class="row-between ${coordOn ? "hidden" : ""}" style="flex-wrap:wrap;gap:8px;padding-top:2px" data-sch-add-step-row>
-        <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step>+ 添加一步（升级为多步）</button>
-        <span class="muted" style="font-size:11px">当前 1/${MAX_HUB_SCHEDULE_STEPS} 步</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step>${tr("+ 添加一步（升级为多步）", "+ Add Step (Multi-step)")}</button>
+        <span class="muted" style="font-size:11px">${en ? `1/${MAX_HUB_SCHEDULE_STEPS} steps` : `当前 1/${MAX_HUB_SCHEDULE_STEPS} 步`}</span>
       </div>
     </div>
   `;
@@ -1611,30 +1745,39 @@ function resolveEffectiveNotifyMode(draft) {
 export function renderHubNotifyQuickSection(draft) {
   const notifyMode = resolveEffectiveNotifyMode(draft);
   const enabled = notifyMode === "rule";
+  const en = isEn();
   return `
     <div class="auto-notify-quick" data-sch-notify-quick-box>
       <input type="checkbox" class="hidden" data-sch-notify-enabled ${enabled ? "checked" : ""} aria-hidden="true" tabindex="-1" />
       <div class="seg-control" role="tablist" style="flex-wrap:wrap">
-        <button type="button" class="seg-btn ${notifyMode === "errors_only" ? "active" : ""}" data-sch-notify-mode="errors_only">仅出错提醒</button>
-        <button type="button" class="seg-btn ${notifyMode === "always" ? "active" : ""}" data-sch-notify-mode="always">每次完成都提醒</button>
-        <button type="button" class="seg-btn ${notifyMode === "receipt" ? "active" : ""}" data-sch-notify-mode="receipt">按回执自动提醒</button>
-        <button type="button" class="seg-btn ${notifyMode === "rule" ? "active" : ""}" data-sch-notify-mode="rule">条件提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "errors_only" ? "active" : ""}" data-sch-notify-mode="errors_only">${tr("仅出错提醒", "Errors Only")}</button>
+        <button type="button" class="seg-btn ${notifyMode === "always" ? "active" : ""}" data-sch-notify-mode="always">${tr("每次完成都提醒", "Every Run")}</button>
+        <button type="button" class="seg-btn ${notifyMode === "receipt" ? "active" : ""}" data-sch-notify-mode="receipt">${tr("按回执自动提醒", "From Receipt")}</button>
+        <button type="button" class="seg-btn ${notifyMode === "rule" ? "active" : ""}" data-sch-notify-mode="rule">${tr("条件提醒", "Conditional")}</button>
       </div>
       ${
         notifyMode === "errors_only"
-          ? `<div class="muted" style="font-size:11px">仅在执行失败或异常暂停时通知你，正常完成保持静默。</div>`
+          ? `<div class="muted" style="font-size:11px">${tr("仅在执行失败或异常暂停时通知你，正常完成保持静默。", "Notifies only on failure or error pause; stays silent on normal completion.")}</div>`
           : notifyMode === "always"
-            ? `<div class="muted" style="font-size:11px">每次正常完成或出错都会通知你并附带结果入口；早退静默不打扰。</div>`
+            ? `<div class="muted" style="font-size:11px">${tr("每次正常完成或出错都会通知你并附带结果入口；早退静默不打扰。", "Notifies on every completion or failure with a direct link to the result; stays silent on early exit.")}</div>`
             : notifyMode === "receipt"
-              ? `<div class="muted" style="font-size:11px">读取回执中的 <span class="mono">receipt.data.notify</span> 决定是否推送及紧急度，适合快捷命令与多分支分级提醒。</div>`
+              ? `<div class="muted" style="font-size:11px">${
+                  en
+                    ? 'Reads <span class="mono">receipt.data.notify</span> to decide whether to notify and its urgency — ideal for quick scripts and multi-branch alerts.'
+                    : '读取回执中的 <span class="mono">receipt.data.notify</span> 决定是否推送及紧急度，适合快捷命令与多分支分级提醒。'
+                }</div>`
               : `<div class="auto-notify-rule-hint">
-                  <span style="min-width:0;flex:1;overflow-wrap:anywhere">已配置条件提醒：<strong class="mono">${escapeHtml(formatNotifyRuleSummary(draft))}</strong>（不会因改名被覆盖）</span>
-                  <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="notify">调整条件</button>
+                  <span style="min-width:0;flex:1;overflow-wrap:anywhere">${
+                    en
+                      ? `Conditional rule active: <strong class="mono">${escapeHtml(formatNotifyRuleSummary(draft))}</strong> (preserved when renaming)`
+                      : `已配置条件提醒：<strong class="mono">${escapeHtml(formatNotifyRuleSummary(draft))}</strong>（不会因改名被覆盖）`
+                  }</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="notify">${tr("调整条件", "Edit Rule")}</button>
                 </div>`
       }
       ${
         notifyMode === "rule" && draft?.legacyNotifyArrayTruncated
-          ? `<div class="muted" style="font-size:11px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按回执自动提醒」。</div>`
+          ? `<div class="muted" style="font-size:11px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>${tr("检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按回执自动提醒」。", "Legacy multi-branch notify rules detected; only the first rule is kept and others will be dropped on save. Use \"From Receipt\" for multi-branch alerts.")}</div>`
           : ""
       }
     </div>
@@ -1659,10 +1802,20 @@ export function renderHubNotifyRuleDetails(draft) {
   const hasBarkAdv = Boolean(barkSound || barkGroup || barkVolume !== "");
 
   if (!enabled) {
+    const curModeLabel =
+      notifyMode === "always"
+        ? tr("每次完成都提醒", "Every Run")
+        : notifyMode === "receipt"
+          ? tr("按回执自动提醒", "From Receipt")
+          : tr("仅出错提醒", "Errors Only");
     return `
       <div class="row-between" style="gap:8px;flex-wrap:wrap">
-        <span class="muted" style="font-size:12px">当前为「${notifyMode === "always" ? "每次完成都提醒" : notifyMode === "receipt" ? "按回执自动提醒" : "仅出错提醒"}」，未启用单条条件规则。</span>
-        <button type="button" class="btn btn-secondary btn-sm" data-sch-notify-mode="rule">启用单条条件规则</button>
+        <span class="muted" style="font-size:12px">${
+          isEn()
+            ? `Current mode is "${curModeLabel}"; single conditional rule is not enabled.`
+            : `当前为「${curModeLabel}」，未启用单条条件规则。`
+        }</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-notify-mode="rule">${tr("启用单条条件规则", "Enable Conditional Rule")}</button>
       </div>
     `;
   }
@@ -1671,29 +1824,29 @@ export function renderHubNotifyRuleDetails(draft) {
     <div class="stack-sm" data-sch-notify-body>
       ${
         draft?.legacyNotifyArrayTruncated
-          ? `<div class="muted" style="font-size:11px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按回执自动提醒」。</div>`
+          ? `<div class="muted" style="font-size:11px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>${tr("检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按回执自动提醒」。", "Legacy multi-branch notify rules detected; only the first rule is kept and others will be dropped on save. Use \"From Receipt\" for multi-branch alerts.")}</div>`
           : ""
       }
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
         <label class="field">
-          <span>检查来源</span>
+          <span>${tr("检查来源", "Source")}</span>
           <select data-sch-notify-field="source">
-            <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
-            <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
+            <option value="data" ${!isTextSource ? "selected" : ""}>${tr("结构化回执 (receipt.data)", "Structured receipt (receipt.data)")}</option>
+            <option value="text" ${isTextSource ? "selected" : ""}>${tr("回执正文 (receipt.text)", "Receipt text (receipt.text)")}</option>
           </select>
         </label>
         ${
           showFieldInput
             ? `<label class="field">
-                <span>字段路径（选填，留空检查根值）</span>
+                <span>${tr("字段路径（选填，留空检查根值）", "Field path (optional; checks root value if blank)")}</span>
                 <input type="text" class="mono" data-sch-notify-field="field" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
               </label>`
             : ""
         }
         <label class="field">
-          <span>判断条件</span>
+          <span>${tr("判断条件", "Condition")}</span>
           <select data-sch-notify-field="op">
-            ${NOTIFY_OP_OPTIONS.map(
+            ${getNotifyOpOptions().map(
               (o) => `<option value="${o.id}" ${opVal === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
             ).join("")}
           </select>
@@ -1701,55 +1854,55 @@ export function renderHubNotifyRuleDetails(draft) {
         ${
           showValueInput
             ? `<label class="field">
-                <span>对比值</span>
-                <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
+                <span>${tr("对比值", "Compare value")}</span>
+                <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="${tr("true / 1 / 异常", "true / 1 / alert")}" />
               </label>`
             : ""
         }
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
         <label class="field">
-          <span>多目标匹配模式</span>
+          <span>${tr("多目标匹配模式", "Multi-target match mode")}</span>
           <select data-sch-notify-field="mode">
-            <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
-            <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
+            <option value="any" ${nr.mode !== "all" ? "selected" : ""}>${tr("任一完成即提醒 (any)", "Notify if any matches (any)")}</option>
+            <option value="all" ${nr.mode === "all" ? "selected" : ""}>${tr("全部完成均命中才提醒 (all)", "Notify only if all match (all)")}</option>
           </select>
         </label>
         <label class="field">
-          <span>推送标题（选填）</span>
-          <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
+          <span>${tr("推送标题（选填）", "Notification title (optional)")}</span>
+          <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="${tr("例如：⚠️ 打卡提醒", "e.g. ⚠️ Check-in Reminder")}" />
         </label>
         <label class="field">
-          <span>摘要取自 data 字段（选填）</span>
+          <span>${tr("摘要取自 data 字段（选填）", "Message from data field (optional)")}</span>
           <input type="text" class="mono" data-sch-notify-field="messageField" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
         </label>
       </div>
       <details class="adv-details" data-sch-notify-bark-adv ${barkLevel || barkCall || hasBarkAdv ? "open" : ""}>
-        <summary style="font-size:11px">Bark 提醒参数（可选）</summary>
+        <summary style="font-size:11px">${tr("Bark 提醒参数（可选）", "Bark notification options (optional)")}</summary>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:8px;align-items:end">
           <label class="field">
-            <span>提醒级别</span>
+            <span>${tr("提醒级别", "Alert level")}</span>
             <select data-sch-notify-bark="level">
-              ${BARK_LEVEL_OPTIONS.map(
+              ${getBarkLevelOptions().map(
                 (opt) => `<option value="${opt.id}" ${barkLevel === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
               ).join("")}
             </select>
           </label>
           <label class="field">
-            <span>通知分组 (group)</span>
-            <input type="text" data-sch-notify-bark="group" value="${escapeHtml(barkGroup)}" placeholder="例如：打卡" maxlength="48" />
+            <span>${tr("通知分组 (group)", "Group (group)")}</span>
+            <input type="text" data-sch-notify-bark="group" value="${escapeHtml(barkGroup)}" placeholder="${tr("例如：打卡", "e.g. Check-in")}" maxlength="48" />
           </label>
           <label class="field">
-            <span>铃声 (sound)</span>
-            <input type="text" class="mono" data-sch-notify-bark="sound" value="${escapeHtml(barkSound)}" placeholder="例如：alarm" maxlength="48" />
+            <span>${tr("铃声 (sound)", "Sound (sound)")}</span>
+            <input type="text" class="mono" data-sch-notify-bark="sound" value="${escapeHtml(barkSound)}" placeholder="${tr("例如：alarm", "e.g. alarm")}" maxlength="48" />
           </label>
           <label class="field">
-            <span>音量 (0-10)</span>
-            <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" value="${escapeHtml(barkVolume)}" placeholder="默认" />
+            <span>${tr("音量 (0-10)", "Volume (0–10)")}</span>
+            <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" value="${escapeHtml(barkVolume)}" placeholder="${tr("默认", "Default")}" />
           </label>
           <label class="row" style="gap:6px;font-size:12px;cursor:pointer;padding-bottom:6px">
             <input type="checkbox" data-sch-notify-bark="call" ${barkCall ? "checked" : ""} />
-            <span>持续响铃 (call)</span>
+            <span>${tr("持续响铃 (call)", "Repeat ringtone (call)")}</span>
           </label>
         </div>
       </details>
@@ -1765,18 +1918,19 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
   const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
   const notifyRuleOn = resolveEffectiveNotifyMode(draft) === "rule";
   const stepsCount = Array.isArray(draft?.steps) ? draft.steps.length : 1;
+  const en = isEn();
 
   return `
     <details class="auto-adv-root" data-sch-adv-root ${draft?.advOpen ? "open" : ""}>
       <summary>
-        <span>高级设置</span>
+        <span>${tr("高级设置", "Advanced Settings")}</span>
         <span class="auto-adv-summary-text" data-sch-adv-summary>${escapeHtml(summaryText)}</span>
       </summary>
       <div class="auto-adv-body">
         <details class="auto-adv-sub" data-sch-adv-section="steps" ${secs.steps ? "open" : ""}>
           <summary>
-            <span>步骤、模型与格式要求</span>
-            <span class="muted" style="font-size:11px;font-weight:400">${stepsCount > 1 ? `${stepsCount} 个步骤` : "单步扩展 / 升级多步"}</span>
+            <span>${tr("步骤、模型与格式要求", "Steps, Models & Schemas")}</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${stepsCount > 1 ? (en ? `${stepsCount} steps` : `${stepsCount} 个步骤`) : tr("单步扩展 / 升级多步", "Single-step options / Multi-step")}</span>
           </summary>
           <div class="auto-adv-sub-body" data-sch-steps-slot>
             ${renderHubStepExtrasOrFullEditor(draft, agents, devices, playbooks)}
@@ -1785,8 +1939,8 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
 
         <details class="auto-adv-sub ${coordEligible ? "" : "hidden"}" data-sch-adv-section="coordinator" data-sch-coord-section ${secs.coordinator ? "open" : ""}>
           <summary>
-            <span>负责人自主协作</span>
-            <span class="muted" style="font-size:11px;font-weight:400">${coordOn ? "已启用" : "按需开启"}</span>
+            <span>${tr("负责人自主协作", "Leader Autonomous Mode")}</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${coordOn ? tr("已启用", "Enabled") : tr("按需开启", "Optional")}</span>
           </summary>
           <div class="auto-adv-sub-body" data-sch-coordinator-slot>
             ${renderHubCoordinatorSection(draft, agents)}
@@ -1795,8 +1949,8 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
 
         <details class="auto-adv-sub ${isEvent ? "hidden" : ""}" data-sch-adv-section="check" data-sch-check-section ${secs.check ? "open" : ""}>
           <summary>
-            <span>数据源检查（执行前巡检）</span>
-            <span class="muted" style="font-size:11px;font-weight:400">${draft?.check?.enabled ? "已启用" : "未启用"}</span>
+            <span>${tr("数据源检查（执行前巡检）", "Pre-check Data Source")}</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${draft?.check?.enabled ? tr("已启用", "Enabled") : tr("未启用", "Off")}</span>
           </summary>
           <div class="auto-adv-sub-body" data-sch-check-slot>
             ${renderHubCheckSection(draft)}
@@ -1805,8 +1959,8 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
 
         <details class="auto-adv-sub ${coordOn ? "hidden" : ""}" data-sch-adv-section="summarize" data-sch-summarize-section ${secs.summarize ? "open" : ""}>
           <summary>
-            <span>收尾汇总与汇总格式</span>
-            <span class="muted" style="font-size:11px;font-weight:400">${!coordOn && draft?.summarizeBy ? "已启用" : "未启用"}</span>
+            <span>${tr("收尾汇总与汇总格式", "Final Summary & Schema")}</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${!coordOn && draft?.summarizeBy ? tr("已启用", "Enabled") : tr("未启用", "Off")}</span>
           </summary>
           <div class="auto-adv-sub-body" data-sch-summarize-slot>
             ${renderHubSummarizeSection(draft, agents)}
@@ -1815,8 +1969,8 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
 
         <details class="auto-adv-sub" data-sch-adv-section="notify" ${secs.notify ? "open" : ""}>
           <summary>
-            <span>条件提醒规则与 Bark 参数</span>
-            <span class="muted" style="font-size:11px;font-weight:400">${notifyRuleOn ? "已启用" : "未启用"}</span>
+            <span>${tr("条件提醒规则与 Bark 参数", "Conditional Rule & Bark Options")}</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${notifyRuleOn ? tr("已启用", "Enabled") : tr("未启用", "Off")}</span>
           </summary>
           <div class="auto-adv-sub-body" data-sch-notify-details-slot>
             ${renderHubNotifyRuleDetails(draft)}
@@ -1825,18 +1979,18 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
 
         <details class="auto-adv-sub" data-sch-adv-section="runtime" ${secs.runtime ? "open" : ""}>
           <summary>
-            <span>时区与超时</span>
+            <span>${tr("时区与超时", "Timezone & Timeout")}</span>
             <span class="muted" style="font-size:11px;font-weight:400">${escapeHtml(draft?.timezone || resolveHubTimezone())}${draft?.timeoutSec ? ` · ${escapeHtml(draft.timeoutSec)}s` : ""}</span>
           </summary>
           <div class="auto-adv-sub-body">
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
               <label class="field">
-                <span>时区</span>
+                <span>${tr("时区", "Timezone")}</span>
                 <input type="text" name="timezone" data-sch-adv="timezone" value="${escapeHtml(draft.timezone)}" />
               </label>
               <label class="field">
-                <span>超时时间（秒，10~3600，留空用默认）</span>
-                <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="3600" value="${escapeHtml(draft.timeoutSec)}" placeholder="默认 600" />
+                <span>${tr("超时时间（秒，10~3600，留空用默认）", "Timeout (seconds, 10–3600; blank for default)")}</span>
+                <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="3600" value="${escapeHtml(draft.timeoutSec)}" placeholder="${tr("默认 600", "Default 600")}" />
               </label>
             </div>
           </div>
@@ -1857,35 +2011,40 @@ export function locateHubFormError(rawErr, draft = null) {
     fieldSelector,
   });
 
-  if (msg.includes("任务目标")) {
+  if (msg.includes("任务目标") || msg.includes("task goal")) {
     return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "[data-sch-goal-input]" };
   }
-  if (msg.includes("事件触发器代号") || msg.includes("同代号的中台任务")) {
+  if (
+    msg.includes("事件触发器代号") ||
+    msg.includes("同代号的中台任务") ||
+    msg.includes("Event trigger ID") ||
+    msg.includes("same ID")
+  ) {
     return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "[data-sch-event-id]" };
   }
-  if (msg.includes("防抖等待秒数")) {
+  if (msg.includes("防抖等待秒数") || msg.includes("Debounce delay")) {
     return { message: msg, openAdvRoot: false, section: "event", details: ["[data-sch-event-adv]"], fieldSelector: '[data-sch-trigger-field="debounceSec"]' };
   }
-  if (msg.includes("去重窗口秒数")) {
+  if (msg.includes("去重窗口秒数") || msg.includes("Deduplication window")) {
     return { message: msg, openAdvRoot: false, section: "event", details: ["[data-sch-event-adv]"], fieldSelector: '[data-sch-trigger-field="dedupWindowSec"]' };
   }
-  if (msg.includes("最长等待秒数")) {
+  if (msg.includes("最长等待秒数") || msg.includes("Max wait time")) {
     return { message: msg, openAdvRoot: false, section: "event", details: ["[data-sch-event-adv]"], fieldSelector: '[data-sch-trigger-field="maxWaitSec"]' };
   }
-  if (msg.includes("Cron") || msg.includes("执行周期")) {
+  if (msg.includes("Cron") || msg.includes("执行周期") || msg.includes("schedule interval")) {
     return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "[data-sch-raw-cron]" };
   }
-  const stepSchemaM = /第\s*(\d+)\s*步\s*receipt_schema/.exec(msg);
+  const stepSchemaM = /第\s*(\d+)\s*步\s*receipt_schema/.exec(msg) || /Step\s*(\d+)\s*receipt_schema/i.exec(msg);
   if (stepSchemaM) {
     const idx = Math.max(0, Number(stepSchemaM[1]) - 1);
     return openSec("steps", [`[data-sch-step-adv="${idx}"]`], `[data-sch-step-schema="${idx}"]`);
   }
-  const stepGateM = /第\s*(\d+)\s*步\s*gate_rule/.exec(msg);
+  const stepGateM = /第\s*(\d+)\s*步\s*gate_rule/.exec(msg) || /Step\s*(\d+)\s*gate_rule/i.exec(msg);
   if (stepGateM) {
     const idx = Math.max(0, Number(stepGateM[1]) - 1);
     return openSec("steps", [`[data-sch-step-adv="${idx}"]`], `[data-sch-step-gate-rule="${idx}"]`);
   }
-  const stepParamM = /第\s*(\d+)\s*步参数「([^」]+)」/.exec(msg);
+  const stepParamM = /第\s*(\d+)\s*步参数「([^」]+)」/.exec(msg) || /Step\s*(\d+)\s*parameter\s*"([^"]+)"/i.exec(msg);
   if (stepParamM) {
     const idx = Math.max(0, Number(stepParamM[1]) - 1);
     const paramName = stepParamM[2];
@@ -1894,14 +2053,14 @@ export function locateHubFormError(rawErr, draft = null) {
       ? { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: `[data-sch-step-input="${idx}"][data-sch-input-name="${paramName}"]` }
       : openSec("steps", [], `[data-sch-step-input="${idx}"][data-sch-input-name="${paramName}"]`);
   }
-  const stepAgentM = /第\s*(\d+)\s*步请至少选择/.exec(msg);
+  const stepAgentM = /第\s*(\d+)\s*步请至少选择/.exec(msg) || /Step\s*(\d+)\s*requires at least/i.exec(msg);
   if (stepAgentM) {
     const idx = Math.max(0, Number(stepAgentM[1]) - 1);
     return idx === 0 && stepsCount <= 1
       ? { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: '[data-sch-step-agent="0"]' }
       : openSec("steps", [], `[data-sch-step-agent="${idx}"]`);
   }
-  if (msg.includes("执行步骤")) {
+  if (msg.includes("执行步骤") || msg.includes("execution step")) {
     return openSec("steps", [], "[data-sch-add-step]");
   }
   if (msg.includes("summarize_receipt_schema")) {
@@ -1913,16 +2072,21 @@ export function locateHubFormError(rawErr, draft = null) {
   if (msg.includes("notify_rule")) {
     return openSec("notify", [], '[data-sch-notify-field="valueText"]');
   }
-  if (msg.includes("最多自动唤醒轮次")) {
+  if (msg.includes("最多自动唤醒轮次") || msg.includes("Max auto-wakeup rounds")) {
     return openSec("coordinator", ["[data-sch-coord-adv-wrap] details"], "[data-sch-coord-max-rounds]");
   }
-  if (msg.includes("累计子任务上限")) {
+  if (msg.includes("累计子任务上限") || msg.includes("Max total subtasks")) {
     return openSec("coordinator", ["[data-sch-coord-adv-wrap] details"], "[data-sch-coord-max-subtasks]");
   }
-  if (msg.includes("负责人自主拆解协作") || msg.includes("白名单")) {
+  if (
+    msg.includes("负责人自主拆解协作") ||
+    msg.includes("白名单") ||
+    msg.includes("allowlisted") ||
+    msg.includes("autonomous leader")
+  ) {
     return openSec("coordinator", ["[data-sch-coord-adv-wrap] details"], "[data-sch-coord-allowed]");
   }
-  if (msg.includes("GitHub 仓库名")) {
+  if (msg.includes("GitHub 仓库名") || msg.includes("GitHub repository")) {
     return openSec("check", [], '[data-sch-check-field="ghRepo"]');
   }
   if (msg.includes("https://")) {
@@ -1934,11 +2098,11 @@ export function locateHubFormError(rawErr, draft = null) {
   if (msg.includes("POST Body")) {
     return openSec("check", ["[data-sch-check-extra-adv-wrap] details"], '[data-sch-check-field="bodyText"]');
   }
-  const checkParamM = /前置检查引用了参数\s*([A-Za-z0-9_.-]+)/.exec(msg);
+  const checkParamM = /前置检查引用了参数\s*([A-Za-z0-9_.-]+)/.exec(msg) || /Pre-check references parameter\s*([A-Za-z0-9_.-]+)/i.exec(msg);
   if (checkParamM) {
     return openSec("check", [], `[data-sch-check-param="${checkParamM[1]}"]`);
   }
-  if (msg.includes("超时时间")) {
+  if (msg.includes("超时时间") || msg.includes("Timeout must be")) {
     return openSec("runtime", [], '[data-sch-adv="timeoutSec"]');
   }
   return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "" };
@@ -2000,7 +2164,7 @@ export function renderHubNotifyRuleSection(draft) {
   return `
     <div class="summarize-box" data-sch-notify-box>
       <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:6px">
-        <span style="font-size:12px;font-weight:600">完成推送策略</span>
+        <span style="font-size:12px;font-weight:600">${tr("完成推送策略", "Completion Notification Policy")}</span>
       </div>
       ${renderHubNotifyQuickSection(draft)}
       ${resolveEffectiveNotifyMode(draft) === "rule" ? `<div style="margin-top:10px">${renderHubNotifyRuleDetails(draft)}</div>` : ""}
@@ -2014,15 +2178,15 @@ export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
     (draft.timezone && draft.timezone !== resolveHubTimezone());
   return `
     <details class="adv-details" ${hasAdv && !isCreate ? "open" : ""}>
-      <summary>高级选项（时区 / 超时）</summary>
+      <summary>${tr("高级选项（时区 / 超时）", "Advanced Options (Timezone / Timeout)")}</summary>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:8px">
         <label class="field">
-          <span>时区</span>
+          <span>${tr("时区", "Timezone")}</span>
           <input type="text" name="timezone" data-sch-adv="timezone" value="${escapeHtml(draft.timezone)}" />
         </label>
         <label class="field">
-          <span>超时时间（秒，留空用默认）</span>
-          <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="3600" value="${escapeHtml(draft.timeoutSec)}" placeholder="默认 600" />
+          <span>${tr("超时时间（秒，留空用默认）", "Timeout (seconds, blank for default)")}</span>
+          <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="3600" value="${escapeHtml(draft.timeoutSec)}" placeholder="${tr("默认 600", "Default 600")}" />
         </label>
       </div>
     </details>
@@ -2038,7 +2202,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     const cronCfg = humanToCron(draft.human);
     const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
     const txt = previewNextRunText(cronCfg, tz);
-    previewEl.classList?.toggle?.("is-err", txt === "Cron 表达式格式有误");
+    previewEl.classList?.toggle?.("is-err", txt === "Cron 表达式格式有误" || txt === "Invalid Cron expression");
     previewEl.innerHTML = `${uiIcon("clock", 13)}<span>${escapeHtml(txt)}</span><span class="auto-tz-meta"><span class="auto-tz-badge mono" data-sch-preview-tz>${escapeHtml(tz)}</span>${
       cronCfg.cron_expr ? `<span class="mono muted">${escapeHtml(cronCfg.cron_expr)}</span>` : ""
     }</span>`;
@@ -2064,23 +2228,23 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     const stepsSummary = root.querySelector('[data-sch-adv-section="steps"] > summary .muted');
     if (stepsSummary) {
       const cnt = Array.isArray(draft?.steps) ? draft.steps.length : 1;
-      stepsSummary.textContent = cnt > 1 ? `${cnt} 个步骤` : "单步扩展 / 升级多步";
+      stepsSummary.textContent = cnt > 1 ? (isEn() ? `${cnt} steps` : `${cnt} 个步骤`) : tr("单步扩展 / 升级多步", "Single-step options / Multi-step");
     }
     const checkSummary = root.querySelector('[data-sch-adv-section="check"] > summary .muted');
     if (checkSummary) {
-      checkSummary.textContent = draft?.check?.enabled ? "已启用" : "未启用";
+      checkSummary.textContent = draft?.check?.enabled ? tr("已启用", "Enabled") : tr("未启用", "Off");
     }
     const coordSummary = root.querySelector('[data-sch-adv-section="coordinator"] > summary .muted');
     if (coordSummary) {
-      coordSummary.textContent = coordOn ? "已启用" : "按需开启";
+      coordSummary.textContent = coordOn ? tr("已启用", "Enabled") : tr("按需开启", "Optional");
     }
     const sumSummary = root.querySelector('[data-sch-adv-section="summarize"] > summary .muted');
     if (sumSummary) {
-      sumSummary.textContent = !coordOn && draft?.summarizeBy ? "已启用" : "未启用";
+      sumSummary.textContent = !coordOn && draft?.summarizeBy ? tr("已启用", "Enabled") : tr("未启用", "Off");
     }
     const notifySummary = root.querySelector('[data-sch-adv-section="notify"] > summary .muted');
     if (notifySummary) {
-      notifySummary.textContent = resolveEffectiveNotifyMode(draft) === "rule" ? "已启用" : "未启用";
+      notifySummary.textContent = resolveEffectiveNotifyMode(draft) === "rule" ? tr("已启用", "Enabled") : tr("未启用", "Off");
     }
   };
 
@@ -2133,8 +2297,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         const submitBtn = root.querySelector("[data-sch-submit-btn]");
         if (submitBtn) {
           submitBtn.textContent = isCreate
-            ? (nextMode === "event" ? "创建事件触发器" : "开启定时任务")
-            : "保存修改";
+            ? (nextMode === "event" ? tr("创建事件触发器", "Create Event Trigger") : tr("开启定时任务", "Create Automation"))
+            : tr("保存修改", "Save Changes");
         }
         syncAdvSummary();
       });
@@ -2313,8 +2477,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     const emptyOpt = sumSel?.querySelector?.('option[value=""]');
     if (emptyOpt) {
       emptyOpt.textContent = allScript
-        ? "无需收尾（由下方通知规则自动提醒）"
-        : "无需收尾（静默完成，仅出错提醒）";
+        ? tr("无需收尾（由下方通知规则自动提醒）", "No summary (notified by rule below)")
+        : tr("无需收尾（静默完成，仅出错提醒）", "No summary (silent on success, alert on error)");
     }
   };
 
@@ -2412,7 +2576,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       thinkingSelectId: "sch-summarize-thinking",
       thinkingName: "summarize_thinking_level",
       warnId: "sch-summarize-model-warn",
-      thinkingLabel: "收尾思考等级（可选）",
+      thinkingLabel: tr("收尾思考等级（可选）", "Summary thinking level (optional)"),
       initialThinking: draft.summarizeThinkingLevel || "",
       onModelChange: (m) => {
         draft.summarizeModel = m;
@@ -2428,7 +2592,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     if (draft.coordinator?.enabled && !eligible) {
       draft.coordinator.enabled = false;
       if (notify) {
-        showToast("负责人自主协作仅支持 1 步且仅选 1 位总管，已自动切回常规步骤模式");
+        showToast(tr("负责人自主协作仅支持 1 步且仅选 1 位总管，已自动切回常规步骤模式", "Autonomous leader mode only supports 1 step with 1 leader; switched back to standard steps"));
       }
     }
     return eligible;
@@ -2464,14 +2628,14 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       draft.coordinator.maxRounds = e.target.value;
     });
     root.querySelector("[data-sch-coord-max-rounds]")?.addEventListener("invalid", () => {
-      revealHubFormValidationError(root, draft, "最多自动唤醒轮次必须是 2 到 20 之间的整数");
+      revealHubFormValidationError(root, draft, tr("最多自动唤醒轮次必须是 2 到 20 之间的整数", "Max auto-wakeup rounds must be an integer between 2 and 20"));
     });
     root.querySelector("[data-sch-coord-max-subtasks]")?.addEventListener("input", (e) => {
       if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
       draft.coordinator.maxSubtasks = e.target.value;
     });
     root.querySelector("[data-sch-coord-max-subtasks]")?.addEventListener("invalid", () => {
-      revealHubFormValidationError(root, draft, "累计子任务上限必须是 1 到 50 之间的整数");
+      revealHubFormValidationError(root, draft, tr("累计子任务上限必须是 1 到 50 之间的整数", "Max total subtasks must be an integer between 1 and 50"));
     });
     root.querySelectorAll("[data-sch-coord-allowed]").forEach((chk) => {
       chk.addEventListener("change", () => {
@@ -2524,7 +2688,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", nextAgents.length > 1);
         const hintEl = root.querySelector(`[data-sch-step-parallel-hint="${idx}"]`);
         if (hintEl) {
-          hintEl.textContent = `自动并行 ×${nextAgents.length}`;
+          hintEl.textContent = `${tr("自动并行 ×", "Parallel ×")}${nextAgents.length}`;
           hintEl.classList?.toggle?.("hidden", nextAgents.length <= 1);
         }
         const modelSlot = root.querySelector(`[data-sch-step-model-slot="${idx}"]`);
@@ -2592,7 +2756,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
 
     root.querySelector("[data-sch-import-playbook]")?.addEventListener("change", (e) => {
       const pbId = String(e.target?.value || "").trim();
-      const pb = pbId ? playbooks.find((p) => p.id === pbId) : null;
+      const rawPb = pbId ? playbooks.find((p) => p.id === pbId) : null;
+      const pb = rawPb ? localizePlaybook(rawPb) : null;
       if (!pb || !Array.isArray(pb.steps) || !pb.steps.length) return;
       const suggested = pickSuggestedStepAgents(pb);
       draft.steps = pb.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map((st) =>
@@ -2862,7 +3027,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       });
       if (barkKey === "volume") {
         el.addEventListener("invalid", () => {
-          revealHubFormValidationError(root, draft, "notify_rule.bark.volume 必须是 0 到 10 之间的整数");
+          revealHubFormValidationError(root, draft, tr("notify_rule.bark.volume 必须是 0 到 10 之间的整数", "notify_rule.bark.volume must be an integer between 0 and 10"));
         });
       }
     });
@@ -2942,7 +3107,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
     if (field === "timeoutSec") {
       el.addEventListener("invalid", () => {
-        revealHubFormValidationError(root, draft, "超时时间必须是 10 到 3600 之间的整数秒");
+        revealHubFormValidationError(root, draft, tr("超时时间必须是 10 到 3600 之间的整数秒", "Timeout must be an integer between 10 and 3600 seconds"));
       });
     }
   });
@@ -2970,14 +3135,15 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   const rawStepsForGoal = Array.isArray(draft.steps) ? draft.steps : [];
   const allStepsPureScript = areAllStepsPureScript({ steps: rawStepsForGoal }, agentsMap);
   const rawInputText = String(draft.inputText || "").trim();
+  const en = isEn();
   if (!rawInputText && !allStepsPureScript) {
-    throw new Error("请填写具体要执行的任务目标");
+    throw new Error(tr("请填写具体要执行的任务目标", "Please enter a task goal"));
   }
   const isEvent = draft.triggerMode === "event";
   const inputText =
     rawInputText ||
     String(draft.name || "").trim() ||
-    (isEvent ? "事件触发快捷命令" : "定时快捷命令");
+    (isEvent ? tr("事件触发快捷命令", "Event-triggered quick script") : tr("定时快捷命令", "Scheduled quick script"));
   let cronCfg = null;
   let eventTriggerCfg = null;
   let customEventId = "";
@@ -2986,13 +3152,17 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     if (isCreate) {
       customEventId = String(draft.eventId || "").trim();
       if (customEventId && !/^[A-Za-z0-9._-]+$/.test(customEventId)) {
-        throw new Error("事件触发器代号仅允许字母、数字、点、下划线和连字符");
+        throw new Error(tr("事件触发器代号仅允许字母、数字、点、下划线和连字符", "Event trigger ID may only contain letters, digits, dots, underscores, and hyphens"));
       }
       if (
         customEventId &&
         (store.state?.schedules || []).some((s) => s && s.driver === "hub" && String(s.id || "") === customEventId)
       ) {
-        throw new Error(`已存在同代号的中台任务「${customEventId}」，请更换触发器英文代号或直接编辑原任务`);
+        throw new Error(
+          en
+            ? `A hub automation with the same ID "${customEventId}" already exists. Choose another ID or edit the existing one.`
+            : `已存在同代号的中台任务「${customEventId}」，请更换触发器英文代号或直接编辑原任务`
+        );
       }
     }
     const evErr = eventTriggerError(draft.eventTrigger);
@@ -3009,13 +3179,19 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   } else {
     cronCfg = humanToCron(draft.human);
     if (!cronCfg.cron_expr && !cronCfg.every && !cronCfg.interval_min) {
-      throw new Error("请填写有效的执行周期或 Cron 表达式");
+      throw new Error(tr("请填写有效的执行周期或 Cron 表达式", "Please enter a valid schedule interval or Cron expression"));
     }
   }
 
   const rawSteps = Array.isArray(draft.steps) ? draft.steps : [];
-  if (!rawSteps.length) throw new Error("请至少保留 1 个执行步骤");
-  if (rawSteps.length > MAX_HUB_SCHEDULE_STEPS) throw new Error(`最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个执行步骤`);
+  if (!rawSteps.length) throw new Error(tr("请至少保留 1 个执行步骤", "At least 1 execution step is required"));
+  if (rawSteps.length > MAX_HUB_SCHEDULE_STEPS) {
+    throw new Error(
+      en
+        ? `At most ${MAX_HUB_SCHEDULE_STEPS} execution steps are supported`
+        : `最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个执行步骤`
+    );
+  }
 
   const resolveAllowedStepThinking = (agentId, stepModel, rawThinking) => {
     const lv = String(rawThinking || "").trim();
@@ -3038,7 +3214,9 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   const sumBy = coordEnabled ? "" : String(draft.summarizeBy || "").trim();
   const cleanSteps = rawSteps.map((st, idx) => {
     const stepAgents = [...new Set((st?.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
-    if (!stepAgents.length) throw new Error(`第 ${idx + 1} 步请至少选择 1 位执行 Agent`);
+    if (!stepAgents.length) {
+      throw new Error(en ? `Step ${idx + 1} requires at least 1 agent` : `第 ${idx + 1} 步请至少选择 1 位执行 Agent`);
+    }
     const stepName = String(st?.name || "").trim();
     const stepInstr = String(st?.instruction || "").trim();
     const hasNextStep = idx < rawSteps.length - 1 || Boolean(sumBy);
@@ -3049,8 +3227,14 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       ? resolveAllowedStepThinking(stepAgents[0], stepModel, st?.thinking_level)
       : String(st?.thinking_level || "").trim();
     const stepWorkspace = String(st?.workspace || "").trim();
-    const stepReceiptSchema = parseOptionalJsonObject(st?.receiptSchemaText, `第 ${idx + 1} 步 receipt_schema`);
-    const stepGateRule = parseOptionalJsonObject(st?.gateRuleText, `第 ${idx + 1} 步 gate_rule`);
+    const stepReceiptSchema = parseOptionalJsonObject(
+      st?.receiptSchemaText,
+      en ? `Step ${idx + 1} receipt_schema` : `第 ${idx + 1} 步 receipt_schema`
+    );
+    const stepGateRule = parseOptionalJsonObject(
+      st?.gateRuleText,
+      en ? `Step ${idx + 1} gate_rule` : `第 ${idx + 1} 步 gate_rule`
+    );
     let stepInputs = null;
     if (isSingle && st?.inputs && typeof st.inputs === "object" && !Array.isArray(st.inputs)) {
       const cleanedInputs = {};
@@ -3060,7 +3244,13 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
         if (pName === "__proto__" || pName === "prototype" || pName === "constructor" || pVal === undefined) continue;
         if (pVal && typeof pVal === "object" && !Array.isArray(pVal) && Object.prototype.hasOwnProperty.call(pVal, "$from")) {
           const refStr = String(pVal.$from ?? "").trim();
-          if (!refStr) throw new Error(`第 ${idx + 1} 步参数「${pName}」$from 引用路径不能为空`);
+          if (!refStr) {
+            throw new Error(
+              en
+                ? `Step ${idx + 1} parameter "${pName}" $from reference cannot be empty`
+                : `第 ${idx + 1} 步参数「${pName}」$from 引用路径不能为空`
+            );
+          }
           cleanedInputs[pName] = { $from: refStr };
           continue;
         }
@@ -3070,7 +3260,11 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
           if (trimmed === "") continue;
           const n = Number(trimmed);
           if (!Number.isFinite(n) || (spec.type === "integer" && !Number.isInteger(n))) {
-            throw new Error(`第 ${idx + 1} 步参数「${pName}」必须是${spec.type === "integer" ? "整数" : "数字"}`);
+            throw new Error(
+              en
+                ? `Step ${idx + 1} parameter "${pName}" must be ${spec.type === "integer" ? "an integer" : "a number"}`
+                : `第 ${idx + 1} 步参数「${pName}」必须是${spec.type === "integer" ? "整数" : "数字"}`
+            );
           }
           cleanedInputs[pName] = n;
           continue;
@@ -3102,14 +3296,19 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   });
 
   if (coordEnabled && (cleanSteps.length !== 1 || cleanSteps[0].agents.length !== 1)) {
-    throw new Error("启用负责人异步协作时，仅支持 1 个步骤且仅选择 1 位负责人 Agent");
+    throw new Error(tr("启用负责人异步协作时，仅支持 1 个步骤且仅选择 1 位负责人 Agent", "Autonomous leader mode only supports 1 step with 1 leader agent"));
   }
 
-  const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || (isEvent ? "事件触发任务" : "定时任务");
+  const name =
+    String(draft.name || "").trim() ||
+    inputText.replace(/\s+/g, " ").slice(0, 22) ||
+    (isEvent ? tr("事件触发任务", "Event Automation") : tr("定时任务", "Scheduled Task"));
   const sumPrompt = String(draft.summarizePrompt || "").trim();
   const sumModel = sumBy ? String(draft.summarizeModel || "").trim() : "";
   const sumThinking = sumBy ? resolveAllowedStepThinking(sumBy, sumModel, draft.summarizeThinkingLevel) : "";
-  const sumSchema = sumBy ? parseOptionalJsonObject(draft.summarizeReceiptSchemaText, "收尾步骤 summarize_receipt_schema") : null;
+  const sumSchema = sumBy
+    ? parseOptionalJsonObject(draft.summarizeReceiptSchemaText, tr("收尾步骤 summarize_receipt_schema", "Summary step summarize_receipt_schema"))
+    : null;
   // 先剥离原前置检查占用的 params 键，保留 MCP/用户自定义的非 check 参数；再按当前模式回填
   const baseParams =
     draft._preservedTemplateFields?.params && typeof draft._preservedTemplateFields.params === "object"
@@ -3136,7 +3335,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     ...(sumBy && sumModel ? { summarize_model: sumModel } : {}),
     ...(sumBy && sumThinking ? { summarize_thinking_level: sumThinking } : {}),
     ...(sumBy && sumSchema ? { summarize_receipt_schema: sumSchema } : {}),
-    title: `${isEvent ? "[事件]" : "[定时]"} ${name}`,
+    title: `${isEvent ? tr("[事件]", "[Event]") : tr("[定时]", "[Scheduled]")} ${name}`,
     input_text: inputText,
   };
   const notifyMode =
@@ -3167,7 +3366,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     if (bVolRaw !== undefined && bVolRaw !== null && String(bVolRaw).trim() !== "") {
       const vol = Number(bVolRaw);
       if (!Number.isFinite(vol) || !Number.isInteger(vol) || vol < 0 || vol > 10) {
-        throw new Error("notify_rule.bark.volume 必须是 0 到 10 之间的整数");
+        throw new Error(tr("notify_rule.bark.volume 必须是 0 到 10 之间的整数", "notify_rule.bark.volume must be an integer between 0 and 10"));
       }
       barkOut.volume = vol;
     }
@@ -3202,8 +3401,8 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     if ((draft.check?.enabled || isEvent) && !allowedAgents.length) {
       throw new Error(
         isEvent
-          ? "同时开启「事件推送触发」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的白名单 Agent"
-          : "同时开启「执行前检查数据源」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的 Agent"
+          ? tr("同时开启「事件推送触发」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的白名单 Agent", "When combining Event Trigger with autonomous leader mode, select at least 1 allowlisted agent")
+          : tr("同时开启「执行前检查数据源」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的 Agent", "When combining Pre-check Data Source with autonomous leader mode, select at least 1 allowlisted agent")
       );
     }
     const preservedDeadlineSec =
@@ -3233,7 +3432,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
         repoName === "." ||
         repoName === ".."
       ) {
-        throw new Error("请填写有效的 GitHub 仓库名，格式为 owner/repo（例如 backtomyfuture/a2a-hub）");
+        throw new Error(tr("请填写有效的 GitHub 仓库名，格式为 owner/repo（例如 backtomyfuture/a2a-hub）", "Please enter a valid GitHub repository in owner/repo format (e.g. backtomyfuture/a2a-hub)"));
       }
       const label = String(c.ghLabel || "").trim();
       const token = String(c.ghToken || "").trim();
@@ -3259,7 +3458,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     } else {
       const url = String(c.url || "").trim();
       if (!url || !url.startsWith("https://")) {
-        throw new Error("自定义前置检查请填写以 https:// 开头的公网接口地址");
+        throw new Error(tr("自定义前置检查请填写以 https:// 开头的公网接口地址", "Custom pre-check requires a public endpoint URL starting with https://"));
       }
       const method = String(c.method || "GET").trim().toUpperCase() === "POST" ? "POST" : "GET";
       let headers;
@@ -3268,10 +3467,10 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
         try {
           headers = JSON.parse(rawHeaders);
         } catch {
-          throw new Error("前置检查 Headers 必须是合法的 JSON 对象");
+          throw new Error(tr("前置检查 Headers 必须是合法的 JSON 对象", "Pre-check Headers must be a valid JSON object"));
         }
         if (!headers || typeof headers !== "object" || Array.isArray(headers)) {
-          throw new Error("前置检查 Headers 必须是 JSON 键值对象");
+          throw new Error(tr("前置检查 Headers 必须是 JSON 键值对象", "Pre-check Headers must be a JSON key-value object"));
         }
       }
       let body;
@@ -3280,10 +3479,10 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
         try {
           body = JSON.parse(rawBody);
         } catch {
-          throw new Error("前置检查 POST Body 必须是合法的 JSON 对象或数组");
+          throw new Error(tr("前置检查 POST Body 必须是合法的 JSON 对象或数组", "Pre-check POST Body must be a valid JSON object or array"));
         }
         if (!body || typeof body !== "object") {
-          throw new Error("前置检查 POST Body 必须是 JSON 对象或数组");
+          throw new Error(tr("前置检查 POST Body 必须是 JSON 对象或数组", "Pre-check POST Body must be a JSON object or array"));
         }
       }
       const customRefs = extractCheckParamRefs([url, rawHeaders, method === "POST" ? rawBody : ""]);
@@ -3291,7 +3490,11 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       for (const ref of customRefs) {
         const val = String(customVals[ref.key] ?? "").trim();
         if (!val) {
-          throw new Error(`前置检查引用了参数 ${ref.key}，请在下方参数与密钥区填写对应值`);
+          throw new Error(
+            en
+              ? `Pre-check references parameter ${ref.key}; please fill in its value below`
+              : `前置检查引用了参数 ${ref.key}，请在下方参数与密钥区填写对应值`
+          );
         }
         baseParams[ref.key] = val;
       }
@@ -3325,7 +3528,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   if (timeoutRaw !== "") {
     const t = Number(timeoutRaw);
     if (!Number.isInteger(t) || t < 10 || t > 3600) {
-      throw new Error("超时时间必须是 10 到 3600 之间的整数秒");
+      throw new Error(tr("超时时间必须是 10 到 3600 之间的整数秒", "Timeout must be an integer between 10 and 3600 seconds"));
     }
     taskTemplate.timeout_sec = t;
   }

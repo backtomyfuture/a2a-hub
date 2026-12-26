@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { isEn, tr } from "../i18n.js";
 import { uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
 import {
@@ -87,39 +88,39 @@ export function renderScheduleModal(root, refreshFn) {
         <div class="modal-card sch-modal-card">
           <div class="row-between" style="margin-bottom:14px">
             <div class="row" style="gap:8px">
-              <h2 style="margin:0;font-size:18px">${uiIcon("clock", 18)} 新建自动化</h2>
-              ${hasPrefill ? `<span class="pill pill-primary">已从任务记录预填</span>` : ""}
+              <h2 style="margin:0;font-size:18px">${uiIcon("clock", 18)} ${tr("新建自动化", "New Automation")}</h2>
+              ${hasPrefill ? `<span class="pill pill-primary">${tr("已从任务记录预填", "Prefilled from task")}</span>` : ""}
             </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="sch-modal-close">关闭</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="sch-modal-close">${tr("关闭", "Close")}</button>
           </div>
 
           <form id="sch-modal-hub-form" class="stack-md" novalidate>
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">1</span> 什么时候</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">1</span> ${tr("什么时候", "When")}</div>
               <div data-sch-time-slot>${renderHumanTimePicker(draft, { isCreate: true })}</div>
             </div>
 
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">2</span> 做什么</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">2</span> ${tr("做什么", "What")}</div>
               <div class="stack-sm">
                 <label class="field">
-                  <span>任务目标${goalRequired ? " *" : "（快捷命令可留空）"}</span>
-                  <textarea name="input_text" data-sch-goal-input rows="3" placeholder="直接写要完成的事情，例如：检查仓库未合并 PR 与单测状态并汇总..." ${goalRequired ? "required" : ""}>${escapeHtml(draft.inputText)}</textarea>
+                  <span>${tr("任务目标", "Task goal")}${goalRequired ? " *" : tr("（快捷命令可留空）", " (optional for quick scripts)")}</span>
+                  <textarea name="input_text" data-sch-goal-input rows="3" placeholder="${tr("直接写要完成的事情，例如：检查仓库未合并 PR 与单测状态并汇总...", "Describe what should be done, e.g. Check open PRs and test status, then summarize...")}" ${goalRequired ? "required" : ""}>${escapeHtml(draft.inputText)}</textarea>
                 </label>
                 <label class="field">
-                  <span>任务名称（选填，留空自动取目标前 22 字）</span>
-                  <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
+                  <span>${tr("任务名称（选填，留空自动取目标前 22 字）", "Automation name (optional; defaults to start of goal)")}</span>
+                  <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="${tr("例如：每日代码巡检", "e.g. Daily Code Check")}" />
                 </label>
               </div>
             </div>
 
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">3</span> 谁来做</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">3</span> ${tr("谁来做", "Who")}</div>
               <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices, playbooks)}</div>
             </div>
 
             <div class="sch-wizard-step" style="border-bottom:none;padding-bottom:2px">
-              <div class="sch-wizard-title"><span class="sch-step-num">4</span> 何时提醒</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">4</span> ${tr("何时提醒", "Notifications")}</div>
               <div data-sch-notify-quick-slot>${renderHubNotifyQuickSection(draft)}</div>
             </div>
 
@@ -130,11 +131,11 @@ export function renderScheduleModal(root, refreshFn) {
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px">
               <label class="row" style="font-size:12px;cursor:pointer">
                 <input type="checkbox" name="run" data-sch-run-after ${draft.runAfterSave ? "checked" : ""} />
-                <span>保存后立刻试跑一次</span>
+                <span>${tr("保存后立刻试跑一次", "Run once right after saving")}</span>
               </label>
               <div class="row">
-                <button type="button" class="btn btn-secondary" id="sch-modal-cancel">取消</button>
-                <button type="submit" class="btn btn-primary" data-sch-submit-btn ${agents.length ? "" : "disabled"}>${draft.triggerMode === "event" ? "创建事件触发器" : "开启定时任务"}</button>
+                <button type="button" class="btn btn-secondary" id="sch-modal-cancel">${tr("取消", "Cancel")}</button>
+                <button type="submit" class="btn btn-primary" data-sch-submit-btn ${agents.length ? "" : "disabled"}>${draft.triggerMode === "event" ? tr("创建事件触发器", "Create Event Trigger") : tr("开启定时任务", "Create Automation")}</button>
               </div>
             </div>
           </form>
@@ -156,7 +157,7 @@ export function renderScheduleModal(root, refreshFn) {
         if (res?.hook?.token && res?.schedule?.id) {
           primeScheduleHookCache(res.schedule.id, res.hook);
           closeModal();
-          showToast("事件触发器已创建，请在右侧复制 Webhook 地址与令牌");
+          showToast(tr("事件触发器已创建，请在右侧复制 Webhook 地址与令牌", "Event trigger created. Copy the Webhook URL and token on the right."));
           try {
             await refreshFn();
           } catch (refreshErr) {
@@ -170,7 +171,12 @@ export function renderScheduleModal(root, refreshFn) {
                 },
               });
             }
-            showToast(`触发器已创建，但刷新列表失败：${refreshErr?.message || "请稍后刷新"}`, true);
+            showToast(
+              isEn()
+                ? `Trigger created, but failed to refresh list: ${refreshErr?.message || "please refresh later"}`
+                : `触发器已创建，但刷新列表失败：${refreshErr?.message || "请稍后刷新"}`,
+              true
+            );
           }
           setState({
             selectedScheduleKey: `${res.schedule.agent_id || "__hub__"}:::${res.schedule.id}`,
@@ -179,7 +185,11 @@ export function renderScheduleModal(root, refreshFn) {
           return;
         }
         closeModal();
-        showToast(payload.run ? "定时任务已开启并开始试跑" : "定时任务已开启");
+        showToast(
+          payload.run
+            ? tr("定时任务已开启并开始试跑", "Automation created and test run started")
+            : tr("定时任务已开启", "Automation created")
+        );
         await refreshFn();
       } catch (err) {
         revealEventTriggerValidationError(root, draft);
@@ -197,7 +207,7 @@ export function renderScheduleModal(root, refreshFn) {
   const snippets = buildEdgeQuickSnippets({
     hubUrl: store.state?.hub_url,
     schId: effId,
-    schName: edgeDraft.name || "我的定时任务",
+    schName: edgeDraft.name || tr("我的定时任务", "My Scheduled Job"),
     every: edgeDraft.every || "1d",
   });
 
@@ -205,17 +215,17 @@ export function renderScheduleModal(root, refreshFn) {
     <div class="modal-backdrop" data-modal-backdrop>
       <div class="modal-card sch-modal-card">
         <div class="row-between" style="margin-bottom:10px">
-          <h2 style="margin:0;font-size:18px">${uiIcon("link", 18)} 接入助手上报</h2>
-          <button type="button" class="btn btn-ghost btn-sm" id="sch-modal-close">关闭</button>
+          <h2 style="margin:0;font-size:18px">${uiIcon("link", 18)} ${tr("接入助手上报", "Connect Agent Check-in")}</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="sch-modal-close">${tr("关闭", "Close")}</button>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:14px">
-          适用于自行定时运行的助手或本机脚本。让它在运行结束后上报结果，首次上报时会自动创建记录。
+          ${tr("适用于自行定时运行的助手或本机脚本。让它在运行结束后上报结果，首次上报时会自动创建记录。", "For agents or local scripts with their own scheduler. Report results after each run — the record is created automatically on first check-in.")}
         </div>
 
         <form id="sch-modal-edge-form" class="stack-md">
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px">
             <label class="field">
-              <span>哪个 Agent 自己跑</span>
+              <span>${tr("哪个 Agent 自己跑", "Reporting Agent")}</span>
               <select name="agent_id" id="edge-modal-agent" required>
                 ${externalFirst
                   .map(
@@ -226,15 +236,15 @@ export function renderScheduleModal(root, refreshFn) {
               </select>
             </label>
             <label class="field">
-              <span>任务名称</span>
-              <input type="text" name="name" id="edge-modal-name" value="${escapeHtml(edgeDraft.name)}" placeholder="例如：每日巡检汇报" required />
+              <span>${tr("任务名称", "Job Name")}</span>
+              <input type="text" name="name" id="edge-modal-name" value="${escapeHtml(edgeDraft.name)}" placeholder="${tr("例如：每日巡检汇报", "e.g. Daily Health Report")}" required />
             </label>
             <label class="field">
-              <span>简短英文代号</span>
+              <span>${tr("简短英文代号", "Short ID")}</span>
               <input type="text" name="id" id="edge-modal-id" value="${escapeHtml(edgeDraft.id)}" placeholder="${escapeHtml(effId)}" />
             </label>
             <label class="field">
-              <span>预期多久跑一次</span>
+              <span>${tr("预期多久跑一次", "Expected Frequency")}</span>
               <select name="every" id="edge-modal-every">
                 ${EDGE_EVERY_PRESETS.map(
                   (p) => `<option value="${escapeHtml(p.id)}" ${edgeDraft.every === p.id ? "selected" : ""}>${escapeHtml(p.label)}</option>`
@@ -245,32 +255,32 @@ export function renderScheduleModal(root, refreshFn) {
 
           <div class="stack-sm" style="background:var(--surface-2);padding:12px;border-radius:10px">
             <div class="row-between">
-              <span style="font-size:12px;font-weight:600">方式 A：粘贴到云端助手的定时指令末尾</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="edge-modal-copy-bot">复制提示词</button>
+              <span style="font-size:12px;font-weight:600">${tr("方式 A：粘贴到云端助手的定时指令末尾", "Option A: Append to your cloud agent's scheduled prompt")}</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="edge-modal-copy-bot">${tr("复制提示词", "Copy Prompt")}</button>
             </div>
             <div class="code-box" id="edge-modal-bot-box" style="max-height:92px">${escapeHtml(snippets.botPrompt)}</div>
 
             <div class="row-between" style="margin-top:6px">
-              <span style="font-size:12px;font-weight:600">方式 B：用 ah schedule run 包裹本地脚本（0 Token）</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="edge-modal-copy-cli">复制命令</button>
+              <span style="font-size:12px;font-weight:600">${tr("方式 B：用 ah schedule run 包裹本地脚本（0 Token）", "Option B: Wrap a local script with ah schedule run (0 tokens)")}</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="edge-modal-copy-cli">${tr("复制命令", "Copy Command")}</button>
             </div>
             <div class="code-box" id="edge-modal-cli-box" style="max-height:70px">${escapeHtml(snippets.cliWrap)}</div>
           </div>
 
           <div class="auto-edge-remark-row">
             <label class="field">
-              <span>备注说明（可选）</span>
-              <input type="text" name="summary" value="${escapeHtml(edgeDraft.summary)}" placeholder="例如：每天定时巡检并汇报异常" />
+              <span>${tr("备注说明（可选）", "Notes (optional)")}</span>
+              <input type="text" name="summary" value="${escapeHtml(edgeDraft.summary)}" placeholder="${tr("例如：每天定时巡检并汇报异常", "e.g. Run daily checks and report anomalies")}" />
             </label>
             <label class="row" style="font-size:12px;cursor:pointer;padding-bottom:8px">
               <input type="checkbox" name="triggerable" value="1" ${edgeDraft.triggerable ? "checked" : ""} />
-              <span>支持反向立即触发</span>
+              <span>${tr("支持反向立即触发", "Support remote \"Run now\" trigger")}</span>
             </label>
           </div>
 
           <div class="row-between" style="flex-wrap:wrap;gap:10px">
-            <button type="button" class="btn btn-secondary" id="sch-modal-cancel">关闭，首次上报时自动建档</button>
-            <button type="submit" class="btn btn-primary" ${externalFirst.length ? "" : "disabled"}>提前登记到监控列表</button>
+            <button type="button" class="btn btn-secondary" id="sch-modal-cancel">${tr("关闭，首次上报时自动建档", "Close (auto-register on first check-in)")}</button>
+            <button type="submit" class="btn btn-primary" ${externalFirst.length ? "" : "disabled"}>${tr("提前登记到监控列表", "Register in Monitor List")}</button>
           </div>
         </form>
       </div>
@@ -304,17 +314,17 @@ export function renderScheduleModal(root, refreshFn) {
   root.querySelector("#edge-modal-every")?.addEventListener("change", syncEdgeSnippets);
 
   root.querySelector("#edge-modal-copy-bot")?.addEventListener("click", () => {
-    void copyText(root.querySelector("#edge-modal-bot-box")?.textContent || "", "已复制提示词");
+    void copyText(root.querySelector("#edge-modal-bot-box")?.textContent || "", tr("已复制提示词", "Prompt copied"));
   });
   root.querySelector("#edge-modal-copy-cli")?.addEventListener("click", () => {
-    void copyText(root.querySelector("#edge-modal-cli-box")?.textContent || "", "已复制包装命令");
+    void copyText(root.querySelector("#edge-modal-cli-box")?.textContent || "", tr("已复制包装命令", "Command copied"));
   });
 
   root.querySelector("#sch-modal-edge-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.currentTarget || e.target);
     const agentId = String(fd.get("agent_id") || "").trim();
-    const name = String(fd.get("name") || "").trim() || "外部定时";
+    const name = String(fd.get("name") || "").trim() || tr("外部定时", "External Schedule");
     const schId = String(fd.get("id") || "").trim() || slugifyScheduleId(name, "edge");
     const payload = {
       name,
@@ -326,7 +336,7 @@ export function renderScheduleModal(root, refreshFn) {
     try {
       await api.upsertSchedule(schId, payload, agentId);
       closeModal();
-      showToast("已登记外部定时监控");
+      showToast(tr("已登记外部定时监控", "External schedule registered"));
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);

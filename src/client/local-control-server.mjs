@@ -38,6 +38,7 @@ const STATIC_ALLOWLIST = new Map([
   ["/app.js", { file: path.join(NODE_UI_ROOT, "app.js"), type: "application/javascript; charset=utf-8" }],
   ["/components/local-node-panel.js", { file: path.join(WEB_ROOT, "components", "local-node-panel.js"), type: "application/javascript; charset=utf-8" }],
   ["/styles.css", { file: path.join(WEB_ROOT, "styles.css"), type: "text/css; charset=utf-8" }],
+  ["/i18n.js", { file: path.join(WEB_ROOT, "i18n.js"), type: "application/javascript; charset=utf-8" }],
   ["/utils.js", { file: path.join(WEB_ROOT, "utils.js"), type: "application/javascript; charset=utf-8" }],
   ["/favicon.ico", { file: path.join(WEB_ROOT, "favicon-32.png"), type: "image/png" }],
   ["/favicon-32.png", { file: path.join(WEB_ROOT, "favicon-32.png"), type: "image/png" }],

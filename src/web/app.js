@@ -10,6 +10,7 @@ import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-
 import { mountLocalNodePanel } from "./components/local-node-panel.js";
 import { setState, store, subscribe } from "./state.js";
 import { computeHomeBadgeInfo } from "./home-view-model.js";
+import { applyStaticShellTranslations, initLocale, onLocaleChange, toggleLocale, tr } from "./i18n.js";
 import { uiIcon } from "./icons.js";
 import { classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
 import { bindBackdropClose, showToast } from "./utils.js";
@@ -40,6 +41,8 @@ const livePill = document.getElementById("live-pill");
 const logoutBtn = document.getElementById("btn-logout");
 const actionBadge = document.getElementById("nav-action-badge");
 const themeBtn = document.getElementById("btn-theme-toggle");
+const langBtn = document.getElementById("btn-lang-toggle");
+const loginLangBtn = document.getElementById("login-lang-toggle");
 
 function effectiveTheme() {
   const explicit = document.documentElement.dataset.theme;
@@ -50,7 +53,9 @@ function effectiveTheme() {
 function syncThemeButton() {
   if (!themeBtn) return;
   const dark = effectiveTheme() === "dark";
-  themeBtn.innerHTML = dark ? `${uiIcon("sun")}<span class="btn-label">浅色</span>` : `${uiIcon("moon")}<span class="btn-label">深色</span>`;
+  themeBtn.innerHTML = dark
+    ? `${uiIcon("sun")}<span class="btn-label">${tr("浅色", "Light")}</span>`
+    : `${uiIcon("moon")}<span class="btn-label">${tr("深色", "Dark")}</span>`;
 }
 
 function toggleTheme() {
@@ -62,8 +67,12 @@ function toggleTheme() {
   syncThemeButton();
 }
 
+initLocale();
+applyStaticShellTranslations();
 syncThemeButton();
 themeBtn?.addEventListener("click", toggleTheme);
+langBtn?.addEventListener("click", () => toggleLocale());
+loginLangBtn?.addEventListener("click", () => toggleLocale());
 window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", syncThemeButton);
 
 let pollSeq = 0;
@@ -197,9 +206,9 @@ function renderAll() {
   actionBadge.classList.toggle("hidden", badge.count === 0);
 
   if (store.pollConnected) {
-    livePill.innerHTML = `<span class="dot dot-online"></span><span class="btn-label">实时同步</span>`;
+    livePill.innerHTML = `<span class="dot dot-online"></span><span class="btn-label">${tr("实时同步", "Live")}</span>`;
   } else {
-    livePill.innerHTML = `<span class="dot dot-paused"></span><span class="btn-label">重连中...</span>`;
+    livePill.innerHTML = `<span class="dot dot-paused"></span><span class="btn-label">${tr("重连中...", "Reconnecting...")}</span>`;
   }
 
   if (!store.state) return;
@@ -268,10 +277,10 @@ function renderAll() {
           <aside class="drawer-panel" style="max-width:760px;width:94vw">
             <div class="row-between" style="margin-bottom:14px">
               <div>
-                <h2 style="margin:0;font-size:18px">本机节点管理（Hub 同机合流）</h2>
-                <div class="muted" style="font-size:12px">仅限本机回环地址可写 · 覆盖连接、离线体检/日志、本机 Workers 与 T3/iMessage 授权</div>
+                <h2 style="margin:0;font-size:18px">${tr("本机节点管理（Hub 同机合流）", "Local Node Management (Same-Host Hub)")}</h2>
+                <div class="muted" style="font-size:12px">${tr("仅限本机回环地址可写 · 覆盖连接、离线体检/日志、本机 Workers 与 T3/iMessage 授权", "Loopback write only · Connection, offline doctor/logs, local workers, and T3/iMessage authorization")}</div>
               </div>
-              <button class="btn btn-ghost btn-sm" id="local-node-drawer-close" type="button">关闭</button>
+              <button class="btn btn-ghost btn-sm" id="local-node-drawer-close" type="button">${tr("关闭", "Close")}</button>
             </div>
             <div id="local-node-drawer-body"></div>
           </aside>
@@ -324,6 +333,36 @@ function renderAll() {
 }
 
 subscribe(renderAll);
+
+let localeReloadSeq = 0;
+
+onLocaleChange(() => {
+  applyStaticShellTranslations();
+  syncThemeButton();
+  // 强制重绘当前视图、抽屉和弹窗，并在已登录状态下按新语言刷新模板与预设
+  lastRenderedMainTab = "";
+  lastRenderedDrawerKey = "";
+  lastRenderedModalKey = "";
+  renderAll();
+  if (store.state && (!store.session?.auth_required || store.session?.authenticated)) {
+    const reqSeq = ++localeReloadSeq;
+    const reqLocale = getLocale();
+    void Promise.all([
+      api.templates().catch(() => null),
+      api.workerPresets().catch(() => null),
+    ]).then(([tplRes, presetRes]) => {
+      if (reqSeq !== localeReloadSeq || getLocale() !== reqLocale) return;
+      const patch = {};
+      if (tplRes?.templates) patch.templates = tplRes.templates;
+      if (presetRes?.presets) patch.workerPresets = presetRes.presets;
+      if (Object.keys(patch).length) {
+        lastRenderedDrawerKey = "";
+        lastRenderedModalKey = "";
+        setState(patch);
+      }
+    });
+  }
+});
 
 async function startLongPollLoop(gen = liveSyncGen) {
   if (pollingStarted || eventStreamHandle || gen !== liveSyncGen) return;
@@ -520,6 +559,11 @@ async function bootApp() {
   }
 
   const sess = await api.session();
+  if (sess?.locale) {
+    initLocale({ hubDefaultLocale: sess.locale });
+    applyStaticShellTranslations();
+    syncThemeButton();
+  }
   setState({ session: sess });
   logoutBtn.classList.toggle("hidden", !sess.auth_required || !sess.authenticated);
 
@@ -579,9 +623,9 @@ loginForm?.addEventListener("submit", async (e) => {
     resetThreadsViewState();
     setState({ selectedThreadId: null, selectedThreadDetail: null });
     await bootApp();
-    showToast("登录成功");
+    showToast(tr("登录成功", "Signed in"));
   } catch (err) {
-    loginError.textContent = err.message || "登录失败";
+    loginError.textContent = err.message || tr("登录失败", "Sign-in failed");
     loginError.classList.remove("hidden");
   }
 });

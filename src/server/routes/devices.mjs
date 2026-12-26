@@ -45,6 +45,7 @@ import {
 import { validateImessageTarget } from "../../core/wake-channels.mjs";
 import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
+import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
 
@@ -172,6 +173,46 @@ function computeWorkerPresets() {
   }).sort((a, b) => Number(b.installed) - Number(a.installed));
 }
 
+const CLI_SUMMARY_EN = Object.freeze({
+  claude: "Local Anthropic Claude Code coding & repository CLI",
+  codex: "Local OpenAI Codex non-interactive coding & test CLI",
+  opencode: "Local multi-model OpenCode coding & task CLI",
+  gemini: "Local Google Gemini terminal agent & search CLI",
+  aider: "Local Aider AI Git pair-programming CLI",
+  goose: "Local Goose open-source engineering automation CLI",
+  amp: "Local Sourcegraph Amp autonomous coding CLI",
+  droid: "Local Factory Droid multi-step engineering CLI",
+  agy: "Local Google Antigravity terminal & multimodal agent CLI",
+  grok: "Local xAI Grok Build coding & live-search CLI",
+  cursor: "Local Cursor Agent CLI for code editing & terminal tasks",
+  codebuddy: "Local Tencent CodeBuddy Code multi-model development CLI",
+  cli: "Local CodeBuddy Code Enterprise (cli) development CLI",
+  copilot: "Local GitHub Copilot terminal coding & repo CLI",
+  qwen: "Local Alibaba Qwen Code terminal coding CLI",
+  kimi: "Local Moonshot Kimi Code terminal agent CLI",
+  kiro: "Local AWS Kiro spec-driven development & cloud CLI",
+  cline: "Local Cline autonomous multi-model coding CLI",
+  kilo: "Local Kilo Code open-source multi-model coding CLI",
+  auggie: "Local Augment Code context engine & codebase analysis CLI",
+  vibe: "Local Mistral Vibe Devstral lightweight coding CLI",
+  crush: "Local Charmbracelet Crush terminal multi-model CLI",
+  pi: "Local Pi minimal extensible terminal coding agent CLI",
+  devin: "Local Cognition Devin autonomous software engineering CLI",
+  openhands: "Local OpenHands open-source end-to-end coding CLI",
+  iflow: "Local iFlow terminal engineering & automation CLI",
+  qoder: "Local Qoder autonomous terminal coding & repo review CLI",
+  t3: "Local multi-agent orchestration worker (T3 Code CLI) for complex local decomposition; requires T3 Code desktop or server online",
+});
+
+function localizeWorkerPresets(presets, locale) {
+  if (!isEnLocale(locale)) return presets;
+  return (presets || []).map((p) => ({
+    ...p,
+    name: p.key === "cli" ? "CodeBuddy Code (Enterprise)" : p.name,
+    summary: CLI_SUMMARY_EN[p.key] || p.summary,
+  }));
+}
+
 export async function handleDeviceRoutes(ctx) {
   const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId, getHubUrl } = ctx;
   const routeEnv = ctx.env || process.env;
@@ -279,6 +320,7 @@ export async function handleDeviceRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/worker-presets") {
     if (!requireOwner(res, actor)) return true;
+    const reqLocale = resolveRequestLocale(req, { url, env: ctx.env, configDir, processEnv: ctx.processEnv });
     const forceRefresh = url.searchParams.get("refresh") === "1";
     const cacheKey = `${process.env.PATH || ""}\0${process.env.HOME || os.homedir()}`;
     const now = Date.now();
@@ -289,7 +331,7 @@ export async function handleDeviceRoutes(ctx) {
       presets = computeWorkerPresets();
       _workerPresetsCache = { key: cacheKey, expiresAt: now + WORKER_PRESETS_TTL_MS, presets };
     }
-    return sendJson(res, 200, { ok: true, presets });
+    return sendJson(res, 200, { ok: true, presets: localizeWorkerPresets(presets, reqLocale) });
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/scan$/.exec(pathname);

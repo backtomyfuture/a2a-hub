@@ -1,6 +1,7 @@
 // 待处理任务（审批/追问/快捷选项/附件回复/失败重跑消红）通用渲染与事件绑定（供首页与线程页复用）。
 
 import { api } from "../api.js";
+import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { uiIcon } from "../icons.js";
 import { escapeHtml, showToast, uploadFilesToAttachments } from "../utils.js";
 import { bindTaskReplyFiles, renderPendingFileChips } from "./file-upload-list.js";
@@ -46,7 +47,7 @@ export function renderStructuredConfirmBlock(task) {
         ${diffPreview ? `<pre class="code-box structured-diff-preview">${escapeHtml(diffPreview)}</pre>` : ""}
         ${
           options.length
-            ? `<div class="muted" style="font-size:11px;margin-bottom:4px">以下快捷选项由该 Agent 提供，请核实后点击：</div>
+            ? `<div class="muted" style="font-size:11px;margin-bottom:4px">${tr("以下快捷选项由该 Agent 提供，请核实后点击：", "Quick options provided by this agent—verify before clicking:")}</div>
                <div class="structured-options-row">
                 ${options
                   .map(
@@ -63,8 +64,8 @@ export function renderStructuredConfirmBlock(task) {
   if (task.state === "auth-required") {
     const data = getLatestMessageData(task, "auth_request");
     if (!data) return "";
-    const actionSummary = String(data.action_summary || "").trim();
-    const diffPreview = String(data.diff_preview || data.command_preview || "").trim();
+    const actionSummary = localizeHubSystemText(String(data.action_summary || "").trim());
+    const diffPreview = localizeHubSystemText(String(data.diff_preview || data.command_preview || "").trim());
     if (!actionSummary && !diffPreview) return "";
     return `
       <div class="structured-confirm-box is-auth">
@@ -80,20 +81,23 @@ export function renderStructuredConfirmBlock(task) {
 export function renderTaskAuthControls(task, { compact = false, notePlaceholder = "" } = {}) {
   const tid = escapeHtml(task.id);
   const block = renderStructuredConfirmBlock(task);
+  const denyLabel = tr("拒绝", "Deny");
+  const approveLabel = tr("批准执行", "Approve");
+  const approveTitle = escapeHtml(tr("将使用你的专属密钥签名确认放行", "Signed with your owner key to authorize execution"));
   const denyHtml = compact
-    ? `<button type="button" class="btn btn-sm btn-danger" data-decide-deny="${tid}">${uiIcon("x", 12)} 拒绝</button>`
-    : `<button type="button" class="btn btn-sm btn-danger" data-decide-deny="${tid}">拒绝</button>`;
+    ? `<button type="button" class="btn btn-sm btn-danger" data-decide-deny="${tid}">${uiIcon("x", 12)} ${denyLabel}</button>`
+    : `<button type="button" class="btn btn-sm btn-danger" data-decide-deny="${tid}">${denyLabel}</button>`;
   const approveHtml = compact
-    ? `<button type="button" class="btn btn-sm btn-primary" data-decide-approve="${tid}" title="将使用你的专属密钥签名确认放行">${uiIcon("shield", 12)} 批准执行</button>`
-    : `<button type="button" class="btn btn-sm btn-primary" data-decide-approve="${tid}" title="将使用你的专属密钥签名确认放行">批准执行</button>`;
+    ? `<button type="button" class="btn btn-sm btn-primary" data-decide-approve="${tid}" title="${approveTitle}">${uiIcon("shield", 12)} ${approveLabel}</button>`
+    : `<button type="button" class="btn btn-sm btn-primary" data-decide-approve="${tid}" title="${approveTitle}">${approveLabel}</button>`;
   const controlsHtml = compact
     ? `<div class="action-reply-row">
-        <input type="text" placeholder="${escapeHtml(notePlaceholder || "可选备注说明...")}" data-auth-note="${tid}" />
+        <input type="text" placeholder="${escapeHtml(notePlaceholder || tr("可选备注说明...", "Optional note..."))}" data-auth-note="${tid}" />
         ${denyHtml}
         ${approveHtml}
       </div>`
     : `<div class="row-between">
-        <input type="text" placeholder="${escapeHtml(notePlaceholder || "备注说明...")}" data-auth-note="${tid}" style="max-width:300px" />
+        <input type="text" placeholder="${escapeHtml(notePlaceholder || tr("备注说明...", "Optional note..."))}" data-auth-note="${tid}" style="max-width:300px" />
         <div class="row">
           ${denyHtml}
           ${approveHtml}
@@ -103,7 +107,7 @@ export function renderTaskAuthControls(task, { compact = false, notePlaceholder 
     <div class="stack-sm">
       ${block}
       ${controlsHtml}
-      <div class="muted" style="font-size:11px">安全提示：点击「批准执行」会使用你的专属密钥签名确认，仅你本人可操作。</div>
+      <div class="muted" style="font-size:11px">${tr("安全提示：点击「批准执行」会使用你的专属密钥签名确认，仅你本人可操作。", "Security note: Clicking Approve signs the release with your owner key. Only you can authorize this.")}</div>
     </div>
   `;
 }
@@ -114,8 +118,8 @@ export function renderTaskReplyForm(
   {
     filesMap = null,
     showCancel = false,
-    placeholder = "输入补充说明...",
-    submitHtml = "回复并继续",
+    placeholder = tr("输入补充说明...", "Add your reply..."),
+    submitHtml = tr("回复并继续", "Send Reply"),
   } = {}
 ) {
   const tid = escapeHtml(task.id);
@@ -127,8 +131,8 @@ export function renderTaskReplyForm(
         <div class="row" style="gap:8px">
           <input type="text" name="reply" placeholder="${escapeHtml(placeholder)}" />
           <input type="file" multiple class="hidden" data-reply-file-input="${tid}" />
-          <button type="button" class="btn btn-sm btn-secondary" data-reply-file-btn="${tid}" style="white-space:nowrap;height:34px">📎 附件</button>
-          ${showCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-task="${tid}" style="white-space:nowrap;height:34px">${uiIcon("x", 12)} 取消</button>` : ""}
+          <button type="button" class="btn btn-sm btn-secondary" data-reply-file-btn="${tid}" style="white-space:nowrap;height:34px">📎 ${tr("附件", "Attach")}</button>
+          ${showCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-task="${tid}" style="white-space:nowrap;height:34px">${uiIcon("x", 12)} ${tr("取消", "Cancel")}</button>` : ""}
           <button type="submit" class="btn btn-sm btn-primary" style="white-space:nowrap;height:34px">${submitHtml}</button>
         </div>
         <div class="attachment-pending-list" data-reply-pending-list="${tid}">${renderPendingFileChips(files, { attrName: "data-reply-file-rm", idPrefix: `${task.id}:` })}</div>
@@ -153,11 +157,11 @@ export function bindTaskActionEvents(
   {
     reloadFn,
     filesMap,
-    cancelMessage = "控制台手动取消",
+    cancelMessage = tr("控制台手动取消", "Canceled from console"),
     confirmActionCardCancel = false,
-    denyDefaultNote = "拒绝",
-    replyToast = "已发送回复",
-    resolveToast = "已标为已处理",
+    denyDefaultNote = tr("拒绝", "Denied"),
+    replyToast = tr("已发送回复", "Reply sent"),
+    resolveToast = tr("已标为已处理", "Marked as resolved"),
   } = {}
 ) {
   if (!container) return;
@@ -171,7 +175,7 @@ export function bindTaskActionEvents(
       void runTaskActionLocked(btn, async () => {
         try {
           await api.replyTask(id, val);
-          showToast("已提交快捷回复");
+          showToast(tr("已提交快捷回复", "Quick reply sent"));
           await reloadFn();
         } catch (err) {
           showToast(err.message, true);
@@ -190,7 +194,7 @@ export function bindTaskActionEvents(
       const text = String(fd.get("reply") ?? fd.get("body") ?? "").trim();
       const files = filesMap?.get(id) || [];
       if (!text && !files.length) {
-        showToast("请输入补充说明或附加文件", true);
+        showToast(tr("请输入补充说明或附加文件", "Please enter a reply or attach a file"), true);
         return;
       }
       if (submitBtn) submitBtn.disabled = true;
@@ -216,7 +220,7 @@ export function bindTaskActionEvents(
       void runTaskActionLocked(btn, async () => {
         try {
           await api.decideApproval(id, "approve", note);
-          showToast("已签名批准执行");
+          showToast(tr("已签名批准执行", "Signed and approved"));
           await reloadFn();
         } catch (err) {
           showToast(err.message, true);
@@ -233,7 +237,11 @@ export function bindTaskActionEvents(
       void runTaskActionLocked(btn, async () => {
         try {
           await api.decideApproval(id, "deny", note);
-          showToast(denyDefaultNote === "拒绝执行" ? "已拒绝该任务" : "已拒绝");
+          showToast(
+            denyDefaultNote === "拒绝执行" || denyDefaultNote === "Deny execution"
+              ? tr("已拒绝该任务", "Task denied")
+              : tr("已拒绝", "Denied")
+          );
           await reloadFn();
         } catch (err) {
           showToast(err.message, true);
@@ -246,13 +254,17 @@ export function bindTaskActionEvents(
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-cancel-task");
-      if (confirmActionCardCancel && btn.closest?.(".action-card, .tr-action-card") && !confirm("确认取消这个等待回复的任务吗？")) {
+      if (
+        confirmActionCardCancel &&
+        btn.closest?.(".action-card, .tr-action-card") &&
+        !confirm(tr("确认取消这个等待回复的任务吗？", "Cancel this task awaiting your reply?"))
+      ) {
         return;
       }
       void runTaskActionLocked(btn, async () => {
         try {
           await api.cancelTask(id, cancelMessage);
-          showToast("任务已取消");
+          showToast(tr("任务已取消", "Task canceled"));
           await reloadFn();
         } catch (err) {
           showToast(err.message, true);
@@ -271,8 +283,10 @@ export function bindTaskActionEvents(
           const dropped = Number(res?.dropped_attachments || 0);
           showToast(
             dropped > 0
-              ? `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
-              : "已重新发起任务"
+              ? isEn()
+                ? `Task retried (${dropped} expired temporary attachment${dropped === 1 ? "" : "s"} omitted)`
+                : `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
+              : tr("已重新发起任务", "Task retried")
           );
           await reloadFn();
         } catch (err) {

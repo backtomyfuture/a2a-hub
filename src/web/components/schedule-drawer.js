@@ -1,5 +1,6 @@
 import { api } from "../api.js";
 import { formatHumanSchedule } from "../cron-human.js";
+import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { agentAvatar, uiIcon } from "../icons.js";
 import { stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
@@ -104,23 +105,37 @@ function findLatestRunId(sch) {
 
 function healthInfo(sch) {
   const h = sch.health || "idle";
-  if (h === "paused") return { dot: "is-idle", pill: "pill", text: sch.driver === "edge" ? "已关闭逾期提醒" : "已暂停运行" };
-  if (h === "running") return { dot: "is-run", pill: "pill pill-primary", text: "执行中" };
-  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: "待你介入" };
-  if (h === "missed") return { dot: "is-fail", pill: "pill pill-danger", text: "超时未报" };
-  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: "上次失败" };
-  if (isScheduleNotifyDeliveryIssue(sch)) return { dot: "is-warn", pill: "pill pill-warning", text: "已完成，通知未送达" };
-  if (h === "healthy") return { dot: "is-ok", pill: "pill pill-success", text: "正常" };
-  return { dot: "is-idle", pill: "pill", text: sch.driver === "hub" ? (isEventSchedule(sch) ? "等待触发" : "待运行") : "待首报" };
+  if (h === "paused") {
+    return {
+      dot: "is-idle",
+      pill: "pill",
+      text: sch.driver === "edge" ? tr("已关闭逾期提醒", "Overdue alerts off") : tr("已暂停运行", "Paused"),
+    };
+  }
+  if (h === "running") return { dot: "is-run", pill: "pill pill-primary", text: tr("执行中", "Running") };
+  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: tr("待你介入", "Needs Attention") };
+  if (h === "missed") return { dot: "is-fail", pill: "pill pill-danger", text: tr("超时未报", "Overdue") };
+  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: tr("上次失败", "Last Run Failed") };
+  if (isScheduleNotifyDeliveryIssue(sch)) {
+    return { dot: "is-warn", pill: "pill pill-warning", text: tr("已完成，通知未送达", "Completed · Notification Failed") };
+  }
+  if (h === "healthy") return { dot: "is-ok", pill: "pill pill-success", text: tr("正常", "Healthy") };
+  return {
+    dot: "is-idle",
+    pill: "pill",
+    text: sch.driver === "hub"
+      ? (isEventSchedule(sch) ? tr("等待触发", "Waiting for Event") : tr("待运行", "Pending"))
+      : tr("待首报", "Awaiting First Report"),
+  };
 }
 
 function runStateText(state) {
-  if (state === "noop") return "无新内容";
-  if (state === "skipped_overlap") return "跳过重入";
-  if (state === "skipped_paused") return "目标暂停跳过";
-  if (state === "debounced_canceled") return "防抖窗口内已取消";
-  if (state === "deduped") return "去重跳过";
-  if (state === "dropped_overlap") return "重叠等待超时丢弃";
+  if (state === "noop") return tr("无新内容", "No new items");
+  if (state === "skipped_overlap") return tr("跳过重入", "Skipped (overlap)");
+  if (state === "skipped_paused") return tr("目标暂停跳过", "Skipped (target paused)");
+  if (state === "debounced_canceled") return tr("防抖窗口内已取消", "Canceled in debounce window");
+  if (state === "deduped") return tr("去重跳过", "Skipped (duplicate)");
+  if (state === "dropped_overlap") return tr("重叠等待超时丢弃", "Dropped (overlap wait timeout)");
   return stateLabel(state);
 }
 
@@ -133,13 +148,13 @@ function runDotClass(state) {
 }
 
 function stepStatusInfo(status) {
-  if (status === "completed") return { dot: "is-ok", text: "已完成" };
-  if (status === "running") return { dot: "is-run", text: "执行中" };
-  if (status === "waiting_confirm") return { dot: "is-warn", text: "待你确认" };
-  if (status === "paused_error") return { dot: "is-fail", text: "出错暂停" };
-  if (status === "skipped") return { dot: "is-muted", text: "已跳过" };
-  if (status === "canceled") return { dot: "is-fail", text: "已终止" };
-  return { dot: "is-idle", text: "待触发" };
+  if (status === "completed") return { dot: "is-ok", text: tr("已完成", "Completed") };
+  if (status === "running") return { dot: "is-run", text: tr("执行中", "Running") };
+  if (status === "waiting_confirm") return { dot: "is-warn", text: tr("待你确认", "Awaiting Confirmation") };
+  if (status === "paused_error") return { dot: "is-fail", text: tr("出错暂停", "Paused on Error") };
+  if (status === "skipped") return { dot: "is-muted", text: tr("已跳过", "Skipped") };
+  if (status === "canceled") return { dot: "is-fail", text: tr("已终止", "Canceled") };
+  return { dot: "is-idle", text: tr("待触发", "Pending") };
 }
 
 function renderAgentTags(agentIds, agentMap) {
@@ -152,10 +167,10 @@ function renderAgentTags(agentIds, agentMap) {
 }
 
 function modelSourceLabel(src) {
-  if (src === "step") return "步骤指定";
-  if (src === "agent_default") return "Agent 默认";
-  if (src === "dispatch") return "派单指定";
-  return "终端默认";
+  if (src === "step") return tr("步骤指定", "Step override");
+  if (src === "agent_default") return tr("Agent 默认", "Agent default");
+  if (src === "dispatch") return tr("派单指定", "Dispatch override");
+  return tr("终端默认", "CLI default");
 }
 
 function renderEffectiveStepTargetsHtml(effStep) {
@@ -165,12 +180,12 @@ function renderEffectiveStepTargetsHtml(effStep) {
     <div class="sch-effective-models">
       ${targets
         .map((t) => {
-          const mText = t.effective_model || "跟随终端默认";
+          const mText = t.effective_model || tr("跟随终端默认", "CLI default");
           const srcText = modelSourceLabel(t.model_source);
           const thinkText = t.effective_thinking
             ? ` · ${t.effective_thinking}`
             : t.thinking_source === "embedded"
-              ? " · 内置档位"
+              ? tr(" · 内置档位", " · built-in")
               : "";
           const isBad = t.model_valid === false;
           return `
@@ -180,7 +195,7 @@ function renderEffectiveStepTargetsHtml(effStep) {
                 <span class="chip ${isBad ? "pill-danger" : "chip-model"}" style="font-size:11px">${escapeHtml(mText)}${escapeHtml(thinkText)}</span>
                 <span class="tag-subtle">${escapeHtml(srcText)}</span>
               </div>
-              ${isBad && t.model_error ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:3px;white-space:normal">⚠ ${escapeHtml(t.model_error)}</div>` : ""}
+              ${isBad && t.model_error ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:3px;white-space:normal">⚠ ${escapeHtml(localizeHubSystemText(t.model_error))}</div>` : ""}
             </div>
           `;
         })
@@ -221,38 +236,39 @@ export function renderNotifyAuditCardHtml(sch, run) {
   const mode = String(audit.mode || tpl.notify_mode || (tpl.notify_rule ? "rule" : "errors_only"));
   const modeLabel =
     mode === "always"
-      ? "每次完成都提醒"
+      ? tr("每次完成都提醒", "Notify on every completion")
       : mode === "receipt"
-        ? "按脚本回执自动提醒"
+        ? tr("按脚本回执自动提醒", "Notify from receipt")
         : mode === "rule"
-          ? "单条条件规则"
-          : "仅出错提醒";
+          ? tr("单条条件规则", "Conditional rule")
+          : tr("仅出错提醒", "Errors only");
   const delivery = audit.delivery && typeof audit.delivery === "object" ? audit.delivery : null;
   const channels = Array.isArray(delivery?.channels) ? delivery.channels : [];
   const badge = formatNotifyDeliveryBadge(delivery);
+  const en = isEn();
 
   return `
     <div class="card stack-sm" style="padding:10px 12px;background:var(--bg)" data-sch-notify-audit-card>
       <div class="row-between" style="gap:8px;flex-wrap:wrap">
         <div class="row" style="gap:6px;flex-wrap:wrap">
-          <strong style="font-size:12px">通知审计</strong>
+          <strong style="font-size:12px">${tr("通知审计", "Notification Audit")}</strong>
           <span class="tag-subtle">${escapeHtml(modeLabel)}</span>
           <span class="tag-subtle" data-sch-notify-badge-tone="${escapeHtml(badge.tone)}">${escapeHtml(badge.label)}</span>
         </div>
       </div>
       <div class="stack-sm" style="font-size:12px">
         <div class="muted">
-          <strong>评估：</strong>${audit.matched ? "命中推送条件" : "未触发推送"}
-          ${audit.urgency ? ` · 紧急度 <span class="mono">${escapeHtml(audit.urgency)}</span>` : ""}
-          ${audit.capped_urgency ? ` <span class="tag-subtle">已防越权降级为 high</span>` : ""}
+          <strong>${tr("评估：", "Evaluation: ")}</strong>${audit.matched ? tr("命中推送条件", "Matched push condition") : tr("未触发推送", "No push triggered")}
+          ${audit.urgency ? (en ? ` · Urgency <span class="mono">${escapeHtml(audit.urgency)}</span>` : ` · 紧急度 <span class="mono">${escapeHtml(audit.urgency)}</span>`) : ""}
+          ${audit.capped_urgency ? ` <span class="tag-subtle">${tr("已防越权降级为 high", "Capped to high")}</span>` : ""}
           ${audit.reason ? ` · ${escapeHtml(audit.reason)}` : ""}
         </div>
-        ${audit.title ? `<div><span class="muted">标题：</span>${escapeHtml(audit.title)}</div>` : ""}
-        ${audit.body_preview ? `<div class="muted" style="white-space:normal">${escapeHtml(audit.body_preview)}</div>` : ""}
+        ${audit.title ? `<div><span class="muted">${tr("标题：", "Title: ")}</span>${escapeHtml(localizeHubSystemText(audit.title))}</div>` : ""}
+        ${audit.body_preview ? `<div class="muted" style="white-space:normal">${escapeHtml(localizeHubSystemText(audit.body_preview))}</div>` : ""}
         ${
           delivery
             ? `<div class="muted">
-                <strong>投递：</strong>${escapeHtml(badge.label || delivery.status || "-")}
+                <strong>${tr("投递：", "Delivery: ")}</strong>${escapeHtml(badge.label || delivery.status || "-")}
                 ${delivery.reason ? ` · ${escapeHtml(delivery.reason)}` : ""}
                 ${delivery.error ? ` · <span style="color:var(--err,#dc2626)">${escapeHtml(delivery.error)}</span>` : ""}
               </div>`
@@ -264,9 +280,9 @@ export function renderNotifyAuditCardHtml(sch, run) {
                 ${channels
                   .map((c) => {
                     const detail = c.ok
-                      ? `HTTP ${c.status || 200}${c.attempts > 1 ? ` · ${c.attempts}次` : ""}`
-                      : `${c.status ? `HTTP ${c.status}` : ""}${c.business_code != null ? ` code=${c.business_code}` : ""} ${c.error || "失败"}`;
-                    return `<span class="tag-subtle">${escapeHtml(c.channel)}: ${c.ok ? "成功" : "失败"} (${escapeHtml(detail.trim())})</span>`;
+                      ? `HTTP ${c.status || 200}${c.attempts > 1 ? (en ? ` · ${c.attempts} tries` : ` · ${c.attempts}次`) : ""}`
+                      : `${c.status ? `HTTP ${c.status}` : ""}${c.business_code != null ? ` code=${c.business_code}` : ""} ${c.error || tr("失败", "Failed")}`;
+                    return `<span class="tag-subtle">${escapeHtml(c.channel)}: ${c.ok ? tr("成功", "OK") : tr("失败", "Failed")} (${escapeHtml(detail.trim())})</span>`;
                   })
                   .join("")}
               </div>`
@@ -281,12 +297,13 @@ export function renderNotifyAuditCardHtml(sch, run) {
 function renderRunTabHtml(sch, wfDetail, agentMap) {
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
   const coordRun = findLatestCoordinatorRun(sch);
+  const en = isEn();
   if (shouldShowCoordinatorRunTab(sch)) {
     const c = coordRun?.coordinator || null;
     const isCoordActive = Boolean(c && ["running", "waiting_subtasks"].includes(c.status));
     const leaderId = c?.agent_id || tpl.steps?.[0]?.agents?.[0] || "";
     const leaderAg = leaderId ? agentMap.get(leaderId) : null;
-    const summaryText = coordRun?.error_message || stripMarkdown(coordRun?.summary || "") || tpl.input_text || sch.summary || "";
+    const summaryText = (coordRun?.error_message ? localizeHubSystemText(coordRun.error_message) : "") || stripMarkdown(coordRun?.summary || "") || tpl.input_text || sch.summary || "";
     return `
       <div class="stack-md">
         ${
@@ -296,37 +313,39 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                   <div class="row" style="gap:8px;flex-wrap:wrap">
                     <span class="pill ${coordinatorStatusTone(c.status)}">${escapeHtml(coordinatorStatusLabel(c.status))}</span>
                     <strong style="font-size:13px">${escapeHtml(coordRun.title || sch.name)}</strong>
-                    <span class="tag-subtle">第 ${c.current_round}/${c.max_rounds} 轮 · 已派 ${c.total_subtasks}/${c.max_subtasks} 子任务</span>
+                    <span class="tag-subtle">${en ? `Round ${c.current_round}/${c.max_rounds} · ${c.total_subtasks}/${c.max_subtasks} subtasks` : `第 ${c.current_round}/${c.max_rounds} 轮 · 已派 ${c.total_subtasks}/${c.max_subtasks} 子任务`}</span>
                   </div>
                   <div class="row" style="gap:6px">
                     ${
                       isCoordActive && coordRun.context_id
-                        ? `<button type="button" class="btn btn-danger btn-sm" data-sch-coord-stop="${escapeHtml(coordRun.context_id)}" data-sch-coord-root="${escapeHtml(c.root_task_id || "")}">停止协作</button>`
+                        ? `<button type="button" class="btn btn-danger btn-sm" data-sch-coord-stop="${escapeHtml(coordRun.context_id)}" data-sch-coord-root="${escapeHtml(c.root_task_id || "")}">${tr("停止协作", "Stop Run")}</button>`
                         : ""
                     }
                     ${
                       coordRun.context_id
-                        ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-jump-thread="${escapeHtml(coordRun.context_id)}">查看过程树 →</button>`
+                        ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-jump-thread="${escapeHtml(coordRun.context_id)}">${tr("查看过程树 →", "View Thread →")}</button>`
                         : ""
                     }
                   </div>
                 </div>
                 <div class="row" style="gap:6px;margin-top:4px">
-                  ${leaderId ? `${agentAvatar(leaderAg || { id: leaderId }, { size: "xs" })}<span class="muted" style="font-size:12px">负责人：${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : leaderId)}</span>` : ""}
-                  ${coordRun.duration_ms != null ? `<span class="muted" style="font-size:11px">· 耗时 ${escapeHtml(formatDuration(coordRun.duration_ms))}</span>` : ""}
+                  ${leaderId ? `${agentAvatar(leaderAg || { id: leaderId }, { size: "xs" })}<span class="muted" style="font-size:12px">${tr("负责人：", "Leader: ")}${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : leaderId)}</span>` : ""}
+                  ${coordRun.duration_ms != null ? `<span class="muted" style="font-size:11px">${en ? `· Duration ${escapeHtml(formatDuration(coordRun.duration_ms))}` : `· 耗时 ${escapeHtml(formatDuration(coordRun.duration_ms))}`}</span>` : ""}
                 </div>
                 ${summaryText ? `<div class="${coordRun.error_message ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;white-space:normal;margin-top:4px">${escapeHtml(summaryText)}</div>` : ""}
               </div>`
             : `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
                   <div class="row" style="gap:8px">
-                    <span class="chip chip-hub">负责人异步协作</span>
-                    <strong style="font-size:13px">尚未运行过 · 当前配置预览</strong>
+                    <span class="chip chip-hub">${tr("负责人异步协作", "Leader Autonomous Run")}</span>
+                    <strong style="font-size:13px">${tr("尚未运行过 · 当前配置预览", "Never run yet · Configuration Preview")}</strong>
                   </div>
-                  <button type="button" class="btn btn-primary btn-sm" id="sch-run-preview-trigger">${uiIcon("play", 12)} 立即试跑</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="sch-run-preview-trigger">${uiIcon("play", 12)} ${tr("立即试跑", "Test Run")}</button>
                 </div>
                 <div class="muted" style="font-size:12px">
-                  负责人：${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : (leaderId || "-"))} · 最多 ${Number(tpl.coordinator?.max_rounds || 8)} 轮 · 最多 ${Number(tpl.coordinator?.max_subtasks || 12)} 子任务
+                  ${en
+                    ? `Leader: ${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : (leaderId || "-"))} · Up to ${Number(tpl.coordinator?.max_rounds || 8)} rounds · Up to ${Number(tpl.coordinator?.max_subtasks || 12)} subtasks`
+                    : `负责人：${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : (leaderId || "-"))} · 最多 ${Number(tpl.coordinator?.max_rounds || 8)} 轮 · 最多 ${Number(tpl.coordinator?.max_subtasks || 12)} 子任务`}
                 </div>
                 ${summaryText ? `<div class="muted" style="font-size:12px">${escapeHtml(summaryText)}</div>` : ""}
               </div>`
@@ -337,7 +356,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
 
   const latestRunId = findLatestRunId(sch);
   if (latestRunId && (!wfDetail || !wfDetail.run)) {
-    return `<div class="muted" style="padding:16px">正在加载本轮协作过程...</div>`;
+    return `<div class="muted" style="padding:16px">${tr("正在加载本轮协作过程...", "Loading latest run...")}</div>`;
   }
 
   const run = wfDetail?.run || null;
@@ -351,16 +370,16 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
         ...(hasCanonicalSteps
           ? tpl.steps.map((st, idx, arr) => ({
               key: `step-${idx + 1}`,
-              name: st.name || (arr.length === 1 ? "执行任务" : `第 ${idx + 1} 步`),
+              name: (st.name ? localizeHubSystemText(st.name) : "") || (arr.length === 1 ? tr("执行任务", "Run Task") : (en ? `Step ${idx + 1}` : `第 ${idx + 1} 步`)),
               agents: Array.isArray(st.agents) ? st.agents : [],
               instruction: String(st.instruction || "").trim(),
               gate: Boolean(st.gate),
             }))
           : legacyTo.length
-            ? [{ key: "step-1", name: legacyTo.length > 1 ? "多方并行执行" : "执行任务", agents: legacyTo, instruction: "" }]
+            ? [{ key: "step-1", name: legacyTo.length > 1 ? tr("多方并行执行", "Parallel Execution") : tr("执行任务", "Run Task"), agents: legacyTo, instruction: "" }]
             : []),
         ...(sch.summarize_by || tpl.summarize_by
-          ? [{ key: "summarize", name: "收尾汇总", agents: [sch.summarize_by || tpl.summarize_by], instruction: String(tpl.summarize_prompt || "").trim() }]
+          ? [{ key: "summarize", name: tr("收尾汇总", "Final Summary"), agents: [sch.summarize_by || tpl.summarize_by], instruction: String(tpl.summarize_prompt || "").trim() }]
           : []),
       ];
   const stepStates = Array.isArray(run?.step_states) ? run.step_states : [];
@@ -369,23 +388,23 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
     ? `<div class="row-between" style="gap:8px;flex-wrap:wrap">
         <div class="row" style="gap:8px;flex-wrap:wrap;min-width:0">
           <span class="pill ${workflowStatusTone(run.status)}">${escapeHtml(workflowStatusLabel(run.status))}</span>
-          <strong style="font-size:13px" class="truncate">${escapeHtml(run.title || "本轮执行")}</strong>
+          <strong style="font-size:13px" class="truncate">${escapeHtml(run.title ? localizeHubSystemText(run.title) : tr("本轮执行", "Latest Run"))}</strong>
         </div>
         <div class="row" style="gap:6px">
-          ${run.status === "running" ? `<button type="button" class="btn btn-danger btn-sm" data-sch-wf-running-cancel="${escapeHtml(run.id)}">终止本轮</button>` : ""}
-          ${run.context_id ? `<button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(run.context_id)}">完整记录 ${uiIcon("arrow-right", 12)}</button>` : ""}
+          ${run.status === "running" ? `<button type="button" class="btn btn-danger btn-sm" data-sch-wf-running-cancel="${escapeHtml(run.id)}">${tr("终止本轮", "Stop Run")}</button>` : ""}
+          ${run.context_id ? `<button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(run.context_id)}">${tr("完整记录", "Full Thread")} ${uiIcon("arrow-right", 12)}</button>` : ""}
         </div>
       </div>`
     : `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
         <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <strong style="font-size:13px">${hasCanonicalSteps ? "尚未运行过 · 当前编排预览" : "旧版格式 · 需重新保存后继续运行"}</strong>
-          ${hasCanonicalSteps ? `<button type="button" class="btn btn-primary btn-sm" id="sch-run-preview-trigger">${uiIcon("play", 12)} 立即试跑</button>` : ""}
+          <strong style="font-size:13px">${hasCanonicalSteps ? tr("尚未运行过 · 当前编排预览", "Never run yet · Workflow Preview") : tr("旧版格式 · 需重新保存后继续运行", "Legacy format · Re-save to resume")}</strong>
+          ${hasCanonicalSteps ? `<button type="button" class="btn btn-primary btn-sm" id="sch-run-preview-trigger">${uiIcon("play", 12)} ${tr("立即试跑", "Test Run")}</button>` : ""}
         </div>
         ${tpl.input_text || sch.summary ? `<div class="muted" style="font-size:12px">${escapeHtml(tpl.input_text || sch.summary)}</div>` : ""}
       </div>`;
 
   const legacyModelBannerHtml = sch.legacy_top_level_ignored
-    ? `<div class="schedule-snippet is-err" style="white-space:normal;padding:8px 10px;border-radius:8px;background:var(--danger-soft,rgba(239,68,68,.08))">⚠ 检测到旧版顶层模型配置已废除，已拦截自动运行以防静默换模型；请点右上角「编辑」按步骤重新指定模型并保存。</div>`
+    ? `<div class="schedule-snippet is-err" style="white-space:normal;padding:8px 10px;border-radius:8px;background:var(--danger-soft,rgba(239,68,68,.08))">${tr("⚠ 检测到旧版顶层模型配置已废除，已拦截自动运行以防静默换模型；请点右上角「编辑」按步骤重新指定模型并保存。", "⚠ Legacy top-level model configuration is deprecated and blocked from running to prevent silent model changes. Open \"Edit\" to assign per-step models and save.")}</div>`
     : "";
   const runDelivery = run?.notify_audit?.delivery || sch.last_run?.notify_audit?.delivery || null;
   const runDeliveryInfo = runDelivery ? resolveNotifyDeliveryStatus(runDelivery) : null;
@@ -396,10 +415,10 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
   const notifyFailedBannerHtml = showNotifyFailedBanner
     ? `<div class="auto-notify-banner" role="status" data-sch-notify-failed-banner>
         <div style="min-width:0;flex:1">
-          <strong>已完成，${escapeHtml(runDeliveryInfo.label)}</strong>
-          <div class="muted" style="font-size:12px;margin-top:2px">任务本身已执行成功，无需重跑；请检查通知渠道或直接查看结果。</div>
+          <strong>${tr("已完成，", "Completed · ")}${escapeHtml(runDeliveryInfo.label)}</strong>
+          <div class="muted" style="font-size:12px;margin-top:2px">${tr("任务本身已执行成功，无需重跑；请检查通知渠道或直接查看结果。", "The task itself succeeded — no need to re-run. Check your notification channels or view the result directly.")}</div>
         </div>
-        ${run?.context_id || sch.last_run?.context_id ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-jump-thread="${escapeHtml(run?.context_id || sch.last_run?.context_id)}">查看结果 ${uiIcon("arrow-right", 12)}</button>` : ""}
+        ${run?.context_id || sch.last_run?.context_id ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-jump-thread="${escapeHtml(run?.context_id || sch.last_run?.context_id)}">${tr("查看结果", "View Result")} ${uiIcon("arrow-right", 12)}</button>` : ""}
       </div>`
     : "";
 
@@ -427,9 +446,9 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                         (!t.receipt_quality && !String(t.receipt?.summary || t.receipt?.text || "").trim() && !(t.receipt?.attachments?.length || t.receipt?.deliverables?.length)));
                     const tDur = t.completed_at && t.created_at ? Math.max(0, Number(t.completed_at) - Number(t.created_at)) : null;
                     const preview = t.error_message
-                      ? t.error_message
+                      ? localizeHubSystemText(t.error_message)
                       : emptyRec
-                        ? "空回执（未提交有效内容）"
+                        ? tr("空回执（未提交有效内容）", "Empty receipt (no output submitted)")
                         : stripMarkdown(t.receipt?.summary || t.receipt?.text || "").slice(0, 180);
                     return `
                       <div class="sch-run-task">
@@ -438,7 +457,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                             ${agentAvatar(ag || { id: t.to_agent_id }, { size: "xs" })}
                             <span style="font-size:12px;font-weight:600">${escapeHtml(ag ? agentDisplayName(ag, t.to_agent_id) : t.to_agent_id)}</span>
                             <span class="status-dot ${emptyRec ? "is-warn" : runDotClass(t.state)}"></span>
-                            <span class="muted" style="font-size:11px">${emptyRec ? "空回执" : escapeHtml(stateLabel(t.state))}</span>
+                            <span class="muted" style="font-size:11px">${emptyRec ? tr("空回执", "Empty receipt") : escapeHtml(stateLabel(t.state))}</span>
                           </div>
                           ${tDur !== null ? `<span class="muted" style="font-size:11px">${escapeHtml(formatDuration(tDur))}</span>` : ""}
                         </div>
@@ -449,7 +468,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                   .join("")}
               </div>`
             : ss.status === "skipped"
-              ? `${renderAgentTags(st.agents, agentMap)}<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(ss.skip_reason || "前序检查关卡已判定无需继续，本步已跳过")}</div>`
+              ? `${renderAgentTags(st.agents, agentMap)}<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(ss.skip_reason || tr("前序检查关卡已判定无需继续，本步已跳过", "Skipped by previous check gate"))}</div>`
               : `${renderAgentTags(st.agents, agentMap)}${!run && st.instruction ? `<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(st.instruction)}</div>` : ""}`;
 
           return `
@@ -457,9 +476,9 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
               <div class="row-between" style="gap:8px;flex-wrap:wrap">
                 <div class="row" style="gap:6px">
                   <span class="status-dot ${stInfo.dot}"></span>
-                  <strong style="font-size:12px">第 ${idx + 1} 步 · ${escapeHtml(st.name || `第 ${idx + 1} 步`)}</strong>
-                  ${st.gate && idx < steps.length - 1 ? `<span class="tag-subtle">检查关卡</span>` : ""}
-                  ${st.key === "summarize" ? `<span class="tag-subtle">收尾</span>` : ""}
+                  <strong style="font-size:12px">${en ? `Step ${idx + 1} · ${escapeHtml(st.name ? localizeHubSystemText(st.name) : `Step ${idx + 1}`)}` : `第 ${idx + 1} 步 · ${escapeHtml(st.name || `第 ${idx + 1} 步`)}`}</strong>
+                  ${st.gate && idx < steps.length - 1 ? `<span class="tag-subtle">${tr("检查关卡", "Gate")}</span>` : ""}
+                  ${st.key === "summarize" ? `<span class="tag-subtle">${tr("收尾", "Summary")}</span>` : ""}
                 </div>
                 <div class="row" style="gap:6px">
                   ${durationMs !== null ? `<span class="muted" style="font-size:11px">${escapeHtml(formatDuration(durationMs))}</span>` : ""}
@@ -487,12 +506,15 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
 
 function renderHistoryHtml(sch) {
   const runs = [...(Array.isArray(sch.recent_runs) ? sch.recent_runs : [])].reverse();
-  if (!runs.length) return `<div class="empty-box" style="padding:20px">暂无运行或上报记录</div>`;
+  if (!runs.length) return `<div class="empty-box" style="padding:20px">${tr("暂无运行或上报记录", "No run or check-in history yet")}</div>`;
+  const en = isEn();
   return `
     <div class="stack-sm">
       ${runs
         .map((r) => {
-          const cleanSum = r.error_message ? r.error_message : stripMarkdown(r.summary || "");
+          const cleanSum = r.error_message
+            ? localizeHubSystemText(r.error_message)
+            : localizeHubSystemText(stripMarkdown(r.summary || ""));
           const targets = Array.isArray(r.targets_summary) ? r.targets_summary : [];
           return `
             <div class="card sch-history-item" style="padding:10px 12px;background:var(--bg)">
@@ -500,7 +522,7 @@ function renderHistoryHtml(sch) {
                 <div class="row" style="gap:7px">
                   <span class="status-dot ${runDotClass(r.state)}"></span>
                   <strong style="font-size:12px">${escapeHtml(runStateText(r.state))}</strong>
-                  ${r.workflow_step?.total ? `<span class="tag-subtle">第 ${Number(r.workflow_step.index) + 1}/${r.workflow_step.total} 步${r.workflow_step.name ? ` · ${escapeHtml(r.workflow_step.name)}` : ""}</span>` : ""}
+                  ${r.workflow_step?.total ? `<span class="tag-subtle">${en ? `Step ${Number(r.workflow_step.index) + 1}/${r.workflow_step.total}${r.workflow_step.name ? ` · ${escapeHtml(localizeHubSystemText(r.workflow_step.name))}` : ""}` : `第 ${Number(r.workflow_step.index) + 1}/${r.workflow_step.total} 步${r.workflow_step.name ? ` · ${escapeHtml(r.workflow_step.name)}` : ""}`}</span>` : ""}
                 </div>
                 <div class="row" style="gap:8px">
                   ${r.notify_audit?.delivery?.status ? `<span class="tag-subtle">${escapeHtml(formatNotifyDeliveryBadge(r.notify_audit.delivery).label)}</span>` : ""}
@@ -512,11 +534,11 @@ function renderHistoryHtml(sch) {
               ${
                 targets.length > 1
                   ? `<div class="row" style="flex-wrap:wrap;gap:5px;margin-top:6px">
-                      ${targets.map((ts) => `<span class="tag-subtle" title="${escapeHtml(ts.error_message || "")}"><span class="status-dot ${runDotClass(ts.state)}" style="width:6px;height:6px;margin-right:4px"></span>${escapeHtml(ts.agent_name || ts.agent_id)}</span>`).join("")}
+                      ${targets.map((ts) => `<span class="tag-subtle" title="${escapeHtml(ts.error_message ? localizeHubSystemText(ts.error_message) : "")}"><span class="status-dot ${runDotClass(ts.state)}" style="width:6px;height:6px;margin-right:4px"></span>${escapeHtml(ts.agent_name || ts.agent_id)}</span>`).join("")}
                     </div>`
                   : ""
               }
-              ${r.context_id ? `<div style="margin-top:6px;text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(r.context_id)}">查看记录 ${uiIcon("arrow-right", 12)}</button></div>` : ""}
+              ${r.context_id ? `<div style="margin-top:6px;text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(r.context_id)}">${tr("查看记录", "View Thread")} ${uiIcon("arrow-right", 12)}</button></div>` : ""}
             </div>
           `;
         })
@@ -541,12 +563,21 @@ function bindJumpThreadButtons(container) {
   });
 }
 
-function formatTriggerToast(res, name, fallbackVerb = "已触发") {
+function formatTriggerToast(res, name, isTestRun = false) {
   if (res?.noop) {
-    if (res.reason === "duplicate" || res.reason === "dedup_hit") return `「${name}」前置检查已去重跳过（无新内容）`;
-    return `「${name}」前置检查未发现新内容，已跳过`;
+    if (res.reason === "duplicate" || res.reason === "dedup_hit") {
+      return isEn()
+        ? `Pre-check skipped "${name}" (duplicate / no new items)`
+        : `「${name}」前置检查已去重跳过（无新内容）`;
+    }
+    return isEn()
+      ? `Pre-check found no new items for "${name}", skipped`
+      : `「${name}」前置检查未发现新内容，已跳过`;
   }
-  return `${fallbackVerb}「${name}」`;
+  if (isTestRun) {
+    return isEn() ? `Test run started for "${name}"` : `已开始试跑「${name}」`;
+  }
+  return isEn() ? `Triggered "${name}"` : `已触发「${name}」`;
 }
 
 function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
@@ -559,7 +590,7 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
     previewTrigBtn.disabled = true;
     try {
       const res = await api.triggerSchedule(sch.id);
-      showToast(formatTriggerToast(res, sch.name, "已开始试跑"));
+      showToast(formatTriggerToast(res, sch.name, true));
       await refreshFn();
       await syncRunFn();
     } catch (err) {
@@ -572,10 +603,10 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
   panelEl.querySelectorAll?.("[data-sch-wf-running-cancel]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const runId = btn.getAttribute("data-sch-wf-running-cancel");
-      if (!confirm("确认终止这项定时协作的本轮执行吗？")) return;
+      if (!confirm(tr("确认终止这项定时协作的本轮执行吗？", "Stop the current run of this automation?"))) return;
       try {
-        await api.cancelWorkflow(runId, "在定时任务抽屉终止本轮");
-        showToast("已终止本轮协作");
+        await api.cancelWorkflow(runId, tr("在定时任务抽屉终止本轮", "Stopped from automation drawer"));
+        showToast(tr("已终止本轮协作", "Run stopped"));
         await refreshFn();
         await syncRunFn();
       } catch (err) {
@@ -588,10 +619,10 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
     btn.addEventListener("click", async () => {
       const cid = btn.getAttribute("data-sch-coord-stop");
       const rootId = btn.getAttribute("data-sch-coord-root") || "";
-      if (!cid || !confirm("确认停止本轮负责人异步协作并取消全部在途任务吗？")) return;
+      if (!cid || !confirm(tr("确认停止本轮负责人异步协作并取消全部在途任务吗？", "Stop this autonomous leader run and cancel all in-flight tasks?"))) return;
       try {
-        await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: "在定时任务抽屉停止协作" });
-        showToast("已停止本轮负责人协作");
+        await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: tr("在定时任务抽屉停止协作", "Stopped from automation drawer") });
+        showToast(tr("已停止本轮负责人协作", "Autonomous run stopped"));
         await refreshFn();
         await syncRunFn();
       } catch (err) {
@@ -606,7 +637,7 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
       await refreshFn();
       await syncRunFn();
     },
-    cancelSource: "在定时任务抽屉",
+    cancelSource: tr("在定时任务抽屉", "From automation drawer"),
   });
 }
 
@@ -652,11 +683,11 @@ function loadRunDetailAndUpdate(sch, root, refreshFn) {
       const runPanel = root.querySelector("[data-sch-run-panel]");
       if (!runPanel) return;
       runPanel.innerHTML = `<div class="error-banner row-between" style="gap:8px;flex-wrap:wrap">
-        <span>加载本轮过程失败：${escapeHtml(err?.message || "网络异常")}</span>
-        <button type="button" class="btn btn-secondary btn-sm" id="sch-run-reload-btn">重试加载</button>
+        <span>${tr("加载本轮过程失败：", "Failed to load latest run: ")}${escapeHtml(err?.message || tr("网络异常", "Network error"))}</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="sch-run-reload-btn">${tr("重试加载", "Retry")}</button>
       </div>`;
       runPanel.querySelector("#sch-run-reload-btn")?.addEventListener("click", () => {
-        runPanel.innerHTML = `<div class="muted" style="padding:16px">正在加载本轮协作过程...</div>`;
+        runPanel.innerHTML = `<div class="muted" style="padding:16px">${tr("正在加载本轮协作过程...", "Loading latest run...")}</div>`;
         void loadRunDetailAndUpdate(curSch, root, refreshFn);
       });
     });
@@ -677,14 +708,15 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
   const keyVersion = hookInfo?.key_version ?? trig.key_version ?? 1;
   const triggerSummaryText = formatEventTriggerSummary(trig);
   const aiGuideText = buildHookAiGuide({ trigger: trig });
+  const en = isEn();
 
   const summaryCard = `
     <div class="card stack-sm" style="padding:12px;background:var(--bg)">
       <div class="row-between" style="gap:8px;flex-wrap:wrap">
-        <strong style="font-size:13px">Webhook 事件触发参数</strong>
+        <strong style="font-size:13px">${tr("Webhook 事件触发参数", "Webhook Trigger Settings")}</strong>
         <div class="row" style="gap:6px">
-          <span class="tag-subtle">版本 v${escapeHtml(String(keyVersion))}</span>
-          <span class="${pendingCount > 0 ? "sch-pending-badge" : "tag-subtle"}" data-sch-hook-pending>${pendingCount} 条排队</span>
+          <span class="tag-subtle">${tr("版本 ", "Version ")}v${escapeHtml(String(keyVersion))}</span>
+          <span class="${pendingCount > 0 ? "sch-pending-badge" : "tag-subtle"}" data-sch-hook-pending>${en ? `${pendingCount} queued` : `${pendingCount} 条排队`}</span>
         </div>
       </div>
       <div class="muted" style="font-size:12px" data-sch-hook-summary>
@@ -696,12 +728,12 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
   const aiGuideCard = `
     <div class="stack-sm" style="background:var(--surface-2);padding:12px;border-radius:10px" data-sch-hook-ai-guide>
       <div class="row-between" style="gap:8px;flex-wrap:wrap">
-        <strong style="font-size:12px">方式 C：复制给本机 AI 助手的接入说明</strong>
-        <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-ai-guide">复制接入说明</button>
+        <strong style="font-size:12px">${tr("方式 C：复制给本机 AI 助手的接入说明", "Option C: Integration guide for a local AI assistant")}</strong>
+        <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-ai-guide">${tr("复制接入说明", "Copy Guide")}</button>
       </div>
-      <div class="muted" style="font-size:11px">仅含安全占位与协议说明，永远不包含真实令牌（即使上方已显示）、真实地址、私密数据或任务提示词。</div>
+      <div class="muted" style="font-size:11px">${tr("仅含安全占位与协议说明，永远不包含真实令牌（即使上方已显示）、真实地址、私密数据或任务提示词。", "Contains only safe placeholders and protocol specs — never includes real tokens (even when revealed above), URLs, secrets, or task prompts.")}</div>
       <details class="adv-details" data-sch-hook-ai-guide-details>
-        <summary style="font-size:11px">查看接入说明内容</summary>
+        <summary style="font-size:11px">${tr("查看接入说明内容", "View guide content")}</summary>
         <div class="code-box" id="sch-hook-ai-guide-box" style="font-size:11px;user-select:all;margin-top:6px">${escapeHtml(aiGuideText)}</div>
       </details>
     </div>
@@ -712,8 +744,8 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
       <div class="stack-md">
         ${summaryCard}
         <div class="error-banner row-between" style="gap:8px;flex-wrap:wrap">
-          <span>加载 Webhook 令牌失败：${escapeHtml(loadError)}</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-reload-btn">重试加载</button>
+          <span>${tr("加载 Webhook 令牌失败：", "Failed to load Webhook token: ")}${escapeHtml(loadError)}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-reload-btn">${tr("重试加载", "Retry")}</button>
         </div>
         ${aiGuideCard}
       </div>
@@ -724,7 +756,7 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
     return `
       <div class="stack-md">
         ${summaryCard}
-        <div class="muted" style="padding:16px">正在加载 Webhook 地址与令牌...</div>
+        <div class="muted" style="padding:16px">${tr("正在加载 Webhook 地址与令牌...", "Loading Webhook URL and token...")}</div>
       </div>
     `;
   }
@@ -744,27 +776,31 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
       ${summaryCard}
       <div class="card stack-sm" style="padding:12px;background:var(--bg)">
         <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <strong style="font-size:12px">触发地址 (POST)</strong>
-          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-url">复制 URL</button>
+          <strong style="font-size:12px">${tr("触发地址 (POST)", "Trigger URL (POST)")}</strong>
+          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-url">${tr("复制 URL", "Copy URL")}</button>
         </div>
         <div class="code-box mono" id="sch-hook-url-box" style="word-break:break-all">${escapeHtml(hookUrl)}</div>
 
         <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-top:6px">
-          <strong style="font-size:12px">专用 HMAC 令牌 (ah_hk_*)</strong>
+          <strong style="font-size:12px">${tr("专用 HMAC 令牌 (ah_hk_*)", "Dedicated HMAC Token (ah_hk_*)")}</strong>
           <div class="row" style="gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn btn-ghost btn-sm" id="sch-hook-toggle-token">${isTokenVisible ? "隐藏令牌" : "显示令牌"}</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-token">复制令牌</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-rotate-token">轮换令牌</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="sch-hook-toggle-token">${isTokenVisible ? tr("隐藏令牌", "Hide Token") : tr("显示令牌", "Show Token")}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-token">${tr("复制令牌", "Copy Token")}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-rotate-token">${tr("轮换令牌", "Rotate Token")}</button>
           </div>
         </div>
         <div class="code-box mono" id="sch-hook-token-box" style="word-break:break-all">${escapeHtml(displayToken)}</div>
-        <div class="muted" style="font-size:11px">请通过 <code class="mono">Authorization: Bearer ...</code> 或 <code class="mono">X-AH-Hook-Token</code> 请求头发送，勿将令牌放进 URL 查询参数；该令牌仅可触发当前任务，无法访问其他 API。</div>
+        <div class="muted" style="font-size:11px">${
+          en
+            ? 'Send via <code class="mono">Authorization: Bearer ...</code> or <code class="mono">X-AH-Hook-Token</code> header. Never pass the token in URL query parameters. This token can only trigger this automation and cannot access other APIs.'
+            : '请通过 <code class="mono">Authorization: Bearer ...</code> 或 <code class="mono">X-AH-Hook-Token</code> 请求头发送，勿将令牌放进 URL 查询参数；该令牌仅可触发当前任务，无法访问其他 API。'
+        }</div>
       </div>
 
       <div class="stack-sm">
         <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <strong style="font-size:12px">方式 A：curl 触发示例（fire）</strong>
-          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-fire">复制触发命令</button>
+          <strong style="font-size:12px">${tr("方式 A：curl 触发示例（fire）", "Option A: curl Trigger Example (fire)")}</strong>
+          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-fire">${tr("复制触发命令", "Copy Trigger Command")}</button>
         </div>
         <div class="code-box" id="sch-hook-fire-curl">${escapeHtml(snippets.fireCurl)}</div>
       </div>
@@ -773,8 +809,8 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
         allowCancel && snippets.cancelCurl
           ? `<div class="stack-sm">
               <div class="row-between" style="gap:8px;flex-wrap:wrap">
-                <strong style="font-size:12px">防抖窗内撤销示例（cancel）</strong>
-                <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-cancel">复制撤销命令</button>
+                <strong style="font-size:12px">${tr("防抖窗内撤销示例（cancel）", "Cancel Pending Event Example (cancel)")}</strong>
+                <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-cancel">${tr("复制撤销命令", "Copy Cancel Command")}</button>
               </div>
               <div class="code-box" id="sch-hook-cancel-curl">${escapeHtml(snippets.cancelCurl)}</div>
             </div>`
@@ -782,9 +818,13 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
       }
 
       <div class="stack-sm" style="background:var(--surface-2);padding:12px;border-radius:10px">
-        <strong style="font-size:12px">方式 B：iPhone / Mac 快捷指令（获取 URL 内容）</strong>
+        <strong style="font-size:12px">${tr("方式 B：iPhone / Mac 快捷指令（获取 URL 内容）", "Option B: Apple Shortcuts (Get Contents of URL)")}</strong>
         <div class="muted" style="font-size:11px">
-          方法选 <code class="mono">POST</code>；头部添加 <code class="mono">Authorization: Bearer &lt;令牌&gt;</code> 与 <code class="mono">Content-Type: application/json</code>；请求体如下（注意 <code class="mono">key</code> 仅允许字母、数字、<code class="mono">.</code> <code class="mono">_</code> <code class="mono">-</code>，不可含 <code class="mono">=</code>）：
+          ${
+            en
+              ? 'Method: <code class="mono">POST</code>; Headers: <code class="mono">Authorization: Bearer &lt;token&gt;</code> and <code class="mono">Content-Type: application/json</code>; Request body below (note: <code class="mono">key</code> only allows letters, digits, <code class="mono">.</code> <code class="mono">_</code> <code class="mono">-</code>, and no <code class="mono">=</code>):'
+              : '方法选 <code class="mono">POST</code>；头部添加 <code class="mono">Authorization: Bearer &lt;令牌&gt;</code> 与 <code class="mono">Content-Type: application/json</code>；请求体如下（注意 <code class="mono">key</code> 仅允许字母、数字、<code class="mono">.</code> <code class="mono">_</code> <code class="mono">-</code>，不可含 <code class="mono">=</code>）：'
+          }
         </div>
         <div class="code-box mono" style="max-height:110px">${escapeHtml(snippets.shortcutBody)}</div>
       </div>
@@ -807,14 +847,14 @@ function bindHookPanelEvents(hookPanel, sch, root, refreshFn) {
     void loadHookDetailAndUpdate(sch, root, refreshFn);
   });
   hookPanel.querySelector("#sch-hook-copy-url")?.addEventListener("click", () => {
-    void copyText(hookUrl, "已复制 Hook URL");
+    void copyText(hookUrl, tr("已复制 Hook URL", "Hook URL copied"));
   });
   hookPanel.querySelector("#sch-hook-copy-token")?.addEventListener("click", () => {
     if (!hookToken) {
-      showToast("令牌尚未加载完成，请稍后重试", true);
+      showToast(tr("令牌尚未加载完成，请稍后重试", "Token is still loading, please try again shortly"), true);
       return;
     }
-    void copyText(hookToken, "已复制 Hook Token");
+    void copyText(hookToken, tr("已复制 Hook Token", "Hook token copied"));
   });
   hookPanel.querySelector("#sch-hook-toggle-token")?.addEventListener("click", () => {
     if (hookTokenVisible.has(sch.id)) hookTokenVisible.delete(sch.id);
@@ -825,30 +865,38 @@ function bindHookPanelEvents(hookPanel, sch, root, refreshFn) {
   });
   hookPanel.querySelector("#sch-hook-copy-fire")?.addEventListener("click", () => {
     if (!hookToken) {
-      showToast("令牌尚未加载完成，请稍后重试", true);
+      showToast(tr("令牌尚未加载完成，请稍后重试", "Token is still loading, please try again shortly"), true);
       return;
     }
     const s = buildHookQuickSnippets({ hookUrl, hookToken, allowCancel, maskToken: false });
-    void copyText(s.fireCurl, "已复制触发命令");
+    void copyText(s.fireCurl, tr("已复制触发命令", "Trigger command copied"));
   });
   hookPanel.querySelector("#sch-hook-copy-cancel")?.addEventListener("click", () => {
     if (!hookToken) {
-      showToast("令牌尚未加载完成，请稍后重试", true);
+      showToast(tr("令牌尚未加载完成，请稍后重试", "Token is still loading, please try again shortly"), true);
       return;
     }
     const s = buildHookQuickSnippets({ hookUrl, hookToken, allowCancel, maskToken: false });
-    void copyText(s.cancelCurl, "已复制撤销命令");
+    void copyText(s.cancelCurl, tr("已复制撤销命令", "Cancel command copied"));
   });
   hookPanel.querySelector("#sch-hook-copy-ai-guide")?.addEventListener("click", () => {
     void copyText(
       buildHookAiGuide({ trigger: trig }),
-      "已复制接入说明（仅含安全占位，不含令牌与提示词）"
+      tr("已复制接入说明（仅含安全占位，不含令牌与提示词）", "Guide copied (safe placeholders only, no token or prompts)")
     );
   });
   const rotateBtn = hookPanel.querySelector("#sch-hook-rotate-token");
   rotateBtn?.addEventListener("click", async () => {
     if (rotateBtn.disabled) return;
-    if (!confirm(`确认轮换「${sch.name}」的 Webhook 令牌吗？轮换后旧 ah_hk_ 令牌将立即失效。`)) return;
+    if (
+      !confirm(
+        isEn()
+          ? `Rotate the Webhook token for "${sch.name}"? The previous ah_hk_ token will stop working immediately.`
+          : `确认轮换「${sch.name}」的 Webhook 令牌吗？轮换后旧 ah_hk_ 令牌将立即失效。`
+      )
+    ) {
+      return;
+    }
     rotateBtn.disabled = true;
     const targetSchKey = `${sch.agent_id}:::${sch.id}`;
     const rotateSeq = ++hookFetchSeq;
@@ -860,7 +908,7 @@ function bindHookPanelEvents(hookPanel, sch, root, refreshFn) {
       if (res?.hook) hookInfoCache.set(sch.id, res.hook);
       hookTokenVisible.add(sch.id);
       rotated = true;
-      showToast("Webhook 令牌已轮换，旧令牌已立即失效");
+      showToast(tr("Webhook 令牌已轮换，旧令牌已立即失效", "Webhook token rotated; the previous token is now invalid"));
       const immediateSch = findSelectedSchedule() || res?.schedule || sch;
       if (resolveDrawerActiveTab(immediateSch) === "hook") {
         hookPanel.innerHTML = renderHookTabHtml(immediateSch, hookInfoCache.get(sch.id) || res?.hook || null, {
@@ -871,7 +919,12 @@ function bindHookPanelEvents(hookPanel, sch, root, refreshFn) {
       try {
         await refreshFn();
       } catch (refreshErr) {
-        showToast(`令牌已轮换，但刷新列表失败：${refreshErr?.message || "请手动刷新"}`, true);
+        showToast(
+          isEn()
+            ? `Token rotated, but failed to refresh list: ${refreshErr?.message || "please refresh manually"}`
+            : `令牌已轮换，但刷新列表失败：${refreshErr?.message || "请手动刷新"}`,
+          true
+        );
         return;
       }
       const curSch = findSelectedSchedule() || res?.schedule || sch;
@@ -906,7 +959,7 @@ function loadHookDetailAndUpdate(sch, root, refreshFn) {
       if (!info || !info.token) {
         hookPanel.innerHTML = renderHookTabHtml(curSch, null, {
           isTokenVisible: hookTokenVisible.has(curSch.id),
-          loadError: "服务端未返回有效 Webhook 令牌，请点击重试或检查权限",
+          loadError: tr("服务端未返回有效 Webhook 令牌，请点击重试或检查权限", "Server did not return a valid Webhook token. Please retry or check permissions."),
         });
         bindHookPanelEvents(hookPanel, curSch, root, refreshFn);
         return;
@@ -925,7 +978,7 @@ function loadHookDetailAndUpdate(sch, root, refreshFn) {
       if (!hookPanel) return;
       hookPanel.innerHTML = renderHookTabHtml(curSch, null, {
         isTokenVisible: hookTokenVisible.has(curSch.id),
-        loadError: err?.message || "请求失败（仅机主或总管可查看或轮换触发器令牌）",
+        loadError: err?.message || tr("请求失败（仅机主或总管可查看或轮换触发器令牌）", "Request failed (only the owner or a leader can view or rotate trigger tokens)"),
       });
       bindHookPanelEvents(hookPanel, curSch, root, refreshFn);
     });
@@ -968,11 +1021,15 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
   const toggleBtn = root.querySelector("#sch-drawer-toggle-enabled");
   if (toggleBtn) {
     const isEdge = sch.driver !== "hub";
-    toggleBtn.textContent = sch.enabled ? (isEdge ? "关闭逾期提醒" : "暂停运行") : (isEdge ? "恢复逾期提醒" : "恢复运行");
+    toggleBtn.textContent = sch.enabled
+      ? (isEdge ? tr("关闭逾期提醒", "Mute Overdue") : tr("暂停运行", "Pause"))
+      : (isEdge ? tr("恢复逾期提醒", "Unmute Overdue") : tr("恢复运行", "Resume"));
     toggleBtn.setAttribute?.("data-next-enabled", sch.enabled ? "0" : "1");
     toggleBtn.title = isEdge
-      ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知")
-      : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行");
+      ? (sch.enabled
+          ? tr("仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知", "Only silences hub overdue alerts; the agent's own schedule keeps running and failures may still notify")
+          : tr("恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知", "Resume hub overdue alerts; the agent's schedule keeps running and failures may still notify"))
+      : (sch.enabled ? tr("暂停此中台任务的后续运行", "Pause future runs of this automation") : tr("恢复此中台任务的后续运行", "Resume future runs of this automation"));
   }
   const histCount = root.querySelector("[data-sch-history-count]");
   if (histCount) histCount.textContent = String((sch.recent_runs || []).length);
@@ -982,7 +1039,7 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
     const pendingEl = root.querySelector("[data-sch-hook-pending]");
     if (pendingEl) {
       const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
-      pendingEl.textContent = `${pending} 条排队`;
+      pendingEl.textContent = isEn() ? `${pending} queued` : `${pending} 条排队`;
       pendingEl.className = pending > 0 ? "sch-pending-badge" : "tag-subtle";
     }
   } else if (activeTab === "history") {
@@ -1020,21 +1077,32 @@ export function renderScheduleDrawer(root, refreshFn) {
   const canTrigger = isHub || Boolean(sch.triggerable);
   const activeTab = resolveDrawerActiveTab(sch);
   const hi = healthInfo(sch);
+  const en = isEn();
   const sourceLabel = isHub
-    ? (isEvent ? "事件触发" : "按时间运行")
-    : `助手自己管理 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
+    ? (isEvent ? tr("事件触发", "Event-Triggered") : tr("按时间运行", "Scheduled"))
+    : `${tr("助手自己管理", "Agent-Managed")} · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
 
   // 仅展示服务端实际提供的创建/修改归属，缺失时不补造历史归属
   const rawCreatedBy = typeof sch.created_by === "string" ? sch.created_by.trim() : "";
   const rawUpdatedBy = typeof sch.updated_by === "string" ? sch.updated_by.trim() : "";
   const formatActorName = (id, nameHint) => {
-    if (id === "owner") return "机主";
+    if (id === "owner") return tr("机主", "Owner");
     return nameHint || agentMap.get(id)?.name || id;
   };
   const auditParts = [];
-  if (rawCreatedBy) auditParts.push(`由 ${formatActorName(rawCreatedBy, sch.created_by_name)} 创建`);
+  if (rawCreatedBy) {
+    auditParts.push(
+      en
+        ? `Created by ${formatActorName(rawCreatedBy, sch.created_by_name)}`
+        : `由 ${formatActorName(rawCreatedBy, sch.created_by_name)} 创建`
+    );
+  }
   if (rawUpdatedBy && rawUpdatedBy !== rawCreatedBy) {
-    auditParts.push(`最近由 ${formatActorName(rawUpdatedBy, sch.updated_by_name)} 修改`);
+    auditParts.push(
+      en
+        ? `Last edited by ${formatActorName(rawUpdatedBy, sch.updated_by_name)}`
+        : `最近由 ${formatActorName(rawUpdatedBy, sch.updated_by_name)} 修改`
+    );
   }
 
   let draft = null;
@@ -1072,29 +1140,29 @@ export function renderScheduleDrawer(root, refreshFn) {
               <span class="status-dot ${hi.dot}" data-sch-drawer-status-dot></span>
               <h2 style="margin:0;font-size:17px" class="truncate">${escapeHtml(sch.name)}</h2>
               <span class="${hi.pill}" data-sch-drawer-health-pill>${escapeHtml(hi.text)}</span>
-              ${sch.has_invalid_model ? `<span class="pill pill-danger">模型配置失效</span>` : ""}
+              ${sch.has_invalid_model ? `<span class="pill pill-danger">${tr("模型配置失效", "Invalid Model")}</span>` : ""}
             </div>
             <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(sourceLabel)} · ${escapeHtml(formatHumanSchedule(sch))}</div>
             ${auditParts.length ? `<div class="muted" style="font-size:11px;margin-top:3px">${escapeHtml(auditParts.join(" · "))}</div>` : ""}
           </div>
           <div class="auto-drawer-head-actions">
-            ${canTrigger ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} 立即运行</button>` : ""}
-            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" title="${escapeHtml(!isHub ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知") : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行"))}">${sch.enabled ? (!isHub ? "关闭逾期提醒" : "暂停运行") : (!isHub ? "恢复逾期提醒" : "恢复运行")}</button>
-            <button type="button" class="btn btn-ghost btn-sm btn-icon btn-danger-ghost" id="sch-drawer-delete" title="移除定时" aria-label="移除定时">${uiIcon("trash", 14)}</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="sch-drawer-close">关闭</button>
+            ${canTrigger ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} ${tr("立即运行", "Run Now")}</button>` : ""}
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" title="${escapeHtml(!isHub ? (sch.enabled ? tr("仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知", "Only silences hub overdue alerts; the agent's own schedule keeps running and failures may still notify") : tr("恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知", "Resume hub overdue alerts; the agent's schedule keeps running and failures may still notify")) : (sch.enabled ? tr("暂停此中台任务的后续运行", "Pause future runs of this automation") : tr("恢复此中台任务的后续运行", "Resume future runs of this automation")))}">${sch.enabled ? (!isHub ? tr("关闭逾期提醒", "Mute Overdue") : tr("暂停运行", "Pause")) : (!isHub ? tr("恢复逾期提醒", "Unmute Overdue") : tr("恢复运行", "Resume"))}</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon btn-danger-ghost" id="sch-drawer-delete" title="${tr("移除定时", "Delete Automation")}" aria-label="${tr("移除定时", "Delete Automation")}">${uiIcon("trash", 14)}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="sch-drawer-close">${tr("关闭", "Close")}</button>
           </div>
         </div>
 
         <div class="seg-control auto-drawer-tabs" style="margin-bottom:14px">
           ${
             isHub
-              ? `<button type="button" class="seg-btn ${activeTab === "run" ? "active" : ""}" data-sch-drawer-tab="run">本轮过程</button>
-                 ${isEvent ? `<button type="button" class="seg-btn ${activeTab === "hook" ? "active" : ""}" data-sch-drawer-tab="hook">Webhook 接入</button>` : ""}
-                 <button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
-                 <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>`
-              : `<button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
-                 <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>
-                 <button type="button" class="seg-btn ${activeTab === "checkin" ? "active" : ""}" data-sch-drawer-tab="checkin">接入上报</button>`
+              ? `<button type="button" class="seg-btn ${activeTab === "run" ? "active" : ""}" data-sch-drawer-tab="run">${tr("本轮过程", "Latest Run")}</button>
+                 ${isEvent ? `<button type="button" class="seg-btn ${activeTab === "hook" ? "active" : ""}" data-sch-drawer-tab="hook">${tr("Webhook 接入", "Webhook Setup")}</button>` : ""}
+                 <button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">${tr("编辑设置", "Settings")}</button>
+                 <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">${tr("执行历史", "History")} (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>`
+              : `<button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">${tr("编辑设置", "Settings")}</button>
+                 <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">${tr("执行历史", "History")} (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>
+                 <button type="button" class="seg-btn ${activeTab === "checkin" ? "active" : ""}" data-sch-drawer-tab="checkin">${tr("接入上报", "Check-in Setup")}</button>`
           }
         </div>
 
@@ -1108,81 +1176,85 @@ export function renderScheduleDrawer(root, refreshFn) {
                 ? `<form id="sch-drawer-hub-form" class="stack-md" data-sch-edit-panel novalidate>
                     ${
                       sch.has_invalid_model
-                        ? `<div class="error-banner" style="font-size:12px">检测到模型配置失效：${escapeHtml(
-                            (Array.isArray(sch.effective_steps) ? sch.effective_steps : [])
-                              .flatMap((st) => (Array.isArray(st.targets) ? st.targets : []))
-                              .find((t) => t.model_valid === false && t.model_error)?.model_error ||
-                              "部分步骤配置的模型不在最新可用目录中，请在下方高级设置中重新选择"
+                        ? `<div class="error-banner" style="font-size:12px">${tr("检测到模型配置失效：", "Invalid model configuration: ")}${escapeHtml(
+                            (() => {
+                              const rawErr = (Array.isArray(sch.effective_steps) ? sch.effective_steps : [])
+                                .flatMap((st) => (Array.isArray(st.targets) ? st.targets : []))
+                                .find((t) => t.model_valid === false && t.model_error)?.model_error;
+                              return rawErr
+                                ? localizeHubSystemText(rawErr)
+                                : tr("部分步骤配置的模型不在最新可用目录中，请在下方高级设置中重新选择", "One or more steps use a model no longer in the available catalog. Choose a valid model in Advanced Settings below.");
+                            })()
                           )}</div>`
                         : ""
                     }
                     <div class="field">
-                      <span>1. 什么时候</span>
+                      <span>1. ${tr("什么时候", "When")}</span>
                       <div data-sch-time-slot>${renderHumanTimePicker(draft, { isCreate: false })}</div>
                     </div>
                     <div class="stack-sm">
                       <label class="field">
-                        <span>2. 做什么${areAllStepsPureScript(draft, agentMap) ? "（快捷命令可留空）" : " *"}</span>
-                        <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." ${areAllStepsPureScript(draft, agentMap) ? "" : "required"}>${escapeHtml(draft.inputText)}</textarea>
+                        <span>2. ${tr("做什么", "What")}${areAllStepsPureScript(draft, agentMap) ? tr("（快捷命令可留空）", " (optional for quick scripts)") : " *"}</span>
+                        <textarea name="input_text" data-sch-goal-input rows="3" placeholder="${tr("写明执行目标与预期交付物...", "Describe the goal and expected deliverables...")}" ${areAllStepsPureScript(draft, agentMap) ? "" : "required"}>${escapeHtml(draft.inputText)}</textarea>
                       </label>
                       <label class="field">
-                        <span>任务名称</span>
-                        <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
+                        <span>${tr("任务名称", "Automation Name")}</span>
+                        <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="${tr("例如：每日代码巡检", "e.g. Daily Code Check")}" />
                       </label>
                     </div>
                     <div class="field">
-                      <span>3. 谁来做</span>
+                      <span>3. ${tr("谁来做", "Who")}</span>
                       <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices, playbooks)}</div>
                     </div>
                     <div class="field">
-                      <span>4. 何时提醒</span>
+                      <span>4. ${tr("何时提醒", "Notifications")}</span>
                       <div data-sch-notify-quick-slot>${renderHubNotifyQuickSection(draft)}</div>
                     </div>
                     ${renderHubAdvancedWorkspace(draft, { agents, devices, playbooks, isCreate: false })}
                     <div class="error-banner auto-form-error-banner hidden" role="alert" data-sch-form-error></div>
                     <div class="row-between" style="padding-top:4px;flex-wrap:wrap;gap:8px">
-                      <span class="muted" style="font-size:11px">仅改名或调整时间不会覆盖既有步骤与规则</span>
-                      <button type="submit" class="btn btn-primary" data-sch-submit-btn>保存修改</button>
+                      <span class="muted" style="font-size:11px">${tr("仅改名或调整时间不会覆盖既有步骤与规则", "Renaming or changing the schedule preserves existing steps and rules")}</span>
+                      <button type="submit" class="btn btn-primary" data-sch-submit-btn>${tr("保存修改", "Save Changes")}</button>
                     </div>
                   </form>`
                 : `<form id="sch-drawer-edge-form" class="stack-md" data-sch-edit-panel>
                     <div class="sch-edge-notice row-between" style="gap:10px;flex-wrap:wrap;align-items:center">
-                      <span style="flex:1;min-width:200px">此定时由外部助手/脚本自行管理，中台与总管不直接修改其排期；如需调整，请直接给它派发任务让它自己修改并重新上报。</span>
-                      <button type="button" class="btn btn-secondary btn-sm" id="sch-edge-dispatch-adjust">派任务让它调整</button>
+                      <span style="flex:1;min-width:200px">${tr("此定时由外部助手/脚本自行管理，中台与总管不直接修改其排期；如需调整，请直接给它派发任务让它自己修改并重新上报。", "This schedule is managed by an external agent or script; the hub will not modify its schedule directly. To adjust it, dispatch a task asking the agent to update it and report back.")}</span>
+                      <button type="button" class="btn btn-secondary btn-sm" id="sch-edge-dispatch-adjust">${tr("派任务让它调整", "Ask Agent to Adjust")}</button>
                     </div>
                     <div class="card stack-sm" style="padding:12px;background:var(--bg)">
                       <div class="row-between">
-                        <span class="muted" style="font-size:12px">所属节点</span>
+                        <span class="muted" style="font-size:12px">${tr("所属节点", "Reporting Agent")}</span>
                         <div class="row" style="gap:6px">
                           ${agentAvatar(edgeAgent || { id: sch.agent_id }, { size: "xs" })}
                           <strong style="font-size:13px">${escapeHtml(edgeAgent ? agentDisplayName(edgeAgent, sch.agent_id) : sch.agent_id)}</strong>
                         </div>
                       </div>
                       <div class="row-between" style="gap:10px">
-                        <span class="muted" style="font-size:12px">当前排期（只读）</span>
+                        <span class="muted" style="font-size:12px">${tr("当前排期（只读）", "Current Schedule (Read-only)")}</span>
                         <div style="text-align:right">
                           <div style="font-weight:600;font-size:13px">${escapeHtml(formatHumanSchedule(sch))}</div>
                           <div class="muted mono" style="font-size:11px" id="edge-readonly-period">${escapeHtml(edgePeriodRaw)}</div>
                         </div>
                       </div>
                     </div>
-                    <label class="field"><span>显示名称</span><input type="text" name="name" value="${escapeHtml(sch.name)}" required /></label>
-                    <label class="field"><span>备注说明（选填）</span><input type="text" name="summary" value="${escapeHtml(sch.summary || "")}" placeholder="例如：每周自动续签开发证书" /></label>
-                    <label class="field"><span>超时宽限期（秒，留空则按周期自动计算）</span><input type="number" name="grace_sec" min="0" max="86400" value="${sch.grace_sec ?? ""}" placeholder="自动（当前 ${escapeHtml(sch.effective_grace_sec ?? "-")} 秒）" /></label>
-                    <label class="row" style="font-size:13px;cursor:pointer;align-items:flex-start"><input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} /><span>开启逾期提醒（关闭后仅静默逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知）</span></label>
-                    <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="triggerable" value="1" ${sch.triggerable ? "checked" : ""} /><span>显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）</span></label>
-                    <div style="text-align:right"><button type="submit" class="btn btn-primary">保存观测设置</button></div>
+                    <label class="field"><span>${tr("显示名称", "Display Name")}</span><input type="text" name="name" value="${escapeHtml(sch.name)}" required /></label>
+                    <label class="field"><span>${tr("备注说明（选填）", "Notes (optional)")}</span><input type="text" name="summary" value="${escapeHtml(sch.summary || "")}" placeholder="${tr("例如：每周自动续签开发证书", "e.g. Auto-renew dev certificates weekly")}" /></label>
+                    <label class="field"><span>${tr("超时宽限期（秒，留空则按周期自动计算）", "Overdue grace period (seconds; leave blank for auto)")}</span><input type="number" name="grace_sec" min="0" max="86400" value="${sch.grace_sec ?? ""}" placeholder="${en ? `Auto (currently ${escapeHtml(sch.effective_grace_sec ?? "-")}s)` : `自动（当前 ${escapeHtml(sch.effective_grace_sec ?? "-")} 秒）`}" /></label>
+                    <label class="row" style="font-size:13px;cursor:pointer;align-items:flex-start"><input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} /><span>${tr("开启逾期提醒（关闭后仅静默逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知）", "Enable overdue alerts (disabling only silences overdue alerts; the agent's own schedule keeps running and failures may still notify)")}</span></label>
+                    <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="triggerable" value="1" ${sch.triggerable ? "checked" : ""} /><span>${tr("显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）", "Show \"Run Now\" button (enable only if this agent listens for new hub tasks)")}</span></label>
+                    <div style="text-align:right"><button type="submit" class="btn btn-primary">${tr("保存观测设置", "Save Monitor Settings")}</button></div>
                   </form>`
               : activeTab === "history"
                 ? `<div data-sch-history-list>${renderHistoryHtml(sch)}</div>`
                 : `<div class="stack-md">
-                    <div class="muted" style="font-size:12px">让助手或脚本在每次运行后上报结果。未按时上报时，按你的提醒设置处理。</div>
+                    <div class="muted" style="font-size:12px">${tr("让助手或脚本在每次运行后上报结果。未按时上报时，按你的提醒设置处理。", "Have the agent or script report results after each run. Missed check-ins follow your alert settings.")}</div>
                     <div class="stack-sm">
-                      <div class="row-between"><strong style="font-size:12px">方式 A：Bot 提示词片段</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-bot">复制提示词</button></div>
+                      <div class="row-between"><strong style="font-size:12px">${tr("方式 A：Bot 提示词片段", "Option A: Agent Prompt Snippet")}</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-bot">${tr("复制提示词", "Copy Prompt")}</button></div>
                       <div class="code-box" id="sch-drawer-bot-code">${escapeHtml(snippets.botPrompt)}</div>
                     </div>
                     <div class="stack-sm">
-                      <div class="row-between"><strong style="font-size:12px">方式 B：ah schedule run 包装命令（0 Token）</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-cli">复制命令</button></div>
+                      <div class="row-between"><strong style="font-size:12px">${tr("方式 B：ah schedule run 包装命令（0 Token）", "Option B: ah schedule run Wrapper Command (0 tokens)")}</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-cli">${tr("复制命令", "Copy Command")}</button></div>
                       <div class="code-box" id="sch-drawer-cli-code">${escapeHtml(snippets.cliWrap)}</div>
                     </div>
                   </div>`
@@ -1208,7 +1280,7 @@ export function renderScheduleDrawer(root, refreshFn) {
     const targetAgent = isHub ? null : sch.agent_id;
     try {
       const res = await api.triggerSchedule(sch.id, {}, targetAgent);
-      showToast(formatTriggerToast(res, sch.name, "已触发"));
+      showToast(formatTriggerToast(res, sch.name, false));
       await refreshFn();
       refreshScheduleDrawerStatus(root, refreshFn);
     } catch (err) {
@@ -1227,8 +1299,14 @@ export function renderScheduleDrawer(root, refreshFn) {
       await api.upsertSchedule(sch.id, { enabled: nextEnabled }, isHub ? null : sch.agent_id);
       showToast(
         nextEnabled
-          ? (isHub ? `已恢复「${sch.name}」的运行` : `已恢复「${sch.name}」的逾期提醒`)
-          : (isHub ? `已暂停「${sch.name}」的运行` : `已关闭「${sch.name}」的逾期提醒（助手任务仍会继续执行，失败仍可能触发通知）`)
+          ? (isHub
+              ? (isEn() ? `Resumed "${sch.name}"` : `已恢复「${sch.name}」的运行`)
+              : (isEn() ? `Resumed overdue alerts for "${sch.name}"` : `已恢复「${sch.name}」的逾期提醒`))
+          : (isHub
+              ? (isEn() ? `Paused "${sch.name}"` : `已暂停「${sch.name}」的运行`)
+              : (isEn()
+                  ? `Muted overdue alerts for "${sch.name}" (agent still runs on its own; failures may still notify)`
+                  : `已关闭「${sch.name}」的逾期提醒（助手任务仍会继续执行，失败仍可能触发通知）`))
       );
       await refreshFn();
       refreshScheduleDrawerStatus(root, refreshFn);
@@ -1240,14 +1318,22 @@ export function renderScheduleDrawer(root, refreshFn) {
   });
 
   root.querySelector("#sch-drawer-delete")?.addEventListener("click", async () => {
-    if (!confirm(`确认移除定时「${sch.name}」吗？历史任务记录仍保留。`)) return;
+    if (
+      !confirm(
+        isEn()
+          ? `Delete automation "${sch.name}"? Past task history will be kept.`
+          : `确认移除定时「${sch.name}」吗？历史任务记录仍保留。`
+      )
+    ) {
+      return;
+    }
     try {
       await api.deleteSchedule(sch.id, isHub ? null : sch.agent_id);
       clearScheduleEditDraft(sch.id);
       hookInfoCache.delete(sch.id);
       hookTokenVisible.delete(sch.id);
       setState({ selectedScheduleKey: null });
-      showToast("已移除");
+      showToast(tr("已移除", "Deleted"));
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);
@@ -1255,8 +1341,8 @@ export function renderScheduleDrawer(root, refreshFn) {
   });
 
   bindJumpThreadButtons(root);
-  root.querySelector("#sch-drawer-copy-bot")?.addEventListener("click", () => void copyText(root.querySelector("#sch-drawer-bot-code")?.textContent || "", "已复制提示词"));
-  root.querySelector("#sch-drawer-copy-cli")?.addEventListener("click", () => void copyText(root.querySelector("#sch-drawer-cli-code")?.textContent || "", "已复制包装命令"));
+  root.querySelector("#sch-drawer-copy-bot")?.addEventListener("click", () => void copyText(root.querySelector("#sch-drawer-bot-code")?.textContent || "", tr("已复制提示词", "Prompt copied")));
+  root.querySelector("#sch-drawer-copy-cli")?.addEventListener("click", () => void copyText(root.querySelector("#sch-drawer-cli-code")?.textContent || "", tr("已复制包装命令", "Command copied")));
 
   if (activeTab === "run" && isHub) {
     const runPanel = root.querySelector("[data-sch-run-panel]");
@@ -1288,7 +1374,7 @@ export function renderScheduleDrawer(root, refreshFn) {
           hookTokenVisible.delete(sch.id);
         }
         clearScheduleEditDraft(sch.id);
-        showToast("定时设置已保存");
+        showToast(tr("定时设置已保存", "Automation saved"));
         await refreshFn();
         renderScheduleDrawer(root, refreshFn);
       } catch (err) {
@@ -1309,7 +1395,9 @@ export function renderScheduleDrawer(root, refreshFn) {
         dispatchPlaybookId: "",
         dispatchContextId: "",
         dispatchPreselect: sch.agent_id ? [sch.agent_id] : [],
-        dispatchGoalPrefill: `请帮我调整你自管的定时任务「${sch.name}」（代号 ${sch.id}，当前周期：${formatHumanSchedule(sch)}）的排期或执行内容：`,
+        dispatchGoalPrefill: isEn()
+          ? `Please adjust your self-managed scheduled job "${sch.name}" (ID: ${sch.id}, current schedule: ${formatHumanSchedule(sch)}): `
+          : `请帮我调整你自管的定时任务「${sch.name}」（代号 ${sch.id}，当前周期：${formatHumanSchedule(sch)}）的排期或执行内容：`,
       });
     });
 
@@ -1327,7 +1415,7 @@ export function renderScheduleDrawer(root, refreshFn) {
       };
       try {
         await api.upsertSchedule(sch.id, payload, sch.agent_id);
-        showToast("已保存外部定时观测设置");
+        showToast(tr("已保存外部定时观测设置", "Monitor settings saved"));
         await refreshFn();
         renderScheduleDrawer(root, refreshFn);
       } catch (err) {

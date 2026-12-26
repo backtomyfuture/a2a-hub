@@ -1,6 +1,7 @@
 // 平台模板、Agent 注册与名片、接入引导、收件箱与水位拉取。
 
 import { loadWorkersJson, sanitizeSlug, saveWorkersJson } from "../../core/config.mjs";
+import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import { serializeOAuthGrantSummary } from "../../store/db.mjs";
 import {
   buildAgentMcpOnboarding,
@@ -35,7 +36,7 @@ const PROTECTED_SELF_METADATA_KEYS = new Set([
   "constructor",
 ]);
 
-function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
+function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale = "zh-CN" }) {
   const connect_mode = resolveTemplateConnectMode(template);
   const onboarding_prompt = buildAgentOnboardingPrompt({
     hubUrl,
@@ -43,6 +44,7 @@ function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
     token,
     template,
     mode: connect_mode,
+    locale,
   });
   const mcp_onboarding =
     connect_mode === "mcp"
@@ -51,6 +53,7 @@ function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
           agent,
           token,
           template,
+          locale,
         })
       : null;
   return { connect_mode, onboarding_prompt, mcp_onboarding };
@@ -60,11 +63,13 @@ export async function handleAgentRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
     store, taskService, broker, webhooks, wakeChannels, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
+    env, processEnv,
   } = ctx;
+  const reqLocale = resolveRequestLocale(req, { url, env, configDir, processEnv });
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
     if (!requireOwner(res, actor)) return true;
-    return sendJson(res, 200, { ok: true, templates: loadAgentTemplates(configDir) });
+    return sendJson(res, 200, { ok: true, templates: loadAgentTemplates(configDir, { locale: reqLocale }) });
   }
 
 
@@ -151,6 +156,7 @@ export async function handleAgentRoutes(ctx) {
       agent,
       token: token ?? "",
       template: tpl,
+      locale: reqLocale,
     });
 
     return sendJson(res, 201, {
@@ -485,6 +491,7 @@ export async function handleAgentRoutes(ctx) {
       agent: rotated.agent,
       token: rotated.token,
       template: tpl,
+      locale: reqLocale,
     });
     return sendJson(res, 200, { ok: true, ...rotated, ...onboardingFields });
   }
@@ -494,17 +501,20 @@ export async function handleAgentRoutes(ctx) {
     if (!requireOwner(res, actor)) return true;
     const ag = store.getAgent(m[1]);
     if (!ag || ag.kind === "controller") return sendError(res, 404, "Agent 不存在", "not_found");
-    const tpl = findTemplate(configDir, ag.platform);
+    const tpl = findTemplate(configDir, ag.platform, { locale: reqLocale });
     const connectMode = resolveTemplateConnectMode(tpl);
     const placeholderTok =
       connectMode === "mcp"
         ? ""
-        : `<使用已有 Token(${ag.token_prefix})；若遗忘请点击「重新生成 Token」>`;
+        : isEnLocale(reqLocale)
+          ? `<Use existing token (${ag.token_prefix}); click "Regenerate Token" if forgotten>`
+          : `<使用已有 Token(${ag.token_prefix})；若遗忘请点击「重新生成 Token」>`;
     const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent: ag,
       token: placeholderTok,
       template: tpl,
+      locale: reqLocale,
     });
     return sendJson(res, 200, { ok: true, agent: ag, ...onboardingFields });
   }

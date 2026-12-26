@@ -5,6 +5,7 @@
 // - 漏报定时任务独立入待办，绝不凭名称或复用上下文关联到旧成功记录
 // - 连接中断、缺少完整性标记或窗口截断时绝不报全局平安
 
+import { isEn, localizeHubSystemText, tr } from "./i18n.js";
 import { buildThreadListItem, evaluateReceiptQualityVM } from "./thread-view-model.js";
 import { isScriptAgent } from "./utils.js";
 
@@ -12,6 +13,10 @@ export const HOME_IN_PROGRESS_LIMIT = 3;
 export const HOME_RECENT_DONE_LIMIT = 5;
 
 export const DEFAULT_TEST_PROMPT = "你好，这是一条连接测试。请用一句话回复你当前已连通。";
+
+export function defaultTestPrompt() {
+  return tr(DEFAULT_TEST_PROMPT, "Hello, this is a connection test. Reply in one sentence to confirm you are connected.");
+}
 
 const CJK_RE = /[\u3400-\u9fff]/;
 
@@ -33,21 +38,29 @@ function parseValidProgressPct(progress) {
 // 再回退到友好状态；绝不把 stage 与 detail 原样拼接（详情页保留完整排查信息）。
 export function formatHomeProgressText(progress) {
   if (!progress || typeof progress !== "object") return "";
+  const en = isEn();
   const candidates = [progress.summary, progress.message, progress.stage, progress.detail];
-  let zhSummary = "";
+  let summary = "";
   for (const raw of candidates) {
     const s = String(raw ?? "").trim();
-    if (s && CJK_RE.test(s)) {
-      zhSummary = s;
+    if (!s) continue;
+    if (en) {
+      // 英文模式下跳过裸占位词（如 running/working/step），保留自然描述
+      if (/^(?:running|working|queued|submitted|pending|ok|done|step)$/i.test(s)) continue;
+      summary = s;
+      break;
+    }
+    if (CJK_RE.test(s)) {
+      summary = s;
       break;
     }
   }
   const pct = parseValidProgressPct(progress);
-  if (zhSummary) {
-    return pct !== null ? `${zhSummary}（${pct}%）` : zhSummary;
+  if (summary) {
+    return pct !== null ? (en ? `${summary} (${pct}%)` : `${summary}（${pct}%）`) : summary;
   }
   if (pct !== null) {
-    return `进度 ${pct}%`;
+    return en ? `Progress ${pct}%` : `进度 ${pct}%`;
   }
   return "";
 }
@@ -85,21 +98,28 @@ function getBlockingConstraints(agent) {
 
 function getAgentBlockingReason(agent, devMap, { hasValidLease = false } = {}) {
   if (!agent) return "";
-  if (agent.enabled === false) return "目标助手已暂停";
+  const en = isEn();
+  if (agent.enabled === false) return en ? "Target agent is paused" : "目标助手已暂停";
   const dev = agent.device_id ? devMap.get(agent.device_id) : null;
-  if (dev && dev.enabled === false) return `所属电脑「${dev.name || dev.id}」已暂停`;
+  if (dev && dev.enabled === false) {
+    return en ? `Host device "${dev.name || dev.id}" is paused` : `所属电脑「${dev.name || dev.id}」已暂停`;
+  }
   const cmdErr = String(agent.command_error || agent.metadata?.command_error || "").trim();
-  if (cmdErr) return `本地启动配置异常：${cmdErr}`;
+  if (cmdErr) return en ? `Local launch config error: ${cmdErr}` : `本地启动配置异常：${cmdErr}`;
   const blocking = getBlockingConstraints(agent);
-  if (blocking.length > 0) return `受限无法接单：${blocking[0].message}`;
+  if (blocking.length > 0) return en ? `Blocked: ${blocking[0].message}` : `受限无法接单：${blocking[0].message}`;
   // 执行中任务租约仍有效时，仅超过轮询窗口不算阻塞，避免误报需要机主处理。
   if (hasValidLease) return "";
   const online = Boolean(agent.online);
   const reachable = agent.reachable !== undefined ? Boolean(agent.reachable) : online;
   if (!online && !reachable) {
-    if (dev && !dev.last_seen_at) return `所属电脑「${dev.name || dev.id}」尚未连通`;
-    if (dev && !dev.online) return `所属电脑「${dev.name || dev.id}」当前离线`;
-    return "目标助手当前离线且无可用唤醒路径";
+    if (dev && !dev.last_seen_at) {
+      return en ? `Host device "${dev.name || dev.id}" has not connected yet` : `所属电脑「${dev.name || dev.id}」尚未连通`;
+    }
+    if (dev && !dev.online) {
+      return en ? `Host device "${dev.name || dev.id}" is currently offline` : `所属电脑「${dev.name || dev.id}」当前离线`;
+    }
+    return en ? "Target agent is offline with no wake channel" : "目标助手当前离线且无可用唤醒路径";
   }
   return "";
 }
@@ -163,17 +183,18 @@ function calendarDayKey(ts, timezone = "") {
 export function formatNextRunLabel(ts, now = Date.now(), timezone = "") {
   const target = Number(ts);
   if (!Number.isFinite(target) || target <= 0) return "";
+  const en = isEn();
   const timeText = formatClockHHMM(target, timezone);
   const todayKey = calendarDayKey(now, timezone);
   const tomorrowKey = calendarDayKey(now + 86_400_000, timezone);
   const targetKey = calendarDayKey(target, timezone);
-  if (target <= now) return `即将运行`;
-  if (targetKey === todayKey) return `今天 ${timeText}`;
-  if (targetKey === tomorrowKey) return `明天 ${timeText}`;
+  if (target <= now) return en ? "soon" : "即将运行";
+  if (targetKey === todayKey) return en ? `Today ${timeText}` : `今天 ${timeText}`;
+  if (targetKey === tomorrowKey) return en ? `Tomorrow ${timeText}` : `明天 ${timeText}`;
   try {
     const opts = { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
     if (timezone) opts.timeZone = timezone;
-    return new Intl.DateTimeFormat("zh-CN", opts).format(new Date(target));
+    return new Intl.DateTimeFormat(en ? "en-US" : "zh-CN", opts).format(new Date(target));
   } catch {
     const d = new Date(target);
     return `${d.getMonth() + 1}/${d.getDate()} ${timeText}`;
@@ -390,7 +411,18 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
 }
 
 function formatGroupMetaLabel(counts) {
+  const en = isEn();
   const parts = [];
+  if (en) {
+    if (counts.auth > 0) parts.push(`${counts.auth} ${counts.auth === 1 ? "approval" : "approvals"}`);
+    if (counts.input > 0) parts.push(`${counts.input} ${counts.input === 1 ? "reply" : "replies"}`);
+    if (counts.confirm > 0) parts.push(`${counts.confirm} ${counts.confirm === 1 ? "confirmation" : "confirmations"}`);
+    if (counts.pausedError > 0) parts.push("workflow blocked");
+    if (counts.failed > 0 && counts.pausedError === 0) parts.push(`${counts.failed} ${counts.failed === 1 ? "failure" : "failures"}`);
+    else if (counts.failed > 0) parts.push(`${counts.failed} more ${counts.failed === 1 ? "error" : "errors"}`);
+    if (counts.blocking > 0) parts.push(`${counts.blocking} blocked`);
+    return parts.join(", ") || "Action needed";
+  }
   if (counts.auth > 0) parts.push(`${counts.auth} 项审批`);
   if (counts.input > 0) parts.push(`${counts.input} 项回复`);
   if (counts.confirm > 0) parts.push(`${counts.confirm} 项待确认`);
@@ -402,6 +434,7 @@ function formatGroupMetaLabel(counts) {
 }
 
 function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } = {}) {
+  const en = isEn();
   const list = Array.isArray(schedules) ? schedules : [];
   if (!list.length) {
     return {
@@ -424,11 +457,17 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
 
   if (abnormal.length > 0) {
     const single = abnormal.length === 1 ? abnormal[0] : null;
-    const deliveryNote = deliveryIssues.length > 0 ? `；另有 ${deliveryIssues.length} 项通知未送达` : "";
+    const deliveryNote = deliveryIssues.length > 0
+      ? en
+        ? `; ${deliveryIssues.length} alert${deliveryIssues.length === 1 ? "" : "s"} undelivered`
+        : `；另有 ${deliveryIssues.length} 项通知未送达`
+      : "";
     return {
       hidden: false,
       tone: "warn",
-      text: `自动化：有 ${abnormal.length} 项需要查看${deliveryNote}`,
+      text: en
+        ? `Automations: ${abnormal.length} need${abnormal.length === 1 ? "s" : ""} review${deliveryNote}`
+        : `自动化：有 ${abnormal.length} 项需要查看${deliveryNote}`,
       detailText: single ? single.name : "",
       hasAbnormal: true,
       hasDeliveryIssue: deliveryIssues.length > 0,
@@ -444,7 +483,9 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
     return {
       hidden: false,
       tone: "warn",
-      text: `自动化：有 ${deliveryIssues.length} 项已完成，通知未送达`,
+      text: en
+        ? `Automations: ${deliveryIssues.length} finished, but notification delivery failed`
+        : `自动化：有 ${deliveryIssues.length} 项已完成，通知未送达`,
       detailText: single ? single.name : "",
       hasAbnormal: false,
       hasDeliveryIssue: true,
@@ -459,7 +500,9 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
     return {
       hidden: false,
       tone: "idle",
-      text: `自动化：共 ${list.length} 项，均已暂停或关闭提醒`,
+      text: en
+        ? `Automations: ${list.length} total, all paused or muted`
+        : `自动化：共 ${list.length} 项，均已暂停或关闭提醒`,
       detailText: "",
       hasAbnormal: false,
       hasDeliveryIssue: false,
@@ -481,7 +524,7 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
     return {
       hidden: false,
       tone: "ok",
-      text: `自动化运行正常 · 下次运行在${nextLabel}`,
+      text: en ? `Automations healthy · Next run ${nextLabel}` : `自动化运行正常 · 下次运行在${nextLabel}`,
       detailText: "",
       hasAbnormal: false,
       hasDeliveryIssue: false,
@@ -498,7 +541,13 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
     return {
       hidden: false,
       tone: "ok",
-      text: pendingSum > 0 ? `自动化：事件触发等待处理 ${pendingSum} 条` : `自动化：${enabledList.length} 项事件触发等待中`,
+      text: pendingSum > 0
+        ? en
+          ? `Automations: ${pendingSum} queued event trigger${pendingSum === 1 ? "" : "s"}`
+          : `自动化：事件触发等待处理 ${pendingSum} 条`
+        : en
+          ? `Automations: ${enabledList.length} event trigger${enabledList.length === 1 ? "" : "s"} listening`
+          : `自动化：${enabledList.length} 项事件触发等待中`,
       detailText: "",
       hasAbnormal: false,
       hasDeliveryIssue: false,
@@ -514,8 +563,12 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
     hidden: false,
     tone: "ok",
     text: edgeOnly
-      ? `自动化：${enabledList.length} 项由助手自管，目前正常`
-      : `自动化运行正常（共 ${enabledList.length} 项启用）`,
+      ? en
+        ? `Automations: ${enabledList.length} agent-managed schedule${enabledList.length === 1 ? "" : "s"} healthy`
+        : `自动化：${enabledList.length} 项由助手自管，目前正常`
+      : en
+        ? `Automations healthy (${enabledList.length} active)`
+        : `自动化运行正常（共 ${enabledList.length} 项启用）`,
     detailText: "",
     hasAbnormal: false,
     hasDeliveryIssue: false,
@@ -598,7 +651,7 @@ export function buildHomeViewModel(
         key: `ctx:${cid}`,
         kind: "context",
         contextId: cid,
-        title: String(th?.title || fallbackTitle || cid),
+        title: localizeHubSystemText(String(th?.title || fallbackTitle || cid)),
         thread: th || null,
         updatedAt: Number(updatedAt || th?.updated_at || 0),
         oldestAt: Number(createdAt || updatedAt || 0) || now,
@@ -742,10 +795,10 @@ export function buildHomeViewModel(
     const metaLabel =
       g.kind === "schedule"
         ? g.schedule?.health === "missed"
-          ? "超时未上报"
+          ? tr("超时未上报", "Missed check-in")
           : g.schedule?.health === "attention"
-            ? "等待处理"
-            : "执行失败"
+            ? tr("等待处理", "Needs attention")
+            : tr("执行失败", "Execution failed")
         : formatGroupMetaLabel(counts);
     return {
       ...g,
@@ -805,14 +858,21 @@ export function buildHomeViewModel(
     ? visibleGroupCount
     : Math.max(visibleGroupCount, pendingContextTotal + standaloneScheduleGroups.length);
   const badgeText = badgeCount <= 0 ? "" : totalIsExact ? String(badgeCount) : `${badgeCount}+`;
+  const en = isEn();
   const badgeTitle =
     badgeCount <= 0
       ? ""
       : totalIsExact
-        ? `${badgeCount} 件事项待你处理`
+        ? en
+          ? `${badgeCount} ${badgeCount === 1 ? "item needs" : "items need"} your attention`
+          : `${badgeCount} 件事项待你处理`
         : !hasCompleteness
-          ? `当前已加载 ${badgeCount} 件待办（部分全局状态暂无法确认）`
-          : `至少 ${badgeCount} 件事项待你处理（还有未加载项）`;
+          ? en
+            ? `${badgeCount} loaded item${badgeCount === 1 ? "" : "s"} (global completeness unavailable)`
+            : `当前已加载 ${badgeCount} 件待办（部分全局状态暂无法确认）`
+          : en
+            ? `At least ${badgeCount} items need your attention (more not loaded)`
+            : `至少 ${badgeCount} 件事项待你处理（还有未加载项）`;
 
   const todoSummary = {
     groupCount: badgeCount,
@@ -870,7 +930,13 @@ export function buildHomeViewModel(
           hasEmptyReceipt: true,
           emptyReceiptCount,
           statusDotTone: "amber",
-          subtitle: isMulti ? `${emptyReceiptCount} 项空回执 · 未收到有效交付` : "空回执 · 未收到有效交付",
+          subtitle: isMulti
+            ? en
+              ? `${emptyReceiptCount} empty receipts · no substantive output`
+              : `${emptyReceiptCount} 项空回执 · 未收到有效交付`
+            : en
+              ? "Empty receipt · no substantive output"
+              : "空回执 · 未收到有效交付",
         });
       } else {
         recentDoneItems.push(item);
@@ -953,20 +1019,28 @@ export function buildHomeViewModel(
   let partialReason = "";
   if (isDisconnected) {
     syncText = syncClock
-      ? `连接已中断，正在重新连接 · 当前显示 ${syncClock} 的内容，恢复后会自动核对`
-      : "连接已中断，正在重新连接 · 恢复后会自动核对";
+      ? en
+        ? `Disconnected, reconnecting… Showing snapshot from ${syncClock}; will re-verify once back online`
+        : `连接已中断，正在重新连接 · 当前显示 ${syncClock} 的内容，恢复后会自动核对`
+      : en
+        ? "Disconnected, reconnecting… Will re-verify automatically once back online"
+        : "连接已中断，正在重新连接 · 恢复后会自动核对";
     partialReason = "disconnected";
   } else if (!hasSyncedOnce) {
-    syncText = "正在同步最新状态，部分信息尚未确认";
+    syncText = en ? "Syncing latest state; some details are still loading" : "正在同步最新状态，部分信息尚未确认";
     partialReason = "initial_sync";
   } else if (!hasCompleteness) {
-    syncText = "部分状态暂时无法确认（服务端未返回完整性信息），已保留当前可见待办";
+    syncText = en
+      ? "Some global status could not be confirmed (completeness metadata missing); visible items remain shown"
+      : "部分状态暂时无法确认（服务端未返回完整性信息），已保留当前可见待办";
     partialReason = "missing_completeness";
   } else if (hasAnyTruncation) {
     const parts = [];
-    if (pendingTruncated) parts.push("待办");
-    if (activeTruncated) parts.push("进行中任务");
-    syncText = `当前${parts.join("和")}超出首页默认窗口，仅展示部分内容，可继续加载或进入任务记录查看`;
+    if (pendingTruncated) parts.push(en ? "action items" : "待办");
+    if (activeTruncated) parts.push(en ? "active tasks" : "进行中任务");
+    syncText = en
+      ? `Some ${parts.join(" and ")} exceed the Home window. Load more or open Tasks to see everything.`
+      : `当前${parts.join("和")}超出首页默认窗口，仅展示部分内容，可继续加载或进入任务记录查看`;
     partialReason = "truncated";
   }
 
@@ -977,41 +1051,63 @@ export function buildHomeViewModel(
 
   if (badgeCount > 0) {
     headlineTone = "attention";
-    const countPhrase = totalIsExact ? `有 ${badgeCount} 件事需要你处理` : `至少有 ${badgeCount} 件事需要你处理`;
+    const countPhrase = en
+      ? totalIsExact
+        ? `${badgeCount} ${badgeCount === 1 ? "item needs" : "items need"} your attention`
+        : `At least ${badgeCount} ${badgeCount === 1 ? "item needs" : "items need"} your attention`
+      : totalIsExact
+        ? `有 ${badgeCount} 件事需要你处理`
+        : `至少有 ${badgeCount} 件事需要你处理`;
     const activeSuffix =
       inProgressItems.length > 0
-        ? inProgressTotalIsExact
-          ? `，另有 ${inProgressItems.length} 件事正在进行`
-          : `，另有进行中事项`
+        ? en
+          ? inProgressTotalIsExact
+            ? `, plus ${inProgressItems.length} in progress`
+            : ", plus more in progress"
+          : inProgressTotalIsExact
+            ? `，另有 ${inProgressItems.length} 件事正在进行`
+            : `，另有进行中事项`
         : "";
     headlineText = `${countPhrase}${activeSuffix}`;
   } else if (isDisconnected) {
     headlineTone = "warn";
     headlineText = inProgressItems.length > 0
-      ? `已显示上次同步的 ${inProgressItems.length} 件事正在进行`
-      : "当前无法确认是否还有新的待办";
+      ? en
+        ? `Showing ${inProgressItems.length} in-progress ${inProgressItems.length === 1 ? "item" : "items"} from last sync`
+        : `已显示上次同步的 ${inProgressItems.length} 件事正在进行`
+      : en
+        ? "Unable to confirm whether new items need attention"
+        : "当前无法确认是否还有新的待办";
   } else if (!hasCompleteness || pendingTruncated) {
     headlineTone = "warn";
     headlineText = inProgressItems.length > 0
-      ? `${inProgressTotalIsExact ? `${inProgressItems.length} 件事正在进行` : `至少 ${inProgressItems.length} 件事正在进行`}，部分待办状态暂时无法确认`
-      : "当前已加载内容中暂无待办，部分全局状态暂时无法确认";
+      ? en
+        ? `${inProgressTotalIsExact ? `${inProgressItems.length}` : `At least ${inProgressItems.length}`} in progress; some pending items unconfirmed`
+        : `${inProgressTotalIsExact ? `${inProgressItems.length} 件事正在进行` : `至少 ${inProgressItems.length} 件事正在进行`}，部分待办状态暂时无法确认`
+      : en
+        ? "No pending items in loaded window; global status partially unconfirmed"
+        : "当前已加载内容中暂无待办，部分全局状态暂时无法确认";
   } else if (inProgressItems.length > 0) {
     headlineTone = "running";
-    headlineText = inProgressTotalIsExact
-      ? `${inProgressItems.length} 件事正在进行，暂无需要你处理的事项`
-      : `至少 ${inProgressItems.length} 件事正在进行，暂无需要你处理的事项`;
+    headlineText = en
+      ? inProgressTotalIsExact
+        ? `${inProgressItems.length} ${inProgressItems.length === 1 ? "item" : "items"} in progress, nothing needs your attention`
+        : `At least ${inProgressItems.length} items in progress, nothing needs your attention`
+      : inProgressTotalIsExact
+        ? `${inProgressItems.length} 件事正在进行，暂无需要你处理的事项`
+        : `至少 ${inProgressItems.length} 件事正在进行，暂无需要你处理的事项`;
   } else if (onboarding.show) {
     headlineTone = "idle";
     headlineText = onboarding.phase === "connect_first"
-      ? "还没有接入助手或电脑，先完成第一步"
+      ? tr("还没有接入助手或电脑，先完成第一步", "No agents or devices connected yet — start with step 1")
       : onboarding.phase === "finish_connect"
-        ? "已添加助手或电脑，还差一步连通"
+        ? tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
         : onboarding.phase === "waiting_result"
-          ? "首条测试任务已发出，等待有效回执"
-          : "已就绪，可以发送一条测试任务验证连通";
+          ? tr("首条测试任务已发出，等待有效回执", "Test task sent — waiting for a receipt")
+          : tr("已就绪，可以发送一条测试任务验证连通", "Ready — send a quick test task to verify connection");
   } else {
     headlineTone = "ok";
-    headlineText = "暂无需要你处理的事项";
+    headlineText = tr("暂无需要你处理的事项", "All clear — nothing needs your attention");
   }
 
   return {

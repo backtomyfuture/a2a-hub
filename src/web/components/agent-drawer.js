@@ -1,6 +1,7 @@
 import { resolveAgentAvailability } from "../agent-view-model.js";
 import { api } from "../api.js";
 import { agentAvatar } from "../icons.js";
+import { isEn, tr } from "../i18n.js";
 import { getAgentById, setState, store } from "../state.js";
 import { redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import {
@@ -28,18 +29,31 @@ import {
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 import { bindWorkspaceRoot, isWorkspaceRootAgent, renderWorkspaceRootSection } from "./workspace-root.js";
 
-const CATEGORY_LABELS = {
-  coding: "编程开发",
-  research: "调研分析",
-  review: "代码审查",
-  browser: "浏览器自动化",
-  quick: "快速问答",
-  general: "通用任务",
-};
+function categoryLabel(cat) {
+  const map = isEn()
+    ? {
+        coding: "Coding",
+        research: "Research",
+        review: "Code Review",
+        browser: "Browser Automation",
+        quick: "Quick Q&A",
+        general: "General",
+      }
+    : {
+        coding: "编程开发",
+        research: "调研分析",
+        review: "代码审查",
+        browser: "浏览器自动化",
+        quick: "快速问答",
+        general: "通用任务",
+      };
+  return map[cat] || cat;
+}
 
 function renderT3NativeControlSection(agent) {
   const isT3 = String(agent?.platform || "").toLowerCase() === "t3" || String(agent?.worker_key || "").toLowerCase() === "t3";
   if (!isT3) return "";
+  const en = typeof isEn === "function" ? isEn() : false;
   const ctl = agent?.metadata?.t3_native_control && typeof agent.metadata.t3_native_control === "object"
     ? agent.metadata.t3_native_control
     : null;
@@ -50,15 +64,15 @@ function renderT3NativeControlSection(agent) {
     const expText = Number.isFinite(exp) && exp > 0 && exp <= 8.64e15 ? new Date(exp).toISOString().slice(0, 10) : "";
     return `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
       <div class="row" style="gap:8px;flex-wrap:wrap">
-        <span class="pill pill-primary">原生控制已启用</span>
-        ${expText ? `<span class="muted" style="font-size:12px">到期 ${escapeHtml(expText)}</span>` : ""}
+        <span class="pill pill-primary">${en ? "Native control enabled" : "原生控制已启用"}</span>
+        ${expText ? `<span class="muted" style="font-size:12px">${en ? `Expires ${escapeHtml(expText)}` : `到期 ${escapeHtml(expText)}`}</span>` : ""}
       </div>
     </div>`;
   }
   return `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
     <div class="row" style="gap:8px;flex-wrap:wrap">
-      <span class="pill">基础 CLI 模式</span>
-      <span class="muted" style="font-size:12px">未启用运行中纠偏。在该电脑执行 <span class="mono">ah workers auth t3</span></span>
+      <span class="pill">${en ? "Basic CLI mode" : "基础 CLI 模式"}</span>
+      <span class="muted" style="font-size:12px">${en ? `Mid-run steering is off. Run <span class="mono">ah workers auth t3</span> on this device.` : `未启用运行中纠偏。在该电脑执行 <span class="mono">ah workers auth t3</span>`}</span>
     </div>
   </div>`;
 }
@@ -66,6 +80,7 @@ function renderT3NativeControlSection(agent) {
 function renderAgentTelemetrySection(agent) {
   const tel = agent?.telemetry;
   if (!tel || Number(tel.sample_count || 0) <= 0) return "";
+  const en = isEn();
   const rate = tel.verified_rate ?? tel.success_rate;
   const ratePct = rate !== null && rate !== undefined && Number.isFinite(Number(rate))
     ? `${Math.round(Number(rate) * 100)}%`
@@ -78,18 +93,18 @@ function renderAgentTelemetrySection(agent) {
   return `
     <div class="stack-sm card telemetry-panel" style="padding:12px;margin-top:16px;background:var(--bg)">
       <div class="row-between">
-        <h3 style="margin:0;font-size:13px">实证遥测表现</h3>
+        <h3 style="margin:0;font-size:13px">${tr("实证遥测表现", "Observed Performance")}</h3>
         ${
           isDegraded
-            ? `<span class="pill pill-danger">⚠ 性能降级（连续失败 ${Number(tel.consecutive_failures || 0)} 次）</span>`
-            : `<span class="pill pill-success">运行健康</span>`
+            ? `<span class="pill pill-danger">${en ? `⚠ Degraded (${Number(tel.consecutive_failures || 0)} consecutive failures)` : `⚠ 性能降级（连续失败 ${Number(tel.consecutive_failures || 0)} 次）`}</span>`
+            : `<span class="pill pill-success">${tr("运行健康", "Healthy")}</span>`
         }
       </div>
       <div class="telemetry-grid">
-        <div class="telemetry-stat"><span class="muted">样本数</span><strong>${Number(tel.sample_count)}</strong></div>
-        <div class="telemetry-stat"><span class="muted">一次通过率</span><strong>${ratePct}</strong></div>
-        <div class="telemetry-stat"><span class="muted">执行 p50 / p95</span><strong>${formatTelemetryDuration(tel.exec_p50_ms)} / ${formatTelemetryDuration(tel.exec_p95_ms)}</strong></div>
-        <div class="telemetry-stat"><span class="muted">接单 p50</span><strong>${formatTelemetryDuration(tel.pickup_p50_ms)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">${tr("样本数", "Samples")}</span><strong>${Number(tel.sample_count)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">${tr("一次通过率", "Pass rate")}</span><strong>${ratePct}</strong></div>
+        <div class="telemetry-stat"><span class="muted">${tr("执行 p50 / p95", "Exec p50 / p95")}</span><strong>${formatTelemetryDuration(tel.exec_p50_ms)} / ${formatTelemetryDuration(tel.exec_p95_ms)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">${tr("接单 p50", "Pickup p50")}</span><strong>${formatTelemetryDuration(tel.pickup_p50_ms)}</strong></div>
       </div>
       ${
         byCat.length
@@ -100,8 +115,8 @@ function renderAgentTelemetrySection(agent) {
                   const catPct = catRate !== null && catRate !== undefined && Number.isFinite(Number(catRate))
                     ? `${Math.round(Number(catRate) * 100)}%`
                     : "-";
-                  const catLabel = CATEGORY_LABELS[cat] || cat;
-                  return `<span class="chip chip-telemetry">${escapeHtml(catLabel)} · ${Number(stats.sample_count)}次 · ${catPct} · p50 ${formatTelemetryDuration(stats.exec_p50_ms)}</span>`;
+                  const catLabel = categoryLabel(cat);
+                  return `<span class="chip chip-telemetry">${escapeHtml(catLabel)} · ${en ? `${Number(stats.sample_count)} runs` : `${Number(stats.sample_count)}次`} · ${catPct} · p50 ${formatTelemetryDuration(stats.exec_p50_ms)}</span>`;
                 })
                 .join("")}
             </div>`
@@ -123,17 +138,17 @@ export function refreshAgentDrawerStatus(root) {
   const title = box.querySelector("div > div:first-child");
   const meta = box.querySelector("div > div:nth-child(2)");
   const btn = box.querySelector("#drawer-toggle-enabled");
-  if (title) title.textContent = avail.isPaused ? (agent.enabled ? "所属电脑已暂停接单" : "当前已暂停接单") : "当前已启用接单";
+  if (title) title.textContent = avail.isPaused ? (agent.enabled ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused")) : tr("当前已启用接单", "Active");
   if (meta) {
     const parts = [
-      `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
+      isEn() ? `Last active: ${formatRelativeTime(agent.last_seen_at)}` : `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
       avail.label,
       avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "",
     ].filter(Boolean);
     meta.textContent = parts.join(" · ");
   }
   if (btn) {
-    btn.textContent = agent.enabled ? "暂停 Agent" : "恢复启用";
+    btn.textContent = agent.enabled ? tr("暂停 Agent", "Pause agent") : tr("恢复启用", "Resume");
     btn.className = `btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}`;
   }
 }
@@ -144,7 +159,9 @@ function resolveDrawerModelInvalidMessage(agent, modelVal) {
   const configured = agentConfiguredModel(agent);
   const catalogCheck = isModelInAgentCatalog(agent, m);
   if (!catalogCheck.valid || (agent?.default_model_invalid && m === configured)) {
-    return `当前配置的默认模型「${m}」不在该终端最新可用目录中，请重新选择或切回「跟随终端默认」`;
+    return isEn()
+      ? `Configured default model "${m}" is not in this CLI's latest catalog. Choose another model or switch back to "Follow CLI default".`
+      : `当前配置的默认模型「${m}」不在该终端最新可用目录中，请重新选择或切回「跟随终端默认」`;
   }
   return "";
 }
@@ -153,15 +170,26 @@ export function renderMcpEventsStatusCard(agent) {
   if (!agent || agent.kind === "device-worker") return "";
   const evh = agent.mcp_events_health;
   if (!evh || !evh.status || evh.status === "none") return "";
-  const statusLabelMap = {
-    healthy: "实时提醒已连接（MCP Events）",
-    verified: "实时提醒已连接，等待首次接单验证",
-    awaiting_response: "已发出实时提醒，等待对方检查收件箱",
-    degraded: "实时提醒异常，低频兜底仍可用",
-    paused: "节点已暂停，实时提醒已静音",
-    expired: "实时提醒已过期，请在客户端重新订阅",
-    revoked: "授权已撤销，实时提醒已停止",
-  };
+  const en = isEn();
+  const statusLabelMap = en
+    ? {
+        healthy: "Live notifications connected (MCP Events)",
+        verified: "Live notifications connected, awaiting first task verification",
+        awaiting_response: "Live notification sent, waiting for inbox check",
+        degraded: "Live notifications degraded; low-frequency fallback active",
+        paused: "Agent paused; live notifications muted",
+        expired: "Live notifications expired; re-subscribe in the client",
+        revoked: "Authorization revoked; live notifications stopped",
+      }
+    : {
+        healthy: "实时提醒已连接（MCP Events）",
+        verified: "实时提醒已连接，等待首次接单验证",
+        awaiting_response: "已发出实时提醒，等待对方检查收件箱",
+        degraded: "实时提醒异常，低频兜底仍可用",
+        paused: "节点已暂停，实时提醒已静音",
+        expired: "实时提醒已过期，请在客户端重新订阅",
+        revoked: "授权已撤销，实时提醒已停止",
+      };
   const tone =
     evh.status === "healthy" || evh.status === "verified" || evh.status === "awaiting_response"
       ? "var(--ok, #16a34a)"
@@ -169,11 +197,13 @@ export function renderMcpEventsStatusCard(agent) {
         ? "var(--warn, #b26a00)"
         : "var(--muted)";
   const expText = evh.expires_at
-    ? ` · 有效期至 ${new Date(evh.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}`
+    ? en
+      ? ` · expires ${new Date(evh.expires_at).toLocaleString("en-US", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}`
+      : ` · 有效期至 ${new Date(evh.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}`
     : "";
   return `<div class="card" data-mcp-events-status="${escapeHtml(evh.status)}" style="padding:10px 12px;background:var(--bg);font-size:12px">
-    <div style="font-weight:600;color:${tone}">${escapeHtml(statusLabelMap[evh.status] || "实时提醒状态")}${evh.active_count > 1 ? `（${Number(evh.active_count)} 条订阅）` : ""}</div>
-    ${evh.last_error ? `<div class="muted" style="margin-top:4px">${escapeHtml(evh.last_error)}</div>` : `<div class="muted" style="margin-top:4px">由客户端通过 MCP 协议自动维护，无需手动填写回调地址或密钥${escapeHtml(expText)}</div>`}
+    <div style="font-weight:600;color:${tone}">${escapeHtml(statusLabelMap[evh.status] || tr("实时提醒状态", "Live notifications status"))}${evh.active_count > 1 ? (en ? ` (${Number(evh.active_count)} subscriptions)` : `（${Number(evh.active_count)} 条订阅）`) : ""}</div>
+    ${evh.last_error ? `<div class="muted" style="margin-top:4px">${escapeHtml(evh.last_error)}</div>` : `<div class="muted" style="margin-top:4px">${tr("由客户端通过 MCP 协议自动维护，无需手动填写回调地址或密钥", "Automatically managed by the client over MCP — no callback URL or secret needed")}${escapeHtml(expText)}</div>`}
   </div>`;
 }
 
@@ -194,36 +224,38 @@ export function resolveAgentNotifySectionState(agent, { isMcpTemplate = false, m
 
   const showWebhookFields = Boolean(hasWebhook || mode !== "mcp_events");
 
-  let summaryBadge = "定时检查";
+  let summaryBadge = tr("定时检查", "Scheduled polling");
   let summaryTone = "var(--muted)";
   if (hasMcpEventsActive) {
     if (evh.status === "degraded") {
-      summaryBadge = "MCP Events 异常";
+      summaryBadge = tr("MCP Events 异常", "MCP Events degraded");
       summaryTone = "var(--warn, #b26a00)";
     } else if (evh.status === "paused") {
-      summaryBadge = "MCP Events 已静音";
+      summaryBadge = tr("MCP Events 已静音", "MCP Events muted");
       summaryTone = "var(--muted)";
     } else if (evh.status === "awaiting_response") {
-      summaryBadge = "MCP Events 等待认领";
+      summaryBadge = tr("MCP Events 等待认领", "MCP Events awaiting claim");
       summaryTone = "var(--ok, #16a34a)";
     } else {
-      summaryBadge = "MCP Events 实时提醒已连接";
+      summaryBadge = tr("MCP Events 实时提醒已连接", "MCP Events connected");
       summaryTone = "var(--ok, #16a34a)";
     }
   } else if (hasImessageWake) {
-    summaryBadge = wakeHealth?.status === "degraded" ? "Mac 信息提醒异常" : "Mac 信息提醒";
+    summaryBadge = wakeHealth?.status === "degraded"
+      ? tr("Mac 信息提醒异常", "Mac iMessage wake degraded")
+      : tr("Mac 信息提醒", "Mac iMessage wake");
     summaryTone = wakeHealth?.status === "degraded" ? "var(--warn, #b26a00)" : "var(--ok, #16a34a)";
   } else if (hasWebhook) {
-    summaryBadge = "Webhook 提醒";
+    summaryBadge = tr("Webhook 提醒", "Webhook notifications");
     summaryTone = "var(--muted)";
   } else if (evh?.status === "expired") {
-    summaryBadge = "MCP Events 已过期";
+    summaryBadge = tr("MCP Events 已过期", "MCP Events expired");
     summaryTone = "var(--warn, #b26a00)";
   } else if (evh?.status === "revoked") {
-    summaryBadge = "MCP Events 已停止";
+    summaryBadge = tr("MCP Events 已停止", "MCP Events stopped");
     summaryTone = "var(--muted)";
   } else if (mcpEventsPreferred) {
-    summaryBadge = "MCP Events（待订阅）";
+    summaryBadge = tr("MCP Events（待订阅）", "MCP Events (not subscribed)");
     summaryTone = "var(--muted)";
   }
 
@@ -258,6 +290,7 @@ export function renderAgentDrawer(root, refreshFn) {
     return;
   }
 
+  const en = isEn();
   const tasks = (store.state?.tasks || []).filter((t) => t.to_agent_id === agent.id).slice(0, 8);
   const isDeviceWorker = agent.kind === "device-worker";
   const isScript = isScriptAgent(agent);
@@ -270,12 +303,18 @@ export function renderAgentDrawer(root, refreshFn) {
   const syncHint = readonlyFields.size
     ? `<div class="muted" style="font-size:12px;padding:6px 8px;background:var(--bg);border-radius:6px">${
         isScript
-          ? `该快捷命令运行在「${escapeHtml(agent.device_name || "所属电脑")}」上，需在该电脑由本机 AI 助手或 ah workers 命令修改，中台仅可编辑私人备注。`
-          : `带锁定的字段由 ${escapeHtml(agent.device_name || "所属电脑")} 上的 workers.json 管理，请在该电脑上修改，中台仅可编辑备注、默认模型与思考等级。`
+          ? en
+            ? `This script shortcut runs on "${escapeHtml(agent.device_name || "host device")}". Edit it there via your local AI assistant or the ah workers CLI; only private notes can be edited here.`
+            : `该快捷命令运行在「${escapeHtml(agent.device_name || "所属电脑")}」上，需在该电脑由本机 AI 助手或 ah workers 命令修改，中台仅可编辑私人备注。`
+          : en
+            ? `Locked fields are managed by workers.json on ${escapeHtml(agent.device_name || "host device")}. Edit them on that computer; only notes, default model, and thinking level can be edited here.`
+            : `带锁定的字段由 ${escapeHtml(agent.device_name || "所属电脑")} 上的 workers.json 管理，请在该电脑上修改，中台仅可编辑备注、默认模型与思考等级。`
       }</div>`
     : "";
   const scriptApprovalEffective = isScript && agent.approval_policy === "risk" ? "always" : agent.approval_policy;
-  const drawerScriptAiGuide = `请帮我修改${agent.is_local_worker ? "本机" : `电脑「${agent.device_name || agent.device_id || "对应电脑"}」`}的快捷命令「${agent.worker_key || agent.name}」（如需加参数或裁剪返回字段，可在 ~/.a2a-hub/scripts/ 维护薄脚本，并用 ah workers add --kind script --key ${agent.worker_key || "<key>"} ... --test 试跑校验后保存）。`;
+  const drawerScriptAiGuide = en
+    ? `Please help me update the script shortcut "${agent.worker_key || agent.name}" on ${agent.is_local_worker ? "this computer" : `device "${agent.device_name || agent.device_id || "the target computer"}"`} (if you need to add parameters or trim output fields, keep a thin script under ~/.a2a-hub/scripts/ and test it with: ah workers add --kind script --key ${agent.worker_key || "<key>"} ... --test).`
+    : `请帮我修改${agent.is_local_worker ? "本机" : `电脑「${agent.device_name || agent.device_id || "对应电脑"}」`}的快捷命令「${agent.worker_key || agent.name}」（如需加参数或裁剪返回字段，可在 ~/.a2a-hub/scripts/ 维护薄脚本，并用 ah workers add --kind script --key ${agent.worker_key || "<key>"} ... --test 试跑校验后保存）。`;
   const oauthGrants = !isDeviceWorker && Array.isArray(agent.oauth_grants) ? agent.oauth_grants : [];
   const tplMeta = !isDeviceWorker ? (store.templates || []).find((t) => t.id === agent.platform) : null;
   const isMcpTemplate = tplMeta?.connect_mode === "mcp";
@@ -295,7 +334,7 @@ export function renderAgentDrawer(root, refreshFn) {
     tasks: store.state?.tasks || [],
   });
   const drawerStatusMeta = [
-    `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
+    en ? `Last active: ${formatRelativeTime(agent.last_seen_at)}` : `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
     avail.label,
     avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "",
   ].filter(Boolean).join(" · ");
@@ -305,7 +344,11 @@ export function renderAgentDrawer(root, refreshFn) {
   const modelOptions = normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
   const agentConstraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
   const modelEmptyLabel = agentDefaultModelOptionLabel(agent, { forDrawer: true });
-  const thinkingEmptyLabel = agent.default_thinking ? `跟随默认（${agent.default_thinking}）` : "跟随默认";
+  const thinkingEmptyLabel = agent.default_thinking
+    ? en
+      ? `Use default (${agent.default_thinking})`
+      : `跟随默认（${agent.default_thinking}）`
+    : tr("跟随默认", "Use default");
   const canProbeModels = !isScript && Boolean(agent.can_refresh_models || isDeviceWorker);
   const curThinking = String(agent.default_thinking || "").trim();
   // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
@@ -331,23 +374,23 @@ export function renderAgentDrawer(root, refreshFn) {
               <div class="muted mono truncate">${escapeHtml(agent.id)} · ${escapeHtml(agentSourceLabel(agent))}</div>
             </div>
           </div>
-          <button class="btn btn-ghost btn-sm" id="drawer-close-btn">关闭</button>
+          <button class="btn btn-ghost btn-sm" id="drawer-close-btn">${tr("关闭", "Close")}</button>
         </div>
 
         <div class="row-between card" style="padding:10px 14px;margin-bottom:14px" data-drawer-status>
           <div>
-            <div style="font-weight:600">${avail.isPaused ? (agent.enabled ? "所属电脑已暂停接单" : "当前已暂停接单") : "当前已启用接单"}</div>
+            <div style="font-weight:600">${avail.isPaused ? (agent.enabled ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused")) : tr("当前已启用接单", "Active")}</div>
             <div class="muted" style="font-size:12px">${escapeHtml(drawerStatusMeta)}</div>
           </div>
           <button class="btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}" id="drawer-toggle-enabled">
-            ${agent.enabled ? "暂停 Agent" : "恢复启用"}
+            ${agent.enabled ? tr("暂停 Agent", "Pause agent") : tr("恢复启用", "Resume")}
           </button>
         </div>
 
         ${
           agent.command_error || agent.metadata?.command_error
             ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
-                <div style="font-weight:600;font-size:12px;color:var(--danger, #c62828)">本地启动命令不可执行</div>
+                <div style="font-weight:600;font-size:12px;color:var(--danger, #c62828)">${tr("本地启动命令不可执行", "Local launch command is not executable")}</div>
                 <div style="font-size:12px;word-break:break-word">${escapeHtml(agent.command_error || agent.metadata?.command_error)}</div>
               </div>`
             : ""
@@ -369,19 +412,25 @@ export function renderAgentDrawer(root, refreshFn) {
               const rawReason = String(cd.reason || "").trim();
               const safeReason = rawReason ? redactSensitiveDisplayText(rawReason) : "";
               const title = isAuth
-                ? `${label}（需在本机重新登录或授权）`
+                ? en
+                  ? `${label} (sign in or re-authorize on this device)`
+                  : `${label}（需在本机重新登录或授权）`
                 : isEstimated
-                  ? `${label}（未提供服务方恢复时间，当前为中台暂缓重试，不代表额度已恢复）`
+                  ? en
+                    ? `${label} (no provider reset time given; hub is temporarily backing off — quota may not be restored yet)`
+                    : `${label}（未提供服务方恢复时间，当前为中台暂缓重试，不代表额度已恢复）`
                   : safeCd.reset_at
                     ? (safeReason || label)
-                    : `${label}（未提供服务方恢复时间）`;
+                    : en
+                      ? `${label} (no provider reset time given)`
+                      : `${label}（未提供服务方恢复时间）`;
               return { label, title, isAuth, isEstimated, hasExplicitReset: !isAuth && !isEstimated && Boolean(safeCd.reset_at) };
             })
             .filter(Boolean);
           if (!items.length) return "";
           const hasUnknownReset = items.some((it) => !it.isAuth && !it.hasExplicitReset);
           return `<div class="stack-sm card" data-agent-cooldown-panel style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
-                <div style="font-weight:600;font-size:12px">提供方冷却与授权提醒</div>
+                <div style="font-weight:600;font-size:12px">${tr("提供方冷却与授权提醒", "Provider Cooldowns & Auth Alerts")}</div>
                 <div class="row" style="gap:6px;flex-wrap:wrap">
                   ${items
                     .map(
@@ -390,19 +439,19 @@ export function renderAgentDrawer(root, refreshFn) {
                     )
                     .join("")}
                 </div>
-                <div class="muted" style="font-size:11px">仅对应渠道受限；如该助手还有其他可用模型或渠道，仍可正常使用。${hasUnknownReset ? "未标明恢复时间的渠道暂无法确认恢复时间，仅由中台暂缓重试。" : ""}</div>
+                <div class="muted" style="font-size:11px">${tr("仅对应渠道受限；如该助手还有其他可用模型或渠道，仍可正常使用。", "Only the affected channel is limited; other available models or channels on this agent still work.")}${hasUnknownReset ? tr("未标明恢复时间的渠道暂无法确认恢复时间，仅由中台暂缓重试。", " Channels without a reset time are temporarily backed off by the hub.") : ""}</div>
               </div>`;
         })()}
 
         ${
           agentConstraints.length
             ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
-                <div style="font-weight:600;font-size:12px">节点运行限制与提醒</div>
+                <div style="font-weight:600;font-size:12px">${tr("节点运行限制与提醒", "Agent Restrictions & Notices")}</div>
                 <div class="row" style="gap:6px;flex-wrap:wrap">
                   ${agentConstraints
                     .map(
                       (c) =>
-                        `<span class="pill ${c.severity === "blocking" ? "pill-danger" : "pill-warning"}">${c.severity === "blocking" ? "阻断派单：" : "提醒："}${escapeHtml(c.message)}</span>`
+                        `<span class="pill ${c.severity === "blocking" ? "pill-danger" : "pill-warning"}">${c.severity === "blocking" ? tr("阻断派单：", "Blocking: ") : tr("提醒：", "Notice: ")}${escapeHtml(c.message)}</span>`
                     )
                     .join("")}
                 </div>
@@ -413,44 +462,44 @@ export function renderAgentDrawer(root, refreshFn) {
         <form id="drawer-agent-form" class="stack-md">
           ${syncHint}
           <label class="field">
-            <span>显示名称</span>
+            <span>${tr("显示名称", "Display name")}</span>
             <input type="text" name="name" value="${escapeHtml(agent.name)}" required ${ro("name")} />
           </label>
           <label class="field">
-            <span>擅长做什么（展示在卡片正面，方便一眼选对它）</span>
+            <span>${tr("擅长做什么（展示在卡片正面，方便一眼选对它）", "What it's good at (shown on the card)")}</span>
             <textarea name="summary" rows="2" ${ro("summary")}>${escapeHtml(agent.summary || "")}</textarea>
           </label>
           <label class="field">
-            <span>私人备注（仅自己可见）</span>
-            <input type="text" name="note" value="${escapeHtml(agent.note || "")}" placeholder="例如：高费用模型慎用 / 仅工作时间运行" />
+            <span>${tr("私人备注（仅自己可见）", "Private note (only visible to you)")}</span>
+            <input type="text" name="note" value="${escapeHtml(agent.note || "")}" placeholder="${tr("例如：高费用模型慎用 / 仅工作时间运行", "e.g. Expensive model — use selectively / business hours only")}" />
           </label>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
             ${
               isScript
                 ? `<div class="field">
-                    <span class="muted" style="font-size:12px">运行类型</span>
-                    <div style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);font-size:13px">快捷命令（固定脚本 · 零 Token）</div>
+                    <span class="muted" style="font-size:12px">${tr("运行类型", "Type")}</span>
+                    <div style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);font-size:13px">${tr("快捷命令（固定脚本 · 零 Token）", "Script shortcut (Fixed script · Zero tokens)")}</div>
                   </div>`
                 : `<label class="field">
-                    <span>角色分工</span>
+                    <span>${tr("角色分工", "Role")}</span>
                     <select name="role" ${ro("role")}>
-                      <option value="worker" ${agent.role === "worker" ? "selected" : ""}>执行 Agent（专注干活）</option>
-                      <option value="leader" ${agent.role === "leader" ? "selected" : ""}>总管 Agent（可给别人派活）</option>
+                      <option value="worker" ${agent.role === "worker" ? "selected" : ""}>${tr("执行 Agent（专注干活）", "Worker (executes tasks)")}</option>
+                      <option value="leader" ${agent.role === "leader" ? "selected" : ""}>${tr("总管 Agent（可给别人派活）", "Leader (can delegate to others)")}</option>
                     </select>
                   </label>`
             }
             <label class="field">
-              <span>安全确认策略</span>
+              <span>${tr("安全确认策略", "Approval policy")}</span>
               ${
                 isScript
                   ? `<select name="approval_policy" ${ro("approval_policy")}>
-                      <option value="never" ${scriptApprovalEffective === "never" ? "selected" : ""}>直接执行（推荐用于只读查询/通知）</option>
-                      <option value="always" ${scriptApprovalEffective === "always" ? "selected" : ""}>每次执行前都问我（推荐用于修改/重启/发送等写操作）</option>
+                      <option value="never" ${scriptApprovalEffective === "never" ? "selected" : ""}>${tr("直接执行（推荐用于只读查询/通知）", "Run directly (recommended for read-only/notifications)")}</option>
+                      <option value="always" ${scriptApprovalEffective === "always" ? "selected" : ""}>${tr("每次执行前都问我（推荐用于修改/重启/发送等写操作）", "Ask before every run (recommended for writes/restarts/sends)")}</option>
                     </select>`
                   : `<select name="approval_policy" ${ro("approval_policy")}>
-                      <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>直接执行（不额外确认）</option>
-                      <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>敏感操作先问我</option>
-                      <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>每次执行前都问我</option>
+                      <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>${tr("直接执行（不额外确认）", "Run directly (no extra approval)")}</option>
+                      <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>${tr("敏感操作先问我", "Ask on sensitive actions")}</option>
+                      <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>${tr("每次执行前都问我", "Ask before every run")}</option>
                     </select>`
               }
             </label>
@@ -459,8 +508,8 @@ export function renderAgentDrawer(root, refreshFn) {
             isScript
               ? `<div class="stack-sm card" style="padding:10px 12px;background:var(--bg)">
                   <div class="row-between">
-                    <strong style="font-size:12px">允许的参数白名单（args_schema）</strong>
-                    <span class="muted mono" style="font-size:11px">输出: ${escapeHtml(agent.output_mode || agent.metadata?.output_mode || "json")}</span>
+                    <strong style="font-size:12px">${tr("允许的参数白名单（args_schema）", "Allowed parameters (args_schema)")}</strong>
+                    <span class="muted mono" style="font-size:11px">${tr("输出: ", "Output: ")}${escapeHtml(agent.output_mode || agent.metadata?.output_mode || "json")}</span>
                   </div>
                   ${
                     scriptArgEntries.length
@@ -468,27 +517,27 @@ export function renderAgentDrawer(root, refreshFn) {
                           .map(([k, spec]) => {
                             const extra = [
                               spec?.type || "string",
-                              spec?.required ? "必填" : "可选",
-                              Array.isArray(spec?.enum) ? `可选值: ${spec.enum.join("/")}` : "",
-                              spec?.default !== undefined ? `默认: ${spec.default}` : "",
+                              spec?.required ? tr("必填", "required") : tr("可选", "optional"),
+                              Array.isArray(spec?.enum) ? `${tr("可选值: ", "values: ")}${spec.enum.join("/")}` : "",
+                              spec?.default !== undefined ? `${tr("默认: ", "default: ")}${spec.default}` : "",
                             ].filter(Boolean).join(" · ");
                             return `<div style="font-size:12px"><span class="mono" style="font-weight:600">${escapeHtml(k)}</span> <span class="muted">(${escapeHtml(extra)})</span>${spec?.description ? `<div class="muted" style="font-size:11px">${escapeHtml(spec.description)}</div>` : ""}</div>`;
                           })
                           .join("")}</div>`
-                      : `<div class="muted" style="font-size:12px">无参数（点运行直接执行）。如需补充或调整输入参数，可复制下方引导语让本机 AI 助手帮你配置。</div>`
+                      : `<div class="muted" style="font-size:12px">${tr("无参数（点运行直接执行）。如需补充或调整输入参数，可复制下方引导语让本机 AI 助手帮你配置。", "No parameters (runs immediately). To add or adjust inputs, copy the prompt below for your local AI assistant.")}</div>`
                   }
                   <div class="row-between" style="gap:8px;margin-top:6px;padding-top:8px;border-top:1px solid var(--border)">
-                    <span class="muted" style="font-size:11px">不懂命令行？复制这句话让本机 AI 助手帮你建/改参数</span>
-                    <button type="button" class="btn btn-secondary btn-sm" id="drawer-copy-script-ai-guide">复制引导语</button>
+                    <span class="muted" style="font-size:11px">${tr("不懂命令行？复制这句话让本机 AI 助手帮你建/改参数", "Prefer not to use the CLI? Copy this prompt for your local AI assistant")}</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="drawer-copy-script-ai-guide">${tr("复制引导语", "Copy prompt")}</button>
                   </div>
                 </div>`
               : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
                   <div class="field">
                     <div class="row-between" style="gap:6px">
-                      <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
+                      <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">${tr("默认模型", "Default model")}</label>
                       ${
                         canProbeModels
-                          ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">刷新模型</button>`
+                          ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">${tr("刷新模型", "Refresh models")}</button>`
                           : ""
                       }
                     </div>
@@ -507,7 +556,7 @@ export function renderAgentDrawer(root, refreshFn) {
                     </div>
                   </div>
                   <div id="drawer-default-thinking-box" class="field ${thinkingState.visible ? "" : "hidden"}">
-                    <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
+                    <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">${tr("默认思考等级", "Default thinking level")}</label>
                     ${renderThinkingSelect({
                       selectId: "drawer-default-thinking",
                       name: "default_thinking",
@@ -522,8 +571,8 @@ export function renderAgentDrawer(root, refreshFn) {
           <details class="adv-details" ${!isDeviceWorker && notifyState?.defaultOpen ? "open" : ""}>
             <summary>${
               !isDeviceWorker
-                ? `新任务提醒与高级连接设置<span data-notify-summary-badge style="font-weight:500;margin-left:8px;font-size:12px;color:${notifyState.summaryTone}">· ${escapeHtml(notifyState.summaryBadge)}</span>`
-                : "高级连接与运行设置"
+                ? `${tr("新任务提醒与高级连接设置", "New Task Alerts & Advanced Connection")}<span data-notify-summary-badge style="font-weight:500;margin-left:8px;font-size:12px;color:${notifyState.summaryTone}">· ${escapeHtml(notifyState.summaryBadge)}</span>`
+                : tr("高级连接与运行设置", "Advanced Connection & Runtime Settings")
             }</summary>
             <div class="stack-md">
               ${
@@ -544,15 +593,15 @@ export function renderAgentDrawer(root, refreshFn) {
                       const mcpEventsCardHtml = renderMcpEventsStatusCard(agent);
                       return `
                 <label class="field">
-                  <span>有新任务时怎么通知它</span>
+                  <span>${tr("有新任务时怎么通知它", "How to notify this agent of new tasks")}</span>
                   <select name="wake_mode" id="drawer-wake-mode">
                     ${
                       showMcpEventsOption
-                        ? `<option value="mcp_events" ${initialNotifyMode === "mcp_events" ? "selected" : ""}>MCP Events 实时提醒（客户端自动维护）</option>`
+                        ? `<option value="mcp_events" ${initialNotifyMode === "mcp_events" ? "selected" : ""}>${tr("MCP Events 实时提醒（客户端自动维护）", "MCP Events live alerts (managed by client)")}</option>`
                         : ""
                     }
-                    <option value="poll" ${initialNotifyMode === "poll" ? "selected" : ""}>定时检查</option>
-                    <option value="wake" ${initialNotifyMode === "wake" ? "selected" : ""}>Mac 信息提醒（iMessage 唤醒）</option>
+                    <option value="poll" ${initialNotifyMode === "poll" ? "selected" : ""}>${tr("定时检查", "Scheduled polling")}</option>
+                    <option value="wake" ${initialNotifyMode === "wake" ? "selected" : ""}>${tr("Mac 信息提醒（iMessage 唤醒）", "Mac iMessage wake")}</option>
                   </select>
                 </label>
                 ${
@@ -561,8 +610,12 @@ export function renderAgentDrawer(root, refreshFn) {
                         ${
                           mcpEventsCardHtml ||
                           `<div class="card" data-mcp-events-status="pending" style="padding:10px 12px;background:var(--bg);font-size:12px">
-                            <div style="font-weight:600;color:var(--muted)">等待客户端自动订阅（MCP Events）</div>
-                            <div class="muted" style="margin-top:4px">把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即实时唤醒，无需手动填写回调地址或密钥。</div>
+                            <div style="font-weight:600;color:var(--muted)">${tr("等待客户端自动订阅（MCP Events）", "Waiting for client subscription (MCP Events)")}</div>
+                            <div class="muted" style="margin-top:4px">${
+                              en
+                                ? `Share the onboarding instructions below with an MCP Events-compatible client (e.g. ChatGPT Dot). Once it subscribes to <span class="mono">inbox.task_ready</span>, live wake-ups work automatically with no callback URL or secret.`
+                                : `把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即实时唤醒，无需手动填写回调地址或密钥。`
+                            }</div>
                           </div>`
                         }
                       </div>`
@@ -573,7 +626,7 @@ export function renderAgentDrawer(root, refreshFn) {
                 </div>
                 <div id="drawer-wake-fields" class="stack-sm ${initialNotifyMode === "wake" ? "" : "hidden"}">
                   <label class="field">
-                    <span>由哪台 Mac 发送提醒</span>
+                    <span>${tr("由哪台 Mac 发送提醒", "Mac device that sends alerts")}</span>
                     <select name="wake_via" id="drawer-wake-via">
                       ${
                         candidateDevices.length
@@ -581,45 +634,50 @@ export function renderAgentDrawer(root, refreshFn) {
                               .map((d) => {
                                 const val = `device:${d.id}`;
                                 const capReady = Boolean(d.capabilities?.imessage_wake_enabled);
-                                const capLabel = capReady ? " · 已开启信息提醒" : " · 可在控制台「设备设置」开启（AH_IMESSAGE_WAKE=1）";
-                                return `<option value="${escapeHtml(val)}" ${curVia === val ? "selected" : ""}>${escapeHtml(d.name || d.id)}${d.online ? "（在线" : "（离线"}${capLabel}）</option>`;
+                                const capLabel = capReady
+                                  ? tr(" · 已开启信息提醒", " · iMessage wake enabled")
+                                  : tr(" · 可在控制台「设备设置」开启（AH_IMESSAGE_WAKE=1）", " · Enable in Device settings (AH_IMESSAGE_WAKE=1)");
+                                const stateTag = en
+                                  ? `${d.online ? " (online" : " (offline"}${capLabel})`
+                                  : `${d.online ? "（在线" : "（离线"}${capLabel}）`;
+                                return `<option value="${escapeHtml(val)}" ${curVia === val ? "selected" : ""}>${escapeHtml(d.name || d.id)}${stateTag}</option>`;
                               })
                               .join("")
-                          : `<option value="">暂无已连接的 Mac 设备</option>`
+                          : `<option value="">${tr("暂无已连接的 Mac 设备", "No Mac devices connected")}</option>`
                       }
                     </select>
                   </label>
                   ${
                     candidateDevices.length
                       ? `<div class="row-between" style="gap:8px">
-                          <span class="muted" style="font-size:11px">可在对应设备的「设备设置」中开关信息提醒并维护联系人白名单</span>
-                          <button type="button" class="btn btn-ghost btn-sm" id="drawer-open-wake-device" style="padding:1px 6px;font-size:11px;height:auto">打开该 Mac 的设备设置</button>
+                          <span class="muted" style="font-size:11px">${tr("可在对应设备的「设备设置」中开关信息提醒并维护联系人白名单", "Toggle iMessage alerts and manage the contact allowlist in that device's settings")}</span>
+                          <button type="button" class="btn btn-ghost btn-sm" id="drawer-open-wake-device" style="padding:1px 6px;font-size:11px;height:auto">${tr("打开该 Mac 的设备设置", "Open Mac device settings")}</button>
                         </div>`
                       : ""
                   }
                   <label class="field">
-                    <span>接收提醒的联系人（Apple ID 邮箱或手机号）</span>
-                    <input type="text" name="wake_target" value="${escapeHtml(curWake?.type === "imessage" ? curWake?.target || "" : "")}" placeholder="例如 +8613800138000 或 bot@icloud.com" />
+                    <span>${tr("接收提醒的联系人（Apple ID 邮箱或手机号）", "Alert recipient (Apple ID email or phone number)")}</span>
+                    <input type="text" name="wake_target" value="${escapeHtml(curWake?.type === "imessage" ? curWake?.target || "" : "")}" placeholder="${tr("例如 +8613800138000 或 bot@icloud.com", "e.g. +14155550123 or bot@icloud.com")}" />
                   </label>
-                  <div class="muted" style="font-size:12px">仅发送简短提醒词，不含任务正文或附件；开启后可把定时检查间隔拉长到 60~240 分钟以节省 Token。</div>
+                  <div class="muted" style="font-size:12px">${tr("仅发送简短提醒词，不含任务正文或附件；开启后可把定时检查间隔拉长到 60~240 分钟以节省 Token。", "Sends only a short wake ping with no task content or attachments. Once enabled, you can raise polling intervals to 60–240 min to save tokens.")}</div>
                   ${
                     wakeHealth?.status === "degraded"
-                      ? `<div class="card" style="padding:8px 10px;background:var(--bg);font-size:12px;color:var(--warn, #b26a00)">⚠ 提醒通道异常：${escapeHtml(wakeHealth.last_error || "上次提醒未送达或超时未认领")}</div>`
+                      ? `<div class="card" style="padding:8px 10px;background:var(--bg);font-size:12px;color:var(--warn, #b26a00)">${tr("⚠ 提醒通道异常：", "⚠ Wake channel degraded: ")}${escapeHtml(wakeHealth.last_error || tr("上次提醒未送达或超时未认领", "Last alert was not delivered or went unclaimed"))}</div>`
                       : ""
                   }
                 </div>
                 <div id="drawer-webhook-fields" class="stack-sm ${showWebhookFields ? "" : "hidden"}">
                   <label class="field">
-                    <span>新任务通知网址（Webhook URL，可选）</span>
+                    <span>${tr("新任务通知网址（Webhook URL，可选）", "New task notification URL (Webhook URL, optional)")}</span>
                     <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
                   </label>
                   <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
                     <label class="field">
-                      <span>签名密钥（留空保持不变）</span>
-                      <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
+                      <span>${tr("签名密钥（留空保持不变）", "Signing secret (leave blank to keep current)")}</span>
+                      <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? (en ? `Configured (${escapeHtml(agent.webhook_secret_masked)})` : `已设置 (${escapeHtml(agent.webhook_secret_masked)})`) : tr("未设置", "Not set")}" />
                     </label>
                     <label class="field">
-                      <span>安全校验请求头</span>
+                      <span>${tr("安全校验请求头", "Signature header")}</span>
                       <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
                     </label>
                   </div>
@@ -629,22 +687,22 @@ export function renderAgentDrawer(root, refreshFn) {
                   : agent.is_local_worker
                     ? `
                 <label class="field">
-                  <span>工作目录（保存到本机 workers.json）</span>
+                  <span>${tr("工作目录（保存到本机 workers.json）", "Working directory (saved to local workers.json)")}</span>
                   <input type="text" name="cwd" value="${escapeHtml(agent.worker_config?.cwd || "~")}" />
                 </label>
                 <label class="field">
-                  <span>启动命令</span>
+                  <span>${tr("启动命令", "Launch command")}</span>
                   <input type="text" name="command" value="${escapeHtml(agent.worker_config?.command || "")}" />
                 </label>
                 <label class="field">
-                  <span>继续对话命令（可选）</span>
-                  <input type="text" name="resume_command" value="${escapeHtml(agent.worker_config?.resume_command || "")}" placeholder="含 {session} 占位符" />
+                  <span>${tr("继续对话命令（可选）", "Resume command (optional)")}</span>
+                  <input type="text" name="resume_command" value="${escapeHtml(agent.worker_config?.resume_command || "")}" placeholder="${tr("含 {session} 占位符", "Includes {session} placeholder")}" />
                 </label>
               `
                     : `
                 <div class="card" style="padding:12px;background:var(--bg)">
-                  <div style="font-weight:600;margin-bottom:4px">所在电脑：${escapeHtml(parentDev?.name || agent.device_id)}</div>
-                  <div class="muted" style="font-size:12px">这台电脑上的工具由该电脑的本地配置维护（系统 ${escapeHtml(parentDev?.os_info || "-")}）。</div>
+                  <div style="font-weight:600;margin-bottom:4px">${tr("所在电脑：", "Host computer: ")}${escapeHtml(parentDev?.name || agent.device_id)}</div>
+                  <div class="muted" style="font-size:12px">${en ? `Tools on this computer are configured locally (OS: ${escapeHtml(parentDev?.os_info || "-")}).` : `这台电脑上的工具由该电脑的本地配置维护（系统 ${escapeHtml(parentDev?.os_info || "-")}）。`}</div>
                 </div>
               `
               }
@@ -652,11 +710,11 @@ export function renderAgentDrawer(root, refreshFn) {
           </details>
 
           <div class="row-between">
-            <button type="submit" class="btn btn-primary">保存设置</button>
+            <button type="submit" class="btn btn-primary">${tr("保存设置", "Save settings")}</button>
             <div class="row">
-              ${!isDeviceWorker && agent.metadata?.wake?.enabled && agent.metadata?.wake?.type === "imessage" ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-wake">发一条测试提醒</button>` : ""}
-              ${!isDeviceWorker && agent.webhook_url ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-webhook">测试通知连接</button>` : ""}
-              <button type="button" class="btn btn-danger btn-sm" id="drawer-delete-agent">删除</button>
+              ${!isDeviceWorker && agent.metadata?.wake?.enabled && agent.metadata?.wake?.type === "imessage" ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-wake">${tr("发一条测试提醒", "Send test alert")}</button>` : ""}
+              ${!isDeviceWorker && agent.webhook_url ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-webhook">${tr("测试通知连接", "Test webhook")}</button>` : ""}
+              <button type="button" class="btn btn-danger btn-sm" id="drawer-delete-agent">${tr("删除", "Delete")}</button>
             </div>
           </div>
         </form>
@@ -669,19 +727,19 @@ export function renderAgentDrawer(root, refreshFn) {
           !isDeviceWorker
             ? `
           <div class="section-header" style="margin-top:20px">
-            <h3 style="margin:0;font-size:14px">${isMcpTemplate ? "MCP 接入说明" : "连接密码与接入说明"}</h3>
+            <h3 style="margin:0;font-size:14px">${isMcpTemplate ? tr("MCP 接入说明", "MCP Setup Guide") : tr("连接密码与接入说明", "Access Token & Setup Guide")}</h3>
             <div class="row">
-              <button class="btn btn-secondary btn-sm" id="drawer-view-onboarding">查看说明</button>
-              ${isMcpTemplate ? "" : `<button class="btn btn-secondary btn-sm" id="drawer-rotate-token">重设密码</button>`}
+              <button class="btn btn-secondary btn-sm" id="drawer-view-onboarding">${tr("查看说明", "View guide")}</button>
+              ${isMcpTemplate ? "" : `<button class="btn btn-secondary btn-sm" id="drawer-rotate-token">${tr("重设密码", "Reset token")}</button>`}
             </div>
           </div>
-          ${isMcpTemplate ? "" : `<div class="muted mono">当前密码前缀：${escapeHtml(agent.token_prefix || "无")}</div>`}
+          ${isMcpTemplate ? "" : `<div class="muted mono">${tr("当前密码前缀：", "Current token prefix: ")}${escapeHtml(agent.token_prefix || tr("无", "None"))}</div>`}
           <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
           ${
             showOAuthSection
               ? `
           <div class="section-header" style="margin-top:16px">
-            <h3 style="margin:0;font-size:14px">已授权的 MCP 连接</h3>
+            <h3 style="margin:0;font-size:14px">${tr("已授权的 MCP 连接", "Authorized MCP Connections")}</h3>
           </div>
           ${
             oauthGrants.length
@@ -691,14 +749,18 @@ export function renderAgentDrawer(root, refreshFn) {
                   <div class="row-between card" style="padding:10px 12px;background:var(--bg)">
                     <div style="min-width:0">
                       <div class="truncate" style="font-weight:550">${escapeHtml(g.client_name || g.client_id)}</div>
-                      <div class="muted" style="font-size:11px">授权于 ${escapeHtml(formatRelativeTime(g.created_at))}${g.last_used_at ? ` · 最近活跃 ${escapeHtml(formatRelativeTime(g.last_used_at))}` : ""}</div>
+                      <div class="muted" style="font-size:11px">${
+                        en
+                          ? `Authorized ${escapeHtml(formatRelativeTime(g.created_at))}${g.last_used_at ? ` · Last used ${escapeHtml(formatRelativeTime(g.last_used_at))}` : ""}`
+                          : `授权于 ${escapeHtml(formatRelativeTime(g.created_at))}${g.last_used_at ? ` · 最近活跃 ${escapeHtml(formatRelativeTime(g.last_used_at))}` : ""}`
+                      }</div>
                     </div>
-                    <button type="button" class="btn btn-ghost btn-sm" data-revoke-agent-oauth="${escapeHtml(g.id)}">断开连接</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-revoke-agent-oauth="${escapeHtml(g.id)}">${tr("断开连接", "Revoke")}</button>
                   </div>
                 `
                   )
                   .join("")}</div>`
-              : `<div class="muted" style="font-size:12px">暂无通过 OAuth 授权的连接。在支持登录授权的客户端填入中台 MCP 地址后，可直接在网页绑定此助手。</div>`
+              : `<div class="muted" style="font-size:12px">${tr("暂无通过 OAuth 授权的连接。在支持登录授权的客户端填入中台 MCP 地址后，可直接在网页绑定此助手。", "No OAuth connections yet. Enter this hub's MCP URL in a compatible client to bind this agent via browser sign-in.")}</div>`
           }
           `
               : ""
@@ -708,8 +770,8 @@ export function renderAgentDrawer(root, refreshFn) {
         }
 
         <div class="section-header" style="margin-top:22px">
-          <h3 style="margin:0;font-size:14px">最近任务</h3>
-          <button class="btn btn-sm btn-primary" id="drawer-dispatch-btn">给它发任务</button>
+          <h3 style="margin:0;font-size:14px">${tr("最近任务", "Recent Tasks")}</h3>
+          <button class="btn btn-sm btn-primary" id="drawer-dispatch-btn">${tr("给它发任务", "Dispatch task")}</button>
         </div>
         ${
           tasks.length
@@ -724,7 +786,9 @@ export function renderAgentDrawer(root, refreshFn) {
                         ? "pill-warning"
                         : stateTone(t.state);
                     const pillLabel = isResolvedFail
-                      ? `${stateLabel(t.state)} · 已处理`
+                      ? en
+                        ? `${stateLabel(t.state)} · Resolved`
+                        : `${stateLabel(t.state)} · 已处理`
                       : failInfo?.isCapacityBlocked || failInfo?.isAuthExpired
                         ? failInfo.label
                         : stateLabel(t.state);
@@ -740,7 +804,7 @@ export function renderAgentDrawer(root, refreshFn) {
                   }
                 )
                 .join("")}</div>`
-            : `<div class="empty-box" style="padding:16px">暂无分配给该 Agent 的任务</div>`
+            : `<div class="empty-box" style="padding:16px">${tr("暂无分配给该 Agent 的任务", "No tasks assigned to this agent yet")}</div>`
         }
       </aside>
     </div>
@@ -751,13 +815,13 @@ export function renderAgentDrawer(root, refreshFn) {
   });
   root.querySelector("#drawer-close-btn")?.addEventListener("click", () => setState({ selectedAgentId: null }));
   root.querySelector("#drawer-copy-script-ai-guide")?.addEventListener("click", () => {
-    copyText(drawerScriptAiGuide, "已复制本机 AI 引导语，发给本机 AI 助手即可");
+    copyText(drawerScriptAiGuide, tr("已复制本机 AI 引导语，发给本机 AI 助手即可", "Copied prompt — paste it to your local AI assistant"));
   });
 
   root.querySelector("#drawer-toggle-enabled")?.addEventListener("click", async () => {
     try {
       await api.updateAgent(agent.id, { enabled: !agent.enabled });
-      showToast(agent.enabled ? "已暂停该 Agent" : "已恢复启用");
+      showToast(agent.enabled ? tr("已暂停该 Agent", "Agent paused") : tr("已恢复启用", "Agent resumed"));
       await refreshFn();
       renderAgentDrawer(root, refreshFn);
     } catch (err) {
@@ -798,9 +862,13 @@ export function renderAgentDrawer(root, refreshFn) {
     else if (activeThinkingDraft && !nextIds.includes(activeThinkingDraft)) activeThinkingDraft = "";
     if (!tBox) return;
     tBox.classList?.toggle("hidden", !nextState.visible);
-    const nextThinkingEmpty = agent.default_thinking ? `跟随默认（${agent.default_thinking}）` : "跟随默认";
+    const nextThinkingEmpty = agent.default_thinking
+      ? isEn()
+        ? `Use default (${agent.default_thinking})`
+        : `跟随默认（${agent.default_thinking}）`
+      : tr("跟随默认", "Use default");
     tBox.innerHTML = `
-      <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
+      <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">${tr("默认思考等级", "Default thinking level")}</label>
       ${renderThinkingSelect({
         selectId: "drawer-default-thinking",
         name: "default_thinking",
@@ -827,7 +895,7 @@ export function renderAgentDrawer(root, refreshFn) {
     try {
       const res = await api.probeWorkerModels(agent.device_id, agent.worker_key);
       if (res?.local === false || res?.queued) {
-        showToast(res?.online ? "已通知远端电脑刷新模型，几秒后自动同步" : "远端电脑当前离线，将在下次上线后自动刷新");
+        showToast(res?.online ? tr("已通知远端电脑刷新模型，几秒后自动同步", "Requested model refresh on the remote device; will sync in a few seconds") : tr("远端电脑当前离线，将在下次上线后自动刷新", "Remote device is offline; models will refresh automatically when it reconnects"));
         return;
       }
       if (Array.isArray(res?.models)) agent.models = res.models;
@@ -854,7 +922,7 @@ export function renderAgentDrawer(root, refreshFn) {
         bindDrawerModelControl();
         syncDrawerThinkingBox(curDraftVal);
       }
-      showToast(cnt > 0 ? `已刷新 ${cnt} 个可用模型` : "已同步最新模型列表");
+      showToast(cnt > 0 ? (isEn() ? `Refreshed ${cnt} available ${cnt === 1 ? "model" : "models"}` : `已刷新 ${cnt} 个可用模型`) : tr("已同步最新模型列表", "Synced latest model list"));
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);
@@ -915,7 +983,7 @@ export function renderAgentDrawer(root, refreshFn) {
     }
     try {
       await api.updateAgent(agent.id, patch);
-      showToast("已保存配置");
+      showToast(tr("已保存配置", "Settings saved"));
       await refreshFn();
       renderAgentDrawer(root, refreshFn);
     } catch (err) {
@@ -944,44 +1012,56 @@ export function renderAgentDrawer(root, refreshFn) {
   const wakeTestHint = (err) => {
     const code = String(err?.code || err?.error_code || "").trim();
     if (code === "disabled") {
-      return "这台 Mac 还没打开信息提醒。可在控制台「设备设置」开启，或在 app.env 设置 AH_IMESSAGE_WAKE=1 并填写允许接收的联系人。";
+      return tr(
+        "这台 Mac 还没打开信息提醒。可在控制台「设备设置」开启，或在 app.env 设置 AH_IMESSAGE_WAKE=1 并填写允许接收的联系人。",
+        "iMessage wake is not enabled on this Mac. Turn it on in Device settings, or set AH_IMESSAGE_WAKE=1 and allowed contacts in app.env."
+      );
     }
     if (code === "targets_not_configured") {
-      return "这台 Mac 已打开提醒，但还没填写允许接收的联系人。可在控制台「设备设置」补充白名单，或在 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（手机号或 Apple ID 邮箱）。";
+      return tr(
+        "这台 Mac 已打开提醒，但还没填写允许接收的联系人。可在控制台「设备设置」补充白名单，或在 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（手机号或 Apple ID 邮箱）。",
+        "iMessage wake is enabled on this Mac, but no contacts are allowlisted yet. Add them in Device settings or set AH_IMESSAGE_WAKE_TARGETS in app.env."
+      );
     }
     if (code === "target_not_allowed") {
-      return "这个联系人不在该 Mac 的允许名单里。可在控制台「设备设置」或 app.env 的 AH_IMESSAGE_WAKE_TARGETS 中加入后再试。";
+      return tr(
+        "这个联系人不在该 Mac 的允许名单里。可在控制台「设备设置」或 app.env 的 AH_IMESSAGE_WAKE_TARGETS 中加入后再试。",
+        "This contact isn't on this Mac's allowlist. Add it in Device settings or AH_IMESSAGE_WAKE_TARGETS in app.env and try again."
+      );
     }
     if (code === "macos_permission_denied") {
-      return "macOS 还没允许控制「信息」。请打开系统设置 → 隐私与安全性 → 自动化，勾选允许后重试。";
+      return tr(
+        "macOS 还没允许控制「信息」。请打开系统设置 → 隐私与安全性 → 自动化，勾选允许后重试。",
+        "macOS hasn't granted Automation permission for Messages. Open System Settings → Privacy & Security → Automation and allow it."
+      );
     }
-    return err?.message || "提醒测试失败";
+    return err?.message || tr("提醒测试失败", "Test alert failed");
   };
 
   root.querySelector("#drawer-test-wake")?.addEventListener("click", async () => {
     try {
       const res = await api.testWake(agent.id);
-      showToast(`Mac 信息提醒已送达（耗时 ${res.result?.latency_ms || 0}ms）`);
+      showToast(isEn() ? `Mac iMessage alert delivered (${res.result?.latency_ms || 0}ms)` : `Mac 信息提醒已送达（耗时 ${res.result?.latency_ms || 0}ms）`);
     } catch (err) {
-      showToast(`测试提醒失败：${wakeTestHint(err)}`, true);
+      showToast(isEn() ? `Test alert failed: ${wakeTestHint(err)}` : `测试提醒失败：${wakeTestHint(err)}`, true);
     }
   });
 
   root.querySelector("#drawer-test-webhook")?.addEventListener("click", async () => {
     try {
       await api.testWebhook(agent.id);
-      showToast("Webhook 测试通知已送达");
+      showToast(tr("Webhook 测试通知已送达", "Test webhook delivered"));
     } catch (err) {
-      showToast(`Webhook 测试失败：${err.message}`, true);
+      showToast(isEn() ? `Webhook test failed: ${err.message}` : `Webhook 测试失败：${err.message}`, true);
     }
   });
 
   root.querySelector("#drawer-delete-agent")?.addEventListener("click", async () => {
-    if (!confirm(`确认删除 Agent「${agent.name}」吗？历史任务与消息仍将保留在 Thread 中。`)) return;
+    if (!confirm(isEn() ? `Delete agent "${agent.name}"? Past tasks and messages will remain in Tasks.` : `确认删除 Agent「${agent.name}」吗？历史任务与消息仍将保留在 Thread 中。`)) return;
     try {
       await api.deleteAgent(agent.id);
       setState({ selectedAgentId: null });
-      showToast("已删除 Agent");
+      showToast(tr("已删除 Agent", "Agent deleted"));
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);
@@ -1006,14 +1086,14 @@ export function renderAgentDrawer(root, refreshFn) {
         showTokenBanner: true,
         compact: true,
       })}
-      <button type="button" class="btn btn-primary btn-sm" id="drawer-copy-prompt">${isMcp ? "复制激活提示词" : "复制完整接入提示词"}</button>
+      <button type="button" class="btn btn-primary btn-sm" id="drawer-copy-prompt">${isMcp ? tr("复制激活提示词", "Copy activation prompt") : tr("复制完整接入提示词", "Copy full setup prompt")}</button>
     `;
     const { activePrompt } = bindAgentOnboardingEvents(box, {
       promptText,
       mcpOnboarding,
       connectMode: effectiveMode,
     });
-    box.querySelector("#drawer-copy-prompt")?.addEventListener("click", () => copyText(activePrompt, "已复制接入提示词"));
+    box.querySelector("#drawer-copy-prompt")?.addEventListener("click", () => copyText(activePrompt, tr("已复制接入提示词", "Setup prompt copied")));
   };
 
   root.querySelector("#drawer-view-onboarding")?.addEventListener("click", async () => {
@@ -1027,12 +1107,12 @@ export function renderAgentDrawer(root, refreshFn) {
   });
 
   root.querySelector("#drawer-rotate-token")?.addEventListener("click", async () => {
-    if (!confirm("重新生成 Token 会立即使旧 Token 及已授权的 OAuth 连接同时失效，确定继续？")) return;
+    if (!confirm(tr("重新生成 Token 会立即使旧 Token 及已授权的 OAuth 连接同时失效，确定继续？", "Resetting the token immediately invalidates the old token and all authorized OAuth connections. Continue?"))) return;
     try {
       const r = await api.rotateAgentToken(agent.id);
       const mode = r.connect_mode || (r.mcp_onboarding ? "mcp" : "http");
       renderPromptBox(r.onboarding_prompt, r.token, mode === "mcp" ? (r.mcp_onboarding || null) : null, mode);
-      showToast("已生成新 Token 并更新接入提示词");
+      showToast(tr("已生成新 Token 并更新接入提示词", "Generated new token and updated setup prompt"));
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);
@@ -1045,7 +1125,7 @@ export function renderAgentDrawer(root, refreshFn) {
       if (!grantId) return;
       try {
         await api.revokeAgentOAuthGrant(agent.id, grantId);
-        showToast("已断开该 MCP 连接");
+        showToast(tr("已断开该 MCP 连接", "MCP connection revoked"));
         await refreshFn();
         renderAgentDrawer(root, refreshFn);
       } catch (err) {

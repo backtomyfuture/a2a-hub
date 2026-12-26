@@ -3,6 +3,7 @@ import {
   dispatchLeaderHint,
 } from "../agent-view-model.js";
 import { api } from "../api.js";
+import { isEn, localizePlaybook, tr } from "../i18n.js";
 import { agentAvatar, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
 import {
@@ -51,11 +52,23 @@ let tplStepAgents = {};
 let tplSkippedSteps = new Set();
 let tplConfirmOverrides = {};
 let tplInstructionOverrides = {};
+let tplDefaultInstructions = {};
 let tplLastPlaybookId = "";
 let customStepSeq = 1;
-let customSteps = [
-  { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" },
-];
+let customSteps = null;
+
+function defaultCustomStepName(n) {
+  return isEn() ? `Step ${n}` : `第 ${n} 步`;
+}
+
+function ensureCustomSteps() {
+  if (!customSteps) {
+    customSteps = [
+      { key: "step-1", name: defaultCustomStepName(1), agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" },
+    ];
+  }
+  return customSteps;
+}
 
 export function nextCustomStepKey() {
   customStepSeq += 1;
@@ -81,11 +94,10 @@ export function resetDispatchModalState() {
   tplSkippedSteps = new Set();
   tplConfirmOverrides = {};
   tplInstructionOverrides = {};
+  tplDefaultInstructions = {};
   tplLastPlaybookId = "";
   customStepSeq = 1;
-  customSteps = [
-    { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" },
-  ];
+  customSteps = null;
 }
 
 function renderDispatchOption(agent, preselect, { devices = [], tasks = [] } = {}) {
@@ -125,8 +137,8 @@ function renderDispatchOption(agent, preselect, { devices = [], tasks = [] } = {
         <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">
           ${agentAvatar(agent, { size: "sm", status: avail.avatarStatus, title: avail.label })}
           <span style="font-weight:600;font-size:13px" class="truncate">${escapeHtml(agent.name)}</span>
-          ${agent.role === "leader" ? `<span class="pill pill-primary" style="font-size:10px;padding:1px 6px">总管</span>` : ""}
-          ${isScriptAgent(agent) ? `<span class="pill" style="font-size:10px;padding:1px 6px">快捷命令</span>` : ""}
+          ${agent.role === "leader" ? `<span class="pill pill-primary" style="font-size:10px;padding:1px 6px">${tr("总管", "Leader")}</span>` : ""}
+          ${isScriptAgent(agent) ? `<span class="pill" style="font-size:10px;padding:1px 6px">${tr("快捷命令", "Quick Command")}</span>` : ""}
         </div>
         <div class="dispatch-option-status ${escapeHtml(statusToneClass)}">
           ${uiIcon(avail.statusIcon, 11)}
@@ -136,7 +148,7 @@ function renderDispatchOption(agent, preselect, { devices = [], tasks = [] } = {
         <div class="muted truncate" style="font-size:11px;margin-top:2px">${escapeHtml(sub)}</div>
         ${
           firstLimit
-            ? `<div class="agent-limit-note ${firstLimit.severity === "danger" ? "is-danger" : "is-warning"} truncate" style="margin-top:3px;font-size:10.5px" title="${escapeHtml(firstLimit.title || firstLimit.text)}">${uiIcon("alert", 11)} <span>${firstLimit.kind === "constraint_blocking" ? "受限不可派单：" : ""}${escapeHtml(firstLimit.text)}</span></div>`
+            ? `<div class="agent-limit-note ${firstLimit.severity === "danger" ? "is-danger" : "is-warning"} truncate" style="margin-top:3px;font-size:10.5px" title="${escapeHtml(firstLimit.title || firstLimit.text)}">${uiIcon("alert", 11)} <span>${firstLimit.kind === "constraint_blocking" ? tr("受限不可派单：", "Blocked: ") : ""}${escapeHtml(firstLimit.text)}</span></div>`
             : ""
         }
       </div>
@@ -173,9 +185,9 @@ function renderQuickWorkspaceField(agents, selectedTargets) {
   return {
     visible: true,
     html: `
-      <label for="dispatch-workspace-select" style="font-weight:550;color:var(--muted);font-size:12px">工作区（可选）</label>
+      <label for="dispatch-workspace-select" style="font-weight:550;color:var(--muted);font-size:12px">${tr("工作区（可选）", "Workspace (optional)")}</label>
       <select name="workspace" id="dispatch-workspace-select">
-        <option value="" ${!draftWorkspace ? "selected" : ""}>默认工作区（不指定）</option>
+        <option value="" ${!draftWorkspace ? "selected" : ""}>${tr("默认工作区（不指定）", "Default workspace (unspecified)")}</option>
         ${workspaces.map((ws) => `<option value="${escapeHtml(ws)}" ${draftWorkspace === ws ? "selected" : ""}>${escapeHtml(ws)}</option>`).join("")}
       </select>
     `,
@@ -191,7 +203,7 @@ function renderQuickThinkingField(singleAgent, activeModel) {
   return {
     visible: thinkingState.visible,
     html: `
-      <label for="dispatch-thinking-select" style="font-weight:550;color:var(--muted);font-size:12px">思考等级</label>
+      <label for="dispatch-thinking-select" style="font-weight:550;color:var(--muted);font-size:12px">${tr("思考等级", "Thinking level")}</label>
       ${renderThinkingSelect({
         selectId: "dispatch-thinking-select",
         name: "thinking_level",
@@ -214,7 +226,7 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
   if (selectedCount >= 2) {
     return `
       <div class="field" style="grid-column:1 / -1">
-        <div class="muted dispatch-multi-model-hint">多选时各助手使用各自默认模型与思考等级</div>
+        <div class="muted dispatch-multi-model-hint">${tr("多选时各助手使用各自默认模型与思考等级", "When multiple agents are selected, each uses its own default model and thinking level.")}</div>
       </div>
     `;
   }
@@ -231,14 +243,14 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
     : [];
   const catalogCheck = isModelInAgentCatalog(singleAgent, draftModel.trim());
   const modelMismatch = !catalogCheck.valid;
-  const modelPlaceholder = singleAgent ? agentDefaultModelOptionLabel(singleAgent) : "跟随默认";
+  const modelPlaceholder = singleAgent ? agentDefaultModelOptionLabel(singleAgent) : tr("跟随默认", "Use default");
   const activeModel = draftModel.trim() || hintModel;
   const thinkingField = renderQuickThinkingField(singleAgent, activeModel);
 
   // 先选模型（左），再根据当前有效模型带出思考等级（右）。
   return `
     <div class="field">
-      <label for="${catalogEntries.length ? "dispatch-model-select" : "dispatch-model-input"}" style="font-weight:550;color:var(--muted);font-size:12px">模型（可选）</label>
+      <label for="${catalogEntries.length ? "dispatch-model-select" : "dispatch-model-input"}" style="font-weight:550;color:var(--muted);font-size:12px">${tr("模型（可选）", "Model (optional)")}</label>
       ${renderModelPicker({
         selectId: "dispatch-model-select",
         inputId: "dispatch-model-input",
@@ -249,7 +261,9 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
       })}
       <div id="dispatch-model-hint" class="muted ${modelMismatch ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:4px">${
         modelMismatch
-          ? `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(catalogCheck.available.slice(0, 6).join("、"))}）`
+          ? isEn()
+            ? `Note: "${escapeHtml(draftModel.trim())}" is not in this agent's reported model catalog (available: ${escapeHtml(catalogCheck.available.slice(0, 6).join(", "))})`
+            : `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(catalogCheck.available.slice(0, 6).join("、"))}）`
           : ""
       }</div>
     </div>
@@ -262,12 +276,12 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
 function renderAttachmentsDropzone() {
   return `
     <div class="field">
-      <span>附件材料（可选，仅发送给你选中的接收方）</span>
+      <span>${tr("附件材料（可选，仅发送给你选中的接收方）", "Attachments (optional, sent only to selected recipients)")}</span>
       <div class="attachment-dropzone" id="dispatch-dropzone">
         <input type="file" id="dispatch-file-input" multiple class="hidden" />
         <div class="row-between" style="flex-wrap:wrap;gap:8px">
-          <span class="muted" style="font-size:12px">拖拽文件到这里，或点击右侧选择本地文件</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="dispatch-file-pick-btn">+ 选择文件</button>
+          <span class="muted" style="font-size:12px">${tr("拖拽文件到这里，或点击右侧选择本地文件", "Drag files here, or click to select local files")}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="dispatch-file-pick-btn">${tr("+ 选择文件", "+ Add Files")}</button>
         </div>
         <div id="dispatch-file-list" class="attachment-pending-list"></div>
       </div>
@@ -289,37 +303,39 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
       <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600;align-items:flex-start">
         <input type="checkbox" name="coordinator_enabled" id="dispatch-coordinator-chk" value="1" ${draftCoordinatorEnabled ? "checked" : ""} style="margin-top:2px" />
         <span>
-          <span>让总管自己拆分任务并等待结果</span>
+          <span>${tr("让总管自己拆分任务并等待结果", "Let this Leader split tasks and wait for results")}</span>
           <span class="muted dispatch-coord-explain">${
             draftCoordinatorEnabled
-              ? "已开启自主分派：总管可向其他已启用助手派发子任务并共享附件，完成后自动汇总。"
-              : "未勾选时为直接交给它本人处理，不会自动拆分子任务或转交附件给其他助手。"
+              ? tr("已开启自主分派：总管可向其他已启用助手派发子任务并共享附件，完成后自动汇总。", "Auto-coordination enabled: the Leader can delegate subtasks to other enabled agents, share attachments, and synthesize results.")
+              : tr("未勾选时为直接交给它本人处理，不会自动拆分子任务或转交附件给其他助手。", "Unchecked: handled directly by this agent without splitting subtasks or forwarding attachments.")
           }</span>
         </span>
       </label>
       <div id="dispatch-coordinator-opts" class="stack-sm ${draftCoordinatorEnabled ? "" : "hidden"}" style="padding-top:4px">
         <div class="muted" style="font-size:12px">${
           Number(draftCoordinatorMaxRounds || 8) === 8 && Number(draftCoordinatorMaxSubtasks || 12) === 12 && allowedSet.size === 0
-            ? "已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"
-            : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位助手` : ""}`
+            ? tr("已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起", "Default guardrails active: up to 8 rounds · 12 subtasks")
+            : isEn()
+              ? `Guardrails active: up to ${escapeHtml(draftCoordinatorMaxRounds || 8)} rounds · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} subtasks${allowedSet.size ? ` · limited to ${allowedSet.size} agent${allowedSet.size === 1 ? "" : "s"}` : ""}`
+              : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位助手` : ""}`
         }</div>
         <details class="adv-details" ${Number(draftCoordinatorMaxRounds || 8) !== 8 || Number(draftCoordinatorMaxSubtasks || 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
-          <summary>高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用助手）</summary>
+          <summary>${tr("高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用助手）", "Guardrails & allowlist (max rounds / max subtasks / allowed agents)")}</summary>
           <div class="stack-sm" style="margin-top:8px">
             <div class="dispatch-grid-2">
               <label class="field">
-                <span>最多自动唤醒轮次 (2-20)</span>
+                <span>${tr("最多自动唤醒轮次 (2-20)", "Max auto-wakeup rounds (2–20)")}</span>
                 <input type="number" name="coordinator_max_rounds" id="dispatch-coord-max-rounds" min="2" max="20" value="${escapeHtml(draftCoordinatorMaxRounds)}" />
               </label>
               <label class="field">
-                <span>累计子任务上限 (1-50)</span>
+                <span>${tr("累计子任务上限 (1-50)", "Max total subtasks (1–50)")}</span>
                 <input type="number" name="coordinator_max_subtasks" id="dispatch-coord-max-subtasks" min="1" max="50" value="${escapeHtml(draftCoordinatorMaxSubtasks)}" />
               </label>
             </div>
             ${
               subAgents.length
                 ? `<div class="field">
-                    <span>限定总管可调用的助手（不勾选则允许调用全部已启用助手）</span>
+                    <span>${tr("限定总管可调用的助手（不勾选则允许调用全部已启用助手）", "Limit agents this Leader can delegate to (leave all unchecked to allow all enabled agents)")}</span>
                     <div class="step-agent-pills">
                       ${subAgents
                         .map((a) => {
@@ -355,10 +371,10 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
   const wsField = renderQuickWorkspaceField(agents, selectedTargets);
   const hasAdvDraft = Boolean(draftModel.trim() || draftThinkingLevel.trim() || draftTitle.trim() || contextId);
   const submitLabel = !agents.length
-    ? "立即发送"
+    ? tr("立即发送", "Send Task")
     : scriptBox.isScript
-      ? "立即运行"
-      : "立即发送";
+      ? tr("立即运行", "Run Now")
+      : tr("立即发送", "Send Task");
 
   return `
     <div id="dispatch-script-inputs-box" class="${scriptBox.isScript ? "" : "hidden"}">
@@ -366,16 +382,16 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
     </div>
 
     <label id="dispatch-input-text-field" class="field ${scriptBox.isScript ? "hidden" : ""}">
-      <span>目标说明 *</span>
-      <textarea name="input_text" rows="4" placeholder="写下你想完成的目标、要求或背景..." ${scriptBox.isScript ? "" : "required"}>${escapeHtml(draftGoal)}</textarea>
+      <span>${tr("目标说明 *", "Task Goal *")}</span>
+      <textarea name="input_text" rows="4" placeholder="${escapeHtml(tr("写下你想完成的目标、要求或背景...", "Describe the goal, requirements, or context..."))}" ${scriptBox.isScript ? "" : "required"}>${escapeHtml(draftGoal)}</textarea>
     </label>
 
     <div class="field">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span>交给谁负责（可多选并行） *</span>
+        <span>${tr("交给谁负责（可多选并行） *", "Assign to (select multiple to run in parallel) *")}</span>
         ${
           agents.length > 4
-            ? `<input type="text" id="dispatch-agent-search" class="toolbar-search" style="max-width:240px" placeholder="搜索助手、电脑或状态..." />`
+            ? `<input type="text" id="dispatch-agent-search" class="toolbar-search" style="max-width:240px" placeholder="${escapeHtml(tr("搜索助手、电脑或状态...", "Search agents, devices, or status..."))}" />`
             : ""
         }
       </div>
@@ -390,7 +406,7 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
                   <div class="dispatch-group-title">
                     ${g.device ? deviceAvatar(g.device, { size: "xs" }) : `<span class="avatar avatar-xs avatar-glyph">${uiIcon("sparkles", 10)}</span>`}
                     <span>${escapeHtml(g.title)}</span>
-                    ${g.isLocal ? `<span class="pill pill-primary">本机</span>` : ""}
+                    ${g.isLocal ? `<span class="pill pill-primary">${tr("本机", "Local")}</span>` : ""}
                     <span class="muted">(${g.items.length})</span>
                   </div>
                   <div class="dispatch-options-grid">
@@ -400,9 +416,9 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
               `
                 )
                 .join("")}
-              <div id="dispatch-search-empty" class="empty-box hidden" style="padding:16px">未找到匹配的助手</div>
+              <div id="dispatch-search-empty" class="empty-box hidden" style="padding:16px">${tr("未找到匹配的助手", "No matching agents found")}</div>
             </div>`
-          : `<div class="error-banner">暂无可用的助手，请先接入助手或恢复暂停中的助手。</div>`
+          : `<div class="error-banner">${tr("暂无可用的助手，请先接入助手或恢复暂停中的助手。", "No available agents yet. Connect an agent or resume a paused one first.")}</div>`
       }
     </div>
 
@@ -418,45 +434,53 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
 
     <div id="dispatch-summarize-box" class="summarize-box ${checkedCount >= 2 ? "" : "hidden"}">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span style="font-size:12px;font-weight:600">已选 <span id="dispatch-selected-count">${checkedCount}</span> 位助手并行处理 — 完成后是否自动汇总？</span>
+        <span style="font-size:12px;font-weight:600">${
+          isEn()
+            ? `<span id="dispatch-selected-count">${checkedCount}</span> agents selected in parallel — auto-synthesize when done?`
+            : `已选 <span id="dispatch-selected-count">${checkedCount}</span> 位助手并行处理 — 完成后是否自动汇总？`
+        }</span>
       </div>
       <div class="dispatch-grid-2">
         <label class="field">
-          <span>由谁汇总成一份最终总结</span>
+          <span>${tr("由谁汇总成一份最终总结", "Synthesize final report with")}</span>
           <select name="summarize_by" id="dispatch-summarize-select">
-            <option value="" ${!defaultSum ? "selected" : ""}>各自单独回复，不自动汇总（默认）</option>
+            <option value="" ${!defaultSum ? "selected" : ""}>${tr("各自单独回复，不自动汇总（默认）", "Reply separately, no auto-synthesis (default)")}</option>
             ${agents
               .map(
                 (a) =>
-                  `<option value="${escapeHtml(a.id)}" ${defaultSum === a.id ? "selected" : ""}>交给「${escapeHtml(agentDisplayName(a, a.id))}」汇总${a.role === "leader" ? "（总管）" : ""}</option>`
+                  `<option value="${escapeHtml(a.id)}" ${defaultSum === a.id ? "selected" : ""}>${
+                    isEn()
+                      ? `Synthesize with "${escapeHtml(agentDisplayName(a, a.id))}"${a.role === "leader" ? " (Leader)" : ""}`
+                      : `交给「${escapeHtml(agentDisplayName(a, a.id))}」汇总${a.role === "leader" ? "（总管）" : ""}`
+                  }</option>`
               )
               .join("")}
           </select>
         </label>
         <label class="field">
-          <span>汇总要求（可选）</span>
-          <input type="text" name="summarize_prompt" value="${escapeHtml(draftSummarizePrompt)}" placeholder="默认：对比去重后输出完整总结" />
+          <span>${tr("汇总要求（可选）", "Synthesis instructions (optional)")}</span>
+          <input type="text" name="summarize_prompt" value="${escapeHtml(draftSummarizePrompt)}" placeholder="${escapeHtml(tr("默认：对比去重后输出完整总结", "Default: compare, deduplicate, and produce one complete summary"))}" />
         </label>
       </div>
     </div>
 
     <details class="adv-details" id="dispatch-advanced-details" ${hasAdvDraft ? "open" : ""}>
-      <summary>高级选项（模型、思考等级、标题与优先级）</summary>
+      <summary>${tr("高级选项（模型、思考等级、标题与优先级）", "Advanced options (model, thinking level, title & priority)")}</summary>
       <div class="stack-sm" style="margin-top:8px">
         <div id="dispatch-quick-opts" class="dispatch-quick-opts">
           ${renderQuickModelThinkingRow(agents, selectedTargets)}
         </div>
         <label class="field">
-          <span>任务标题（可选，留空会自动截取正文）</span>
-          <input type="text" name="title" value="${escapeHtml(draftTitle)}" placeholder="例如：帮我调研下周分享主题" />
+          <span>${tr("任务标题（可选，留空会自动截取正文）", "Task title (optional; auto-generated from goal if blank)")}</span>
+          <input type="text" name="title" value="${escapeHtml(draftTitle)}" placeholder="${escapeHtml(tr("例如：帮我调研下周分享主题", "e.g. Research next week's presentation topic"))}" />
         </label>
         <div class="dispatch-grid-2">
           <label class="field">
-            <span>关联记录编号（留空新建）</span>
-            <input type="text" name="context_id" value="${escapeHtml(contextId)}" placeholder="自动生成" />
+            <span>${tr("关联记录编号（留空新建）", "Thread ID (leave blank for a new thread)")}</span>
+            <input type="text" name="context_id" value="${escapeHtml(contextId)}" placeholder="${escapeHtml(tr("自动生成", "Auto-generated"))}" />
           </label>
           <label class="field">
-            <span>优先级 (1-10)</span>
+            <span>${tr("优先级 (1-10)", "Priority (1–10)")}</span>
             <input type="number" name="priority" min="1" max="10" value="5" />
           </label>
         </div>
@@ -466,18 +490,18 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
     ${
       !contextId
         ? `<details class="adv-details dispatch-more-modes">
-            <summary>需要使用多步协作模板或自定义步骤？</summary>
+            <summary>${tr("需要使用多步协作模板或自定义步骤？", "Need a multi-step playbook or custom steps?")}</summary>
             <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
-              <button type="button" class="btn btn-sm btn-secondary" data-dispatch-mode="template">按场景模板协作</button>
-              <button type="button" class="btn btn-sm btn-secondary" data-dispatch-mode="custom">自定义多步协作</button>
-              <span class="muted" style="font-size:12px">切换时会保留已填写的目标、附件与选择。</span>
+              <button type="button" class="btn btn-sm btn-secondary" data-dispatch-mode="template">${tr("按场景模板协作", "Use a Playbook")}</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-dispatch-mode="custom">${tr("自定义多步协作", "Custom Multi-Step")}</button>
+              <span class="muted" style="font-size:12px">${tr("切换时会保留已填写的目标、附件与选择。", "Your goal, attachments, and selections are preserved when switching.")}</span>
             </div>
           </details>`
         : ""
     }
 
     <div class="row-between" style="flex-wrap:wrap;gap:8px">
-      <span class="muted" style="font-size:12px">直接发给 1 位时不会自动拆分；选多位时可按需指定汇总者。</span>
+      <span class="muted" style="font-size:12px">${tr("直接发给 1 位时不会自动拆分；选多位时可按需指定汇总者。", "Sending to 1 agent runs directly; with multiple agents, you can optionally choose a synthesizer.")}</span>
       <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>${submitLabel}</button>
     </div>
   `;
@@ -485,7 +509,7 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
 
 function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } = {}) {
   if (!playbooks.length) {
-    return `<div class="empty-box">暂无可用协作模板，请切换为「自定义多步协作」自己编排步骤。</div>`;
+    return `<div class="empty-box">${tr("暂无可用协作模板，请切换为「自定义多步协作」自己编排步骤。", "No playbooks available yet. Switch to Custom Multi-Step to build your own steps.")}</div>`;
   }
   const activePb = playbooks.find((p) => p.id === store.dispatchPlaybookId) || playbooks[0];
   if (tplLastPlaybookId !== activePb.id) {
@@ -494,15 +518,29 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
     tplSkippedSteps = new Set();
     tplConfirmOverrides = {};
     tplInstructionOverrides = {};
+    tplDefaultInstructions = {};
     for (const st of activePb.steps || []) {
       tplConfirmOverrides[st.key] = Boolean(st.confirm_after);
       tplInstructionOverrides[st.key] = st.instruction || "";
+      tplDefaultInstructions[st.key] = st.instruction || "";
+    }
+  } else {
+    // 切换界面语言时仅更新未手工改写过的默认步骤说明，保留用户编辑。
+    for (const st of activePb.steps || []) {
+      const nextDefault = st.instruction || "";
+      const prevDefault = tplDefaultInstructions[st.key];
+      if (prevDefault !== undefined && prevDefault !== nextDefault) {
+        if (tplInstructionOverrides[st.key] === prevDefault) {
+          tplInstructionOverrides[st.key] = nextDefault;
+        }
+        tplDefaultInstructions[st.key] = nextDefault;
+      }
     }
   }
 
   return `
     <div class="field">
-      <span>1. 选择协作场景模板</span>
+      <span>${tr("1. 选择协作场景模板", "1. Choose a playbook")}</span>
       <div class="playbook-grid">
         ${playbooks
           .map(
@@ -510,7 +548,7 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
           <button type="button" class="playbook-card ${pb.id === activePb.id ? "selected" : ""}" data-select-playbook="${escapeHtml(pb.id)}">
             <div class="row-between">
               <strong style="font-size:13px">${escapeHtml(pb.icon || "✨")} ${escapeHtml(pb.name)}</strong>
-              <span class="tag-subtle">${pb.builtin ? "内置" : "自定义"}</span>
+              <span class="tag-subtle">${pb.builtin ? tr("内置", "Built-in") : tr("自定义", "Custom")}</span>
             </div>
             <div class="muted" style="font-size:11px;line-height:1.4">${escapeHtml(pb.description || "")}</div>
             <div class="muted" style="font-size:11px;margin-top:2px">${(pb.steps || []).map((s, idx) => `${idx + 1}.${escapeHtml(s.name)}`).join(" → ")}</div>
@@ -522,19 +560,19 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
     </div>
 
     <label class="field">
-      <span>2. 写下这次协作的总目标 *</span>
-      <textarea name="goal_text" rows="3" placeholder="例如：调研市面上主流个人知识库方案并给出一份对比报告..." required>${escapeHtml(draftGoal)}</textarea>
+      <span>${tr("2. 写下这次协作的总目标 *", "2. Overall goal *")}</span>
+      <textarea name="goal_text" rows="3" placeholder="${escapeHtml(tr("例如：调研市面上主流个人知识库方案并给出一份对比报告...", "e.g. Research top personal knowledge base tools and write a comparison report..."))}" required>${escapeHtml(draftGoal)}</textarea>
     </label>
 
     ${renderAttachmentsDropzone()}
 
     <div class="field">
       <div class="row-between" style="flex-wrap:wrap;gap:6px">
-        <span>3. 检查每一步由谁负责（上一步结果会自动完整交给下一步）</span>
+        <span>${tr("3. 检查每一步由谁负责（上一步结果会自动完整交给下一步）", "3. Assign each step (each step's full output passes to the next)")}</span>
         ${
           activePb.builtin
-            ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-reset-playbook" data-pb-id="${escapeHtml(activePb.id)}">恢复默认配置</button>`
-            : `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" id="btn-delete-playbook" data-pb-id="${escapeHtml(activePb.id)}">删除此模板</button>`
+            ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-reset-playbook" data-pb-id="${escapeHtml(activePb.id)}">${tr("恢复默认配置", "Reset Defaults")}</button>`
+            : `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" id="btn-delete-playbook" data-pb-id="${escapeHtml(activePb.id)}">${tr("删除此模板", "Delete Playbook")}</button>`
         }
       </div>
       <div class="stack-sm">
@@ -548,20 +586,20 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
               <div class="step-editor-card ${isSkipped ? "is-skipped" : ""}">
                 <div class="row-between" style="flex-wrap:wrap;gap:6px">
                   <div class="row" style="gap:6px">
-                    <strong>第 ${idx + 1} 步 · ${escapeHtml(st.name)}</strong>
-                    <span class="pill ${st.mode === "parallel" || selectedSet.size > 1 ? "pill-primary" : ""}">${st.mode === "parallel" || selectedSet.size > 1 ? "多人并行" : "单步接力"}</span>
-                    ${st.optional ? `<span class="tag-subtle">可选</span>` : ""}
+                    <strong>${isEn() ? `Step ${idx + 1} · ${escapeHtml(st.name)}` : `第 ${idx + 1} 步 · ${escapeHtml(st.name)}`}</strong>
+                    <span class="pill ${st.mode === "parallel" || selectedSet.size > 1 ? "pill-primary" : ""}">${st.mode === "parallel" || selectedSet.size > 1 ? tr("多人并行", "Parallel") : tr("单步接力", "Single")}</span>
+                    ${st.optional ? `<span class="tag-subtle">${tr("可选", "Optional")}</span>` : ""}
                   </div>
                   <div class="row" style="gap:10px">
                     <label class="row" style="font-size:12px;cursor:pointer;gap:4px">
                       <input type="checkbox" data-tpl-confirm="${escapeHtml(st.key)}" ${confirmOn ? "checked" : ""} ${isSkipped ? "disabled" : ""} />
-                      <span>完成后等我确认</span>
+                      <span>${tr("完成后等我确认", "Wait for my approval")}</span>
                     </label>
                     ${
                       st.optional
                         ? `<label class="row" style="font-size:12px;cursor:pointer;gap:4px">
                             <input type="checkbox" data-tpl-skip="${escapeHtml(st.key)}" ${isSkipped ? "checked" : ""} />
-                            <span>跳过此步</span>
+                            <span>${tr("跳过此步", "Skip step")}</span>
                           </label>`
                         : ""
                     }
@@ -570,7 +608,7 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
 
                 ${
                   isSkipped
-                    ? `<div class="muted" style="font-size:12px">已跳过此步，将自动把上一步结果转给下一步。</div>`
+                    ? `<div class="muted" style="font-size:12px">${tr("已跳过此步，将自动把上一步结果转给下一步。", "Skipped—the previous step's output will pass directly to the next step.")}</div>`
                     : `${renderAgentPills({
                         agents,
                         devices,
@@ -581,7 +619,7 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
                         dataValue: st.key,
                       })}
                       <details class="adv-details">
-                        <summary>微调这一步的具体要求</summary>
+                        <summary>${tr("微调这一步的具体要求", "Customize instructions for this step")}</summary>
                         <textarea rows="2" data-tpl-instr="${escapeHtml(st.key)}">${escapeHtml(instrVal)}</textarea>
                       </details>`
                 }
@@ -596,10 +634,10 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
       <div class="row" style="flex-wrap:wrap;gap:12px">
         <label class="row" style="font-size:12px;cursor:pointer">
           <input type="checkbox" name="save_step_defaults" value="1" />
-          <span>记住这次的助手分配到该模板，下次直接一键用</span>
+          <span>${tr("记住这次的助手分配到该模板，下次直接一键用", "Save this agent assignment as the default for this playbook")}</span>
         </label>
       </div>
-      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>按模板开始协作</button>
+      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>${tr("按模板开始协作", "Start Playbook Workflow")}</button>
     </div>
   `;
 }
@@ -607,7 +645,7 @@ function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } 
 function renderCustomStepModelHtml(idx, st, agentMap) {
   const stepAgents = Array.isArray(st?.agents) ? st.agents : [];
   if (stepAgents.length >= 2) {
-    return `<div class="muted dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px">多位并行将各自使用自身默认模型与思考等级</div>`;
+    return `<div class="muted dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px">${tr("多位并行将各自使用自身默认模型与思考等级", "Parallel agents each use their own default model and thinking level.")}</div>`;
   }
   if (stepAgents.length !== 1) return "";
   const targetAgent = agentMap.get(stepAgents[0]) || null;
@@ -626,39 +664,40 @@ function renderCustomStepModelHtml(idx, st, agentMap) {
 }
 
 function renderCustomModeBody(agents, { devices = [], tasks = [] } = {}) {
+  const stepsList = ensureCustomSteps();
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   return `
     <label class="field">
-      <span>1. 写下协作总目标 *</span>
-      <textarea name="goal_text" rows="3" placeholder="描述最终要达成的目标，各步骤会围绕这个总目标接力推进..." required>${escapeHtml(draftGoal)}</textarea>
+      <span>${tr("1. 写下协作总目标 *", "1. Overall workflow goal *")}</span>
+      <textarea name="goal_text" rows="3" placeholder="${escapeHtml(tr("描述最终要达成的目标，各步骤会围绕这个总目标接力推进...", "Describe the final goal; each step will build toward it in sequence..."))}" required>${escapeHtml(draftGoal)}</textarea>
     </label>
 
     ${renderAttachmentsDropzone()}
 
     <div class="field">
       <div class="row-between" style="flex-wrap:wrap;gap:6px">
-        <span>2. 编排协作步骤（每步选 1 位串行接力，选多位并行处理）</span>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-custom-step">+ 添加下一步</button>
+        <span>${tr("2. 编排协作步骤（每步选 1 位串行接力，选多位并行处理）", "2. Arrange steps (pick 1 agent for handoff, or multiple to run in parallel)")}</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-custom-step">${tr("+ 添加下一步", "+ Add Step")}</button>
       </div>
       <div class="stack-sm">
-        ${customSteps
+        ${stepsList
           .map((st, idx) => {
             const selectedSet = new Set(st.agents || []);
             return `
               <div class="step-editor-card">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
                   <div class="row" style="flex:1;min-width:180px">
-                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}" data-custom-step-badge="${idx}">第 ${idx + 1} 步</span>
-                    <input type="text" data-custom-step-name="${idx}" value="${escapeHtml(st.name)}" placeholder="步骤名称，如：搜集资料 / 写初稿 / 汇总" style="max-width:240px" required />
+                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}" data-custom-step-badge="${idx}">${isEn() ? `Step ${idx + 1}` : `第 ${idx + 1} 步`}</span>
+                    <input type="text" data-custom-step-name="${idx}" value="${escapeHtml(st.name)}" placeholder="${escapeHtml(tr("步骤名称，如：搜集资料 / 写初稿 / 汇总", "Step name, e.g. Research / Draft / Synthesize"))}" style="max-width:240px" required />
                   </div>
                   <div class="row" style="gap:8px">
                     <label class="row" style="font-size:12px;cursor:pointer;gap:4px">
                       <input type="checkbox" data-custom-step-confirm="${idx}" ${st.confirm_after ? "checked" : ""} />
-                      <span>完成后等我确认</span>
+                      <span>${tr("完成后等我确认", "Wait for my approval")}</span>
                     </label>
                     ${
-                      customSteps.length > 1
-                        ? `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-remove-custom-step="${idx}">移除</button>`
+                      stepsList.length > 1
+                        ? `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-remove-custom-step="${idx}">${tr("移除", "Remove")}</button>`
                         : ""
                     }
                   </div>
@@ -675,7 +714,7 @@ function renderCustomModeBody(agents, { devices = [], tasks = [] } = {}) {
                 <div data-custom-step-model-slot="${idx}">
                   ${renderCustomStepModelHtml(idx, st, agentMap)}
                 </div>
-                <input type="text" data-custom-step-instr="${idx}" value="${escapeHtml(st.instruction || "")}" placeholder="这一步具体要做什么（可选，留空自动继承总目标或上一步结果）" />
+                <input type="text" data-custom-step-instr="${idx}" value="${escapeHtml(st.instruction || "")}" placeholder="${escapeHtml(tr("这一步具体要做什么（可选，留空自动继承总目标或上一步结果）", "Instructions for this step (optional; inherits the overall goal or previous output if blank)"))}" />
               </div>
             `;
           })
@@ -687,11 +726,11 @@ function renderCustomModeBody(agents, { devices = [], tasks = [] } = {}) {
       <div class="row" style="flex-wrap:wrap;gap:10px">
         <label class="row" style="font-size:12px;cursor:pointer">
           <input type="checkbox" name="save_as_playbook" id="chk-save-as-playbook" value="1" />
-          <span>存为常用模板</span>
+          <span>${tr("存为常用模板", "Save as playbook")}</span>
         </label>
-        <input type="text" name="playbook_name" id="input-save-playbook-name" placeholder="给模板起个名字..." style="width:180px" />
+        <input type="text" name="playbook_name" id="input-save-playbook-name" placeholder="${escapeHtml(tr("给模板起个名字...", "Playbook name..."))}" style="width:180px" />
       </div>
-      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>开始多步协作</button>
+      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>${tr("开始多步协作", "Start Workflow")}</button>
     </div>
   `;
 }
@@ -710,7 +749,7 @@ export function renderDispatchModal(root, refreshFn) {
   const agents = sortAgentsForDisplay((store.state?.agents || []).filter((a) => a.enabled));
   const devices = store.state?.devices || [];
   const tasks = store.state?.tasks || [];
-  const playbooks = store.state?.playbooks || [];
+  const playbooks = (store.state?.playbooks || []).map((pb) => localizePlaybook(pb));
   const groups = groupAgentsByDevice(agents, devices);
   const explicitPreselect = Array.isArray(store.dispatchPreselect)
     ? store.dispatchPreselect.filter((id) => agents.some((a) => a.id === id))
@@ -722,25 +761,31 @@ export function renderDispatchModal(root, refreshFn) {
   const leaderHint = !contextId && !selectedTargets.size ? dispatchLeaderHint(agents, { devices, tasks }) : "";
 
   const modeHints = {
-    template: "按预设套路分步接力，关键节点可停下等你确认。",
-    custom: "按需要自由增删协作步骤，上一步完整结果与附件会自动交给下一步。",
+    template: tr(
+      "按预设套路分步接力，关键节点可停下等你确认。",
+      "Follow a preset multi-step playbook with optional approval checkpoints."
+    ),
+    custom: tr(
+      "按需要自由增删协作步骤，上一步完整结果与附件会自动交给下一步。",
+      "Add or remove steps freely—each step's full output and attachments pass automatically to the next."
+    ),
   };
 
   root.innerHTML = `
     <div class="modal-backdrop" data-dispatch-backdrop>
       <div class="modal-card dispatch-modal-card">
         <div class="row-between" style="margin-bottom:12px">
-          <h2 style="margin:0;font-size:18px">${contextId ? "在当前记录继续发一次任务" : "发起新任务"}</h2>
-          <button type="button" class="btn btn-ghost btn-sm" id="dispatch-close">关闭</button>
+          <h2 style="margin:0;font-size:18px">${contextId ? tr("在当前记录继续发一次任务", "Send Follow-up Task in This Thread") : tr("发起新任务", "New Task")}</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="dispatch-close">${tr("关闭", "Close")}</button>
         </div>
 
         ${
           !contextId && mode !== "quick"
             ? `<div class="stack-sm" style="margin-bottom:14px">
                 <div class="filter-bar">
-                  <button type="button" class="filter-chip" data-dispatch-mode="quick">返回直接发任务</button>
-                  <button type="button" class="filter-chip ${mode === "template" ? "active" : ""}" data-dispatch-mode="template">按场景模板协作</button>
-                  <button type="button" class="filter-chip ${mode === "custom" ? "active" : ""}" data-dispatch-mode="custom">自定义多步协作</button>
+                  <button type="button" class="filter-chip" data-dispatch-mode="quick">${tr("返回直接发任务", "Back to Direct Task")}</button>
+                  <button type="button" class="filter-chip ${mode === "template" ? "active" : ""}" data-dispatch-mode="template">${tr("按场景模板协作", "Playbook")}</button>
+                  <button type="button" class="filter-chip ${mode === "custom" ? "active" : ""}" data-dispatch-mode="custom">${tr("自定义多步协作", "Custom Multi-Step")}</button>
                 </div>
                 <div class="muted" style="font-size:12px">${escapeHtml(modeHints[mode] || "")}</div>
               </div>`
@@ -769,19 +814,20 @@ export function renderDispatchModal(root, refreshFn) {
   root.querySelector("#dispatch-close")?.addEventListener("click", closeModal);
 
   const syncCustomStepInputs = () => {
+    const stepsList = ensureCustomSteps();
     root.querySelectorAll("[data-custom-step-name]").forEach((el) => {
       const i = Number(el.getAttribute("data-custom-step-name"));
-      if (customSteps[i]) customSteps[i].name = el.value;
+      if (stepsList[i]) stepsList[i].name = el.value;
     });
     root.querySelectorAll("[data-custom-step-instr]").forEach((el) => {
       const i = Number(el.getAttribute("data-custom-step-instr"));
-      if (customSteps[i]) customSteps[i].instruction = el.value;
+      if (stepsList[i]) stepsList[i].instruction = el.value;
     });
     root.querySelectorAll("[data-custom-step-confirm]").forEach((el) => {
       const i = Number(el.getAttribute("data-custom-step-confirm"));
-      if (customSteps[i]) customSteps[i].confirm_after = el.checked;
+      if (stepsList[i]) stepsList[i].confirm_after = el.checked;
     });
-    customSteps.forEach((st, i) => {
+    stepsList.forEach((st, i) => {
       const chks = root.querySelectorAll(`[data-custom-step-agent="${i}"]:checked`);
       if (chks.length || root.querySelector(`[data-custom-step-agent="${i}"]`)) {
         st.agents = Array.from(chks).map((c) => c.value);
@@ -913,7 +959,9 @@ export function renderDispatchModal(root, refreshFn) {
         const val = draftModel.trim();
         const check = isModelInAgentCatalog(single, val);
         if (!check.valid) {
-          hintEl.textContent = `提示：「${val}」不在该节点已上报的模型目录中（可用：${check.available.slice(0, 6).join("、")}）`;
+          hintEl.textContent = isEn()
+            ? `Note: "${val}" is not in this agent's reported model catalog (available: ${check.available.slice(0, 6).join(", ")})`
+            : `提示：「${val}」不在该节点已上报的模型目录中（可用：${check.available.slice(0, 6).join("、")}）`;
           hintEl.classList.remove("hidden");
         } else {
           hintEl.textContent = "";
@@ -958,8 +1006,8 @@ export function renderDispatchModal(root, refreshFn) {
       opts?.classList?.toggle("hidden", !draftCoordinatorEnabled);
       if (explainEl) {
         explainEl.textContent = draftCoordinatorEnabled
-          ? "已开启自主分派：总管可向其他已启用助手派发子任务并共享附件，完成后自动汇总。"
-          : "未勾选时为直接交给它本人处理，不会自动拆分子任务或转交附件给其他助手。";
+          ? tr("已开启自主分派：总管可向其他已启用助手派发子任务并共享附件，完成后自动汇总。", "Auto-coordination enabled: the Leader can delegate subtasks to other enabled agents, share attachments, and synthesize results.")
+          : tr("未勾选时为直接交给它本人处理，不会自动拆分子任务或转交附件给其他助手。", "Unchecked: handled directly by this agent without splitting subtasks or forwarding attachments.");
       }
     });
     root.querySelector("#dispatch-coord-max-rounds")?.addEventListener("input", (e) => {
@@ -1013,7 +1061,7 @@ export function renderDispatchModal(root, refreshFn) {
       if (ta) ta.required = !scriptBoxAfter.isScript;
     }
     const submitBtnEl = root.querySelector("#dispatch-submit-btn");
-    if (submitBtnEl) submitBtnEl.textContent = scriptBoxAfter.isScript ? "立即运行" : "立即发送";
+    if (submitBtnEl) submitBtnEl.textContent = scriptBoxAfter.isScript ? tr("立即运行", "Run Now") : tr("立即发送", "Send Task");
 
     const optsBox = root.querySelector("#dispatch-quick-opts");
     if (optsBox) {
@@ -1078,7 +1126,7 @@ export function renderDispatchModal(root, refreshFn) {
     try {
       await api.resetPlaybook(id);
       tplLastPlaybookId = "";
-      showToast("已恢复模板默认配置");
+      showToast(tr("已恢复模板默认配置", "Playbook reset to defaults"));
       await refreshFn();
       renderDispatchModal(root, refreshFn);
     } catch (err) {
@@ -1088,12 +1136,12 @@ export function renderDispatchModal(root, refreshFn) {
 
   root.querySelector("#btn-delete-playbook")?.addEventListener("click", async (e) => {
     const id = e.currentTarget.getAttribute("data-pb-id");
-    if (!confirm("确认删除这个自定义模板吗？")) return;
+    if (!confirm(tr("确认删除这个自定义模板吗？", "Delete this custom playbook?"))) return;
     try {
       await api.deletePlaybook(id);
       tplLastPlaybookId = "";
       setState({ dispatchPlaybookId: "" });
-      showToast("模板已删除");
+      showToast(tr("模板已删除", "Playbook deleted"));
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);
@@ -1103,7 +1151,8 @@ export function renderDispatchModal(root, refreshFn) {
   // 模式 3（自定义多步协作）事件
   const customAgentMap = new Map(agents.map((a) => [a.id, a]));
   const bindOneCustomStepModel = (idx) => {
-    const st = customSteps[idx];
+    const stepsList = ensureCustomSteps();
+    const st = stepsList[idx];
     if (!st || (st.agents || []).length !== 1) return;
     const targetAgent = customAgentMap.get(st.agents[0]) || null;
     bindAgentModelThinkingPair({
@@ -1117,33 +1166,34 @@ export function renderDispatchModal(root, refreshFn) {
       warnId: `custom-step-${idx}-model-warn`,
       initialThinking: st.thinking_level || "",
       onModelChange: (m) => {
-        if (customSteps[idx]) customSteps[idx].model = m;
+        if (stepsList[idx]) stepsList[idx].model = m;
       },
       onThinkingChange: (lv) => {
-        if (customSteps[idx]) customSteps[idx].thinking_level = lv;
+        if (stepsList[idx]) stepsList[idx].thinking_level = lv;
       },
     });
   };
 
   if (mode === "custom") {
-    customSteps.forEach((_, idx) => bindOneCustomStepModel(idx));
+    const stepsList = ensureCustomSteps();
+    stepsList.forEach((_, idx) => bindOneCustomStepModel(idx));
     root.querySelectorAll("[data-custom-step-agent]").forEach((chk) => {
       chk.addEventListener("change", () => {
         const idx = Number(chk.getAttribute("data-custom-step-agent"));
-        if (!customSteps[idx]) return;
-        const prevAgents = [...(customSteps[idx].agents || [])];
+        if (!stepsList[idx]) return;
+        const prevAgents = [...(stepsList[idx].agents || [])];
         const checked = Array.from(root.querySelectorAll(`[data-custom-step-agent="${idx}"]:checked`)).map((el) => el.value);
         const nextAgents = [...new Set(checked)];
-        customSteps[idx].agents = nextAgents;
+        stepsList[idx].agents = nextAgents;
         if (nextAgents.length !== 1 || (prevAgents.length === 1 && prevAgents[0] !== nextAgents[0])) {
-          customSteps[idx].model = "";
-          customSteps[idx].thinking_level = "";
+          stepsList[idx].model = "";
+          stepsList[idx].thinking_level = "";
         }
         const badgeEl = root.querySelector(`[data-custom-step-badge="${idx}"]`);
         if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", nextAgents.length > 1);
         const slot = root.querySelector(`[data-custom-step-model-slot="${idx}"]`);
         if (slot) {
-          slot.innerHTML = renderCustomStepModelHtml(idx, customSteps[idx], customAgentMap);
+          slot.innerHTML = renderCustomStepModelHtml(idx, stepsList[idx], customAgentMap);
           bindOneCustomStepModel(idx);
         }
       });
@@ -1152,17 +1202,19 @@ export function renderDispatchModal(root, refreshFn) {
 
   root.querySelector("#btn-add-custom-step")?.addEventListener("click", () => {
     syncAllDrafts();
-    const n = customSteps.length + 1;
-    customSteps.push({ key: nextCustomStepKey(), name: `第 ${n} 步`, agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" });
+    const stepsList = ensureCustomSteps();
+    const n = stepsList.length + 1;
+    stepsList.push({ key: nextCustomStepKey(), name: defaultCustomStepName(n), agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" });
     renderDispatchModal(root, refreshFn);
   });
 
   root.querySelectorAll("[data-remove-custom-step]").forEach((btn) => {
     btn.addEventListener("click", () => {
       syncAllDrafts();
+      const stepsList = ensureCustomSteps();
       const i = Number(btn.getAttribute("data-remove-custom-step"));
-      if (customSteps.length > 1 && Number.isInteger(i)) {
-        customSteps.splice(i, 1);
+      if (stepsList.length > 1 && Number.isInteger(i)) {
+        stepsList.splice(i, 1);
         renderDispatchModal(root, refreshFn);
       }
     });
@@ -1173,12 +1225,16 @@ export function renderDispatchModal(root, refreshFn) {
     e.preventDefault();
     const fd = new FormData(e.target);
     const submitBtn = root.querySelector("#dispatch-submit-btn");
-    const origBtnText = submitBtn?.textContent || "立即发送";
+    const origBtnText = submitBtn?.textContent || tr("立即发送", "Send Task");
 
     const uploadAllPending = () =>
       uploadFilesToAttachments(pendingFiles, {
         onProgress: (cur, total) => {
-          if (submitBtn) submitBtn.textContent = `正在上传附件 (${cur}/${total})...`;
+          if (submitBtn) {
+            submitBtn.textContent = isEn()
+              ? `Uploading attachments (${cur}/${total})...`
+              : `正在上传附件 (${cur}/${total})...`;
+          }
         },
       });
 
@@ -1186,7 +1242,7 @@ export function renderDispatchModal(root, refreshFn) {
       if (mode === "quick") {
         const targets = fd.getAll("targets").map(String).filter(Boolean);
         if (!targets.length) {
-          showToast("请至少勾选 1 位执行助手", true);
+          showToast(tr("请至少勾选 1 位执行助手", "Please select at least one agent"), true);
           return;
         }
         const singleTarget = targets.length === 1 ? agents.find((a) => a.id === targets[0]) || null : null;
@@ -1213,7 +1269,7 @@ export function renderDispatchModal(root, refreshFn) {
         }
         if (submitBtn) submitBtn.disabled = true;
         const uploadedAttachments = await uploadAllPending();
-        if (submitBtn) submitBtn.textContent = "正在发送...";
+        if (submitBtn) submitBtn.textContent = tr("正在发送...", "Sending...");
 
         const isSingleScript = isScriptAgent(singleTarget);
         const summarizeBy = !isSingleScript && targets.length >= 2 ? String(fd.get("summarize_by") || "").trim() : "";
@@ -1239,7 +1295,12 @@ export function renderDispatchModal(root, refreshFn) {
             if (spec?.type === "integer" || spec?.type === "number") {
               const n = Number(str);
               if (!Number.isFinite(n) || (spec.type === "integer" && !Number.isInteger(n))) {
-                showToast(`参数「${name}」必须是${spec.type === "integer" ? "整数" : "数字"}`, true);
+                showToast(
+                  isEn()
+                    ? `Parameter "${name}" must be ${spec.type === "integer" ? "an integer" : "a number"}`
+                    : `参数「${name}」必须是${spec.type === "integer" ? "整数" : "数字"}`,
+                  true
+                );
                 if (submitBtn) submitBtn.disabled = false;
                 return;
               }
@@ -1252,7 +1313,13 @@ export function renderDispatchModal(root, refreshFn) {
         }
         const res = await api.dispatchTask({
           to: targets,
-          title: String(fd.get("title") || "").trim() || (isSingleScript ? `运行 ${singleTarget.name || singleTarget.id}` : ""),
+          title:
+            String(fd.get("title") || "").trim() ||
+            (isSingleScript
+              ? isEn()
+                ? `Run ${singleTarget.name || singleTarget.id}`
+                : `运行 ${singleTarget.name || singleTarget.id}`
+              : ""),
           input_text: String(fd.get("input_text") || "").trim(),
           context_id: String(fd.get("context_id") || "").trim() || undefined,
           ...(modelVal ? { model: modelVal } : {}),
@@ -1266,13 +1333,24 @@ export function renderDispatchModal(root, refreshFn) {
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         resetDispatchModalState();
-        const warnSuffix = Array.isArray(res.warnings) && res.warnings.length ? `（提示：${res.warnings[0]}）` : "";
+        const warnSuffix =
+          Array.isArray(res.warnings) && res.warnings.length
+            ? isEn()
+              ? ` (Note: ${res.warnings[0]})`
+              : `（提示：${res.warnings[0]}）`
+            : "";
         showToast(
           res.workflow_run
-            ? `已发起多人并行 + 自动汇总协作${warnSuffix}`
+            ? isEn()
+              ? `Parallel workflow with auto-synthesis started${warnSuffix}`
+              : `已发起多人并行 + 自动汇总协作${warnSuffix}`
             : coordinatorPayload
-              ? `已启动负责人异步协作${warnSuffix}`
-              : `已派发 ${res.tasks.length} 个任务${warnSuffix}`
+              ? isEn()
+                ? `Leader-coordinated workflow started${warnSuffix}`
+                : `已启动负责人异步协作${warnSuffix}`
+              : isEn()
+                ? `Dispatched ${res.tasks.length} task${res.tasks.length === 1 ? "" : "s"}${warnSuffix}`
+                : `已派发 ${res.tasks.length} 个任务${warnSuffix}`
         );
         setState({
           showDispatchModal: false,
@@ -1294,7 +1372,7 @@ export function renderDispatchModal(root, refreshFn) {
         if (!activePb) return;
         const goalText = String(fd.get("goal_text") || "").trim();
         if (!goalText) {
-          showToast("请先写下协作总目标", true);
+          showToast(tr("请先写下协作总目标", "Please enter an overall workflow goal"), true);
           return;
         }
         const activeSteps = [];
@@ -1302,7 +1380,12 @@ export function renderDispatchModal(root, refreshFn) {
           if (tplSkippedSteps.has(st.key)) continue;
           const ags = (tplStepAgents[st.key] || []).filter(Boolean);
           if (!ags.length) {
-            showToast(`请为「${st.name}」至少选择 1 位执行助手`, true);
+            showToast(
+              isEn()
+                ? `Please select at least one agent for "${st.name}"`
+                : `请为「${st.name}」至少选择 1 位执行助手`,
+              true
+            );
             return;
           }
           activeSteps.push({
@@ -1316,13 +1399,13 @@ export function renderDispatchModal(root, refreshFn) {
           });
         }
         if (!activeSteps.length) {
-          showToast("不能跳过全部步骤，请至少保留 1 步", true);
+          showToast(tr("不能跳过全部步骤，请至少保留 1 步", "Cannot skip all steps—keep at least one step"), true);
           return;
         }
 
         if (submitBtn) submitBtn.disabled = true;
         const uploadedAttachments = await uploadAllPending();
-        if (submitBtn) submitBtn.textContent = "正在启动协作...";
+        if (submitBtn) submitBtn.textContent = tr("正在启动协作...", "Starting workflow...");
         const res = await api.startWorkflow({
           playbook_id: activePb.id,
           goal_text: goalText,
@@ -1331,18 +1414,29 @@ export function renderDispatchModal(root, refreshFn) {
         });
         if (fd.get("save_step_defaults") === "1") {
           try {
-            const updatedSteps = (activePb.steps || []).map((st) => ({
+            // 仅回写默认分配与确认门控到原始模板定义，避免把英文显示层文案写进内置模板库记录。
+            const rawPb = (store.state?.playbooks || []).find((p) => p.id === activePb.id) || activePb;
+            const updatedSteps = (rawPb.steps || []).map((st) => ({
               ...st,
               default_agents: (tplStepAgents[st.key] || st.default_agents || []).filter(Boolean),
               confirm_after: tplConfirmOverrides[st.key] !== undefined ? Boolean(tplConfirmOverrides[st.key]) : Boolean(st.confirm_after),
             }));
             await api.updatePlaybook(activePb.id, { steps: updatedSteps });
           } catch (saveErr) {
-            showToast(`协作已启动，但保存默认分配失败：${saveErr.message}`, true);
+            showToast(
+              isEn()
+                ? `Workflow started, but saving default assignments failed: ${saveErr.message}`
+                : `协作已启动，但保存默认分配失败：${saveErr.message}`,
+              true
+            );
           }
         }
         resetDispatchModalState();
-        showToast(`已按「${activePb.name}」模板启动协作`);
+        showToast(
+          isEn()
+            ? `Started "${activePb.name}" playbook workflow`
+            : `已按「${activePb.name}」模板启动协作`
+        );
         setState({
           showDispatchModal: false,
           dispatchMode: "quick",
@@ -1360,12 +1454,13 @@ export function renderDispatchModal(root, refreshFn) {
 
       if (mode === "custom") {
         syncCustomStepInputs();
+        const stepsList = ensureCustomSteps();
         const goalText = String(fd.get("goal_text") || "").trim();
         if (!goalText) {
-          showToast("请先写下协作总目标", true);
+          showToast(tr("请先写下协作总目标", "Please enter an overall workflow goal"), true);
           return;
         }
-        const stepsPayload = customSteps.map((st, idx) => {
+        const stepsPayload = stepsList.map((st, idx) => {
           const stepAgents = [...new Set((st.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
           const isSingle = stepAgents.length === 1;
           const stepModel = isSingle ? String(st.model || "").trim() : "";
@@ -1375,7 +1470,7 @@ export function renderDispatchModal(root, refreshFn) {
           const stepThinking = isSingle && tState.visible && tState.supported ? String(st.thinking_level || "").trim() : "";
           return {
             key: st.key || `step-${idx + 1}`,
-            name: String(st.name || `第 ${idx + 1} 步`).trim(),
+            name: String(st.name || defaultCustomStepName(idx + 1)).trim(),
             mode: stepAgents.length > 1 ? "parallel" : "single",
             agents: stepAgents,
             instruction: String(st.instruction || "").trim(),
@@ -1387,14 +1482,19 @@ export function renderDispatchModal(root, refreshFn) {
         });
         for (const st of stepsPayload) {
           if (!st.agents.length) {
-            showToast(`请为「${st.name}」至少选择 1 位执行助手`, true);
+            showToast(
+              isEn()
+                ? `Please select at least one agent for "${st.name}"`
+                : `请为「${st.name}」至少选择 1 位执行助手`,
+              true
+            );
             return;
           }
         }
         if (submitBtn) submitBtn.disabled = true;
 
         const uploadedAttachments = await uploadAllPending();
-        if (submitBtn) submitBtn.textContent = "正在启动协作...";
+        if (submitBtn) submitBtn.textContent = tr("正在启动协作...", "Starting workflow...");
         const res = await api.startWorkflow({
           goal_text: goalText,
           steps: stepsPayload,
@@ -1402,19 +1502,30 @@ export function renderDispatchModal(root, refreshFn) {
         });
         if (fd.get("save_as_playbook") === "1") {
           try {
-            const pbName = String(fd.get("playbook_name") || "").trim() || `自定义协作 ${new Date().toLocaleDateString("zh-CN")}`;
+            const pbName =
+              String(fd.get("playbook_name") || "").trim() ||
+              (isEn()
+                ? `Custom Workflow ${new Date().toLocaleDateString("en-US")}`
+                : `自定义协作 ${new Date().toLocaleDateString("zh-CN")}`);
             await api.createPlaybook({
               name: pbName,
               icon: "🧩",
-              description: `${stepsPayload.length} 步多步协作模板`,
+              description: isEn()
+                ? `${stepsPayload.length}-step custom workflow playbook`
+                : `${stepsPayload.length} 步多步协作模板`,
               steps: stepsPayload.map((s) => ({ ...s, default_agents: s.agents })),
             });
           } catch (saveErr) {
-            showToast(`协作已启动，但保存模板失败：${saveErr.message}`, true);
+            showToast(
+              isEn()
+                ? `Workflow started, but saving playbook failed: ${saveErr.message}`
+                : `协作已启动，但保存模板失败：${saveErr.message}`,
+              true
+            );
           }
         }
         resetDispatchModalState();
-        showToast("已启动多步协作");
+        showToast(tr("已启动多步协作", "Multi-step workflow started"));
         setState({
           showDispatchModal: false,
           dispatchMode: "quick",

@@ -2,6 +2,8 @@
 // 安全原则：先过滤危险协议、全部普通文本与属性严格 HTML 转义、禁止原始 HTML 注入；
 // 专为多 Agent 回复设计，保留标识符中的下划线（如 AH_API_TOKEN、to_agent_id）不被误判为斜体。
 
+import { tr } from "./i18n.js";
+
 export function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -77,7 +79,7 @@ export function renderInline(raw) {
     if (bang === "!") {
       const alt = label.trim() || safeUrl;
       return stash(
-        `<a class="md-link md-img-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">[图片: ${escapeHtml(alt)}]</a>`
+        `<a class="md-link md-img-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">[${tr("图片", "Image")}: ${escapeHtml(alt)}]</a>`
       );
     }
     const renderedLabel = applyEmphasis(escapeHtml(label));
@@ -270,7 +272,7 @@ function renderBlocks(text, depth = 0) {
       const codeText = codeLines.join("\n");
       const safeLang = escapeHtml(lang);
       html.push(
-        `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${safeLang || "code"}</span><button type="button" class="md-code-copy" data-md-copy-code>复制</button></div><pre class="md-pre"><code>${escapeHtml(codeText)}</code></pre></div>`
+        `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${safeLang || "code"}</span><button type="button" class="md-code-copy" data-md-copy-code>${tr("复制", "Copy")}</button></div><pre class="md-pre"><code>${escapeHtml(codeText)}</code></pre></div>`
       );
       continue;
     }

@@ -2,6 +2,7 @@
 
 import { resolveAgentAvailability } from "../agent-view-model.js";
 import { agentAvatar } from "../icons.js";
+import { isEn, tr } from "../i18n.js";
 import { agentDisplayName, escapeHtml, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
 
 // 按设备归组：本机与各连接电脑各自成组，独立/云端 Agent 归于末尾组。
@@ -45,7 +46,7 @@ export function groupAgentsByDevice(rawAgents = [], devices = []) {
   if (cloudItems.length) {
     groups.push({
       id: "cloud",
-      title: "云端 / 独立 Agent",
+      title: tr("云端 / 独立 Agent", "Cloud / Standalone Agents"),
       subtitle: "",
       isLocal: false,
       items: cloudItems,
@@ -105,14 +106,17 @@ export function renderAgentPills({
     .filter(Boolean)
     .join(" ");
 
+  const en = isEn();
   return `<div class="step-agent-pills">
     ${visibleAgents
       .map((ag) => {
         const avail = showStatus ? resolveAgentAvailability(ag, { devices, tasks }) : null;
         const statusSuffix = showStatus && avail && avail.code !== "online"
-          ? `（${avail.label}）`
+          ? en
+            ? ` (${avail.label})`
+            : `（${avail.label}）`
           : showPausedSuffix && !ag.enabled
-            ? "（已暂停）"
+            ? tr("（已暂停）", " (Paused)")
             : "";
         return `<label class="step-agent-pill">
           <input ${inputAttrs} value="${escapeHtml(ag.id)}" ${selectedSet.has(ag.id) ? "checked" : ""} />
@@ -126,7 +130,7 @@ export function renderAgentPills({
         (id) => `<label class="step-agent-pill">
           <input ${inputAttrs} value="${escapeHtml(id)}" checked />
           ${agentAvatar({ id }, { size: "xs" })}
-          <span>${escapeHtml(id)}（已删除）</span>
+          <span>${escapeHtml(id)}${tr("（已删除）", " (Deleted)")}</span>
         </label>`
       )
       .join("")}

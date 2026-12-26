@@ -5,6 +5,7 @@ import path from "node:path";
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT, readEnvFileCached } from "./config.mjs";
 import { isBareWrapperErrorText, normalizeFailureClass } from "./failure-classify.mjs";
+import { isEnLocale, localizeHubEventTitle, localizeHubSystemText, resolveHubLocale } from "./i18n.mjs";
 import {
   BARK_CONTROL_CHARS_RE,
   BARK_LEVELS,
@@ -18,7 +19,7 @@ import {
 
 export { sanitizeAlertDetail };
 
-function formatNotificationDeliverables(rawList) {
+function formatNotificationDeliverables(rawList, en = false) {
   if (!Array.isArray(rawList) || !rawList.length) return "";
   const lines = [];
   const seen = new Set();
@@ -27,11 +28,12 @@ function formatNotificationDeliverables(rawList) {
     const cleanUrl = sanitizeDeliverableUrl(item.url, 240);
     if (!cleanUrl || seen.has(cleanUrl)) continue;
     seen.add(cleanUrl);
-    const label = sanitizeAlertDetail(item.label || item.title || item.type || "链接", 40) || "链接";
+    const fallbackLabel = en ? "Link" : "链接";
+    const label = sanitizeAlertDetail(item.label || item.title || item.type || fallbackLabel, 40) || fallbackLabel;
     lines.push(`- ${label}: ${cleanUrl}`);
     if (lines.length >= 2) break;
   }
-  return lines.length ? `交付物:\n${lines.join("\n")}` : "";
+  return lines.length ? `${en ? "Deliverables" : "交付物"}:\n${lines.join("\n")}` : "";
 }
 
 const COORD_TASK_SOURCES = new Set(["coordinator", "coordinator_wakeup", "coordinator_subtask"]);
@@ -83,7 +85,8 @@ export function resolveNotifyOnState({ env = {}, configDir = null, processEnv = 
 }
 
 // 跨渠道语义化紧急度映射：Bark 用级别/响铃表达，飞书/Telegram 用标题前缀表达，Webhook 带结构化 urgency 字段。
-export function resolveUrgencyChannelOptions(urgency, customBark = null) {
+export function resolveUrgencyChannelOptions(urgency, customBark = null, { locale = "zh-CN" } = {}) {
+  const en = isEnLocale(locale);
   const cleanCustom = customBark && typeof customBark === "object" && !Array.isArray(customBark) ? { ...customBark } : null;
   if (urgency === undefined || urgency === null || urgency === "") {
     return {
@@ -112,10 +115,10 @@ export function resolveUrgencyChannelOptions(urgency, customBark = null) {
     baseBark = { level: "active" };
   } else if (u === "high") {
     baseBark = { level: "timeSensitive" };
-    titlePrefix = "[重要] ";
+    titlePrefix = en ? "[High] " : "[重要] ";
   } else {
     baseBark = { level: "critical", sound: "alarm", call: true, volume: 8 };
-    titlePrefix = "[紧急] ";
+    titlePrefix = en ? "[Urgent] " : "[紧急] ";
   }
   return {
     urgency: u,
@@ -128,7 +131,7 @@ export function resolveUrgencyChannelOptions(urgency, customBark = null) {
 function applyTitleUrgencyPrefix(title, titlePrefix) {
   const base = String(title || "").trim();
   if (!titlePrefix) return base;
-  if (/\[(?:重要|紧急)\]/.test(base)) return base;
+  if (/\[(?:重要|紧急|High|Urgent)\]/i.test(base)) return base;
   return `${titlePrefix}${base}`.slice(0, MAX_NOTIFY_TITLE_LEN);
 }
 
@@ -313,9 +316,20 @@ export class ExternalNotifier {
     };
   }
 
+  _isEn() {
+    return isEnLocale(
+      resolveHubLocale({
+        env: this.env,
+        configDir: this.configDir,
+        processEnv: this.processEnv,
+      })
+    );
+  }
+
   async sendAlert({ title, body, link = "", approvalUrl = "", bark = null, urgency = null, event = {} } = {}) {
     const e = this.env;
-    const urgencyOpts = resolveUrgencyChannelOptions(urgency, bark);
+    const en = this._isEn();
+    const urgencyOpts = resolveUrgencyChannelOptions(urgency, bark, { locale: en ? "en" : "zh-CN" });
     if (urgencyOpts === null) {
       return { ok: true, sent: 0, total: 0, channels: [], suppressed: true };
     }
@@ -324,8 +338,8 @@ export class ExternalNotifier {
 
     const channelTasks = [];
     const textLines = [body];
-    if (approvalUrl) textLines.push(`一键审批：${approvalUrl}`);
-    if (link) textLines.push(`处理链接：${link}`);
+    if (approvalUrl) textLines.push(en ? `Approve: ${approvalUrl}` : `一键审批：${approvalUrl}`);
+    if (link) textLines.push(en ? `Open: ${link}` : `处理链接：${link}`);
     const fullText = textLines.join("\n");
 
     if (e.AH_FEISHU_WEBHOOK) {
@@ -641,6 +655,8 @@ export class ExternalNotifier {
 
   handleEvent(event) {
     if (!event) return;
+    const en = this._isEn();
+    const locale = en ? "en" : "zh-CN";
     const { notify_on: notifyMode, notify_muted: isMuted } = this.getNotifyStatus();
     if (isMuted) {
       if (
@@ -662,24 +678,38 @@ export class ExternalNotifier {
     if (event.type === "schedule.leader_changed") {
       const dedupeKey = `schedule.leader_changed:${event.scheduleId || ""}:${event.action || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const actionVerbMap = {
-        created: "新建了",
-        updated: "修改了",
-        paused: "暂停了",
-        resumed: "恢复了",
-        deleted: "删除了",
-        rotated_hook_token: "轮换了事件令牌",
-      };
-      const verb = actionVerbMap[event.action] || "变更了";
+      const actionVerbMap = en
+        ? {
+            created: "created",
+            updated: "updated",
+            paused: "paused",
+            resumed: "resumed",
+            deleted: "deleted",
+            rotated_hook_token: "rotated hook token for",
+          }
+        : {
+            created: "新建了",
+            updated: "修改了",
+            paused: "暂停了",
+            resumed: "恢复了",
+            deleted: "删除了",
+            rotated_hook_token: "轮换了事件令牌",
+          };
+      const verb = actionVerbMap[event.action] || (en ? "changed" : "变更了");
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title =
-        event.action === "rotated_hook_token"
+      const title = en
+        ? event.action === "rotated_hook_token"
+          ? "a2a-hub · Leader rotated event trigger token"
+          : `a2a-hub · Leader ${verb} a schedule`
+        : event.action === "rotated_hook_token"
           ? "a2a-hub · 总管轮换了事件触发器令牌"
           : `a2a-hub · 总管${verb}定时任务`;
       const actorLabel = sanitizeAlertDetail(event.actorName || event.actorId || "-", 60);
       const schLabel = sanitizeAlertDetail(event.scheduleName || event.scheduleId || "-", 80);
-      const descLabel = sanitizeAlertDetail(event.scheduleDesc || "-", 120);
-      const body = `总管: ${actorLabel}\n定时: ${schLabel}\n周期: ${descLabel}`;
+      const descLabel = sanitizeAlertDetail(localizeHubSystemText(event.scheduleDesc || "-", locale), 120);
+      const body = en
+        ? `Leader: ${actorLabel}\nSchedule: ${schLabel}\nCadence: ${descLabel}`
+        : `总管: ${actorLabel}\n定时: ${schLabel}\n周期: ${descLabel}`;
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
@@ -687,9 +717,17 @@ export class ExternalNotifier {
       const dedupeKey = `schedule.missed:${event.agentId || ""}:${event.scheduleId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title = "a2a-hub · 定时任务超时未报";
-      const detail = sanitizeAlertDetail(event.reason || "超过预期调度窗口仍未打卡或执行", 160);
-      const body = `Agent: ${event.agentName || event.agentId || "-"}\n定时: ${event.scheduleName || event.scheduleId || "-"}\n详情: ${detail}`;
+      const title = en ? "a2a-hub · Schedule missed check-in" : "a2a-hub · 定时任务超时未报";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.reason || (en ? "Expected schedule window elapsed without check-in or run" : "超过预期调度窗口仍未打卡或执行"),
+          locale
+        ),
+        160
+      );
+      const body = en
+        ? `Agent: ${event.agentName || event.agentId || "-"}\nSchedule: ${event.scheduleName || event.scheduleId || "-"}\nDetail: ${detail}`
+        : `Agent: ${event.agentName || event.agentId || "-"}\n定时: ${event.scheduleName || event.scheduleId || "-"}\n详情: ${detail}`;
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
@@ -697,9 +735,17 @@ export class ExternalNotifier {
       const dedupeKey = `schedule.failed:${event.agentId || ""}:${event.scheduleId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title = "a2a-hub · 定时任务派发失败";
-      const detail = sanitizeAlertDetail(event.reason || event.error || "定时派发异常", 160);
-      const body = `Agent: ${event.agentName || event.agentId || "-"}\n定时: ${event.scheduleName || event.scheduleId || "-"}\n详情: ${detail}`;
+      const title = en ? "a2a-hub · Scheduled dispatch failed" : "a2a-hub · 定时任务派发失败";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.reason || event.error || (en ? "Scheduled dispatch failed" : "定时派发异常"),
+          locale
+        ),
+        160
+      );
+      const body = en
+        ? `Agent: ${event.agentName || event.agentId || "-"}\nSchedule: ${event.scheduleName || event.scheduleId || "-"}\nDetail: ${detail}`
+        : `Agent: ${event.agentName || event.agentId || "-"}\n定时: ${event.scheduleName || event.scheduleId || "-"}\n详情: ${detail}`;
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
@@ -707,24 +753,47 @@ export class ExternalNotifier {
       const dedupeKey = `schedule.hook_dropped:${event.agentId || ""}:${event.scheduleId || ""}:${event.hookKey || "default"}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title = "a2a-hub · 事件触发排队超时已丢弃";
+      const title = en ? "a2a-hub · Event trigger dropped after queue timeout" : "a2a-hub · 事件触发排队超时已丢弃";
       const schLabel = sanitizeAlertDetail(event.scheduleName || event.scheduleId || "-", 80);
       const droppedCount = Number(event.droppedCount || 1);
       const droppedKeys = Array.isArray(event.droppedKeys) && event.droppedKeys.length
         ? event.droppedKeys.slice(0, 5).map((k) => sanitizeAlertDetail(k, 48)).join(", ")
         : sanitizeAlertDetail(event.hookKey || "default", 64);
-      const keyLabel = droppedCount > 5 ? `${droppedKeys} 等共 ${droppedCount} 条` : droppedKeys;
-      const detail = sanitizeAlertDetail(event.reason || "等待上轮流程超时，已丢弃事件", 160);
-      const body = `触发器: ${schLabel}\n事件键: ${keyLabel}\n原因: ${detail}`;
+      const keyLabel = droppedCount > 5
+        ? (en ? `${droppedKeys} (+${droppedCount - 5} more, ${droppedCount} total)` : `${droppedKeys} 等共 ${droppedCount} 条`)
+        : droppedKeys;
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.reason || (en ? "Timed out waiting for the previous run; event dropped" : "等待上轮流程超时，已丢弃事件"),
+          locale
+        ),
+        160
+      );
+      const body = en
+        ? `Trigger: ${schLabel}\nEvent key: ${keyLabel}\nReason: ${detail}`
+        : `触发器: ${schLabel}\n事件键: ${keyLabel}\n原因: ${detail}`;
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
     if (event.type === "workflow.confirm_required") {
       const dedupeKey = `workflow.confirm_required:${event.runId || ""}:${event.stepIndex ?? 0}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const title = "a2a-hub · 协作步骤等你确认";
-      const detail = sanitizeAlertDetail(event.summary || `第 ${(event.stepIndex ?? 0) + 1} 步已完成，等待确认进入下一步`, 160);
-      const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n详情: ${detail}`;
+      const stepNum = (event.stepIndex ?? 0) + 1;
+      const title = en ? "a2a-hub · Workflow step awaiting confirmation" : "a2a-hub · 协作步骤等你确认";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.summary || (en ? `Step ${stepNum} completed and is awaiting your confirmation` : `第 ${stepNum} 步已完成，等待确认进入下一步`),
+          locale
+        ),
+        160
+      );
+      const stepLabel = event.stepName
+        ? localizeHubSystemText(event.stepName, locale)
+        : (en ? `Step ${stepNum}` : `第 ${stepNum} 步`);
+      const wfTitle = localizeHubSystemText(event.title || event.runId || "-", locale);
+      const body = en
+        ? `Workflow: ${wfTitle}\nStep: ${stepLabel}\nDetail: ${detail}`
+        : `协作: ${event.title || event.runId || "-"}\n步骤: ${stepLabel}\n详情: ${detail}`;
       const link = this._deepLink(event);
       this._dispatchAlert({ title, body, link, event });
       return;
@@ -732,9 +801,19 @@ export class ExternalNotifier {
     if (event.type === "workflow.paused_error") {
       const dedupeKey = `workflow.paused_error:${event.runId || ""}:${event.stepIndex ?? 0}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const title = "a2a-hub · 协作步骤出错暂停";
-      const detail = sanitizeAlertDetail(event.error || "某一步执行失败", 160);
-      const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n原因: ${detail}`;
+      const stepNum = (event.stepIndex ?? 0) + 1;
+      const title = en ? "a2a-hub · Workflow paused on error" : "a2a-hub · 协作步骤出错暂停";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(event.error || (en ? "A workflow step failed" : "某一步执行失败"), locale),
+        160
+      );
+      const stepLabel = event.stepName
+        ? localizeHubSystemText(event.stepName, locale)
+        : (en ? `Step ${stepNum}` : `第 ${stepNum} 步`);
+      const wfTitle = localizeHubSystemText(event.title || event.runId || "-", locale);
+      const body = en
+        ? `Workflow: ${wfTitle}\nStep: ${stepLabel}\nReason: ${detail}`
+        : `协作: ${event.title || event.runId || "-"}\n步骤: ${stepLabel}\n原因: ${detail}`;
       const link = this._deepLink(event);
       const errGroupRaw = event.notify_bark?.group;
       const errGroup =
@@ -752,19 +831,24 @@ export class ExternalNotifier {
       if (notifyMode !== "all" && !forced) return;
       const dedupeKey = `workflow.completed:${event.runId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, MAX_NOTIFY_TITLE_LEN) : "";
+      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(localizeHubSystemText(event.notify_title, locale), MAX_NOTIFY_TITLE_LEN) : "";
+      const wfTitle = localizeHubSystemText(event.title || event.runId || "-", locale);
       const title = forced
-        ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
-        : "a2a-hub · 多步协作已完成";
-      const delivBlock = forced ? formatNotificationDeliverables(event.notify_deliverables) : "";
+        ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(localizeHubSystemText(event.title || (en ? "Automation alert" : "自动化提醒"), locale), 60)}`)
+        : (en ? "a2a-hub · Workflow completed" : "a2a-hub · 多步协作已完成");
+      const delivBlock = forced ? formatNotificationDeliverables(event.notify_deliverables, en) : "";
       const rawDetail = forced
         ? (event.notify_message !== undefined
-            ? (event.notify_message || (delivBlock ? "" : (event.summary || event.title || event.runId)))
-            : (event.summary || event.title || event.runId))
-        : (event.summary || event.title || event.runId);
-      const detail = rawDetail ? sanitizeAlertDetail(rawDetail, forced ? 240 : 160) : "";
-      const forcedBody = [detail, delivBlock].filter(Boolean).join("\n") || "任务已完成";
-      const body = forced ? forcedBody : `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
+            ? (event.notify_message || (delivBlock ? "" : (event.summary || wfTitle)))
+            : (event.summary || wfTitle))
+        : (event.summary || wfTitle);
+      const detail = rawDetail ? sanitizeAlertDetail(localizeHubSystemText(rawDetail, locale), forced ? 240 : 160) : "";
+      const forcedBody = [detail, delivBlock].filter(Boolean).join("\n") || (en ? "Task completed" : "任务已完成");
+      const body = forced
+        ? forcedBody
+        : (en
+            ? `Workflow: ${wfTitle}\nSummary: ${detail}`
+            : `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`);
       const link = this._deepLink(event);
       this._dispatchAlert({
         title,
@@ -779,12 +863,20 @@ export class ExternalNotifier {
     if (event.type === "coordinator.failed" || event.type === "coordinator.wakeup_failed") {
       const dedupeKey = `${event.type}:${event.rootTaskId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const title = "a2a-hub · 负责人协作异常中止";
-      const coordLabel = sanitizeAlertDetail(event.title || event.rootTaskId || "-", 80);
+      const title = en ? "a2a-hub · Coordinated run failed" : "a2a-hub · 负责人协作异常中止";
+      const coordLabel = sanitizeAlertDetail(localizeHubSystemText(event.title || event.rootTaskId || "-", locale), 80);
       const agentLabel = sanitizeAlertDetail(event.agentName || event.agentId || "-", 60);
-      const reason = sanitizeAlertDetail(event.error || event.summary || "负责人协作异常中止", 160);
+      const reason = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.error || event.summary || (en ? "Coordinated run stopped unexpectedly" : "负责人协作异常中止"),
+          locale
+        ),
+        160
+      );
       const roundLabel = Number(event.round || 1);
-      const body = `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 第 ${roundLabel} 轮\n原因: ${reason}`;
+      const body = en
+        ? `Run: ${coordLabel}\nLeader: ${agentLabel}\nRound: #${roundLabel}\nReason: ${reason}`
+        : `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 第 ${roundLabel} 轮\n原因: ${reason}`;
       const link = this._deepLink({ ...event, taskId: event.taskId || event.rootTaskId });
       this._dispatchAlert({ title, body, link, event });
       return;
@@ -795,13 +887,13 @@ export class ExternalNotifier {
       if (notifyMode !== "all" && !forced) return;
       const dedupeKey = `coordinator.completed:${event.rootTaskId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, MAX_NOTIFY_TITLE_LEN) : "";
+      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(localizeHubSystemText(event.notify_title, locale), MAX_NOTIFY_TITLE_LEN) : "";
       const title = forced
-        ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
-        : "a2a-hub · 负责人协作已完成";
-      const coordLabel = sanitizeAlertDetail(event.title || event.rootTaskId || "-", 80);
+        ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(localizeHubSystemText(event.title || (en ? "Automation alert" : "自动化提醒"), locale), 60)}`)
+        : (en ? "a2a-hub · Coordinated run completed" : "a2a-hub · 负责人协作已完成");
+      const coordLabel = sanitizeAlertDetail(localizeHubSystemText(event.title || event.rootTaskId || "-", locale), 80);
       const agentLabel = sanitizeAlertDetail(event.agentName || event.agentId || "-", 60);
-      const delivBlock = forced ? formatNotificationDeliverables(event.notify_deliverables) : "";
+      const delivBlock = forced ? formatNotificationDeliverables(event.notify_deliverables, en) : "";
       const rawDetail = forced
         ? (event.notify_message !== undefined
             ? (event.notify_message || (delivBlock ? "" : (event.summary || event.title || event.rootTaskId)))
@@ -809,10 +901,12 @@ export class ExternalNotifier {
         : (event.summary || event.title || event.rootTaskId);
       const detail = rawDetail ? sanitizeAlertDetail(rawDetail, forced ? 240 : 160) : "";
       const roundLabel = Number(event.round || 1);
-      const forcedBody = [detail, delivBlock].filter(Boolean).join("\n") || "任务已完成";
+      const forcedBody = [detail, delivBlock].filter(Boolean).join("\n") || (en ? "Task completed" : "任务已完成");
       const body = forced
         ? forcedBody
-        : `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`;
+        : (en
+            ? `Run: ${coordLabel}\nLeader: ${agentLabel}\nRounds: ${roundLabel}\nSummary: ${detail}`
+            : `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`);
       const link = this._deepLink({ ...event, taskId: event.taskId || event.finalTaskId || event.rootTaskId });
       this._dispatchAlert({
         title,
@@ -831,9 +925,17 @@ export class ExternalNotifier {
       const dedupeKey = `device.offline:${event.deviceId || ""}`;
       if (!this._remember(dedupeKey, 300_000)) return;
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title = "a2a-hub · 电脑设备失联";
-      const detail = sanitizeAlertDetail(event.reason || "设备已长时间未上报心跳", 160);
-      const body = `设备: ${event.deviceName || event.deviceId || "-"}\n详情: ${detail}`;
+      const title = en ? "a2a-hub · Device offline" : "a2a-hub · 电脑设备失联";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.reason || (en ? "Device has not sent a heartbeat recently" : "设备已长时间未上报心跳"),
+          locale
+        ),
+        160
+      );
+      const body = en
+        ? `Device: ${event.deviceName || event.deviceId || "-"}\nDetail: ${detail}`
+        : `设备: ${event.deviceName || event.deviceId || "-"}\n详情: ${detail}`;
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
@@ -841,18 +943,35 @@ export class ExternalNotifier {
       const dedupeKey = `agent.offline:${event.agentId || ""}`;
       if (!this._remember(dedupeKey, 300_000)) return;
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title = "a2a-hub · 主控 Leader 失联";
-      const detail = sanitizeAlertDetail(event.reason || "Leader 长时间未巡检", 160);
-      const body = `Agent: ${event.agentName || event.agentId || "-"}\n详情: ${detail}`;
+      const title = en ? "a2a-hub · Leader offline" : "a2a-hub · 主控 Leader 失联";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.reason || (en ? "Leader has not checked in recently" : "Leader 长时间未巡检"),
+          locale
+        ),
+        160
+      );
+      const body = en
+        ? `Agent: ${event.agentName || event.agentId || "-"}\nDetail: ${detail}`
+        : `Agent: ${event.agentName || event.agentId || "-"}\n详情: ${detail}`;
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
     if (event.type === "task.orphan_submitted") {
       const dedupeKey = `task.orphan_submitted:${event.agentId || ""}:${event.taskId || ""}`;
       if (!this._remember(dedupeKey, 300_000)) return;
-      const title = "a2a-hub · 任务排队超时未认领";
-      const detail = sanitizeAlertDetail(event.reason || "任务长时间未被目标节点认领", 160);
-      const body = `Agent: ${event.agentId || "-"}\n任务: ${event.title || event.taskId || "-"}\n详情: ${detail}`;
+      const title = en ? "a2a-hub · Task unclaimed past timeout" : "a2a-hub · 任务排队超时未认领";
+      const detail = sanitizeAlertDetail(
+        localizeHubSystemText(
+          event.reason || (en ? "Target agent has not claimed this task in time" : "任务长时间未被目标节点认领"),
+          locale
+        ),
+        160
+      );
+      const taskTitle = localizeHubEventTitle(event.title || event.taskId || "-", locale);
+      const body = en
+        ? `Agent: ${event.agentId || "-"}\nTask: ${taskTitle}\nDetail: ${detail}`
+        : `Agent: ${event.agentId || "-"}\n任务: ${event.title || event.taskId || "-"}\n详情: ${detail}`;
       this._dispatchAlert({ title, body, link: this._deepLink(event), event });
       return;
     }
@@ -868,25 +987,40 @@ export class ExternalNotifier {
     const dedupeKey = `${event.type}:${event.taskId}:${event.seq || 0}`;
     if (!this._remember(dedupeKey)) return;
 
-    const labelMap = {
-      "task.auth_required": "待审批确认",
-      "task.input_required": "Agent 向你追问",
-      "task.failed": "任务执行失败",
-      "task.completed": "任务已完成",
-    };
+    const labelMap = en
+      ? {
+          "task.auth_required": "Approval Required",
+          "task.input_required": "Agent Needs Input",
+          "task.failed": "Task Failed",
+          "task.completed": "Task Completed",
+        }
+      : {
+          "task.auth_required": "待审批确认",
+          "task.input_required": "Agent 向你追问",
+          "task.failed": "任务执行失败",
+          "task.completed": "任务已完成",
+        };
     let eventLabel = labelMap[event.type] || event.type;
-    let rawDetail = event.prompt || event.reason || event.error || event.summary || event.title || event.taskId;
+    let rawDetail = localizeHubSystemText(
+      event.prompt || event.reason || event.error || event.summary || event.title || event.taskId,
+      locale
+    );
     if (event.type === "task.failed") {
       const errClass = event.error_class ? normalizeFailureClass(event.error_class) : "";
-      if (errClass === "quota_exhausted") eventLabel = "任务额度阻塞";
-      else if (errClass === "rate_limited") eventLabel = "任务暂时限流";
-      else if (errClass === "auth_expired") eventLabel = "登录授权已过期";
+      if (errClass === "quota_exhausted") eventLabel = en ? "Task Blocked (Quota)" : "任务额度阻塞";
+      else if (errClass === "rate_limited") eventLabel = en ? "Task Rate-Limited" : "任务暂时限流";
+      else if (errClass === "auth_expired") eventLabel = en ? "Auth Expired" : "登录授权已过期";
       const preferred = event.summary || event.error || event.title || event.taskId;
-      rawDetail = isBareWrapperErrorText(preferred) ? "执行失败（上游未返回具体错误详情）" : preferred;
+      rawDetail = isBareWrapperErrorText(preferred)
+        ? (en ? "Execution failed (no upstream error details returned)" : "执行失败（上游未返回具体错误详情）")
+        : localizeHubSystemText(preferred, locale);
     }
     const title = `a2a-hub · ${eventLabel}`;
     const detail = sanitizeAlertDetail(rawDetail, 160);
-    const body = `Agent: ${event.agentId || "-"}\n任务: ${event.title || event.taskId}\n详情: ${detail}`;
+    const taskTitle = localizeHubSystemText(event.title || event.taskId, locale);
+    const body = en
+      ? `Agent: ${event.agentId || "-"}\nTask: ${taskTitle}\nDetail: ${detail}`
+      : `Agent: ${event.agentId || "-"}\n任务: ${event.title || event.taskId}\n详情: ${detail}`;
     const link = this._deepLink(event);
     let approvalUrl = "";
     if (event.type === "task.auth_required" && typeof this.approvalLinkResolver === "function") {

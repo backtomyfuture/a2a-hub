@@ -5,6 +5,7 @@
 
 import { extractLastAuthRequest } from "./server-secret.mjs";
 import { FeishuLongConnection } from "./feishu-ws.mjs";
+import { isEnLocale, localizeHttpError, localizeHubSystemText, resolveHubLocale } from "./i18n.mjs";
 
 const CARD_SCOPE = "feishu_card";
 const RESOLVED_EVENTS = new Set(["task.resumed", "task.rejected", "task.canceled"]);
@@ -62,30 +63,42 @@ function receiveIdType(id) {
 }
 
 // 任务内容来自 Agent，可能夹带 <at>、链接等 markdown 语法，一律用 plain_text 渲染，不让飞书解析。
-function plainDiv(label, v, max = 500) {
-  return { tag: "div", text: { tag: "plain_text", content: `${label}：${String(v ?? "").slice(0, max) || "-"}` } };
+function plainDiv(label, v, max = 500, { en = false } = {}) {
+  const sep = en ? ": " : "：";
+  return { tag: "div", text: { tag: "plain_text", content: `${label}${sep}${String(v ?? "").slice(0, max) || "-"}` } };
 }
 
-const RESULT_VIEW = {
+const RESULT_VIEW_ZH = {
   approved: { template: "green", title: "a2a-hub · 已签名放行" },
   rejected: { template: "red", title: "a2a-hub · 已拒绝" },
   canceled: { template: "grey", title: "a2a-hub · 任务已取消" },
   stale: { template: "grey", title: "a2a-hub · 审批已失效" },
 };
 
-const CHANNEL_LABEL = { console: "控制台", link: "审批链接", feishu: "飞书", timeout: "超时自动处理", cli: "命令行" };
+const RESULT_VIEW_EN = {
+  approved: { template: "green", title: "a2a-hub · Approved" },
+  rejected: { template: "red", title: "a2a-hub · Denied" },
+  canceled: { template: "grey", title: "a2a-hub · Task Canceled" },
+  stale: { template: "grey", title: "a2a-hub · Approval Expired" },
+};
 
-export function buildApprovalCard({ task, authReq, outcome = "pending", decisionMsg = null, consoleLink = "" }) {
+const CHANNEL_LABEL_ZH = { console: "控制台", link: "审批链接", feishu: "飞书", timeout: "超时自动处理", cli: "命令行" };
+const CHANNEL_LABEL_EN = { console: "Console", link: "Approval link", feishu: "Feishu", timeout: "Auto-expired", cli: "CLI" };
+
+export function buildApprovalCard({ task, authReq, outcome = "pending", decisionMsg = null, consoleLink = "", locale = "zh-CN" }) {
+  const en = isEnLocale(locale);
   const d = authReq?.data || {};
+  const displayReason = localizeHubSystemText(d.reason || authReq?.body || "", locale);
   const elements = [
-    plainDiv("任务", task?.title || task?.id, 200),
-    plainDiv("执行节点", task?.to_agent_id, 120),
-    plainDiv("发起方", task?.from_node, 120),
-    plainDiv("风险级别", d.risk_level, 40),
-    plainDiv("原因", d.reason || authReq?.body, 500),
+    plainDiv(en ? "Task" : "任务", task?.title || task?.id, 200, { en }),
+    plainDiv(en ? "Agent" : "执行节点", task?.to_agent_id, 120, { en }),
+    plainDiv(en ? "Requester" : "发起方", task?.from_node, 120, { en }),
+    plainDiv(en ? "Risk level" : "风险级别", d.risk_level, 40, { en }),
+    plainDiv(en ? "Reason" : "原因", displayReason, 500, { en }),
   ];
-  const preview = String(d.command_preview || "").trim();
-  if (preview) elements.push(plainDiv("拟执行", preview, 600));
+  const rawPreview = String(d.command_preview || "").trim();
+  const preview = rawPreview ? localizeHubSystemText(rawPreview, locale) : "";
+  if (preview) elements.push(plainDiv(en ? "Preview" : "拟执行", preview, 600, { en }));
 
   const value = (decision) => ({ ah: "approval", task_id: task.id, request_id: String(d.request_id || "default"), decision });
   if (outcome === "pending") {
@@ -99,11 +112,11 @@ export function buildApprovalCard({ task, authReq, outcome = "pending", decision
           width: "auto",
           elements: [{
             tag: "button",
-            text: { tag: "plain_text", content: "签名并放行" },
+            text: { tag: "plain_text", content: en ? "Sign & Approve" : "签名并放行" },
             type: "primary_filled",
             confirm: {
-              title: { tag: "plain_text", content: "确认放行？" },
-              text: { tag: "plain_text", content: "放行后执行端会立即执行该任务。" },
+              title: { tag: "plain_text", content: en ? "Approve execution?" : "确认放行？" },
+              text: { tag: "plain_text", content: en ? "The agent will start executing this task immediately." : "放行后执行端会立即执行该任务。" },
             },
             behaviors: [{ type: "callback", value: value("approve") }],
           }],
@@ -113,7 +126,7 @@ export function buildApprovalCard({ task, authReq, outcome = "pending", decision
           width: "auto",
           elements: [{
             tag: "button",
-            text: { tag: "plain_text", content: "拒绝" },
+            text: { tag: "plain_text", content: en ? "Deny" : "拒绝" },
             type: "danger",
             behaviors: [{ type: "callback", value: value("deny") }],
           }],
@@ -122,15 +135,19 @@ export function buildApprovalCard({ task, authReq, outcome = "pending", decision
     });
   } else {
     const dd = decisionMsg?.data || {};
-    const via = CHANNEL_LABEL[dd.channel] || dd.channel || "";
-    if (via) elements.push(plainDiv("处理方式", via, 40));
-    if (dd.note) elements.push(plainDiv("备注", dd.note, 300));
+    const channelMap = en ? CHANNEL_LABEL_EN : CHANNEL_LABEL_ZH;
+    const via = channelMap[dd.channel] || dd.channel || "";
+    if (via) elements.push(plainDiv(en ? "Handled via" : "处理方式", via, 40, { en }));
+    if (dd.note) elements.push(plainDiv(en ? "Note" : "备注", localizeHubSystemText(dd.note, locale), 300, { en }));
   }
   if (consoleLink) {
-    elements.push({ tag: "markdown", content: `[在控制台查看](${consoleLink})` });
+    elements.push({ tag: "markdown", content: en ? `[View in Console](${consoleLink})` : `[在控制台查看](${consoleLink})` });
   }
 
-  const view = outcome === "pending" ? { template: "orange", title: "a2a-hub · 待你审批" } : RESULT_VIEW[outcome] || RESULT_VIEW.stale;
+  const resultView = en ? RESULT_VIEW_EN : RESULT_VIEW_ZH;
+  const view = outcome === "pending"
+    ? { template: "orange", title: en ? "a2a-hub · Approval Required" : "a2a-hub · 待你审批" }
+    : resultView[outcome] || resultView.stale;
   return {
     schema: "2.0",
     config: { update_multi: true },
@@ -201,6 +218,10 @@ export class FeishuApprovalChannel {
   async reload() {
     await this.stop();
     this.start();
+  }
+
+  _resolveLocale() {
+    return resolveHubLocale({ env: this.envResolver?.() || {}, processEnv: process.env });
   }
 
   _consoleLink(task) {
@@ -302,7 +323,8 @@ export class FeishuApprovalChannel {
   async sendApprovalCards(taskId) {
     const view = this._taskView(taskId);
     if (!view || view.task.state !== "auth-required") return [];
-    const card = buildApprovalCard({ ...view, outcome: "pending", consoleLink: this._consoleLink(view.task) });
+    const locale = this._resolveLocale();
+    const card = buildApprovalCard({ ...view, outcome: "pending", consoleLink: this._consoleLink(view.task), locale });
     const content = JSON.stringify(card);
     const targets = (await this._resolveApprovers()).map((a) => a.openId || a.raw);
     if (this.cfg.chatId) targets.push(this.cfg.chatId);
@@ -339,7 +361,8 @@ export class FeishuApprovalChannel {
     if (!rec?.message_ids?.length) return 0;
     const view = this._taskView(taskId);
     if (!view) return 0;
-    const card = buildApprovalCard({ ...view, outcome: this._outcomeFor(view), consoleLink: this._consoleLink(view.task) });
+    const locale = this._resolveLocale();
+    const card = buildApprovalCard({ ...view, outcome: this._outcomeFor(view), consoleLink: this._consoleLink(view.task), locale });
     const content = JSON.stringify(card);
     let n = 0;
     for (const mid of rec.message_ids) {
@@ -368,13 +391,15 @@ export class FeishuApprovalChannel {
     const value = ev.action?.value || {};
     if (value.ah !== "approval" || !value.task_id) return null;
 
+    const locale = this._resolveLocale();
+    const en = isEnLocale(locale);
     const toast = (type, content) => ({ toast: { type, content } });
     await this._resolveApprovers();
     if (!this._isApprover(ev.operator)) {
-      return toast("error", "你不在 a2a-hub 审批人白名单中，无权审批");
+      return toast("error", en ? "You are not in the a2a-hub approver allowlist." : "你不在 a2a-hub 审批人白名单中，无权审批");
     }
     const decision = value.decision === "approve" ? "approve" : value.decision === "deny" ? "deny" : "";
-    if (!decision) return toast("error", "无效的审批操作");
+    if (!decision) return toast("error", en ? "Invalid approval action." : "无效的审批操作");
 
     const operatorId = String(ev.operator?.open_id || ev.operator?.user_id || ev.operator?.union_id || "");
     let resultToast;
@@ -383,13 +408,15 @@ export class FeishuApprovalChannel {
         fromNode: "owner",
         decision,
         requestId: String(value.request_id || ""),
-        note: `飞书审批（${operatorId}）`,
+        note: en ? `Feishu approval (${operatorId})` : `飞书审批（${operatorId}）`,
         channel: "feishu",
         operator: operatorId,
       });
-      resultToast = decision === "approve" ? toast("success", "已签名放行") : toast("info", "已拒绝");
+      resultToast = decision === "approve"
+        ? toast("success", en ? "Signed & approved" : "已签名放行")
+        : toast("info", en ? "Denied" : "已拒绝");
     } catch (err) {
-      resultToast = toast("warning", err?.message || "审批失败");
+      resultToast = toast("warning", localizeHttpError(err, locale, "Approval failed"));
     }
 
     const view = this._taskView(String(value.task_id));
@@ -398,7 +425,7 @@ export class FeishuApprovalChannel {
       ...resultToast,
       card: {
         type: "raw",
-        data: buildApprovalCard({ ...view, outcome: this._outcomeFor(view), consoleLink: this._consoleLink(view.task) }),
+        data: buildApprovalCard({ ...view, outcome: this._outcomeFor(view), consoleLink: this._consoleLink(view.task), locale }),
       },
     };
   }

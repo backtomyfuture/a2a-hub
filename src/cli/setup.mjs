@@ -7,6 +7,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { loadOrCreateServerSecret } from "../core/server-secret.mjs";
+import { isEnLocale, normalizeLocale, resolveCliLocale } from "../core/i18n.mjs";
 import {
   BROWSER_USER_AGENT,
   DAEMON_VERSION,
@@ -53,14 +54,15 @@ export function installLocalSkills(
   return installed;
 }
 
-export function parseJoinHubUrl(rawUrl) {
+export function parseJoinHubUrl(rawUrl, { locale = "" } = {}) {
+  const en = isEnLocale(locale);
   const s = String(rawUrl || "").trim();
-  if (!s) throw new Error("Hub 地址不能为空");
+  if (!s) throw new Error(en ? "Hub URL cannot be empty" : "Hub 地址不能为空");
   let u;
   try {
     u = new URL(s.includes("://") ? s : `http://${s}`);
   } catch (err) {
-    throw new Error(`Hub URL 格式不合法: ${err.message}`);
+    throw new Error(en ? `Invalid Hub URL format: ${err.message}` : `Hub URL 格式不合法: ${err.message}`);
   }
   const token = u.username ? decodeURIComponent(u.username) : "";
   u.username = "";
@@ -69,19 +71,32 @@ export function parseJoinHubUrl(rawUrl) {
   return { baseUrl, token };
 }
 
-export function parseMaxConcurrent(raw) {
+export function parseMaxConcurrent(raw, { locale = "" } = {}) {
   if (raw === undefined) return undefined;
+  const en = isEnLocale(locale);
   if (raw === true || raw === false || raw === null) {
-    throw new Error("--max-concurrent 需要指定 1 到 32 之间的正整数（不能缺值或为负数）");
+    throw new Error(
+      en
+        ? "--max-concurrent must be a positive integer between 1 and 32"
+        : "--max-concurrent 需要指定 1 到 32 之间的正整数（不能缺值或为负数）"
+    );
   }
   const s = String(raw).trim();
   // 严格只接受十进制正整数，拒绝 1e1 / 0x10 / 4.0 / 04 等怪异写法
   if (!/^[1-9]\d*$/.test(s)) {
-    throw new Error(`--max-concurrent 必须是 1 到 32 之间的正整数（收到: ${s || "空值"}）`);
+    throw new Error(
+      en
+        ? `--max-concurrent must be an integer between 1 and 32 (got: ${s || "empty"})`
+        : `--max-concurrent 必须是 1 到 32 之间的正整数（收到: ${s || "空值"}）`
+    );
   }
   const n = Number(s);
   if (n < 1 || n > 32) {
-    throw new Error(`--max-concurrent 必须是 1 到 32 之间的正整数（收到: ${s}）`);
+    throw new Error(
+      en
+        ? `--max-concurrent must be an integer between 1 and 32 (got: ${s})`
+        : `--max-concurrent 必须是 1 到 32 之间的正整数（收到: ${s}）`
+    );
   }
   return n;
 }
@@ -109,11 +124,14 @@ export async function runHubSetup({
   noDevice = undefined,
   env = process.env,
   maxConcurrent = undefined,
+  locale = "",
   io = console,
 } = {}) {
   fs.mkdirSync(configDir, { recursive: true });
+  const normExplicitLocale = normalizeLocale(locale);
+  const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
   const prevCfg = loadConfigJson(configDir);
-  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent);
+  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
   const effectiveNoDevice = noDevice !== undefined
     ? Boolean(noDevice)
     : resolveNoDeviceSetting({ env, cfg: prevCfg });
@@ -122,7 +140,10 @@ export async function runHubSetup({
   if (!finalToken) {
     finalToken = `ah_owner_${crypto.randomBytes(18).toString("base64url")}`;
   }
-  writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
+  const envPatch = { AH_API_TOKEN: finalToken };
+  if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
+  writeLockedAppEnvVars(configDir, envPatch);
+  const en = isEnLocale(effectiveLocale);
 
   const addr = resolveListenAddr(listen || prevCfg.listen || "0.0.0.0:8787");
   loadOrCreateServerSecret(configDir);
@@ -152,19 +173,35 @@ export async function runHubSetup({
 
   const skills = installLocalSkills(resolveSkillsForHost({ mode: "hub" }), { skip: skipSkill });
 
-  io.log(`✓ Hub 初始化完成（配置目录: ${configDir}）`);
-  io.log(`  监听地址: ${addr.listen}  （控制台: ${addr.url}/）`);
-  if (effectiveNoDevice) {
-    io.log("  本机设备执行池: 已禁用 (--no-device / AH_NO_DEVICE=1)");
+  if (en) {
+    io.log(`✓ Hub initialized (config dir: ${configDir})`);
+    io.log(`  Listen: ${addr.listen}  (Console: ${addr.url}/)`);
+    if (effectiveNoDevice) {
+      io.log("  Local device worker pool: disabled (--no-device / AH_NO_DEVICE=1)");
+    } else {
+      const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
+      io.log(`  Local device ID: ${resolvedDeviceId} (${workers.length} local CLI agents discovered${discoveredSummary})`);
+    }
+    if (finalToken) {
+      io.log(`  Owner token (saved to 0600 app.env; do not bookmark or embed in URLs): ${finalToken}`);
+      io.log("  A one-time local sign-in link will be printed on startup, or enter the owner token on the login screen.");
+    }
+    if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
   } else {
-    const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
-    io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
+    io.log(`✓ Hub 初始化完成（配置目录: ${configDir}）`);
+    io.log(`  监听地址: ${addr.listen}  （控制台: ${addr.url}/）`);
+    if (effectiveNoDevice) {
+      io.log("  本机设备执行池: 已禁用 (--no-device / AH_NO_DEVICE=1)");
+    } else {
+      const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
+      io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
+    }
+    if (finalToken) {
+      io.log(`  机主 Token（已写入 0600 app.env，请勿把长期口令写进网址或书签）: ${finalToken}`);
+      io.log("  启动后会打印一次性本机登录链接；也可在控制台登录页输入机主 Token。");
+    }
+    if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
   }
-  if (finalToken) {
-    io.log(`  机主 Token（已写入 0600 app.env，请勿把长期口令写进网址或书签）: ${finalToken}`);
-    io.log("  启动后会打印一次性本机登录链接；也可在控制台登录页输入机主 Token。");
-  }
-  if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
 
   return { configDir, config: nextCfg, token: finalToken, workers };
 }
@@ -177,14 +214,18 @@ export async function runDeviceJoin({
   force = false,
   skipSkill = false,
   maxConcurrent = undefined,
+  env = process.env,
+  locale = "",
   fetchFn = globalThis.fetch,
   io = console,
 } = {}) {
   fs.mkdirSync(configDir, { recursive: true });
-  const parsed = parseJoinHubUrl(joinUrl);
+  const normExplicitLocale = normalizeLocale(locale);
+  const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
+  const parsed = parseJoinHubUrl(joinUrl, { locale: effectiveLocale });
   const finalToken = String(token || parsed.token || "").trim();
   const prevCfg = loadConfigJson(configDir);
-  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent);
+  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
   const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
 
   const nextCfg = {
@@ -199,18 +240,27 @@ export async function runDeviceJoin({
   };
   delete nextCfg.hubPublicKey;
   saveConfigJson(configDir, nextCfg);
-  if (finalToken) {
-    writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
+  const envPatch = {};
+  if (finalToken) envPatch.AH_API_TOKEN = finalToken;
+  if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
+  if (Object.keys(envPatch).length) {
+    writeLockedAppEnvVars(configDir, envPatch);
   }
 
   const workers = refreshWorkersOnSetup(configDir, { force });
 
   const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
-
-  io.log(`✓ 已配置接入 Hub: ${parsed.baseUrl}`);
+  const en = isEnLocale(effectiveLocale);
   const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
-  io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
-  if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
+  if (en) {
+    io.log(`✓ Configured device join to Hub: ${parsed.baseUrl}`);
+    io.log(`  Local device ID: ${resolvedDeviceId} (${workers.length} local CLI agents discovered${discoveredSummary})`);
+    if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
+  } else {
+    io.log(`✓ 已配置接入 Hub: ${parsed.baseUrl}`);
+    io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
+    if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
+  }
 
   return { configDir, config: nextCfg, token: finalToken, workers };
 }
@@ -225,14 +275,25 @@ export async function runAgentSetup({
   command = "",
   cwd = os.homedir(),
   skipSkill = false,
+  env = process.env,
+  locale = "",
   fetchFn = globalThis.fetch,
   io = console,
 } = {}) {
   fs.mkdirSync(configDir, { recursive: true });
-  const parsed = parseJoinHubUrl(joinUrl);
+  const normExplicitLocale = normalizeLocale(locale);
+  const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
+  const en = isEnLocale(effectiveLocale);
+  const parsed = parseJoinHubUrl(joinUrl, { locale: effectiveLocale });
   const finalToken = String(token || parsed.token || "").trim();
   const resolvedTokenFile = tokenFile ? path.resolve(String(tokenFile)) : "";
-  if (!agentId) throw new Error("agent 模式必须指定 --agent <id> 或 --node <id>");
+  if (!agentId) {
+    throw new Error(
+      en
+        ? "Agent mode requires --agent <id> or --node <id>"
+        : "agent 模式必须指定 --agent <id> 或 --node <id>"
+    );
+  }
 
   const nextCfg = {
     mode: "agent",
@@ -247,6 +308,8 @@ export async function runAgentSetup({
   saveConfigJson(configDir, nextCfg);
 
   let effectiveToken = finalToken;
+  const envPatch = {};
+  if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
   if (resolvedTokenFile) {
     if (!effectiveToken && fs.existsSync(resolvedTokenFile)) {
       try {
@@ -254,7 +317,10 @@ export async function runAgentSetup({
       } catch {}
     }
   } else if (finalToken) {
-    writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
+    envPatch.AH_API_TOKEN = finalToken;
+  }
+  if (Object.keys(envPatch).length) {
+    writeLockedAppEnvVars(configDir, envPatch);
   }
 
   if (effectiveToken && parsed.baseUrl && typeof fetchFn === "function") {
@@ -276,8 +342,13 @@ export async function runAgentSetup({
   const skills = installLocalSkills(resolveSkillsForHost({ mode: "agent", agentRole: nextCfg.agentRole }), {
     skip: skipSkill,
   });
-  io.log(`✓ 已配置独立 Agent (${nextCfg.agentId}) -> ${parsed.baseUrl}`);
-  if (skills.length) io.log(`  已安装 Skill: ${skills.join(", ")}`);
+  if (en) {
+    io.log(`✓ Configured standalone Agent (${nextCfg.agentId}) -> ${parsed.baseUrl}`);
+    if (skills.length) io.log(`  Installed skills: ${skills.join(", ")}`);
+  } else {
+    io.log(`✓ 已配置独立 Agent (${nextCfg.agentId}) -> ${parsed.baseUrl}`);
+    if (skills.length) io.log(`  已安装 Skill: ${skills.join(", ")}`);
+  }
   return { configDir, config: nextCfg };
 }
 
@@ -291,20 +362,43 @@ async function askPrompt(rl, text, defaultVal = "") {
   });
 }
 
-export async function maybeConfigureImessageWake({ configDir, rl, io = console, platform = process.platform } = {}) {
+export async function maybeConfigureImessageWake({ configDir, rl, io = console, platform = process.platform, locale = "" } = {}) {
   if (platform !== "darwin") return false;
-  const yn = String(await askPrompt(rl, "是否允许这台 Mac 代发 iMessage 任务提醒？(y/N)", "N")).trim().toLowerCase();
+  const en = isEnLocale(normalizeLocale(locale) || resolveCliLocale({ env: process.env, configDir }));
+  const yn = String(
+    await askPrompt(
+      rl,
+      en
+        ? "Allow this Mac to relay iMessage task reminders? (y/N)"
+        : "是否允许这台 Mac 代发 iMessage 任务提醒？(y/N)",
+      "N"
+    )
+  ).trim().toLowerCase();
   if (yn !== "y" && yn !== "yes") return false;
   let targets = [];
   while (targets.length === 0) {
-    const raw = await askPrompt(rl, "请输入允许接收提醒的联系人（E.164 手机号或 Apple ID 邮箱，多个用逗号分隔）", "");
+    const raw = await askPrompt(
+      rl,
+      en
+        ? "Enter allowed recipient contacts (E.164 phone or Apple ID email, comma-separated)"
+        : "请输入允许接收提醒的联系人（E.164 手机号或 Apple ID 邮箱，多个用逗号分隔）",
+      ""
+    );
     const normalized = normalizeImessageWakeTargetsInput(raw);
     if (!normalized.ok) {
-      io.log(`  这些联系人格式不对，请改成 +8613800138000 或 name@icloud.com：${normalized.invalid.join(", ")}`);
+      io.log(
+        en
+          ? `  Invalid contact format; use E.164 phone (e.g. +14155550100) or Apple ID email: ${normalized.invalid.join(", ")}`
+          : `  这些联系人格式不对，请改成 +8613800138000 或 name@icloud.com：${normalized.invalid.join(", ")}`
+      );
       continue;
     }
     if (normalized.targets.length === 0) {
-      io.log("  至少填写一个允许接收提醒的手机号或 Apple ID 邮箱。");
+      io.log(
+        en
+          ? "  Please enter at least one phone number or Apple ID email."
+          : "  至少填写一个允许接收提醒的手机号或 Apple ID 邮箱。"
+      );
       continue;
     }
     targets = normalized.targets;
@@ -317,17 +411,28 @@ export async function maybeConfigureImessageWake({ configDir, rl, io = console, 
     },
     { source: "local" }
   );
-  io.log("  已开启本机 iMessage 提醒，并写入允许接收的联系人。首次发送时 macOS 可能弹出「信息」自动化授权，请点允许。");
+  io.log(
+    en
+      ? "  Enabled local iMessage reminders and saved allowed recipients. macOS may prompt for Messages automation permission on first send—please allow it."
+      : "  已开启本机 iMessage 提醒，并写入允许接收的联系人。首次发送时 macOS 可能弹出「信息」自动化授权，请点允许。"
+  );
   return true;
 }
 
 export async function runInteractiveSetup({ configDir, flags = {}, io = console } = {}) {
+  const explicitLocale = flags.lang ? String(flags.lang) : "";
+  const resolvedLocale = resolveCliLocale({ flags, env: process.env, configDir });
+  const en = isEnLocale(resolvedLocale);
   const modeFlag = flags.mode || (flags.role === "hub" ? "hub" : flags.role === "node" ? "device" : "");
   if (flags.yes || modeFlag) {
     const mode = modeFlag || (flags.join ? "device" : "hub");
     if (mode === "agent") {
       if (flags["max-concurrent"] !== undefined) {
-        throw new Error("--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持");
+        throw new Error(
+          en
+            ? "--max-concurrent is only supported for device/hub mode, not standalone agent mode"
+            : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
+        );
       }
       return runAgentSetup({
         configDir,
@@ -338,10 +443,11 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         agentRole: flags["agent-role"] || "worker",
         command: flags.command || "",
         skipSkill: Boolean(flags["skip-skill"]),
+        locale: explicitLocale,
         io,
       });
     }
-    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
+    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: resolvedLocale });
     if (mode === "hub") {
       return runHubSetup({
         configDir,
@@ -356,6 +462,7 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
             ? false
             : undefined,
         maxConcurrent,
+        locale: explicitLocale,
         io,
       });
     }
@@ -368,6 +475,7 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent,
+        locale: explicitLocale,
         io,
       });
     }
@@ -375,32 +483,61 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    io.log("欢迎使用 a2a-hub v2.0 配置向导：");
-    io.log("  1) 在本机运行 Hub 编排中台（含 Web 控制台 + SQLite 存储 + 本机 CLI 执行器）");
-    io.log("  2) 把当前电脑作为执行节点挂载到已有 Hub");
-    io.log("  3) 仅配置独立 Agent CLI / HTTP 接入");
-    const choice = await askPrompt(rl, "请选择部署模式 (1/2/3)", "1");
+    if (en) {
+      io.log("Welcome to the a2a-hub v2.0 setup wizard:");
+      io.log("  1) Run Hub on this machine (Web Console + SQLite + local CLI workers)");
+      io.log("  2) Attach this computer as a worker node to an existing Hub");
+      io.log("  3) Configure a standalone Agent CLI / HTTP node");
+    } else {
+      io.log("欢迎使用 a2a-hub v2.0 配置向导：");
+      io.log("  1) 在本机运行 Hub 编排中台（含 Web 控制台 + SQLite 存储 + 本机 CLI 执行器）");
+      io.log("  2) 把当前电脑作为执行节点挂载到已有 Hub");
+      io.log("  3) 仅配置独立 Agent CLI / HTTP 接入");
+    }
+    const choice = await askPrompt(rl, en ? "Select deployment mode (1/2/3)" : "请选择部署模式 (1/2/3)", "1");
     if (choice === "3") {
       if (flags["max-concurrent"] !== undefined) {
-        throw new Error("--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持");
+        throw new Error(
+          en
+            ? "--max-concurrent is only supported for device/hub mode, not standalone agent mode"
+            : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
+        );
       }
-      const url = await askPrompt(rl, "请输入 Hub 地址", "http://127.0.0.1:8787");
-      const agentId = await askPrompt(rl, "请输入 Agent ID", "");
-      const token = await askPrompt(rl, "请输入 Agent Token", "");
-      return runAgentSetup({ configDir, joinUrl: url, agentId, token, io });
+      const url = await askPrompt(rl, en ? "Hub URL" : "请输入 Hub 地址", "http://127.0.0.1:8787");
+      const agentId = await askPrompt(rl, en ? "Agent ID" : "请输入 Agent ID", "");
+      const token = await askPrompt(rl, en ? "Agent Token" : "请输入 Agent Token", "");
+      return runAgentSetup({ configDir, joinUrl: url, agentId, token, locale: explicitLocale, io });
     }
-    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
+    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: resolvedLocale });
     if (choice === "2") {
-      const url = await askPrompt(rl, "请输入 Hub 挂载地址（可包含 token，如 http://<token>@<ip>:8787）", "");
-      const devId = await askPrompt(rl, "本机设备名称/ID", sanitizeSlug(os.hostname()));
-      const joined = await runDeviceJoin({ configDir, joinUrl: url, deviceId: devId, maxConcurrent, io });
-      await maybeConfigureImessageWake({ configDir, rl, io });
+      const url = await askPrompt(
+        rl,
+        en ? "Hub join URL (may include token, e.g. http://<token>@<ip>:8787)" : "请输入 Hub 挂载地址（可包含 token，如 http://<token>@<ip>:8787）",
+        ""
+      );
+      const devId = await askPrompt(rl, en ? "Device name / ID" : "本机设备名称/ID", sanitizeSlug(os.hostname()));
+      const joined = await runDeviceJoin({
+        configDir,
+        joinUrl: url,
+        deviceId: devId,
+        maxConcurrent,
+        locale: explicitLocale,
+        io,
+      });
+      await maybeConfigureImessageWake({ configDir, rl, io, locale: resolvedLocale });
       return joined;
     }
-    const listen = await askPrompt(rl, "Hub HTTP 监听地址", "0.0.0.0:8787");
-    const devId = await askPrompt(rl, "本机设备 ID", sanitizeSlug(os.hostname()));
-    const hub = await runHubSetup({ configDir, listen, deviceId: devId, maxConcurrent, io });
-    await maybeConfigureImessageWake({ configDir, rl, io });
+    const listen = await askPrompt(rl, en ? "Hub HTTP listen address" : "Hub HTTP 监听地址", "0.0.0.0:8787");
+    const devId = await askPrompt(rl, en ? "Local device ID" : "本机设备 ID", sanitizeSlug(os.hostname()));
+    const hub = await runHubSetup({
+      configDir,
+      listen,
+      deviceId: devId,
+      maxConcurrent,
+      locale: explicitLocale,
+      io,
+    });
+    await maybeConfigureImessageWake({ configDir, rl, io, locale: resolvedLocale });
     return hub;
   } finally {
     rl.close();

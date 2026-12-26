@@ -38,6 +38,7 @@
             <span class="live-pill" id="live-pill" title="实时同步连接状态">
               <span class="dot dot-online"></span><span class="btn-label">实时同步</span>
             </span>
+            <button class="btn btn-ghost btn-sm" id="btn-lang-toggle" type="button" title="Switch to English" aria-label="Switch language">EN</button>
             <button class="btn btn-ghost btn-sm" id="btn-theme-toggle" type="button" title="切换浅色 / 深色主题"></button>
             <button class="btn btn-ghost btn-sm" id="btn-open-settings" type="button" title="通知与安全设置"><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span class="btn-label">设置</span></button>
             <span class="topbar-sep" aria-hidden="true"></span>
@@ -55,16 +56,19 @@
 
     <div id="login-overlay" class="modal-backdrop hidden">
       <div class="modal-card modal-sm login-card">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:4px">
+          <button type="button" class="btn btn-ghost btn-sm" id="login-lang-toggle">English</button>
+        </div>
         <img class="login-logo" src="/favicon.svg" alt="" width="44" height="44" />
-        <h2>登录 a2a-hub 控制台</h2>
-        <p class="muted">请输入访问口令（启动终端中显示的控制台令牌）。</p>
+        <h2 id="login-title">登录 a2a-hub 控制台</h2>
+        <p class="muted" id="login-subtitle">请输入访问口令（启动终端中显示的控制台令牌）。</p>
         <form id="login-form" class="stack-md">
           <label class="field">
-            <span>访问口令</span>
+            <span id="login-token-label">访问口令</span>
             <input type="password" id="login-token-input" placeholder="ah_owner_..." autocomplete="current-password" required />
           </label>
           <div id="login-error" class="error-banner hidden"></div>
-          <button type="submit" class="btn btn-primary btn-block">登录控制台</button>
+          <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">登录控制台</button>
         </form>
       </div>
     </div>

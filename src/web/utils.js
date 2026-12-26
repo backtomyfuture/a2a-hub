@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { isEn, tr } from "./i18n.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { formatActorDisplayName } from "./thread-view-model.js";
 
@@ -71,32 +72,33 @@ export function parseCoordinatorGuardrails({ rawRounds, rawSubtasks, allowedAgen
   const maxRounds = roundsText === "" ? 8 : Number(roundsText);
   const maxSubtasks = subtasksText === "" ? 12 : Number(subtasksText);
   if (!Number.isInteger(maxRounds) || maxRounds < 2 || maxRounds > 20) {
-    throw new Error("最多自动唤醒轮次必须是 2 到 20 之间的整数");
+    throw new Error(tr("最多自动唤醒轮次必须是 2 到 20 之间的整数", "Max auto-wakeup rounds must be an integer between 2 and 20"));
   }
   if (!Number.isInteger(maxSubtasks) || maxSubtasks < 1 || maxSubtasks > 50) {
-    throw new Error("累计子任务上限必须是 1 到 50 之间的整数");
+    throw new Error(tr("累计子任务上限必须是 1 到 50 之间的整数", "Max total subtasks must be an integer between 1 and 50"));
   }
   const cleanAllowed = [...new Set((allowedAgents || []).map(String).filter((id) => id && id !== leaderId))];
   return { maxRounds, maxSubtasks, allowedAgents: cleanAllowed };
 }
 
 export function formatRelativeTime(ms) {
-  if (!ms) return "从未活跃";
+  const en = isEn();
+  if (!ms) return en ? "Never active" : "从未活跃";
   const diff = Math.max(0, Date.now() - Number(ms));
   const sec = Math.floor(diff / 1000);
-  if (sec < 10) return "刚刚";
-  if (sec < 60) return `${sec}秒前`;
+  if (sec < 10) return en ? "just now" : "刚刚";
+  if (sec < 60) return en ? `${sec}s ago` : `${sec}秒前`;
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}分钟前`;
+  if (min < 60) return en ? `${min}m ago` : `${min}分钟前`;
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}小时前`;
-  return `${Math.floor(hr / 24)}天前`;
+  if (hr < 24) return en ? `${hr}h ago` : `${hr}小时前`;
+  return en ? `${Math.floor(hr / 24)}d ago` : `${Math.floor(hr / 24)}天前`;
 }
 
 export function formatDateTime(ms) {
   if (!ms) return "-";
   try {
-    return new Date(Number(ms)).toLocaleString("zh-CN", {
+    return new Date(Number(ms)).toLocaleString(isEn() ? "en-US" : "zh-CN", {
       hour12: false,
       month: "2-digit",
       day: "2-digit",
@@ -110,14 +112,21 @@ export function formatDateTime(ms) {
 }
 
 export function formatInterval(min) {
+  const en = isEn();
   const m = Number(min || 0);
-  if (!Number.isFinite(m) || m <= 0) return "未设间隔";
-  if (m < 60) return `每 ${m} 分钟`;
-  if (m % 1440 === 0) return m === 1440 ? "每天" : `每 ${m / 1440} 天`;
-  if (m % 60 === 0) return `每 ${m / 60} 小时`;
+  if (!Number.isFinite(m) || m <= 0) return en ? "No interval" : "未设间隔";
+  if (m < 60) return en ? `Every ${m} min` : `每 ${m} 分钟`;
+  if (m % 1440 === 0) {
+    if (en) return m === 1440 ? "Daily" : `Every ${m / 1440} days`;
+    return m === 1440 ? "每天" : `每 ${m / 1440} 天`;
+  }
+  if (m % 60 === 0) {
+    if (en) return m === 60 ? "Every hour" : `Every ${m / 60}h`;
+    return `每 ${m / 60} 小时`;
+  }
   const h = Math.floor(m / 60);
   const rem = m % 60;
-  return `每 ${h} 小时 ${rem} 分`;
+  return en ? `Every ${h}h ${rem}m` : `每 ${h} 小时 ${rem} 分`;
 }
 
 export function formatDuration(ms) {
@@ -133,16 +142,27 @@ export function formatDuration(ms) {
 }
 
 export function stateLabel(state) {
-  const map = {
-    submitted: "排队中",
-    working: "执行中",
-    "input-required": "等你回复",
-    "auth-required": "待你审批",
-    completed: "已完成",
-    failed: "失败",
-    canceled: "已取消",
-    rejected: "已拒绝",
-  };
+  const map = isEn()
+    ? {
+        submitted: "Queued",
+        working: "Running",
+        "input-required": "Needs Reply",
+        "auth-required": "Needs Approval",
+        completed: "Completed",
+        failed: "Failed",
+        canceled: "Canceled",
+        rejected: "Rejected",
+      }
+    : {
+        submitted: "排队中",
+        working: "执行中",
+        "input-required": "等你回复",
+        "auth-required": "待你审批",
+        completed: "已完成",
+        failed: "失败",
+        canceled: "已取消",
+        rejected: "已拒绝",
+      };
   return map[state] || state || "-";
 }
 
@@ -168,12 +188,14 @@ export function agentDisplayName(agent, fallback = "") {
 }
 
 export function agentSourceLabel(agent) {
+  const en = isEn();
   if (agent.kind === "device-worker") {
-    return `${agent.device_name || agent.device_id || "电脑"} · 本机工具`;
+    return `${agent.device_name || agent.device_id || (en ? "Device" : "电脑")} · ${en ? "Local CLI" : "本机工具"}`;
   }
-  if (agent.transport === "webhook") return "按门铃唤醒 · 独立 Agent";
-  if (agent.transport === "longpoll") return "实时在线 · 独立 Agent";
-  return `每 ${agent.poll_interval_min || 5} 分钟领任务 · 云端/独立`;
+  if (agent.transport === "webhook") return en ? "Webhook bell · Standalone Agent" : "按门铃唤醒 · 独立 Agent";
+  if (agent.transport === "longpoll") return en ? "Live long-poll · Standalone Agent" : "实时在线 · 独立 Agent";
+  const mins = agent.poll_interval_min || 5;
+  return en ? `Polls every ${mins}m · Cloud/Standalone` : `每 ${mins} 分钟领任务 · 云端/独立`;
 }
 
 export function buildControllerMap(stateOrList) {
@@ -188,37 +210,60 @@ export function buildControllerMap(stateOrList) {
 
 export function actorDisplayName(nodeId, agentMap = null, controllerMap = null) {
   return formatActorDisplayName(nodeId, agentMap, controllerMap, {
-    emptyLabel: "我",
+    emptyLabel: tr("我", "Me"),
     maskUnknownController: false,
   });
 }
 
 export function messageKindLabel(kind) {
-  const map = {
-    dispatch: "下达任务",
-    status: "状态更新",
-    question: "向你提问",
-    answer: "补充回复",
-    auth_request: "请求批准",
-    auth_decision: "审批结果",
-    receipt: "提交结果",
-    owner_note: "机主补充",
-    steer: "运行中纠偏",
-    error: "出错信息",
-    retry: "自动重试",
-    cancel: "已取消",
-  };
-  return map[kind] || kind || "消息";
+  const map = isEn()
+    ? {
+        dispatch: "Dispatched",
+        status: "Status",
+        question: "Question",
+        answer: "Reply",
+        auth_request: "Approval Request",
+        auth_decision: "Approval Decision",
+        receipt: "Result",
+        owner_note: "Owner Note",
+        steer: "Mid-Run Steer",
+        error: "Error",
+        retry: "Auto Retry",
+        cancel: "Canceled",
+      }
+    : {
+        dispatch: "下达任务",
+        status: "状态更新",
+        question: "向你提问",
+        answer: "补充回复",
+        auth_request: "请求批准",
+        auth_decision: "审批结果",
+        receipt: "提交结果",
+        owner_note: "机主补充",
+        steer: "运行中纠偏",
+        error: "出错信息",
+        retry: "自动重试",
+        cancel: "已取消",
+      };
+  return map[kind] || kind || tr("消息", "Message");
 }
 
 export function workflowStatusLabel(status) {
-  const map = {
-    running: "进行中",
-    waiting_confirm: "等你确认",
-    paused_error: "出错暂停",
-    completed: "已完成",
-    canceled: "已终止",
-  };
+  const map = isEn()
+    ? {
+        running: "Running",
+        waiting_confirm: "Awaiting Confirmation",
+        paused_error: "Paused on Error",
+        completed: "Completed",
+        canceled: "Canceled",
+      }
+    : {
+        running: "进行中",
+        waiting_confirm: "等你确认",
+        paused_error: "出错暂停",
+        completed: "已完成",
+        canceled: "已终止",
+      };
   return map[status] || status || "-";
 }
 
@@ -235,13 +280,21 @@ export function isEligibleCoordinatorAgent(agent) {
 }
 
 export function coordinatorStatusLabel(status) {
-  const map = {
-    running: "负责人执行中",
-    waiting_subtasks: "等待子任务",
-    completed: "已闭环完成",
-    stopped: "已停止",
-    failed: "异常失败",
-  };
+  const map = isEn()
+    ? {
+        running: "Leader Running",
+        waiting_subtasks: "Waiting on Subtasks",
+        completed: "Completed",
+        stopped: "Stopped",
+        failed: "Failed",
+      }
+    : {
+        running: "负责人执行中",
+        waiting_subtasks: "等待子任务",
+        completed: "已闭环完成",
+        stopped: "已停止",
+        failed: "异常失败",
+      };
   return map[status] || status || "-";
 }
 
@@ -263,12 +316,13 @@ export function showToast(msg, isError = false) {
   setTimeout(() => el.remove(), 2600);
 }
 
-export async function copyText(text, label = "已复制") {
+export async function copyText(text, label = null) {
+  const toastLabel = label ?? tr("已复制", "Copied");
   const str = String(text ?? "");
   if (globalThis.navigator?.clipboard?.writeText) {
     try {
       await globalThis.navigator.clipboard.writeText(str);
-      showToast(label);
+      showToast(toastLabel);
       return true;
     } catch {
       // 局域网 http 访问时 navigator.clipboard 可能因非安全上下文抛错，降级到 textarea + execCommand
@@ -292,7 +346,7 @@ export async function copyText(text, label = "已复制") {
       ta.select?.();
       ta.setSelectionRange?.(0, str.length);
       if (doc.execCommand("copy")) {
-        showToast(label);
+        showToast(toastLabel);
         return true;
       }
     } catch {
@@ -306,7 +360,7 @@ export async function copyText(text, label = "已复制") {
       }
     }
   }
-  showToast("复制失败，请手动选中复制", true);
+  showToast(tr("复制失败，请手动选中复制", "Copy failed, please select and copy manually"), true);
   return false;
 }
 
@@ -438,10 +492,10 @@ export function renderAttachmentsBar(attachments) {
             ${sizeStr ? `<span class="attachment-size">${escapeHtml(sizeStr)}</span>` : ""}
             ${
               canPreview
-                ? `<button type="button" class="btn btn-ghost btn-sm attachment-action-btn" data-preview-file="${escapeHtml(id)}" data-preview-name="${escapeHtml(name)}" data-preview-mime="${escapeHtml(mime)}">预览</button>`
+                ? `<button type="button" class="btn btn-ghost btn-sm attachment-action-btn" data-preview-file="${escapeHtml(id)}" data-preview-name="${escapeHtml(name)}" data-preview-mime="${escapeHtml(mime)}">${tr("预览", "Preview")}</button>`
                 : ""
             }
-            <a class="btn btn-ghost btn-sm attachment-action-btn" href="${dlPath}" download="${escapeHtml(name)}">下载</a>
+            <a class="btn btn-ghost btn-sm attachment-action-btn" href="${dlPath}" download="${escapeHtml(name)}">${tr("下载", "Download")}</a>
           </div>
         `;
       }
@@ -455,7 +509,7 @@ export function renderAttachmentsBar(attachments) {
           ${sizeStr ? `<span class="attachment-size">${escapeHtml(sizeStr)}</span>` : ""}
           ${
             safeExternal
-              ? `<a class="btn btn-ghost btn-sm attachment-action-btn" href="${escapeHtml(rawUrl)}" target="_blank" rel="noopener noreferrer">打开</a>`
+              ? `<a class="btn btn-ghost btn-sm attachment-action-btn" href="${escapeHtml(rawUrl)}" target="_blank" rel="noopener noreferrer">${tr("打开", "Open")}</a>`
               : ""
           }
         </div>
@@ -481,7 +535,7 @@ export function bindMarkdownCopy(container) {
       e.preventDefault();
       e.stopPropagation();
       const code = btn.closest(".md-code-block")?.querySelector("pre code")?.textContent || "";
-      void copyText(code, "已复制代码");
+      void copyText(code, tr("已复制代码", "Code copied"));
     });
   });
 }
@@ -501,9 +555,9 @@ function openAttachmentPreviewModal({ id, name, mime }) {
           ${mime ? `<div class="muted mono" style="font-size:11px">${escapeHtml(mime)}</div>` : ""}
         </div>
         <div class="row">
-          ${isMd ? `<button type="button" class="btn btn-ghost btn-sm hidden" data-preview-md-toggle>查看原文</button>` : ""}
-          <a class="btn btn-secondary btn-sm" href="${dlUrl}" download="${escapeHtml(name)}">下载原文件</a>
-          <button type="button" class="btn btn-ghost btn-sm" data-preview-close>关闭</button>
+          ${isMd ? `<button type="button" class="btn btn-ghost btn-sm hidden" data-preview-md-toggle>${tr("查看原文", "View raw")}</button>` : ""}
+          <a class="btn btn-secondary btn-sm" href="${dlUrl}" download="${escapeHtml(name)}">${tr("下载原文件", "Download")}</a>
+          <button type="button" class="btn btn-ghost btn-sm" data-preview-close>${tr("关闭", "Close")}</button>
         </div>
       </div>
       <div id="preview-modal-body"></div>
@@ -534,10 +588,10 @@ function openAttachmentPreviewModal({ id, name, mime }) {
   if (isPdfPreviewMime(mime, name)) {
     bodyEl.innerHTML = `
       <div class="stack-sm">
-        <p class="muted" style="margin:0">PDF 文档支持在新标签页内联预览或下载查看。</p>
+        <p class="muted" style="margin:0">${tr("PDF 文档支持在新标签页内联预览或下载查看。", "Open this PDF inline in a new tab or download it.")}</p>
         <div class="row">
-          <a class="btn btn-primary btn-sm" href="${inlineUrl}" target="_blank" rel="noopener noreferrer">在新标签页预览 PDF</a>
-          <a class="btn btn-secondary btn-sm" href="${dlUrl}" download="${escapeHtml(name)}">下载 PDF</a>
+          <a class="btn btn-primary btn-sm" href="${inlineUrl}" target="_blank" rel="noopener noreferrer">${tr("在新标签页预览 PDF", "Open PDF in new tab")}</a>
+          <a class="btn btn-secondary btn-sm" href="${dlUrl}" download="${escapeHtml(name)}">${tr("下载 PDF", "Download PDF")}</a>
         </div>
       </div>
     `;
@@ -546,14 +600,14 @@ function openAttachmentPreviewModal({ id, name, mime }) {
 
   const pre = document.createElement("pre");
   pre.className = "code-box preview-pre";
-  pre.textContent = "正在加载文件内容...";
+  pre.textContent = tr("正在加载文件内容...", "Loading file contents...");
   bodyEl.appendChild(pre);
 
   api.fetchFileText(id).then((text) => {
     const LIMIT = 200_000;
     const displayText =
       text.length > LIMIT
-        ? `${text.slice(0, LIMIT)}\n\n...（内容超过 200KB，已截断预览，请点击右上角「下载原文件」查看完整内容）`
+        ? `${text.slice(0, LIMIT)}\n\n${tr("...（内容超过 200KB，已截断预览，请点击右上角「下载原文件」查看完整内容）", "... (Content exceeds 200 KB; truncated for preview. Click Download to view the full file.)")}`
         : text;
     if (!isMd) {
       pre.textContent = displayText;
@@ -577,11 +631,11 @@ function openAttachmentPreviewModal({ id, name, mime }) {
         showRaw = !showRaw;
         mdBox.classList.toggle("hidden", showRaw);
         pre.classList.toggle("hidden", !showRaw);
-        toggleBtn.textContent = showRaw ? "排版预览" : "查看原文";
+        toggleBtn.textContent = showRaw ? tr("排版预览", "Rendered") : tr("查看原文", "View raw");
       });
     }
   }).catch((err) => {
-    pre.textContent = `预览失败：${err?.message || err}`;
+    pre.textContent = `${tr("预览失败：", "Preview failed: ")}${err?.message || err}`;
   });
 }
 
@@ -664,10 +718,10 @@ export function agentsInOnlineCount(agents, { deviceEnabled = true, pausedDevice
 export function onlineFractionLabel(agents, options = {}) {
   const list = agents || [];
   const active = agentsInOnlineCount(list, options);
-  if (options.deviceEnabled === false || (list.length > 0 && active.length === 0)) return "已暂停";
+  if (options.deviceEnabled === false || (list.length > 0 && active.length === 0)) return tr("已暂停", "Paused");
   if (!active.length) return "";
   const online = active.filter((agent) => agent.online).length;
-  return `在线 ${online}/${active.length}`;
+  return isEn() ? `${online}/${active.length} online` : `在线 ${online}/${active.length}`;
 }
 
 const EMBEDDED_THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
@@ -727,16 +781,21 @@ export function isModelInAgentCatalog(agent, model) {
 }
 
 export function agentDefaultModelOptionLabel(agent, { forDrawer = false } = {}) {
-  if (!agent) return "跟随默认";
+  const en = isEn();
+  if (!agent) return en ? "Use default" : "跟随默认";
   const info = agentDisplayModelInfo(agent);
   if (forDrawer) {
     return info.source === "detected" || (info.source === "configured" && agent.detected_model)
-      ? `跟随终端默认（当前：${agent.detected_model}）`
-      : "跟随终端默认";
+      ? en
+        ? `Follow CLI default (current: ${agent.detected_model})`
+        : `跟随终端默认（当前：${agent.detected_model}）`
+      : en
+        ? "Follow CLI default"
+        : "跟随终端默认";
   }
-  if (info.source === "configured") return `跟随 Agent 默认（${info.model}）`;
-  if (info.source === "detected") return `跟随终端默认（${info.model}）`;
-  return "跟随默认";
+  if (info.source === "configured") return en ? `Follow agent default (${info.model})` : `跟随 Agent 默认（${info.model}）`;
+  if (info.source === "detected") return en ? `Follow CLI default (${info.model})` : `跟随终端默认（${info.model}）`;
+  return en ? "Use default" : "跟随默认";
 }
 
 function findAgentCatalogEntry(agent, model) {
@@ -768,7 +827,10 @@ export function thinkingChoiceId(level) {
 
 export function thinkingChoiceLabel(level) {
   if (typeof level === "string") return level;
-  return String(level?.label || level?.id || "").trim();
+  const raw = String(level?.label || level?.id || "").trim();
+  if (isEn() && raw === "开" && String(level?.id || "").trim() === "true") return "On";
+  if (isEn() && raw === "关" && String(level?.id || "").trim() === "false") return "Off";
+  return raw;
 }
 
 function catalogThinkingChoices(entry) {
@@ -794,33 +856,41 @@ function agentIsT3(agent) {
 // 电脑 Worker 的思考选项只来自所选模型的能力卡。云端 Agent 仍用自己上报的等级。
 export function resolveThinkingControlState(agent, selectedModel = "") {
   const model = String(selectedModel || "").trim();
+  const selectModelFirst = tr("请先选择模型", "Select a model first");
+  const notSupported = tr("该模型不支持思考等级", "Thinking level not supported for this model");
   if (agent?.kind === "device-worker") {
     const targetId = model || (agentIsT3(agent) ? "" : String(agent.detected_model || "").trim());
     if (!targetId) {
-      return { visible: true, supported: false, levels: [], reason: "请先选择模型" };
+      return { visible: true, supported: false, levels: [], reason: selectModelFirst };
     }
     const entry = findAgentCatalogEntry(agent, targetId);
     if (isModelThinkingEmbedded(agent, targetId) || entry?.options?.thinking === false || entry?.options?.thinking_embedded === true) {
-      return { visible: true, supported: false, levels: [], embedded: true, reason: "该模型不支持思考等级" };
+      return { visible: true, supported: false, levels: [], embedded: true, reason: notSupported };
     }
     const levels = catalogThinkingChoices(entry);
     if (!levels.length) {
-      return { visible: true, supported: false, levels: [], reason: "该模型不支持思考等级" };
+      return { visible: true, supported: false, levels: [], reason: notSupported };
     }
     return { visible: true, supported: true, levels, reason: "" };
   }
   if (!model) {
-    return { visible: false, supported: false, levels: [], reason: "请先选择模型" };
+    return { visible: false, supported: false, levels: [], reason: selectModelFirst };
   }
   if (isModelThinkingEmbedded(agent, model)) {
-    return { visible: false, supported: false, levels: [], embedded: true, reason: "该模型已内置思考档位" };
+    return {
+      visible: false,
+      supported: false,
+      levels: [],
+      embedded: true,
+      reason: tr("该模型已内置思考档位", "Thinking level is built into this model"),
+    };
   }
   const catalogEntry = findAgentCatalogEntry(agent, model);
   const unsupportedByCatalog = catalogEntry?.options?.thinking === false;
   const modelMap = agent?.metadata?.model_thinking;
   const perModel = modelMap && typeof modelMap === "object" && Array.isArray(modelMap[model]) ? modelMap[model] : null;
   if (unsupportedByCatalog || (perModel && perModel.length === 0)) {
-    return { visible: true, supported: false, levels: [], reason: "该模型不支持思考等级" };
+    return { visible: true, supported: false, levels: [], reason: notSupported };
   }
   const catalogLevels = catalogThinkingChoices(catalogEntry);
   const levels = catalogLevels.length ? catalogLevels : (perModel?.length ? perModel : []);
@@ -835,14 +905,15 @@ export function renderThinkingSelect({
   name = "thinking_level",
   value = "",
   state,
-  emptyLabel = "跟随默认",
+  emptyLabel = null,
 } = {}) {
+  const effectiveEmpty = emptyLabel ?? tr("跟随默认", "Use default");
   const idAttr = selectId ? ` id="${escapeHtml(selectId)}"` : "";
   if (!state?.visible) {
-    return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state?.reason || "请先选择模型")}</option></select>`;
+    return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state?.reason || tr("请先选择模型", "Select a model first"))}</option></select>`;
   }
   if (!state.supported) {
-    return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state.reason || "该模型不支持思考等级")}</option></select>`;
+    return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state.reason || tr("该模型不支持思考等级", "Thinking level not supported for this model"))}</option></select>`;
   }
   const cur = String(value || "").trim();
   const options = state.levels.map((lv) => ({
@@ -851,7 +922,7 @@ export function renderThinkingSelect({
   })).filter((lv) => lv.id);
   return `
     <select name="${escapeHtml(name)}"${idAttr}>
-      <option value="" ${!cur ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
+      <option value="" ${!cur ? "selected" : ""}>${escapeHtml(effectiveEmpty)}</option>
       ${options.map((lv) => `<option value="${escapeHtml(lv.id)}" ${cur === lv.id ? "selected" : ""}>${escapeHtml(lv.label)}</option>`).join("")}
     </select>
   `;
@@ -877,18 +948,19 @@ export function renderModelPicker({
   inputName,
   value = "",
   options = [],
-  emptyLabel = "跟随工具默认",
+  emptyLabel = null,
 } = {}) {
+  const effectiveEmpty = emptyLabel ?? tr("跟随工具默认", "Follow tool default");
   const entries = normalizeModelPickerEntries(options);
   const cur = String(value || "").trim();
   if (!entries.length) {
-    return `<input id="${escapeHtml(inputId)}" type="text" name="${escapeHtml(inputName)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(emptyLabel)}" />`;
+    return `<input id="${escapeHtml(inputId)}" type="text" name="${escapeHtml(inputName)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(effectiveEmpty)}" />`;
   }
   const hasMatch = entries.some((m) => m.id === cur);
   const shown = hasMatch ? cur : "";
   return `
     <select id="${escapeHtml(selectId)}" name="${escapeHtml(inputName)}">
-      <option value="" ${!shown ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
+      <option value="" ${!shown ? "selected" : ""}>${escapeHtml(effectiveEmpty)}</option>
       ${entries
         .map((m) => {
           const text = m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id;
@@ -925,14 +997,17 @@ export function renderAgentModelThinkingPair({
   thinkingSelectId,
   thinkingName,
   warnId,
-  modelLabel = "模型（可选）",
-  thinkingLabel = "思考等级（可选）",
+  modelLabel = null,
+  thinkingLabel = null,
   rowClass = "sch-step-model-row",
 } = {}) {
+  const en = isEn();
+  const effectiveModelLabel = modelLabel ?? tr("模型（可选）", "Model (optional)");
+  const effectiveThinkingLabel = thinkingLabel ?? tr("思考等级（可选）", "Thinking level (optional)");
   const curModel = String(modelValue || "").trim();
   const isDevice = agent?.kind === "device-worker";
   const hintModel = agent && !isDevice ? effectiveAgentModel(agent) : "";
-  const emptyModelLabel = agent ? agentDefaultModelOptionLabel(agent) : "跟随默认";
+  const emptyModelLabel = agent ? agentDefaultModelOptionLabel(agent) : tr("跟随默认", "Use default");
   const modelOptions = !agent
     ? normalizeModelPickerEntries([curModel])
     : normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
@@ -942,17 +1017,21 @@ export function renderAgentModelThinkingPair({
   const levelIds = thinkingState.levels.map((lv) => thinkingChoiceId(lv));
   const curThinking = thinkingState.supported && levelIds.includes(rawThinking) ? rawThinking : "";
   const emptyThinkingLabel = agent?.default_thinking
-    ? `跟随默认（${agent.default_thinking}）`
-    : "跟随默认";
+    ? en
+      ? `Use default (${agent.default_thinking})`
+      : `跟随默认（${agent.default_thinking}）`
+    : tr("跟随默认", "Use default");
   const catalogCheck = isModelInAgentCatalog(agent, curModel);
   const warnMsg = !catalogCheck.valid
-    ? `提示：「${curModel}」不在该 Agent 最新可用目录中（可用：${catalogCheck.available.slice(0, 6).join("、")}）`
+    ? en
+      ? `Note: "${curModel}" is not in this agent's latest catalog (available: ${catalogCheck.available.slice(0, 6).join(", ")})`
+      : `提示：「${curModel}」不在该 Agent 最新可用目录中（可用：${catalogCheck.available.slice(0, 6).join("、")}）`
     : "";
 
   return `
     <div class="${escapeHtml(rowClass)}">
       <div class="field">
-        <label for="${escapeHtml(modelOptions.length ? selectId : inputId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(modelLabel)}</label>
+        <label for="${escapeHtml(modelOptions.length ? selectId : inputId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveModelLabel)}</label>
         ${renderModelPicker({
           selectId,
           inputId,
@@ -964,7 +1043,7 @@ export function renderAgentModelThinkingPair({
         <div id="${escapeHtml(warnId)}" class="muted ${warnMsg ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:3px">${escapeHtml(warnMsg)}</div>
       </div>
       <div id="${escapeHtml(thinkingBoxId)}" class="field ${thinkingState.visible ? "" : "hidden"}">
-        <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(thinkingLabel)}</label>
+        <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveThinkingLabel)}</label>
         ${renderThinkingSelect({
           selectId: thinkingSelectId,
           name: thinkingName,
@@ -986,16 +1065,19 @@ export function bindAgentModelThinkingPair({
   thinkingSelectId,
   thinkingName,
   warnId,
-  thinkingLabel = "思考等级（可选）",
+  thinkingLabel = null,
   initialThinking = "",
   onModelChange,
   onThinkingChange,
 } = {}) {
+  const effectiveThinkingLabel = thinkingLabel ?? tr("思考等级（可选）", "Thinking level (optional)");
   let thinkingDraft = String(initialThinking || "").trim();
   const isDevice = agent?.kind === "device-worker";
   const emptyThinkingLabel = agent?.default_thinking
-    ? `跟随默认（${agent.default_thinking}）`
-    : "跟随默认";
+    ? isEn()
+      ? `Use default (${agent.default_thinking})`
+      : `跟随默认（${agent.default_thinking}）`
+    : tr("跟随默认", "Use default");
 
   const bindThinkingSelect = () => {
     root?.querySelector?.(`#${thinkingSelectId}`)?.addEventListener("change", (e) => {
@@ -1016,7 +1098,9 @@ export function bindAgentModelThinkingPair({
       if (warnEl) {
         const check = isModelInAgentCatalog(agent, m);
         if (!check.valid) {
-          warnEl.textContent = `提示：「${m}」不在该 Agent 最新可用目录中（可用：${check.available.slice(0, 6).join("、")}）`;
+          warnEl.textContent = isEn()
+            ? `Note: "${m}" is not in this agent's latest catalog (available: ${check.available.slice(0, 6).join(", ")})`
+            : `提示：「${m}」不在该 Agent 最新可用目录中（可用：${check.available.slice(0, 6).join("、")}）`;
           warnEl.classList?.remove("hidden");
         } else {
           warnEl.textContent = "";
@@ -1041,7 +1125,7 @@ export function bindAgentModelThinkingPair({
         onThinkingChange?.(thinkingDraft);
         tBox.classList?.toggle("hidden", !nextState.visible);
         tBox.innerHTML = `
-          <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(thinkingLabel)}</label>
+          <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveThinkingLabel)}</label>
           ${renderThinkingSelect({
             selectId: thinkingSelectId,
             name: thinkingName,
@@ -1066,11 +1150,20 @@ export function renderScriptInputsFields(
     namePrefix = "script_input__",
     stepIndex = null,
     allowFromBinding = false,
-    emptyText = "此快捷命令无需参数，零 Token 直跑；点击「立即运行」即可执行。",
-    headerText = "快捷命令参数（按白名单校验 · 零 shell 传参）",
+    emptyText = null,
+    headerText = null,
   } = {}
 ) {
   if (!isScriptAgent(agent)) return { isScript: false, html: "" };
+  const effectiveEmptyText =
+    emptyText ??
+    tr(
+      "此快捷命令无需参数，零 Token 直跑；点击「立即运行」即可执行。",
+      'This shortcut takes no parameters and runs directly with zero tokens. Click "Run now" to execute.'
+    );
+  const effectiveHeaderText =
+    headerText ??
+    tr("快捷命令参数（按白名单校验 · 零 shell 传参）", "Shortcut parameters (schema-validated · shell-free)");
   const schema = agent.args_schema && typeof agent.args_schema === "object" ? agent.args_schema : {};
   const entries = Object.entries(schema);
   const vals = values && typeof values === "object" && !Array.isArray(values) ? values : {};
@@ -1079,14 +1172,14 @@ export function renderScriptInputsFields(
   if (!entries.length) {
     return {
       isScript: true,
-      html: `<div class="card" style="padding:10px 12px;background:var(--bg);font-size:12px">${escapeHtml(emptyText)}</div>`,
+      html: `<div class="card" style="padding:10px 12px;background:var(--bg);font-size:12px">${escapeHtml(effectiveEmptyText)}</div>`,
     };
   }
 
   return {
     isScript: true,
     html: `<div class="card stack-sm" style="padding:12px;background:var(--bg)" ${hasStepIdx ? `data-sch-step-inputs-box="${stepIndex}"` : ""}>
-      <div style="font-size:12px;font-weight:600">${escapeHtml(headerText)}</div>
+      <div style="font-size:12px;font-weight:600">${escapeHtml(effectiveHeaderText)}</div>
       ${entries
         .map(([name, spec]) => {
           const fieldName = `${namePrefix}${name}`;
@@ -1110,8 +1203,8 @@ export function renderScriptInputsFields(
           if (isFromVal) {
             return `<div class="field" style="gap:4px">
               <div class="row-between" style="gap:6px">
-                <span>${escapeHtml(label)}${reqMark} <span class="tag-subtle">$from 动态绑定</span></span>
-                <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-step-input-toggle-from="${stepIndex}:${escapeHtml(name)}">切回静态值</button>
+                <span>${escapeHtml(label)}${reqMark} <span class="tag-subtle">${tr("$from 动态绑定", "$from binding")}</span></span>
+                <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-step-input-toggle-from="${stepIndex}:${escapeHtml(name)}">${tr("切回静态值", "Switch to static")}</button>
               </div>
               <input
                 type="text"
@@ -1120,14 +1213,14 @@ export function renderScriptInputsFields(
                 ${stepInputAttrs}
                 data-sch-input-mode="from"
                 value="${escapeHtml(vals[name].$from)}"
-                placeholder="trigger.payload.shift 或 steps.0.data.date"
+                placeholder="${tr("trigger.payload.shift 或 steps.0.data.date", "trigger.payload.shift or steps.0.data.date")}"
               />
             </div>`;
           }
 
           const fromToggleBtn =
             allowFromBinding && hasStepIdx
-              ? `<button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px;margin-left:auto" data-sch-step-input-toggle-from="${stepIndex}:${escapeHtml(name)}">绑定 $from</button>`
+              ? `<button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px;margin-left:auto" data-sch-step-input-toggle-from="${stepIndex}:${escapeHtml(name)}">${tr("绑定 $from", "Bind $from")}</button>`
               : "";
 
           if (spec?.type === "boolean") {
@@ -1147,7 +1240,7 @@ export function renderScriptInputsFields(
                 ${fromToggleBtn}
               </div>
               <select name="${escapeHtml(fieldName)}" ${stepInputAttrs} data-sch-input-type="${escapeHtml(spec?.type || "string")}" ${reqAttr}>
-                ${!spec?.required ? `<option value="">（不指定）</option>` : ""}
+                ${!spec?.required ? `<option value="">${tr("（不指定）", "(Not set)")}</option>` : ""}
                 ${spec.enum
                   .map(
                     (opt) =>
@@ -1189,6 +1282,15 @@ const FAILURE_LABELS_WEB = {
   unknown: "执行失败",
 };
 
+const FAILURE_LABELS_WEB_EN = {
+  quota_exhausted: "Quota Blocked",
+  rate_limited: "Rate-Limited",
+  auth_expired: "Re-auth Required",
+  provider_error: "Provider Unavailable",
+  task_error: "Execution Failed",
+  unknown: "Execution Failed",
+};
+
 export function formatResetShort(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -1202,18 +1304,20 @@ export function formatResetShort(iso) {
 
 export function formatCooldownLabel(cd) {
   if (!cd || typeof cd !== "object") return "";
+  const en = isEn();
   const provider = String(cd.provider || "*").trim() || "*";
   const cls = String(cd.error_class || "").trim().toLowerCase();
-  if (cls === "auth_expired") return `${provider} 登录已过期`;
-  const kind = cls === "rate_limited" ? "限流" : "额度";
+  if (cls === "auth_expired") return en ? `${provider} auth expired` : `${provider} 登录已过期`;
+  const kind = cls === "rate_limited" ? (en ? "rate-limit" : "限流") : (en ? "quota" : "额度");
   const until = cd.reset_at ? formatResetShort(cd.reset_at) : "";
-  if (until) return `${provider} ${kind}冷却至 ${until}`;
-  return `${provider} ${kind}冷却中`;
+  if (until) return en ? `${provider} ${kind} cooldown until ${until}` : `${provider} ${kind}冷却至 ${until}`;
+  return en ? `${provider} ${kind} cooling down` : `${provider} ${kind}冷却中`;
 }
 
 // 读取任务结构化失败视图（优先 Hub 派生 failure，回退 receipt.meta，零构建浏览器纯辅助）。
 export function getTaskFailureInfo(task) {
   if (!task || typeof task !== "object") return null;
+  const en = isEn();
   const f = task.failure && typeof task.failure === "object" ? task.failure : null;
   const meta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
   const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
@@ -1223,21 +1327,31 @@ export function getTaskFailureInfo(task) {
   const errorProvider = String(f?.error_provider || meta?.error_provider || "").trim();
   const resetAt = f?.reset_at || meta?.reset_at || null;
   const errorText = String(f?.error_text ?? meta?.error_text ?? "").trim();
-  const label = String(f?.label || FAILURE_LABELS_WEB[errorClass] || "执行失败");
+  const label = en
+    ? FAILURE_LABELS_WEB_EN[errorClass] || "Execution Failed"
+    : String(f?.label || FAILURE_LABELS_WEB[errorClass] || "执行失败");
   const isCapacityBlocked = errorClass === "quota_exhausted" || errorClass === "rate_limited";
   const isAuthExpired = errorClass === "auth_expired";
-  let summary = String(f?.summary || "").trim();
+  let summary = en ? "" : String(f?.summary || "").trim();
   if (!summary) {
-    const provPart = errorProvider ? `（${errorProvider}）` : "";
+    const provPart = errorProvider ? (en ? ` (${errorProvider})` : `（${errorProvider}）`) : "";
     const resetPart = resetAt ? formatResetShort(resetAt) : "";
     if (errorClass === "quota_exhausted") {
-      summary = `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请等待额度重置或切换其他模型"}`;
+      summary = en
+        ? `Quota blocked${provPart}${resetPart ? `, expected recovery ${resetPart}` : "; wait for quota reset or switch model"}`
+        : `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请等待额度重置或切换其他模型"}`;
     } else if (errorClass === "rate_limited") {
-      summary = `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请稍后再试"}`;
+      summary = en
+        ? `Rate-limited${provPart}${resetPart ? `, expected recovery ${resetPart}` : "; please try again shortly"}`
+        : `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请稍后再试"}`;
     } else if (errorClass === "auth_expired") {
-      summary = `登录已过期${provPart}，请在本机重新登录或授权`;
+      summary = en
+        ? `Auth expired${provPart}; please re-authenticate on the host machine`
+        : `登录已过期${provPart}，请在本机重新登录或授权`;
     } else {
-      summary = String(task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).trim();
+      summary = String(
+        task.error_message || (task.state === "rejected" ? tr("审批被拒绝", "Approval denied") : tr("执行失败", "Execution failed"))
+      ).trim();
     }
   }
   return {
