@@ -228,6 +228,7 @@ export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template })
         EN_ACTIVITY_REPORT_MCP,
         "- **Submit receipts**: Upload deliverables <= 512 KB via `a2a_upload_file` and call `a2a_submit_receipt` (send `status: \"heartbeat\"` on stage transitions for long tasks):",
         ...EN_MCP_RECEIPT_LINES,
+        "- **Self-managed schedules (optional)**: Only when requested by the owner, register business self-managed jobs with `a2a_create_schedule` and check in with `a2a_schedule_checkin` (do not create duplicate external jobs, and never register inbox keepalive/fallback polling routines).",
       ];
 
   return [

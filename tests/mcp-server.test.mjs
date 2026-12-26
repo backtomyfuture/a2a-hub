@@ -167,11 +167,16 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
       "a2a_claim_task",
       "a2a_submit_receipt",
       "a2a_report",
+      "a2a_schedule_checkin",
       "a2a_upload_file",
       "a2a_read_file",
+      "a2a_list_schedules",
+      "a2a_create_schedule",
+      "a2a_delete_schedule",
     ]);
     for (const tool of workerToolsRes.result.tools) {
-      assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} 应显式声明 destructiveHint=false`);
+      const expectedDestructive = tool.name === "a2a_delete_schedule";
+      assert.equal(tool.annotations?.destructiveHint, expectedDestructive, `${tool.name} destructiveHint 应为 ${expectedDestructive}`);
     }
     assert.equal(
       workerToolsRes.result.tools.find((t) => t.name === "a2a_poll_inbox")?.annotations?.readOnlyHint,
@@ -202,6 +207,7 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
       "a2a_claim_task",
       "a2a_submit_receipt",
       "a2a_report",
+      "a2a_schedule_checkin",
       "a2a_upload_file",
       "a2a_read_file",
     ]);
@@ -1015,9 +1021,6 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
       "a2a_list_threads",
       "a2a_get_thread",
       "a2a_inspect",
-      "a2a_list_schedules",
-      "a2a_create_schedule",
-      "a2a_delete_schedule",
       "a2a_run_schedule_now",
     ]) {
       await assert.rejects(
@@ -1028,6 +1031,14 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
       assert.equal(workerCall.result.isError, true, `worker 不得调用 ${name}`);
       assert.equal(workerCall.result.structuredContent.error, "leader_required");
     }
+    // Worker 调用瘦身版 a2a_create_schedule 夹带 Leader 专属字段必须 invalid_arguments
+    const workerHiddenArg = await callTool(workerMcp, 11, "a2a_create_schedule", {
+      context_id: museTask.context_id,
+      task_id: museTask.id,
+      schedule_id: "x",
+    });
+    assert.equal(workerHiddenArg.result.isError, true);
+    assert.equal(workerHiddenArg.result.structuredContent.error, "invalid_arguments");
     assert.equal(rt.store.getWatermark("muse"), wmMuse);
     assert.equal(rt.store.getWatermark("claude-code"), wmClaude);
 
@@ -1127,23 +1138,26 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
   }
 });
 
-test("MCP Server: 未知角色（executor / assistant / unknown）最小权限降级为 worker 7 工具，禁止越权调用 leader 工具", async () => {
+test("MCP Server: 未知角色（executor / assistant / unknown）最小权限降级为 7 工具，Worker 为 11 工具，禁止越权调用 leader 工具", async () => {
   const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
-  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  assert.equal(MCP_TOOL_REGISTRY.length, 20);
   for (const role of ["executor", "assistant", "unknown", ""]) {
     const tools = getMcpToolsForRole(role);
-    assert.equal(tools.length, 7, `未知角色 ${role} 应安全降级为 worker 7 个工具`);
+    assert.equal(tools.length, 7, `未知角色 ${role} 应安全降级为最小权限 7 个工具`);
     assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
     assert.ok(tools.some((t) => t.name === "a2a_report"));
     assert.equal(tools.some((t) => t.name === "a2a_inspect"), false);
     assert.equal(tools.some((t) => t.name === "a2a_dispatch_task"), false);
     assert.equal(tools.some((t) => t.name === "a2a_list_schedules"), false);
+    assert.equal(tools.some((t) => t.name === "a2a_schedule_checkin"), false);
   }
-  assert.equal(getMcpToolsForRole("leader").length, 19);
+  assert.equal(getMcpToolsForRole("leader").length, 20);
   assert.equal(getMcpToolsForRole("controller").length, 14);
-  assert.equal(getMcpToolsForRole("worker").length, 7);
-  assert.equal(getMcpToolsForRole().length, 7, "无参调用应默认最小权限 worker 7 工具");
-  assert.equal(getMcpToolsForRole("all").length, 7, "role='all' 不再提权，仅返回 7 个 worker 工具");
+  assert.equal(getMcpToolsForRole("worker").length, 11);
+  assert.equal(getMcpToolsForRole().length, 7, "无参调用按最小权限兜底返回 7 工具");
+  assert.equal(getMcpToolsForRole(undefined).length, 7);
+  assert.equal(getMcpToolsForRole(null).length, 7);
+  assert.equal(getMcpToolsForRole("all").length, 7, "role='all' 不再提权，仅返回 7 个最小权限工具");
   assert.equal(getMcpToolsForRole("ALL").length, 7);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
@@ -1261,15 +1275,16 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
         params: { name, arguments: args },
       });
 
-    // 1) Worker tools/list 不含这 4 个工具且调用必 403；Device 访问 /api/v1/mcp 返回 401
+    // 1) Worker tools/list 包含瘦身版自管定时工具且不含 a2a_run_schedule_now；Device 访问 /api/v1/mcp 返回 401
     const alphaListRes = await alphaMcp.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const alphaNames = alphaListRes.result.tools.map((t) => t.name);
-    for (const toolName of ["a2a_list_schedules", "a2a_create_schedule", "a2a_delete_schedule", "a2a_run_schedule_now"]) {
-      assert.equal(alphaNames.includes(toolName), false);
-      const denied = await callMcp(alphaMcp, 2, toolName, { schedule_id: "x" });
-      assert.equal(denied.result.isError, true);
-      assert.equal(denied.result.structuredContent.error, "leader_required");
+    for (const toolName of ["a2a_list_schedules", "a2a_create_schedule", "a2a_delete_schedule", "a2a_schedule_checkin"]) {
+      assert.ok(alphaNames.includes(toolName), `Worker 应可见 ${toolName}`);
     }
+    assert.equal(alphaNames.includes("a2a_run_schedule_now"), false);
+    const workerRunDenied = await callMcp(alphaMcp, 2, "a2a_run_schedule_now", { schedule_id: "x" });
+    assert.equal(workerRunDenied.result.isError, true);
+    assert.equal(workerRunDenied.result.structuredContent.error, "leader_required");
     await assert.rejects(
       () => device.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }),
       (err) => err.status === 401
@@ -1431,11 +1446,12 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
         params: { name, arguments: args },
       });
 
-    // 1) 常驻 Leader tools/list 可见全部 19 个工具（含收件箱与上报工具），且 a2a_poll_inbox 描述不再限定仅 Worker
+    // 1) 常驻 Leader tools/list 可见全部 20 个工具（含收件箱、上报与打卡工具），且 a2a_poll_inbox 描述不再限定仅 Worker
     const leaderList = await leaderClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const leaderTools = leaderList.result?.tools || [];
     const leaderNames = leaderTools.map((t) => t.name);
-    assert.equal(leaderNames.length, 19);
+    assert.equal(leaderNames.length, 20);
+    assert.ok(leaderNames.includes("a2a_schedule_checkin"));
     assert.ok(leaderNames.includes("a2a_poll_inbox"));
     assert.ok(leaderNames.includes("a2a_claim_task"));
     assert.ok(leaderNames.includes("a2a_submit_receipt"));

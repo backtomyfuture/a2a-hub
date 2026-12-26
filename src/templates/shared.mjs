@@ -412,6 +412,7 @@ export function buildAgentMcpPrompt({
               mcpActivityReportLine(),
               "- **提交附件与执行回执**：交付文件 ≤512KB（524288 字节）调 `a2a_upload_file`；超过 512KB 请拆分/压缩后上传，或改由具备 HTTP 凭据的客户端一步直传 `POST /api/v1/files`，将 `uri` 填入 `attachments`；统一调用 `a2a_submit_receipt`（初始租约已覆盖 `timeout_sec`，多阶段长任务阶段切换时可传 `status: \"heartbeat\"` 续租）：",
               ...mcpReceiptStatusLines(),
+              "- **自管定时打卡（可选）**：仅在机主要求时，用 `a2a_create_schedule` 登记业务自管定时并用 `a2a_schedule_checkin` 上报结果（不要重复创建外部定时任务，也不要把收件箱保活/兜底轮询 routine 登记进去）。",
             ]),
       ];
 

@@ -130,7 +130,7 @@ test("P0/P1 E2E: workflows/runs 定时可见隔离、hub:event actor、receipt.n
   };
 
   try {
-    assert.equal(MCP_TOOL_REGISTRY.length, 19, "MCP 工具总数应为 19（含 M1 a2a_report）");
+    assert.equal(MCP_TOOL_REGISTRY.length, 20, "MCP 工具总数应为 20（含 a2a_report 与 a2a_schedule_checkin）");
 
     const { token: leaderToken } = rt.store.createAgent({
       id: "leader-1",

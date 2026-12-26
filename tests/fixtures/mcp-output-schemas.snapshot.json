@@ -156,6 +156,9 @@
           "enabled": {
             "type": "boolean"
           },
+          "cadence_configured": {
+            "type": "boolean"
+          },
           "next_expected_at": {
             "type": [
               "number",
@@ -978,6 +981,9 @@
             "enabled": {
               "type": "boolean"
             },
+            "cadence_configured": {
+              "type": "boolean"
+            },
             "next_expected_at": {
               "type": [
                 "number",
@@ -1387,6 +1393,9 @@
           "enabled": {
             "type": "boolean"
           },
+          "cadence_configured": {
+            "type": "boolean"
+          },
           "next_expected_at": {
             "type": [
               "number",
@@ -1500,6 +1509,46 @@
     "required": [
       "ok",
       "schedule"
+    ]
+  },
+  "a2a_schedule_checkin": {
+    "type": "object",
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "schedule_id": {
+        "type": "string"
+      },
+      "outcome": {
+        "type": "string"
+      },
+      "enabled": {
+        "type": "boolean"
+      },
+      "cadence_configured": {
+        "type": "boolean"
+      },
+      "next_expected_at": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "muted": {
+        "type": "boolean"
+      },
+      "idempotent": {
+        "type": "boolean"
+      },
+      "task_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "ok",
+      "schedule_id",
+      "outcome"
     ]
   },
   "a2a_start_workflow": {

@@ -87,22 +87,92 @@ function shellQuote(arg) {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-export function buildEdgeQuickSnippets({ hubUrl, schId, schName, every }) {
+export function isMcpEdgeAgent(agent, templates = []) {
+  if (!agent || agent.kind === "device-worker") return false;
+  const tplList = Array.isArray(templates) ? templates : [];
+  const tpl = tplList.find((t) => t && t.id === agent.platform);
+  return Boolean(
+    tpl?.connect_mode === "mcp" ||
+      (Array.isArray(agent.oauth_grants) && agent.oauth_grants.length > 0)
+  );
+}
+
+export function buildEdgeQuickSnippets({
+  hubUrl,
+  schId,
+  schName,
+  every,
+  agent = null,
+  templates = null,
+  cronExpr = "",
+  timezone = "",
+  isExisting = false,
+  cadenceConfigured = true,
+} = {}) {
   const base = String(hubUrl || globalThis.location?.origin || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const safeId = /^[A-Za-z0-9._-]+$/.test(String(schId || "").trim())
     ? String(schId).trim()
     : slugifyScheduleId(schId || schName, "my-job");
   const safeName = String(schName || safeId).trim() || safeId;
-  const safeEvery = String(every || "1d").trim() || "1d";
+  const cleanCron = String(cronExpr || "").trim();
+  const cleanTz = String(timezone || "").trim();
+  const hasExplicitEvery = String(every || "").trim() !== "";
+  const safeEvery = hasExplicitEvery ? String(every).trim() : "1d";
+  // 已登记条目或未配置频率的「仅记录打卡」条目严禁在示例里携带占位 every，避免打卡时意外覆盖排期或清除仅记录打卡语义。
+  const omitCadence = Boolean(isExisting || cadenceConfigured === false);
 
-  const okJson = JSON.stringify({ name: safeName, every: safeEvery, summary: tr("简短结果", "Brief result") });
-  const errJson = JSON.stringify({ name: safeName, every: safeEvery, error: tr("失败原因", "Failure reason") });
+  const cadenceArgs = omitCadence
+    ? {}
+    : cleanCron
+      ? { name: safeName, cron_expr: cleanCron, ...(cleanTz ? { timezone: cleanTz } : {}) }
+      : { name: safeName, every: safeEvery };
+  const okJson = JSON.stringify({ ...cadenceArgs, summary: tr("简短结果", "Brief result") });
+  const errJson = JSON.stringify({ ...cadenceArgs, error: tr("失败原因", "Failure reason") });
 
-  const botPrompt = isEn()
+  const httpPrompt = isEn()
     ? `After each run of "${safeName}", POST once with curl to ${base}/api/v1/schedules/${safeId}/runs (with your existing Authorization header). On success send ${shellQuote(okJson)}; on failure send ${shellQuote(errJson)}. No need to wait for or handle the response.`
     : `每次执行完「${safeName}」后，顺手用 curl POST 一次 ${base}/api/v1/schedules/${safeId}/runs （带上你原有的 Authorization 头），成功传 ${shellQuote(okJson)}，失败传 ${shellQuote(errJson)}，不用等待或处理返回。`;
-  const cliWrap = `ah schedule run ${safeId} --name ${shellQuote(safeName)} --every ${shellQuote(safeEvery)} -- ${tr("<你的原命令>", "<your-original-command>")}`;
-  return { botPrompt, cliWrap };
+
+  const tplList = Array.isArray(templates) ? templates : store.templates || [];
+  const isMcp = isMcpEdgeAgent(agent, tplList);
+  const mcpAuthorized = Boolean(isMcp && Array.isArray(agent?.oauth_grants) && agent.oauth_grants.length > 0);
+
+  let mcpPrompt = "";
+  if (isMcp) {
+    if (isExisting) {
+      mcpPrompt = isEn()
+        ? `After each run of "${safeName}", call a2a_schedule_checkin with schedule_id="${safeId}", outcome="completed"|"failed"|"noop", and a brief summary or error. Do not create a duplicate external scheduled job.`
+        : `每次执行完「${safeName}」后，调用 MCP 工具 a2a_schedule_checkin 上报结果（schedule_id="${safeId}"，outcome="completed"|"failed"|"noop"，附简短 summary 或 error），不要重复创建外部定时任务。`;
+    } else {
+      const cadenceClauseEn = cadenceConfigured === false
+        ? "enabled=false"
+        : cleanCron
+          ? `cron_expr="${cleanCron}"${cleanTz ? `, timezone="${cleanTz}"` : ""}`
+          : `every="${safeEvery}"`;
+      const cadenceClauseZh = cadenceConfigured === false
+        ? "enabled=false（仅记录打卡）"
+        : cleanCron
+          ? `cron_expr="${cleanCron}"${cleanTz ? `、timezone="${cleanTz}"` : ""}`
+          : `every="${safeEvery}"`;
+      mcpPrompt = isEn()
+        ? `Register "${safeName}" on a2a-hub via a2a_schedule_checkin (or a2a_create_schedule) using schedule_id="${safeId}", name="${safeName}", ${cadenceClauseEn}, and report outcome="completed"|"failed"|"noop" with a brief summary or error after each run. Do not create a duplicate external scheduled job.`
+        : `请通过 MCP 工具 a2a_create_schedule（或首次执行后用 a2a_schedule_checkin）把「${safeName}」登记到中台（schedule_id="${safeId}"，name="${safeName}"，${cadenceClauseZh}），此后每次执行完调用 a2a_schedule_checkin 上报结果（outcome="completed"|"failed"|"noop"，附简短 summary 或 error）；不要重复创建外部定时任务。`;
+    }
+  }
+
+  const cliWrap = omitCadence
+    ? `ah schedule run ${safeId} -- ${tr("<你的原命令>", "<your-original-command>")}`
+    : cleanCron
+      ? `ah schedule run ${safeId} --name ${shellQuote(safeName)} --cron ${shellQuote(cleanCron)}${cleanTz ? ` --timezone ${shellQuote(cleanTz)}` : ""} -- ${tr("<你的原命令>", "<your-original-command>")}`
+      : `ah schedule run ${safeId} --name ${shellQuote(safeName)} --every ${shellQuote(safeEvery)} -- ${tr("<你的原命令>", "<your-original-command>")}`;
+
+  return {
+    botPrompt: isMcp ? mcpPrompt : httpPrompt,
+    cliWrap,
+    isMcp,
+    mcpAuthorized,
+    httpPrompt,
+  };
 }
 
 export function isEventSchedule(sch) {

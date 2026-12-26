@@ -1,4 +1,4 @@
-// 与 executeMcpTool 实际返回对齐的 MCP outputSchema（19 个工具）。
+// 与 executeMcpTool 实际返回对齐的 MCP outputSchema（20 个工具）。
 // 只描述契约，不改变字段名或业务语义；保留顶层必填字段与核心类型约束，精简嵌套树体积以降低 tools/list Token 开销。
 
 // JSON Schema 默认允许附加字段，省略冗余的 additionalProperties: true 以节省 tools/list wire 体积。
@@ -53,6 +53,7 @@ const scheduleObject = objectOpen({
   id: { type: "string" },
   agent_id: { type: "string" },
   enabled: { type: "boolean" },
+  cadence_configured: { type: "boolean" },
   next_expected_at: numberOrNull,
   last_run: { type: ["object", "null"] },
   effective_steps: { type: "array" },
@@ -249,6 +250,18 @@ export const MCP_OUTPUT_SCHEMAS = {
     task: taskOrNull,
     workflow_run: workflowObject,
   }, ["ok", "schedule"]),
+
+  a2a_schedule_checkin: objectOpen({
+    ok: { type: "boolean" },
+    schedule_id: { type: "string" },
+    outcome: { type: "string" },
+    enabled: { type: "boolean" },
+    cadence_configured: { type: "boolean" },
+    next_expected_at: numberOrNull,
+    muted: { type: "boolean" },
+    idempotent: { type: "boolean" },
+    task_id: { type: "string" },
+  }, ["ok", "schedule_id", "outcome"]),
 
   a2a_poll_inbox: objectOpen({
     ok: { type: "boolean" },

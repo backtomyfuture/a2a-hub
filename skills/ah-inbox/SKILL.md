@@ -52,8 +52,12 @@ ah inbox updates --agent <你的leader_id> --new
 ah file upload <filepath> [--task <task_id>]
 ah file download <file_id|hub://files/...> [--out <filepath>]
 ```
-10. 自管定时状态报备（统一走 `/api/v1/schedules/*` 接口，无旧 `/api/v1/agents/:id/schedules/*` 路由）：
+10. 自管定时登记与状态报备（统一走 `/api/v1/schedules/*` 接口，无旧 `/api/v1/agents/:id/schedules/*` 路由；管理子命令需明确 `--agent <id>` 或 agent 模式配置）：
 ```sh
+ah schedule register <schedule_id> --name "名称" [--every 1d | --cron "0 8 * * *"] [--timezone Asia/Shanghai] [--summary "说明"] [--grace 300] [--disabled] [--agent <id>]
+ah schedule pause <schedule_id> [--agent <id>]
+ah schedule resume <schedule_id> [--agent <id>]
+ah schedule delete <schedule_id> [--agent <id>]
 ah schedule run <schedule_id> [--every 6d] -- <原命令与参数...>
 ah schedule ok <schedule_id> [简短说明] [--every 1d]
 ah schedule fail <schedule_id> [失败原因]

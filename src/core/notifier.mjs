@@ -980,6 +980,9 @@ export class ExternalNotifier {
     if ((event.type === "task.failed" || event.type === "task.completed") && (event.runId || COORD_TASK_SOURCES.has(event.source))) {
       return;
     }
+    if (event.type === "task.failed" && event.suppressNotify) {
+      return;
+    }
     const actionable = ["task.auth_required", "task.input_required", "task.failed"].includes(event.type);
     const completed = event.type === "task.completed";
     if (!actionable && !(notifyMode === "all" && completed)) return;

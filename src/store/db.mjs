@@ -6,6 +6,7 @@
 export {
   generateToken,
   hashToken,
+  isHubScheduleTask,
   maskSecret,
   randomId,
   serializeAgent,

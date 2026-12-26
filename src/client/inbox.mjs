@@ -382,6 +382,96 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
     return client.post(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/runs`, payload);
   };
 
+  const requireEdgeAgentId = () => {
+    const clean = String(targetAgent || "").trim();
+    if (!clean || clean === "__hub__") {
+      throw new Error(
+        t(
+          "请指定 --agent <id>（或在 agent 模式下配置 agentId），避免误操作中台定时任务",
+          "Specify --agent <id> (or configure agentId in agent mode) to avoid touching Hub schedules"
+        )
+      );
+    }
+    return clean;
+  };
+
+  if (sub === "register") {
+    const scheduleId = pos[0];
+    if (!scheduleId) {
+      throw new Error(
+        t(
+          "用法: ah schedule register <schedule_id> --name <名称> [--every <1d> | --cron <expr>] [--timezone <tz>] [--summary <说明>] [--grace <sec>] [--disabled] [--agent <id>]",
+          "Usage: ah schedule register <schedule_id> --name <name> [--every <1d> | --cron <expr>] [--timezone <tz>] [--summary <desc>] [--grace <sec>] [--disabled] [--agent <id>]"
+        )
+      );
+    }
+    const edgeAgentId = requireEdgeAgentId();
+    const body = {
+      agent_id: edgeAgentId,
+      driver: "edge",
+      ...(flags.name !== undefined && flags.name !== true ? { name: String(flags.name) } : {}),
+      ...(flags.every !== undefined && flags.every !== true ? { every: String(flags.every) } : {}),
+      ...(flags.cron !== undefined && flags.cron !== true ? { cron_expr: String(flags.cron) } : {}),
+      ...(flags.timezone !== undefined && flags.timezone !== true ? { timezone: String(flags.timezone) } : {}),
+      ...(flags.summary !== undefined && flags.summary !== true ? { summary: String(flags.summary) } : {}),
+      ...(flags.grace !== undefined && flags.grace !== true
+        ? { grace_sec: Number(flags.grace) }
+        : {}),
+      ...(flags.disabled ? { enabled: false } : {}),
+    };
+    const r = await client.upsertSchedule(edgeAgentId, scheduleId, body);
+    io.log(JSON.stringify(r, null, 2));
+    return 0;
+  }
+
+  if (sub === "delete") {
+    const scheduleId = pos[0];
+    if (!scheduleId) {
+      throw new Error(
+        t(
+          "用法: ah schedule delete <schedule_id> [--agent <id>]",
+          "Usage: ah schedule delete <schedule_id> [--agent <id>]"
+        )
+      );
+    }
+    const edgeAgentId = requireEdgeAgentId();
+    const r = await client.deleteSchedule(edgeAgentId, scheduleId);
+    io.log(JSON.stringify(r, null, 2));
+    return 0;
+  }
+
+  if (sub === "pause" || sub === "resume") {
+    const scheduleId = pos[0];
+    if (!scheduleId) {
+      throw new Error(
+        t(
+          `用法: ah schedule ${sub} <schedule_id> [--agent <id>]`,
+          `Usage: ah schedule ${sub} <schedule_id> [--agent <id>]`
+        )
+      );
+    }
+    const edgeAgentId = requireEdgeAgentId();
+    const listed = await client.get(`/api/v1/schedules?agent_id=${encodeURIComponent(edgeAgentId)}`);
+    const exists = (listed?.schedules || []).find(
+      (s) => s.id === scheduleId && s.agent_id === edgeAgentId && s.driver === "edge"
+    );
+    if (!exists) {
+      throw new Error(
+        t(
+          `未找到自管定时条目: ${edgeAgentId}/${scheduleId}`,
+          `Self-managed schedule not found: ${edgeAgentId}/${scheduleId}`
+        )
+      );
+    }
+    const r = await client.upsertSchedule(edgeAgentId, scheduleId, {
+      agent_id: edgeAgentId,
+      driver: "edge",
+      enabled: sub === "resume",
+    });
+    io.log(JSON.stringify(r, null, 2));
+    return 0;
+  }
+
   if (sub === "list") {
     const pathUrl = targetAgent
       ? `/api/v1/schedules?agent_id=${encodeURIComponent(targetAgent)}`
@@ -733,8 +823,8 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
 
   throw new Error(
     t(
-      `未知 schedule 子命令: ${sub}（支持 list | run | ok | fail | noop | hook）`,
-      `Unknown schedule subcommand: ${sub} (supported: list | run | ok | fail | noop | hook)`
+      `未知 schedule 子命令: ${sub}（支持 list | register | pause | resume | delete | run | ok | fail | noop | hook）`,
+      `Unknown schedule subcommand: ${sub} (supported: list | register | pause | resume | delete | run | ok | fail | noop | hook)`
     )
   );
 }

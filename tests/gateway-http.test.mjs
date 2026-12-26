@@ -105,8 +105,8 @@ test("Gateway HTTP: 完整闭环 (Hub 启动 -> 设备同步 -> 独立 Agent 注
     });
     assert.equal(done.task.state, "completed");
 
-    // 定时自报 missed 检测与丰富执行轨迹聚合
-    await leaderClient.put("/api/v1/schedules/morning", {
+    // 定时自报 missed 检测与丰富执行轨迹聚合（高频/回填 last_run_at 由机主设置）
+    await owner.put("/api/v1/schedules/morning", {
       agent_id: "muse-cloud",
       name: "早报巡检",
       cron_expr: "0 9 * * *",
@@ -122,7 +122,6 @@ test("Gateway HTTP: 完整闭环 (Hub 启动 -> 设备同步 -> 独立 Agent 注
       agent_id: "muse-cloud",
       name: "实时巡检",
       cron_expr: "*/15 * * * *",
-      interval_min: 15,
       summary: "检查节点状态",
       run: true,
     });
@@ -434,8 +433,8 @@ test("Task Exit & Schedule Ack HTTP: 仅机主可消红/重试/删除/定时忽�
     schList = (await owner.get("/api/v1/schedules")).schedules;
     assert.equal(schList.find((x) => x.id === "daily-job").health, "healthy");
 
-    // 超时未报 (missed) 也可通过 /ack 顺延到下一个周期并消红
-    await botClient.put("/api/v1/schedules/missed-job", {
+    // 超时未报 (missed) 也可通过 /ack 顺延到下一个周期并消红（高频/回填 last_run_at 由机主设置）
+    await owner.put("/api/v1/schedules/missed-job", {
       agent_id: "bot-a",
       name: "超时巡检",
       interval_min: 1,

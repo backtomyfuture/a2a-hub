@@ -200,12 +200,16 @@ export function renderScheduleModal(root, refreshFn) {
   // mode === "edge": 接入外部自管打卡
   const externalFirst = [...agents].sort((a, b) => (a.kind === "device-worker" ? 1 : 0) - (b.kind === "device-worker" ? 1 : 0));
   if (!edgeDraft.agentId && externalFirst[0]) edgeDraft.agentId = externalFirst[0].id;
+  const selectedEdgeAgent = externalFirst.find((a) => a.id === edgeDraft.agentId) || null;
   const effId = edgeDraft.id || slugifyScheduleId(edgeDraft.name || "my-job", "my-job");
   const snippets = buildEdgeQuickSnippets({
     hubUrl: store.state?.hub_url,
     schId: effId,
     schName: edgeDraft.name || tr("我的定时任务", "My Scheduled Job"),
     every: edgeDraft.every || "1d",
+    agent: selectedEdgeAgent,
+    templates: store.templates || [],
+    isExisting: false,
   });
 
   root.innerHTML = `
@@ -256,6 +260,9 @@ export function renderScheduleModal(root, refreshFn) {
               <button type="button" class="btn btn-secondary btn-sm" id="edge-modal-copy-bot">${tr("复制提示词", "Copy Prompt")}</button>
             </div>
             <div class="code-box" id="edge-modal-bot-box" style="max-height:92px">${escapeHtml(snippets.botPrompt)}</div>
+            <div class="muted ${snippets.isMcp && !snippets.mcpAuthorized ? "" : "hidden"}" id="edge-modal-mcp-hint" style="font-size:11px">
+              ${tr("提示：该助手尚未完成 MCP 连接授权，请先在助手详情完成 MCP 连接后再发送这段指令。", "Note: This agent has not completed MCP authorization yet. Connect MCP in the agent drawer before sending this snippet.")}
+            </div>
 
             <div class="row-between" style="margin-top:6px">
               <span style="font-size:12px;font-weight:600">${tr("方式 B：用 ah schedule run 包裹本地脚本（0 Token）", "Option B: Wrap a local script with ah schedule run (0 tokens)")}</span>
@@ -294,16 +301,22 @@ export function renderScheduleModal(root, refreshFn) {
     edgeDraft.id = root.querySelector("#edge-modal-id")?.value || "";
     edgeDraft.every = root.querySelector("#edge-modal-every")?.value || "1d";
     const nextId = edgeDraft.id || slugifyScheduleId(edgeDraft.name || "my-job", "my-job");
+    const nextAgent = externalFirst.find((a) => a.id === edgeDraft.agentId) || null;
     const next = buildEdgeQuickSnippets({
       hubUrl: store.state?.hub_url,
       schId: nextId,
       schName: edgeDraft.name || nextId,
       every: edgeDraft.every,
+      agent: nextAgent,
+      templates: store.templates || [],
+      isExisting: false,
     });
     const botEl = root.querySelector("#edge-modal-bot-box");
     const cliEl = root.querySelector("#edge-modal-cli-box");
+    const hintEl = root.querySelector("#edge-modal-mcp-hint");
     if (botEl) botEl.textContent = next.botPrompt;
     if (cliEl) cliEl.textContent = next.cliWrap;
+    if (hintEl) hintEl.classList?.toggle?.("hidden", !(next.isMcp && !next.mcpAuthorized));
   };
   root.querySelector("#edge-modal-agent")?.addEventListener("change", syncEdgeSnippets);
   root.querySelector("#edge-modal-name")?.addEventListener("input", syncEdgeSnippets);

@@ -10,7 +10,7 @@ import {
   handleEventsUnsubscribe,
   negotiateLegacyProtocolVersion,
 } from "./events.mjs";
-import { MCP_PROTOCOL_VERSION, assertMcpToolAccess, findMcpToolEntry, getMcpToolsForRole } from "./tools.mjs";
+import { MCP_PROTOCOL_VERSION, assertMcpToolAccess, getMcpToolsForRole, resolveMcpToolEntry } from "./tools.mjs";
 import { executeMcpTool } from "./handlers.mjs";
 import { validateJsonSchema } from "./json-schema.mjs";
 import { presentMcpToolResult } from "./output-guard.mjs";
@@ -73,7 +73,7 @@ function findClosestKey(unknownKey, validKeys) {
   return bestDist <= threshold ? best : "";
 }
 
-function validateToolArguments(toolName, entry, rawArgs) {
+function validateToolArguments(toolName, entry, rawArgs, { role = "worker" } = {}) {
   if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
     throw makeToolError("arguments 必须是 JSON 对象", "invalid_arguments", 400);
   }
@@ -81,14 +81,29 @@ function validateToolArguments(toolName, entry, rawArgs) {
   const schema = entry?.tool?.inputSchema;
   if (!schema || typeof schema !== "object") return args;
 
+  const isLeaderOrCtl = role === "leader" || role === "controller";
+
   if (toolName === "a2a_start_workflow") {
     // 优先拦截已下线的场景模板与覆盖参数（含空值/false/混传），给出明确迁移指引。
     assertNoLegacyWorkflowArgs(args);
   }
 
+  // Worker 定时工具在 schema 校验前优先拦截 EXEC_CONTROL_KEYS，避免被 generic invalid_arguments 掩盖。
+  if (!isLeaderOrCtl && (toolName === "a2a_create_schedule" || toolName === "a2a_schedule_checkin")) {
+    const forbiddenExec = controlKeysIn(args);
+    if (forbiddenExec.length) {
+      throw makeToolError(
+        `定时任务参数严禁包含执行控制字段: ${forbiddenExec.join(", ")}`,
+        "exec_control_key_forbidden",
+        400
+      );
+    }
+  }
+
   const props = schema.properties || {};
   const validKeys = Object.keys(props);
-  const compat = COMPAT_ALIASES[toolName];
+  // COMPAT_ALIASES 按角色隔离：Worker 调用 a2a_create_schedule 时严禁复用 Leader 兼容别名。
+  const compat = toolName === "a2a_create_schedule" && !isLeaderOrCtl ? null : COMPAT_ALIASES[toolName];
 
   if (schema.additionalProperties === false) {
     for (const key of Object.getOwnPropertyNames(args)) {
@@ -413,7 +428,7 @@ async function handleSingleRpc(msg, ctx) {
       if (!hasCustomExec) {
         assertMcpToolAccess(toolName, ctx, makeToolError);
       }
-      const entry = findMcpToolEntry(toolName);
+      const entry = resolveMcpToolEntry(toolName, ctx.role);
       if (!entry && !hasCustomExec) {
         const notFoundErr = new Error(
           toolName === "a2a_list_playbooks"
@@ -424,7 +439,7 @@ async function handleSingleRpc(msg, ctx) {
         throw notFoundErr;
       }
       const validatedArgs = entry
-        ? validateToolArguments(toolName, entry, msg.params?.arguments)
+        ? validateToolArguments(toolName, entry, msg.params?.arguments, { role: ctx.role })
         : (msg.params?.arguments || {});
       // ctx.executeMcpTool 是测试注入点，生产路径走默认的 executeMcpTool。
       const result = await (ctx.executeMcpTool || executeMcpTool)(toolName, validatedArgs, ctx);

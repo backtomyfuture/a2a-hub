@@ -59,7 +59,7 @@ export async function handleScheduleRoutes(ctx) {
       if (requestedAgent && requestedAgent !== actor.id) {
         return sendError(res, 403, "无权查看其他 Agent 的定时条目", "forbidden");
       }
-      const list = schedules ? schedules.listWithStatus(actor.id) : [];
+      const list = schedules ? schedules.listWithStatus(actor.id, Date.now(), { driver: "edge" }) : [];
       return sendJson(res, 200, { ok: true, schedules: list, muted_schedules: formatEdgeMutedIds(list, actor.id) });
     }
     if (requestedAgent === "__hub__") {
@@ -96,12 +96,16 @@ export async function handleScheduleRoutes(ctx) {
 
     if (targetAgentId) {
       if (!requireSelfOrOwner(res, actor, targetAgentId, "无权创建其他 Agent 的定时条目")) return true;
-      const resSch = withFullHookUrl(schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, { actor }), ctx);
+      const resSch = withFullHookUrl(
+        schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, { actor, requireCadenceOnNew: true }),
+        ctx
+      );
       return sendJson(res, 201, { ok: true, ...resSch });
     }
 
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可创建中台定时任务")) return true;
-    const resSch = withFullHookUrl(schedules.upsertHubSchedule(body.id || "", body, { actor }), ctx);
+    const explicitHub = body?.driver === "hub" || reqAgent === "__hub__";
+    const resSch = withFullHookUrl(schedules.upsertHubSchedule(body.id || "", body, { actor, explicitHub }), ctx);
     return sendJson(res, 201, { ok: true, ...resSch });
   }
 
@@ -185,6 +189,7 @@ export async function handleScheduleRoutes(ctx) {
     const runRes = schedules.recordEdgeRun(targetAgentId, scheduleId, body, {
       actor,
       idempotencyKey,
+      strictCadenceOnCreate: false,
     });
     if (url.searchParams.get("full") === "1" || body.full) {
       return sendJson(res, 200, { ok: true, ...runRes });
@@ -194,7 +199,6 @@ export async function handleScheduleRoutes(ctx) {
       outcome: runRes.outcome,
       ...(runRes.task?.id ? { task_id: runRes.task.id } : {}),
       ...(runRes.muted ? { muted: true } : {}),
-      ...(runRes.triggerable_clamped ? { triggerable_clamped: true } : {}),
     });
   }
 
@@ -252,7 +256,10 @@ export async function handleScheduleRoutes(ctx) {
     if (targetAgentId) {
       if (!requireSelfOrOwner(res, actor, targetAgentId, "无权修改其他 Agent 的定时条目")) return true;
       if (method === "PUT") {
-        const resSch = withFullHookUrl(schedules.upsertForAgent(targetAgentId, scheduleId, body, { actor }), ctx);
+        const resSch = withFullHookUrl(
+          schedules.upsertForAgent(targetAgentId, scheduleId, body, { actor, requireCadenceOnNew: true }),
+          ctx
+        );
         return sendJson(res, 200, { ok: true, ...resSch });
       }
       const ok = schedules.deleteForAgent(targetAgentId, scheduleId, { actor });
@@ -262,7 +269,8 @@ export async function handleScheduleRoutes(ctx) {
 
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可修改或删除中台定时任务")) return true;
     if (method === "PUT") {
-      const resSch = withFullHookUrl(schedules.upsertHubSchedule(scheduleId, body, { actor }), ctx);
+      const explicitHub = body?.driver === "hub" || reqAgent === "__hub__";
+      const resSch = withFullHookUrl(schedules.upsertHubSchedule(scheduleId, body, { actor, explicitHub }), ctx);
       return sendJson(res, 200, { ok: true, ...resSch });
     }
     const ok = schedules.deleteHubSchedule(scheduleId, { actor });

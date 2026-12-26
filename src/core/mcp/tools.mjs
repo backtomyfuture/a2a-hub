@@ -273,7 +273,7 @@ const LEADER_TOOLS = [
         steps: {
           type: "array",
           minItems: 1,
-          description: "显式步骤(至少1步,必填name及agents或branches;可配key/instruction/depends_on/confirm_after/gate/model/thinking_level/workspace/inputs)",
+          description: "显式步骤(必填name及agents或branches)",
           items: { type: "object" },
         },
         context_id: { type: "string", description: "线程ID" },
@@ -384,9 +384,9 @@ const LEADER_TOOLS = [
   },
   {
     name: "a2a_reply_task",
-    description: "回复追问(reply)/取消(cancel)/非破坏指示(instruct)/强纠偏可重启(steer_task)/协作链下轮捎话或启停(steer/stop/continue)",
+    description: "回复(reply)/取消(cancel)/指示(instruct)/强纠偏(steer_task)/协作链(steer|stop|continue)",
     annotations: {
-      title: "回复、取消或干预协作链",
+      title: "回复/取消/干预",
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,
@@ -399,10 +399,10 @@ const LEADER_TOOLS = [
         context_id: { type: "string", description: "线程ID" },
         request_id: { type: "string", description: "提问ID" },
         idempotency_key: { type: "string", description: "幂等键" },
-        action: { type: "string", enum: ["reply", "cancel", "steer_task", "instruct", "steer", "stop", "continue"], description: "动作(instruct=非破坏指示,steer_task=强纠偏可重启,steer=协作链下轮捎话)" },
-        body: { type: "string", description: "回复(reply必填)" },
-        note: { type: "string", description: "instruct/steer_task/steer/continue指示内容" },
-        reason: { type: "string", description: "cancel/stop原因" },
+        action: { type: "string", enum: ["reply", "cancel", "steer_task", "instruct", "steer", "stop", "continue"], description: "动作" },
+        body: { type: "string", description: "回复" },
+        note: { type: "string", description: "指示" },
+        reason: { type: "string", description: "原因" },
         max_rounds: { type: "integer", description: "continue轮次上限" },
         max_subtasks: { type: "integer", description: "continue子任务上限" },
         attachments: ATTACHMENT_SCHEMA_PROP,
@@ -432,9 +432,9 @@ const LEADER_TOOLS = [
   },
   {
     name: "a2a_create_schedule",
-    description: "建/改定时或事件触发器(trigger,rotate_hook_token)。hub为1~6步steps/to+summarize_by;总管cron>=30m,禁改他人edge(403 edge_self_managed)",
+    description: "建/改定时或事件触发器;hub 1~6步,总管>=30m,禁改他人edge",
     annotations: {
-      title: "新建或更新定时任务",
+      title: "建/改定时任务",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
@@ -498,12 +498,11 @@ const LEADER_TOOLS = [
         notify_mode: {
           type: ["string", "null"],
           enum: ["errors_only", "always", "receipt", "rule", null],
-          description: "终态通知模式: errors_only|always(每次完成都提醒)|receipt(脚本回执分级提醒)|rule(单条条件)",
+          description: "通知模式",
         },
         notify_rule: {
           type: ["object", "null"],
-          description:
-            '单条终态条件(null清空):{source:"data"|"text",field,op,value,mode,title,title_field,message_field,bark:{level,sound,call,group,volume}};多分支提醒请用notify_mode="receipt"',
+          description: "单条条件(null清空)",
         },
         coordinator: COORDINATOR_SCHEMA_PROP,
         title: { type: "string", description: "标题" },
@@ -636,12 +635,12 @@ const WORKER_TOOLS = [
         reason: { type: "string", description: "审批原因" },
         command_preview: { type: "string", description: "命令预览" },
         error: { type: "string", description: "失败原因" },
-        error_class: { type: "string", description: "失败分类(quota_exhausted|rate_limited|auth_expired|provider_error|task_error|unknown)" },
-        error_text: { type: "string", description: "脱敏失败原文" },
-        reset_at: { type: "string", description: "预计恢复时间(ISO8601/相对时间)" },
-        error_provider: { type: "string", description: "故障提供方标识" },
-        actual_model: { type: "string", description: "实际使用模型" },
-        timezone: { type: "string", description: "上报端IANA时区" },
+        error_class: { type: "string", description: "失败分类" },
+        error_text: { type: "string", description: "失败原文" },
+        reset_at: { type: "string", description: "恢复时间" },
+        error_provider: { type: "string", description: "提供方" },
+        actual_model: { type: "string", description: "实跑模型" },
+        timezone: { type: "string", description: "IANA时区" },
         retryable: { type: "boolean", description: "重试" },
         progress: { type: "object", description: "进度" },
         lease_sec: { type: "number", description: "续租秒" },
@@ -739,6 +738,108 @@ const WORKER_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "a2a_schedule_checkin",
+    description: "自管定时打卡",
+    annotations: {
+      title: "定时打卡",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        schedule_id: { type: "string" },
+        outcome: { type: "string", enum: ["completed", "failed", "noop"] },
+        summary: { type: "string" },
+        error: { type: "string" },
+        duration_ms: { type: "number" },
+        window_key: { type: "string" },
+        name: { type: "string" },
+        cron_expr: { type: "string" },
+        every: { type: "string" },
+        timezone: { type: "string" },
+        enabled: { type: "boolean" },
+      },
+      required: ["schedule_id"],
+      additionalProperties: false,
+    },
+  },
+];
+
+// Worker 瘦身版自管定时工具：仅暴露自身 Edge 条目所需最小字段，不重复塞进 MCP_TOOL_REGISTRY。
+const WORKER_TOOL_LIST_SCHEDULES = {
+  name: "a2a_list_schedules",
+  description: "只读查自身自管定时(不写水位)",
+  annotations: {
+    title: "查看自身自管定时",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      only_abnormal: { type: "boolean" },
+    },
+    additionalProperties: false,
+  },
+};
+
+const WORKER_TOOL_CREATE_SCHEDULE = {
+  name: "a2a_create_schedule",
+  description: "登记或更新自身自管定时(无频率需enabled:false,>=5m)",
+  annotations: {
+    title: "登记自身自管定时",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      schedule_id: { type: "string" },
+      name: { type: "string" },
+      cron_expr: { type: "string" },
+      every: { type: "string" },
+      interval_min: { type: "number" },
+      timezone: { type: "string" },
+      grace_sec: { type: "number" },
+      summary: { type: "string" },
+      enabled: { type: "boolean" },
+    },
+    additionalProperties: false,
+  },
+};
+
+const WORKER_TOOL_DELETE_SCHEDULE = {
+  name: "a2a_delete_schedule",
+  description: "删除自身自管定时记录",
+  annotations: {
+    title: "删除自身自管定时",
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      schedule_id: { type: "string" },
+    },
+    required: ["schedule_id"],
+    additionalProperties: false,
+  },
+};
+
+const WORKER_SCHEDULE_TOOLS = [
+  WORKER_TOOL_LIST_SCHEDULES,
+  WORKER_TOOL_CREATE_SCHEDULE,
+  WORKER_TOOL_DELETE_SCHEDULE,
 ];
 
 // access:
@@ -760,11 +861,33 @@ for (const entry of MCP_TOOL_REGISTRY) {
   entry.tool.outputSchema = schema;
 }
 
-const MCP_TOOL_BY_NAME = new Map(MCP_TOOL_REGISTRY.map((entry) => [entry.tool.name, entry]));
+for (const tool of WORKER_SCHEDULE_TOOLS) {
+  const schema = MCP_OUTPUT_SCHEMAS[tool.name];
+  if (!schema) {
+    throw new Error(`Worker MCP 工具 ${tool.name} 缺少 outputSchema`);
+  }
+  tool.outputSchema = schema;
+}
 
-export function getMcpToolsForRole(role = "worker") {
+const MCP_TOOL_BY_NAME = new Map(MCP_TOOL_REGISTRY.map((entry) => [entry.tool.name, entry]));
+const WORKER_SCHEDULE_ENTRY_BY_NAME = new Map(
+  WORKER_SCHEDULE_TOOLS.map((tool) => [tool.name, { access: "worker", tool }])
+);
+
+const UNKNOWN_ROLE_TOOL_NAMES = new Set([
+  "a2a_register",
+  "a2a_poll_inbox",
+  "a2a_claim_task",
+  "a2a_submit_receipt",
+  "a2a_report",
+  "a2a_upload_file",
+  "a2a_read_file",
+]);
+
+export function getMcpToolsForRole(role = "") {
   const raw = String(role ?? "").trim().toLowerCase();
   if (raw === "controller") {
+    // 控制端保持 14 个工具（不含 a2a_register 与收件箱/打卡工具）。
     return MCP_TOOL_REGISTRY
       .filter((entry) => {
         if (entry.tool.name === "a2a_register") return false;
@@ -773,12 +896,19 @@ export function getMcpToolsForRole(role = "worker") {
       .map((entry) => entry.tool);
   }
   if (raw === "leader") {
-    // 常驻总管需要同时接收机主直派与 summarize_by 汇总单，开放全部 19 个工具。
+    // 常驻总管需要同时接收机主直派与 summarize_by 汇总单，开放全部 20 个工具。
     return MCP_TOOL_REGISTRY.map((entry) => entry.tool);
   }
-  // 默认及未知/非法角色一律按最小权限 "worker" 兜底，严禁提权。
+  if (raw === "worker") {
+    // 普通 Worker：原 7 个工具 + a2a_schedule_checkin + 3 个瘦身版自管定时工具 = 11 个工具。
+    const base = MCP_TOOL_REGISTRY
+      .filter((entry) => entry.access === "any" || entry.access === "worker")
+      .map((entry) => entry.tool);
+    return [...base, ...WORKER_SCHEDULE_TOOLS];
+  }
+  // 缺失、未知或非法角色严守最小权限 7 个工具兜底，绝不包含任何定时工具。
   return MCP_TOOL_REGISTRY
-    .filter((entry) => entry.access === "any" || entry.access === "worker")
+    .filter((entry) => UNKNOWN_ROLE_TOOL_NAMES.has(entry.tool.name))
     .map((entry) => entry.tool);
 }
 
@@ -786,12 +916,20 @@ export function findMcpToolEntry(toolName) {
   return MCP_TOOL_BY_NAME.get(toolName) || null;
 }
 
-// 入口权限校验：MCP 仅由 OAuth 绑定的 agent / controller 调用；controller 不暴露注册与收件箱工具；worker 不可调总管工具。
+export function resolveMcpToolEntry(toolName, role = "") {
+  const raw = String(role ?? "").trim().toLowerCase();
+  if (raw === "worker" && WORKER_SCHEDULE_ENTRY_BY_NAME.has(toolName)) {
+    return WORKER_SCHEDULE_ENTRY_BY_NAME.get(toolName);
+  }
+  return MCP_TOOL_BY_NAME.get(toolName) || null;
+}
+
+// 入口权限校验：MCP 仅由 OAuth 绑定的 agent / controller 调用；controller 不暴露注册与收件箱/打卡工具；worker 与未知角色按各自清单严控。
 export function assertMcpToolAccess(toolName, ctx, makeToolError) {
   if (ctx.actorKind !== "agent" && ctx.actorKind !== "controller") {
     throw makeToolError("MCP 仅支持 OAuth 绑定的 Agent 或控制端调用", "forbidden", 403);
   }
-  const entry = findMcpToolEntry(toolName);
+  const entry = resolveMcpToolEntry(toolName, ctx.role);
   const visibleNames = new Set(getMcpToolsForRole(ctx.role).map((t) => t.name));
   if (ctx.actorKind === "controller" && entry && !visibleNames.has(toolName)) {
     throw makeToolError("控制端凭证不可调用注册或收件箱工具", "forbidden", 403);

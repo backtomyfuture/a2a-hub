@@ -63,6 +63,12 @@ function formatOverdueText(overdueMs) {
 function rowStatusInfo(sch) {
   const h = sch.health || "idle";
   const isEdge = sch.driver !== "hub";
+  const isUnscheduledEdge = isEdge && sch.cadence_configured === false;
+  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: tr("上次失败", "Last Run Failed") };
+  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: tr("待你介入", "Needs Attention") };
+  if (isUnscheduledEdge) {
+    return { dot: "is-idle", pill: "pill", text: tr("仅记录打卡", "Log check-ins only") };
+  }
   if (!sch.enabled || h === "paused") {
     return {
       dot: "is-idle",
@@ -71,13 +77,17 @@ function rowStatusInfo(sch) {
     };
   }
   if (h === "running") return { dot: "is-run", pill: "pill pill-primary", text: tr("执行中", "Running") };
-  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: tr("待你介入", "Needs Attention") };
   if (h === "missed") return { dot: "is-fail", pill: "pill pill-danger", text: tr("超时未报", "Overdue") };
-  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: tr("上次失败", "Last Run Failed") };
   if (isScheduleNotifyDeliveryIssue(sch)) {
     return { dot: "is-warn", pill: "pill pill-warning", text: tr("已完成，通知未送达", "Completed · Notification Failed") };
   }
-  if (h === "healthy") return { dot: "is-ok", pill: "pill pill-success", text: tr("正常", "Healthy") };
+  if (h === "healthy") {
+    return {
+      dot: "is-ok",
+      pill: "pill pill-success",
+      text: isEdge ? tr("正常监测", "Monitoring") : tr("正常", "Healthy"),
+    };
+  }
   if (isEventSchedule(sch)) return { dot: "is-idle", pill: "pill", text: tr("等待触发", "Waiting for Event") };
   return {
     dot: "is-idle",
@@ -289,6 +299,10 @@ function renderNextScheduleText(sch) {
   const isEvent = isEventSchedule(sch);
   const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
   const en = isEn();
+
+  if (isEdge && sch.cadence_configured === false) {
+    return `<span class="muted">${tr("仅记录打卡（未设置预期周期，不检查逾期）", "Log check-ins only (no expected cadence; overdue checks off)")}</span>`;
+  }
 
   if (!sch.enabled) {
     if (isEvent) {

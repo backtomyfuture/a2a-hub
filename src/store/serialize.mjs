@@ -505,3 +505,23 @@ export function serializeOAuthGrantSummary(row) {
     access_token_expires_at: row.access_token_expires_at ?? null,
   };
 }
+
+// 统一 Hub vs Edge 任务归属判定：
+// source='edge_cron' 或 params._edge_schedule=1（Edge 反向触发）固定属 Edge；
+// 其余存在 run_id、source 属 Hub 编排枚举、或带可信 coordinator _origin 标记的任务属 Hub。
+export function isHubScheduleTask(task) {
+  if (!task || typeof task !== "object") return false;
+  if (String(task.source || "") === "edge_cron") return false;
+  const p =
+    task.params && typeof task.params === "object"
+      ? task.params
+      : parseJson(task.params_json, null);
+  if (p && Number(p._edge_schedule) === 1) return false;
+  if (task.run_id) return true;
+  if (["hub_cron", "hub_event", "workflow", "coordinator"].includes(String(task.source || ""))) {
+    return true;
+  }
+  if (p?.coordinator?._origin === "hub:coordinator:v1") return true;
+  if (p?._coord_subtask?._origin === "hub:coordinator:v1") return true;
+  return false;
+}

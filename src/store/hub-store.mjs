@@ -2188,6 +2188,12 @@ export class HubStore {
     `).run(String(scope), String(tokenKey), JSON.stringify(result), sqlInt(now, Date.now()));
   }
 
+  deleteIdempotencyByScope(scope) {
+    if (!scope) return 0;
+    const res = this.stmt("DELETE FROM idempotency WHERE scope = ?").run(String(scope));
+    return Number(res?.changes || 0);
+  }
+
   getWatermark(actorId) {
     const row = this.stmt("SELECT last_seq FROM watermarks WHERE actor_id = ?").get(String(actorId));
     return row ? Number(row.last_seq) : 0;
@@ -2373,6 +2379,58 @@ export class HubStore {
     return rows.map((r) => serializeSchedule(r));
   }
 
+  countEdgeSchedulesForAgent(agentId) {
+    const row = this.stmt(
+      "SELECT COUNT(*) AS cnt FROM schedules WHERE agent_id = ? AND driver = 'edge'"
+    ).get(String(agentId));
+    return Number(row?.cnt || 0);
+  }
+
+  _hubTaskSqlPredicate(alias = "") {
+    const p = alias ? `${alias}.` : "";
+    const validParams = `(${p}params_json IS NOT NULL AND json_valid(${p}params_json))`;
+    return `(
+      COALESCE(${p}source, '') != 'edge_cron'
+      AND COALESCE(CASE WHEN ${validParams} THEN json_extract(${p}params_json, '$._edge_schedule') ELSE 0 END, 0) != 1
+      AND (
+        ${p}run_id IS NOT NULL
+        OR COALESCE(${p}source, '') IN ('hub_cron', 'hub_event', 'workflow', 'coordinator')
+        OR COALESCE(CASE WHEN ${validParams} THEN json_extract(${p}params_json, '$.coordinator._origin') ELSE '' END, '') = 'hub:coordinator:v1'
+        OR COALESCE(CASE WHEN ${validParams} THEN json_extract(${p}params_json, '$._coord_subtask._origin') ELSE '' END, '') = 'hub:coordinator:v1'
+      )
+    )`;
+  }
+
+  _edgeTaskSqlPredicate(alias = "") {
+    return `(NOT ${this._hubTaskSqlPredicate(alias)})`;
+  }
+
+  hasUnresolvedEdgeFailure(agentId, scheduleId, { sinceCreatedAt = null } = {}) {
+    const hasSince = sinceCreatedAt !== null && sinceCreatedAt !== undefined && Number.isFinite(Number(sinceCreatedAt));
+    const sql = hasSince
+      ? `
+        SELECT 1 FROM tasks
+        WHERE to_agent_id = ? AND schedule_id = ?
+          AND state IN ('failed', 'rejected', 'canceled')
+          AND resolved_at IS NULL
+          AND created_at >= ?
+          AND ${this._edgeTaskSqlPredicate()}
+        LIMIT 1
+      `
+      : `
+        SELECT 1 FROM tasks
+        WHERE to_agent_id = ? AND schedule_id = ?
+          AND state IN ('failed', 'rejected', 'canceled')
+          AND resolved_at IS NULL
+          AND ${this._edgeTaskSqlPredicate()}
+        LIMIT 1
+      `;
+    const row = hasSince
+      ? this.stmt(sql).get(String(agentId), String(scheduleId), Math.trunc(Number(sinceCreatedAt)))
+      : this.stmt(sql).get(String(agentId), String(scheduleId));
+    return Boolean(row);
+  }
+
   listMutedScheduleIds(agentId) {
     // 仅返回该 Agent 自身的外部自管（driver='edge'）静默条目，避免混入 Hub 定时 ID 干扰外部 Bot 判断。
     const rows = this.stmt(
@@ -2383,9 +2441,10 @@ export class HubStore {
 
   listRecentScheduleTasks(agentId = null, perScheduleLimit = 15) {
     const safeLimit = Math.min(Math.max(sqlInt(perScheduleLimit, 15), 1), 100);
+    const edgePred = this._edgeTaskSqlPredicate();
     const where = agentId
-      ? "WHERE schedule_id IS NOT NULL AND to_agent_id = ?"
-      : "WHERE schedule_id IS NOT NULL";
+      ? `WHERE schedule_id IS NOT NULL AND to_agent_id = ? AND ${edgePred}`
+      : `WHERE schedule_id IS NOT NULL AND ${edgePred}`;
     // 窗口过滤仅走索引列筛选出 id，仅对命中窗口的少量行回表提取 receipt_json 摘要，避免历史全表 JSON 解析。
     const sql = `
       WITH filtered AS MATERIALIZED (
@@ -2411,12 +2470,14 @@ export class HubStore {
       : this.stmt(sql).all(safeLimit);
   }
 
-  // 按 schedule_id 聚合查回全部参与 Agent 的子任务（含 run_id 与 step_index），防止多目标 Hub 定时漏掉同伴状态
+  // 按 schedule_id 聚合查回全部参与 Agent 的子任务（含 run_id 与 step_index），防止多目标 Hub 定时漏掉同伴状态；
+  // 严格排除 Edge 归属任务，防止同名 Hub/Edge 历史相互污染。
   listRecentTasksByScheduleIds(scheduleIds = [], perScheduleLimit = 45) {
     const ids = [...new Set((Array.isArray(scheduleIds) ? scheduleIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!ids.length) return [];
     const safeLimit = Math.min(Math.max(sqlInt(perScheduleLimit, 45), 1), 200);
     const placeholders = ids.map(() => "?").join(",");
+    const hubPred = this._hubTaskSqlPredicate();
     const sql = `
       WITH filtered AS MATERIALIZED (
         SELECT id
@@ -2424,7 +2485,7 @@ export class HubStore {
           SELECT id,
                  ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, id DESC) AS rn
           FROM tasks
-          WHERE schedule_id IN (${placeholders})
+          WHERE schedule_id IN (${placeholders}) AND ${hubPred}
         )
         WHERE rn <= ?
       )
@@ -2488,7 +2549,36 @@ export class HubStore {
     return row ? { id: row.id, status: row.status, context_id: row.context_id } : null;
   }
 
-  hasFailedScheduleSiblingTask(scheduleId, contextId) {
+  hasFailedScheduleSiblingTask(scheduleId, contextId, { driver = null, agentId = null } = {}) {
+    if (driver === "edge") {
+      const sql = agentId
+        ? `SELECT id, state FROM tasks
+           WHERE schedule_id = ? AND context_id = ? AND to_agent_id = ?
+             AND state IN ('failed', 'rejected', 'canceled')
+             AND resolved_at IS NULL
+             AND ${this._edgeTaskSqlPredicate()}
+           LIMIT 1`
+        : `SELECT id, state FROM tasks
+           WHERE schedule_id = ? AND context_id = ?
+             AND state IN ('failed', 'rejected', 'canceled')
+             AND resolved_at IS NULL
+             AND ${this._edgeTaskSqlPredicate()}
+           LIMIT 1`;
+      return (agentId
+        ? this.stmt(sql).get(String(scheduleId), String(contextId), String(agentId))
+        : this.stmt(sql).get(String(scheduleId), String(contextId))) || null;
+    }
+    if (driver === "hub") {
+      const row = this.stmt(`
+        SELECT id, state FROM tasks
+        WHERE schedule_id = ? AND context_id = ?
+          AND state IN ('failed', 'rejected', 'canceled')
+          AND resolved_at IS NULL
+          AND ${this._hubTaskSqlPredicate()}
+        LIMIT 1
+      `).get(String(scheduleId), String(contextId));
+      return row || null;
+    }
     const row = this.stmt(`
       SELECT id, state FROM tasks
       WHERE schedule_id = ? AND context_id = ?
@@ -2502,14 +2592,21 @@ export class HubStore {
   recordScheduleTaskActivity(
     agentId,
     scheduleId,
-    { taskId = null, outcome = undefined, durationMs = undefined, touchRunAt = false, clearAlert = false, contextId = null, now = Date.now() } = {}
+    { taskId = null, outcome = undefined, durationMs = undefined, touchRunAt = false, clearAlert = false, contextId = null, driver = null, now = Date.now() } = {}
   ) {
     const sid = String(scheduleId);
     const targetAid = String(agentId);
+    const explicitDriver = driver === "hub" || driver === "edge" ? driver : null;
     let ownerAgentId = null;
 
-    if (targetAid === "__hub__") {
-      // 优先命中 __hub__ 虚拟归属；若仅存在存量按具体 agent_id 归属的 Hub 定时行也能精准回写。
+    if (explicitDriver === "edge") {
+      const edgeRow = this.stmt(
+        "SELECT agent_id FROM schedules WHERE agent_id = ? AND id = ? AND driver = 'edge'"
+      ).get(targetAid, sid);
+      ownerAgentId = edgeRow ? edgeRow.agent_id : null;
+      if (!ownerAgentId) return;
+    } else if (explicitDriver === "hub" || targetAid === "__hub__") {
+      // 优先命中 __hub__ 虚拟归属；若仅存在存量按具体 agent_id 归属的 Hub 定时行也能精准回写，绝不回写 Edge 行。
       const hubRows = this.stmt(
         "SELECT agent_id FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY CASE WHEN agent_id = '__hub__' THEN 0 ELSE 1 END, updated_at DESC"
       ).all(sid);
@@ -2527,6 +2624,7 @@ export class HubStore {
       } else if (hubRows.length > 1) {
         ownerAgentId = hubRows[0].agent_id;
       }
+      if (!ownerAgentId) return;
     }
 
     if (!ownerAgentId) {

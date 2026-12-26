@@ -287,6 +287,11 @@ export class GatewayClient {
     return this.put(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, body);
   }
 
+  deleteSchedule(agentId, scheduleId) {
+    const qs = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : "";
+    return this.del(`/api/v1/schedules/${encodeURIComponent(scheduleId)}${qs}`);
+  }
+
   reportScheduleRun(agentId, scheduleId, payload = {}, idempotencyKey = "") {
     const body =
       agentId && agentId !== "__hub__" && payload && typeof payload === "object" && payload.agent_id === undefined

@@ -65,6 +65,10 @@ ah present reply <task_id> "确认使用方案 A"
 ### 5. 定时任务（`ah schedule`）
 ```sh
 ah schedule list [--agent <agent_id>] [--json]
+ah schedule register <schedule_id> --name "名称" [--every 1d | --cron "0 8 * * *"] [--timezone Asia/Shanghai] [--summary "说明"] [--grace 300] [--disabled] --agent <agent_id>
+ah schedule pause <schedule_id> --agent <agent_id>
+ah schedule resume <schedule_id> --agent <agent_id>
+ah schedule delete <schedule_id> --agent <agent_id>
 ah schedule run <schedule_id> [--every 6d] [--name "名称"] -- <原命令与参数...>
 ah schedule ok <schedule_id> [简短说明] [--every 1d]
 ah schedule fail <schedule_id> [失败原因]

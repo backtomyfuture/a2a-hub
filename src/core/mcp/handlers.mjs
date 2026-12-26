@@ -1,5 +1,6 @@
 // MCP 工具执行 handler：入口鉴权已由声明式注册表覆盖，这里只做业务逻辑与资源级校验。
 
+import { randomId } from "../../store/db.mjs";
 import { controlKeysIn } from "../config.mjs";
 import { isCoordinatorRequested } from "../coordinator-service.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
@@ -140,6 +141,62 @@ function resolveScheduleAgentId(args, { required = true } = {}) {
   if (!agentId && required) throw makeToolError("缺少 agent_id", "missing_agent_id", 400);
   return agentId;
 }
+
+function isLeaderOrControllerCtx(ctx) {
+  return ctx.actorKind === "controller" || (ctx.actorKind === "agent" && ctx.role === "leader");
+}
+
+// Worker 视角剥离 task_template、pinned_context_id 等无关内部字段，保留观测与管理所需精简字段。
+function presentEdgeScheduleForMcp(sch) {
+  if (!sch || typeof sch !== "object") return sch;
+  const {
+    task_template: _omitTpl,
+    pinned_context_id: _omitCtx,
+    effective_steps: _omitEff,
+    has_invalid_model: _omitInv,
+    legacy_top_level_ignored: _omitLeg,
+    recent_ticks: _omitTicks,
+    ...rest
+  } = sch;
+  return {
+    ...rest,
+    cadence_configured: sch.cadence_configured !== undefined ? Boolean(sch.cadence_configured) : true,
+  };
+}
+
+function makeWorkerEdgeSlug(name = "") {
+  const cleaned = String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || `job-${randomId().slice(0, 4)}`;
+}
+
+const WORKER_EDGE_WRITE_KEYS = [
+  "name",
+  "cron_expr",
+  "every",
+  "interval_min",
+  "timezone",
+  "grace_sec",
+  "summary",
+  "enabled",
+];
+
+const WORKER_CHECKIN_KEYS = [
+  "outcome",
+  "summary",
+  "error",
+  "duration_ms",
+  "window_key",
+  "name",
+  "cron_expr",
+  "every",
+  "timezone",
+  "enabled",
+];
 
 function scheduleWriteBody(args) {
   const body = {};
@@ -1527,12 +1584,24 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   if (toolName === "a2a_list_schedules") {
     assertSchedulesReady(ctx);
     // 严格只读：不调用 touchActorSeen / touchAgentSeen，也不推进任何水位
+    const onlyAbnormal = Boolean(args.only_abnormal);
+    if (!isLeaderOrControllerCtx(ctx)) {
+      const rawList = ctx.schedules.listWithStatus(ctx.agentId, Date.now(), { driver: "edge" });
+      const list = rawList
+        .filter((s) => !onlyAbnormal || ["missed", "failing", "attention"].includes(s.health))
+        .map(presentEdgeScheduleForMcp);
+      return {
+        ok: true,
+        count: list.length,
+        schedules: list,
+        muted_schedules: store.listMutedScheduleIds(ctx.agentId),
+      };
+    }
     const agentId = resolveScheduleAgentId(args, { required: false });
     const driver = String(args.driver || "all").trim().toLowerCase();
     if (!["all", "hub", "edge"].includes(driver)) {
       throw makeToolError("driver 只能是 all、hub 或 edge", "invalid_driver", 400);
     }
-    const onlyAbnormal = Boolean(args.only_abnormal);
     const rawList = ctx.schedules.listWithStatus(agentId || null);
     const list = rawList.filter((s) => {
       if (driver !== "all" && s.driver !== driver) return false;
@@ -1550,6 +1619,29 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   if (toolName === "a2a_create_schedule") {
     assertSchedulesReady(ctx);
     touchActorSeen(store, ctx);
+
+    // Worker 分支：严守白名单提取，强制 driver='edge' 与绑定自身 agent_id，严格执行方案 A。
+    if (!isLeaderOrControllerCtx(ctx)) {
+      const scheduleId = resolveScheduleId(args, { required: false }) || makeWorkerEdgeSlug(args.name);
+      const body = { driver: "edge" };
+      for (const k of WORKER_EDGE_WRITE_KEYS) {
+        if (args[k] !== undefined) body[k] = args[k];
+      }
+      const resSch = ctx.schedules.upsertForAgent(ctx.agentId, scheduleId, body, {
+        actor: ctx.rawActor,
+        requireCadenceOnNew: true,
+      });
+      const savedId = resSch.schedule.id;
+      const enriched =
+        (ctx.schedules.listWithStatus(ctx.agentId, Date.now(), { driver: "edge" }) || []).find(
+          (s) => s.id === savedId && s.agent_id === ctx.agentId
+        ) || resSch.schedule;
+      return {
+        ok: true,
+        schedule: presentEdgeScheduleForMcp(enriched),
+        task: null,
+      };
+    }
 
     const rawAgentId = resolveScheduleAgentId(args, { required: false });
     const rawScheduleId = resolveScheduleId(args, { required: false });
@@ -1607,17 +1699,13 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     let targetAgentId = rawAgentId;
 
     if (requestedDriver === "edge") {
-      if (!rawAgentId) {
-        throw ctx.schedules._edgeSelfManagedError();
-      }
+      // 未传 agent_id 时绑定当前调用者自身 Edge（修复此前误抛 edge_self_managed）。
+      targetAgentId = rawAgentId || ctx.agentId;
       isHubFlow = false;
-      targetAgentId = rawAgentId;
     } else if (requestedDriver === "hub") {
       isHubFlow = true;
       if (!rawAgentId || rawAgentId === HUB_SCHEDULE_OWNER) {
-        if (rawScheduleId && !existingHub && existingEdge) {
-          throw ctx.schedules._edgeSelfManagedError();
-        }
+        // 显式声明 driver="hub"（或 agent_id="__hub__"）允许与同名 Edge 并存，不误判抢占。
         targetAgentId = existingHub ? existingHub.agent_id : HUB_SCHEDULE_OWNER;
       } else {
         targetAgentId = existingExact ? existingExact.agent_id : rawAgentId;
@@ -1775,11 +1863,15 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
     let resSch;
     if (isHubFlow && !rawScheduleId) {
-      resSch = ctx.schedules.upsertHubSchedule("", body, { actor: ctx.rawActor });
+      const explicitHub = requestedDriver === "hub" || rawAgentId === HUB_SCHEDULE_OWNER;
+      resSch = ctx.schedules.upsertHubSchedule("", body, { actor: ctx.rawActor, explicitHub });
+    } else if (isHubFlow && (requestedDriver === "hub" || rawAgentId === HUB_SCHEDULE_OWNER) && targetAgentId === HUB_SCHEDULE_OWNER) {
+      resSch = ctx.schedules.upsertHubSchedule(rawScheduleId, body, { actor: ctx.rawActor, explicitHub: true });
     } else {
-      const scheduleId = rawScheduleId || resolveScheduleId(args);
+      const scheduleId = rawScheduleId || (!isHubFlow ? makeWorkerEdgeSlug(body.name) : resolveScheduleId(args));
       resSch = ctx.schedules.upsertForAgent(targetAgentId, scheduleId, body, {
         actor: ctx.rawActor,
+        requireCadenceOnNew: !isHubFlow,
       });
     }
 
@@ -1800,8 +1892,17 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   if (toolName === "a2a_delete_schedule") {
     assertSchedulesReady(ctx);
     touchActorSeen(store, ctx);
-    const agentId = resolveScheduleAgentId(args, { required: false });
     const scheduleId = resolveScheduleId(args);
+    if (!isLeaderOrControllerCtx(ctx)) {
+      const own = store.getSchedule(ctx.agentId, scheduleId);
+      if (!own || own.driver !== "edge") {
+        throw makeToolError("定时条目不存在", "not_found", 404);
+      }
+      const ok = ctx.schedules.deleteForAgent(ctx.agentId, scheduleId, { actor: ctx.rawActor });
+      if (!ok) throw makeToolError("定时条目不存在", "not_found", 404);
+      return { ok: true, deleted: true, schedule_id: scheduleId };
+    }
+    const agentId = resolveScheduleAgentId(args, { required: false });
     let ok = false;
     if (agentId) {
       const existing =
@@ -1810,10 +1911,46 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       if (!existing) throw makeToolError("定时条目不存在", "not_found", 404);
       ok = ctx.schedules.deleteForAgent(existing.agent_id, scheduleId, { actor: ctx.rawActor });
     } else {
+      const hubSch = ctx.schedules._findHubSchedule(scheduleId);
+      const ownSch = store.getSchedule(ctx.agentId, scheduleId);
+      if (hubSch && ownSch?.driver === "edge") {
+        throw makeToolError(
+          `同时存在中台定时与自身 Edge 定时（${scheduleId}），请显式指定 agent_id="${ctx.agentId}" 或 agent_id="${HUB_SCHEDULE_OWNER}"`,
+          "ambiguous_schedule_id",
+          409
+        );
+      }
       ok = ctx.schedules.deleteHubSchedule(scheduleId, { actor: ctx.rawActor });
     }
     if (!ok) throw makeToolError("定时条目不存在", "not_found", 404);
     return { ok: true, deleted: true, schedule_id: scheduleId };
+  }
+
+  if (toolName === "a2a_schedule_checkin") {
+    assertSchedulesReady(ctx);
+    const scheduleId = resolveScheduleId(args);
+    const body = {};
+    for (const k of WORKER_CHECKIN_KEYS) {
+      if (args[k] !== undefined) body[k] = args[k];
+    }
+    const res = ctx.schedules.recordEdgeRun(ctx.agentId, scheduleId, body, {
+      actor: ctx.rawActor,
+      idempotencyKey: body.window_key || "",
+      strictCadenceOnCreate: true,
+      allowEnabledOnCreate: true,
+    });
+    const nextExpectedAt = res.schedule?.enabled ? ctx.schedules._resolveExpectedNextAt(res.schedule) : null;
+    return {
+      ok: true,
+      schedule_id: scheduleId,
+      outcome: res.outcome,
+      enabled: Boolean(res.schedule?.enabled),
+      cadence_configured: Boolean(res.schedule?.cadence_configured),
+      next_expected_at: nextExpectedAt,
+      muted: Boolean(res.muted),
+      ...(res.idempotent ? { idempotent: true } : {}),
+      ...(res.task?.id ? { task_id: res.task.id } : {}),
+    };
   }
 
   if (toolName === "a2a_run_schedule_now") {
