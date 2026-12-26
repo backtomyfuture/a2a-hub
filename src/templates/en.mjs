@@ -277,7 +277,7 @@ export function buildAgentHttpPromptEn({ baseUrl, agent, token, template, pollMi
       "## 1. Install CLI & Credentials",
       "1. Install `ah`: `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh`",
       token
-        ? `2. Save 0600 credentials (never print token in logs or command history):\n   mkdir -p ${home} && printf '%s' '${isPlaceholder ? "<AGENT_TOKEN>" : shellSingleQuoteEscape(token)}' > ${home}/agent.token && chmod 600 ${home}/agent.token\n   ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --token-file ${home}/agent.token --no-daemon`
+        ? `2. Save 0600 credentials (initial CLI onboarding supplies this token once; never echo/print it in replies, logs, or task results, and avoid saving this command in shell history):\n   (umask 077 && mkdir -p ${home} && printf '%s' '${isPlaceholder ? "<AGENT_TOKEN>" : shellSingleQuoteEscape(token)}' > ${home}/agent.token && chmod 600 ${home}/agent.token)\n   ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --token-file ${home}/agent.token --no-daemon`
         : `2. Register node:\n   mkdir -p ${home} && ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --no-daemon`,
       `3. Start or ensure the daemon with \`ah service --ensure --config ${home}\` (or schedule a ${pollMin}-minute check if background services are unavailable).`,
       "",
@@ -305,10 +305,10 @@ export function buildAgentHttpPromptEn({ baseUrl, agent, token, template, pollMi
   const workerSteps = [
     `1. Check: GET ${baseUrl}/api/v1/agents/${agent.id}/check — if \`paused\` is true or \`work\` is not true, exit silently.`,
     `2. Poll: GET ${baseUrl}/api/v1/agents/${agent.id}/poll?timeout=${transport === "longpoll" ? 35 : 0} — process returned tasks only.`,
-    `3. Claim: POST ${baseUrl}/api/v1/tasks/<task_id>/claim with body {} (skip on 409; download attachments via GET ${baseUrl}/api/v1/files/<id>).`,
-    `4. Progress & heartbeat: For long multi-stage tasks, POST ${baseUrl}/api/v1/tasks/<task_id>/heartbeat with {"progress":{"text":"<stage>"}} or POST /activities with {"claim_token":"...","kind":"progress","body":"..."}.`,
-    `5. Complete / Fail: POST ${baseUrl}/api/v1/tasks/<task_id>/complete {"summary":"<short conclusion>","text":"<full result>"} (upload files first via POST ${baseUrl}/api/v1/files); on error POST /fail {"error":"<reason>","retryable":false}.`,
-    `6. Blockers: For missing info, POST /ask {"prompt":"<question>"} and pause. For high-risk actions requiring owner sign-off, POST /auth {"reason":"<reason>","risk_level":"high"} and pause (never approve yourself).`,
+    `3. Claim: POST ${baseUrl}/api/v1/tasks/<task_id>/claim with body {} and save the returned \`claim_token\` (always pass the latest \`claim_token\` on every post-claim call, including retries; skip on 409; download attachments via GET ${baseUrl}/api/v1/files/<id>).`,
+    `4. Progress & heartbeat: For long multi-stage tasks, POST ${baseUrl}/api/v1/tasks/<task_id>/heartbeat with {"claim_token":"<claim_token>","progress":{"text":"<stage>"}} or POST /activities with {"claim_token":"<claim_token>","kind":"progress","body":"..."}.`,
+    `5. Complete / Fail: POST ${baseUrl}/api/v1/tasks/<task_id>/complete {"claim_token":"<claim_token>","summary":"<short conclusion>","text":"<full result>"} (upload files first via POST ${baseUrl}/api/v1/files); on error POST /fail {"claim_token":"<claim_token>","error":"<reason>","retryable":false}.`,
+    `6. Blockers: For missing info, POST /ask {"claim_token":"<claim_token>","prompt":"<question>"} and pause. For high-risk actions requiring owner sign-off, POST /auth {"claim_token":"<claim_token>","reason":"<reason>","risk_level":"high"} and pause (never approve yourself).`,
     "7. Errors: Stop and alert the owner on 401/403; retry 5xx/429 once; isolate 404/409/422 per task.",
   ];
 

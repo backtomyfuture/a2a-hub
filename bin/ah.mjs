@@ -70,19 +70,20 @@ async function maybeReexecWithProxy({ cmd, flags, configDir } = {}) {
   process.exit(res.status ?? 1);
 }
 
-async function parseDispatchOptions(flags) {
+async function parseDispatchOptions(flags, { locale = "zh-CN" } = {}) {
+  const en = isEnLocale(locale);
   const out = {};
   if (flags.timeout !== undefined) {
     const n = flags.timeout === true || flags.timeout === "" ? NaN : Number(flags.timeout);
     if (!Number.isFinite(n) || n <= 0) {
-      throw new Error("--timeout 必须是大于 0 的数字");
+      throw new Error(en ? "--timeout must be a number greater than 0" : "--timeout 必须是大于 0 的数字");
     }
     out.timeout_sec = n;
   }
   if (flags["max-retries"] !== undefined) {
     const n = flags["max-retries"] === true || flags["max-retries"] === "" ? NaN : Number(flags["max-retries"]);
     if (!Number.isFinite(n) || n < 0 || n > 5) {
-      throw new Error("--max-retries 必须是 0 到 5 之间的数字");
+      throw new Error(en ? "--max-retries must be a number between 0 and 5" : "--max-retries 必须是 0 到 5 之间的数字");
     }
     out.max_retries = Math.trunc(n);
   }
@@ -90,18 +91,26 @@ async function parseDispatchOptions(flags) {
     const { isValidModelInput, normalizeThinkingLevel } = await import("../src/core/thinking.mjs");
     if (flags.thinking !== undefined) {
       if (flags.thinking === true) {
-        throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max 或留空)");
+        throw new Error(
+          en
+            ? "--thinking requires a level (off/low/medium/high/max or empty)"
+            : "--thinking 需要指定思考等级 (off/low/medium/high/max 或留空)"
+        );
       }
       out.thinking_level = normalizeThinkingLevel(flags.thinking, { strict: true });
     }
     if (flags.model !== undefined && flags.model !== true && !isValidModelInput(flags.model)) {
-      throw new Error(`非法模型参数: ${String(flags.model).slice(0, 40)}`);
+      throw new Error(
+        en
+          ? `Invalid model parameter: ${String(flags.model).slice(0, 40)}`
+          : `非法模型参数: ${String(flags.model).slice(0, 40)}`
+      );
     }
   }
   if (flags.workspace !== undefined) {
     const { validateWorkspaceName } = await import("../src/core/workspace.mjs");
     if (flags.workspace === true) {
-      throw new Error("--workspace 需要指定工作区目录名");
+      throw new Error(en ? "--workspace requires a workspace directory name" : "--workspace 需要指定工作区目录名");
     }
     out.workspace = validateWorkspaceName(String(flags.workspace));
   }
@@ -109,13 +118,19 @@ async function parseDispatchOptions(flags) {
     const { validateGitBaseRef, validateWorkspaceIsolation } = await import("../src/core/workspace.mjs");
     if (flags.isolation !== undefined) {
       if (flags.isolation === true) {
-        throw new Error("--isolation 需要指定隔离策略 (shared/worktree)");
+        throw new Error(
+          en ? "--isolation requires a mode (shared/worktree)" : "--isolation 需要指定隔离策略 (shared/worktree)"
+        );
       }
       out.isolation = validateWorkspaceIsolation(String(flags.isolation));
     }
     if (flags["base-ref"] !== undefined) {
       if (flags["base-ref"] === true) {
-        throw new Error("--base-ref 需要指定 Git 基准引用（分支名、标签或 commit）");
+        throw new Error(
+          en
+            ? "--base-ref requires a Git ref (branch name, tag, or commit)"
+            : "--base-ref 需要指定 Git 基准引用（分支名、标签或 commit）"
+        );
       }
       out.base_ref = validateGitBaseRef(String(flags["base-ref"]));
     }
@@ -628,19 +643,22 @@ async function main() {
     });
   }
 
+  const en = isEnLocale(cliLocale);
+  const t = (zh, enText) => (en ? enText : zh);
+
   if (cmd === "present") {
     const { runPresentCommand } = await import("../src/client/inbox.mjs");
-    return await runPresentCommand(restArgs, { configDir });
+    return await runPresentCommand(restArgs, { configDir, locale: cliLocale });
   }
 
   if (cmd === "inbox") {
     const { runInboxCommand } = await import("../src/client/inbox.mjs");
-    return await runInboxCommand(restArgs, { configDir });
+    return await runInboxCommand(restArgs, { configDir, locale: cliLocale });
   }
 
   if (cmd === "schedule") {
     const { runScheduleCommand } = await import("../src/client/inbox.mjs");
-    return await runScheduleCommand(restArgs, { configDir });
+    return await runScheduleCommand(restArgs, { configDir, locale: cliLocale });
   }
 
   if (cmd === "agents") {
@@ -657,11 +675,21 @@ async function main() {
       let category = "";
       if (flags.category !== undefined) {
         if (flags.category === true || !String(flags.category).trim()) {
-          throw new Error("--category 需要指定类别 (coding/research/review/browser/quick/general)");
+          throw new Error(
+            t(
+              "--category 需要指定类别 (coding/research/review/browser/quick/general)",
+              "--category requires a value (coding/research/review/browser/quick/general)"
+            )
+          );
         }
         category = String(flags.category).trim().toLowerCase();
         if (!VALID_CLI_CATEGORIES.has(category)) {
-          throw new Error(`未知 --category "${flags.category}"（可选: coding/research/review/browser/quick/general）`);
+          throw new Error(
+            t(
+              `未知 --category "${flags.category}"（可选: coding/research/review/browser/quick/general）`,
+              `Unknown --category "${flags.category}" (allowed: coding/research/review/browser/quick/general)`
+            )
+          );
         }
       }
       const r = await client.listAgents({
@@ -682,13 +710,18 @@ async function main() {
     }
     if (sub === "pause" || sub === "resume") {
       const id = flags._[2];
-      if (!id) throw new Error(`用法: ah agents ${sub} <agent_id>`);
+      if (!id) throw new Error(t(`用法: ah agents ${sub} <agent_id>`, `Usage: ah agents ${sub} <agent_id>`));
       const enabled = sub === "resume";
       await client.patch(`/api/v1/agents/${encodeURIComponent(id)}`, { enabled });
-      console.log(`✓ 已${enabled ? "恢复" : "暂停"} Agent: ${id}`);
+      console.log(
+        t(
+          `✓ 已${enabled ? "恢复" : "暂停"} Agent: ${id}`,
+          `✓ ${enabled ? "Resumed" : "Paused"} agent: ${id}`
+        )
+      );
       return 0;
     }
-    throw new Error(`未知 agents 子命令: ${sub}`);
+    throw new Error(t(`未知 agents 子命令: ${sub}`, `Unknown agents subcommand: ${sub}`));
   }
 
   if (cmd === "workers") {
@@ -716,11 +749,7 @@ async function main() {
     if (sub === "list") {
       const workers = loadWorkersJson(configDir);
       if (!workers.length) {
-        console.log(
-          isEnLocale(cliLocale)
-            ? "No local workers configured in workers.json yet."
-            : "workers.json 暂无已配置的本机 Worker。"
-        );
+        console.log(t("workers.json 暂无已配置的本机 Worker。", "No local workers configured in workers.json yet."));
         return 0;
       }
       for (const w of workers) {
@@ -755,21 +784,55 @@ async function main() {
         probedMap,
       });
       if (!discovered.length) {
-        console.log("未在本机 PATH 或常见安装目录中检测到已受支持的 CLI Agent。");
+        console.log(
+          t(
+            "未在本机 PATH 或常见安装目录中检测到已受支持的 CLI Agent。",
+            "No supported CLI agents detected on local PATH or common install locations."
+          )
+        );
         return 0;
       }
       const addedKeys = merged.added.map((w) => w.key).join(", ");
       const updatedKeys = merged.updated.map((w) => w.key).join(", ");
       const repairedKeys = merged.repaired.map((w) => w.key).join(", ");
-      console.log(`✓ 本机共探测到 ${discovered.length} 个 CLI Agent: ${discovered.map((w) => w.key).join(", ")}`);
-      if (merged.added.length) console.log(`  新增写入 (${merged.added.length}): ${addedKeys}`);
-      if (merged.repaired.length) console.log(`  自动修复不可执行命令 (${merged.repaired.length}): ${repairedKeys}`);
-      if (merged.updated.length) console.log(`  强制覆盖 (${merged.updated.length}): ${updatedKeys}`);
-      if (modelsUpdated) console.log(`  模型列表已探测更新: ${[...probedMap.keys()].join(", ")}`);
+      console.log(
+        t(
+          `✓ 本机共探测到 ${discovered.length} 个 CLI Agent: ${discovered.map((w) => w.key).join(", ")}`,
+          `✓ Detected ${discovered.length} local CLI agent(s): ${discovered.map((w) => w.key).join(", ")}`
+        )
+      );
+      if (merged.added.length) console.log(t(`  新增写入 (${merged.added.length}): ${addedKeys}`, `  Added (${merged.added.length}): ${addedKeys}`));
+      if (merged.repaired.length) {
+        console.log(
+          t(
+            `  自动修复不可执行命令 (${merged.repaired.length}): ${repairedKeys}`,
+            `  Auto-repaired non-executable commands (${merged.repaired.length}): ${repairedKeys}`
+          )
+        );
+      }
+      if (merged.updated.length) console.log(t(`  强制覆盖 (${merged.updated.length}): ${updatedKeys}`, `  Overwritten (${merged.updated.length}): ${updatedKeys}`));
+      if (modelsUpdated) {
+        console.log(
+          t(
+            `  模型列表已探测更新: ${[...probedMap.keys()].join(", ")}`,
+            `  Model catalogs probed and updated: ${[...probedMap.keys()].join(", ")}`
+          )
+        );
+      }
       if (!merged.added.length && !merged.updated.length && !merged.repaired.length && !modelsUpdated) {
-        console.log("  全部均已在 workers.json 中配置，未重复写入。");
+        console.log(
+          t(
+            "  全部均已在 workers.json 中配置，未重复写入。",
+            "  All detected workers are already in workers.json; no duplicates written."
+          )
+        );
       } else {
-        console.log("  守护进程将在下次轮询自动同步到 Hub。");
+        console.log(
+          t(
+            "  守护进程将在下次轮询自动同步到 Hub。",
+            "  The daemon will sync changes to the Hub on the next poll."
+          )
+        );
       }
       return 0;
     }
@@ -778,14 +841,27 @@ async function main() {
       const { entry, kind, runTest, testInputs, explicitCwd, requestedModel, requestedThinking } = prepared;
       if (kind === "script" && runTest) {
         const testRes = await runScriptWorkerDryTest(entry, testInputs, { explicitCwd });
-        console.log(`✓ 试跑校验通过 (${entry.output_mode}): ${testRes.parsed.summary || "(OK)"}`);
+        console.log(
+          t(
+            `✓ 试跑校验通过 (${entry.output_mode}): ${testRes.parsed.summary || "(OK)"}`,
+            `✓ Dry-run test passed (${entry.output_mode}): ${testRes.parsed.summary || "(OK)"}`
+          )
+        );
       }
       upsertWorkerEntry(configDir, entry, { kind });
-      const label = kind === "script" ? "快捷命令 (script)" : "本机 Worker";
-      console.log(`✓ 已写入${label}: ${entry.key}（守护进程将在下次轮询自动同步）`);
+      const label = kind === "script" ? t("快捷命令 (script)", "quick command (script)") : t("本机 Worker", "local worker");
+      console.log(
+        t(
+          `✓ 已写入${label}: ${entry.key}（守护进程将在下次轮询自动同步）`,
+          `✓ Saved ${label}: ${entry.key} (daemon will sync on next poll)`
+        )
+      );
       if (requestedModel || requestedThinking) {
         console.warn(
-          "提示：默认模型与思考等级已统一由中台管理，不再写入本地 workers.json；该 Worker 上线后请在 Web 控制台对应 Agent 详情中设置。"
+          t(
+            "提示：默认模型与思考等级已统一由中台管理，不再写入本地 workers.json；该 Worker 上线后请在 Web 控制台对应 Agent 详情中设置。",
+            "Note: default model and thinking level are now managed centrally on the Hub rather than local workers.json; configure them in the Web Console after this worker connects."
+          )
         );
       }
       return 0;
@@ -793,25 +869,35 @@ async function main() {
     if (sub === "auth") {
       const target = String(flags._[2] || "").trim().toLowerCase();
       if (target !== "t3") {
-        throw new Error("用法: ah workers auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]");
+        throw new Error(
+          t(
+            "用法: ah workers auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]",
+            "Usage: ah workers auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]"
+          )
+        );
       }
       return await runT3WorkersAuth({ configDir, flags });
     }
     if (sub === "remove" || sub === "rm" || sub === "delete") {
       const key = String(flags.key || flags._[2] || "").trim();
-      if (!key) throw new Error("用法: ah workers remove <key>");
+      if (!key) throw new Error(t("用法: ah workers remove <key>", "Usage: ah workers remove <key>"));
       const { removed } = removeWorkerEntry(configDir, key);
-      console.log(`✓ 已从 workers.json 移除: ${key}`);
+      console.log(t(`✓ 已从 workers.json 移除: ${key}`, `✓ Removed from workers.json: ${key}`));
       const scriptRefs = [...new Set(removed.flatMap((w) => findReferencedScriptsUnderConfigDir(w, configDir)))];
       if (scriptRefs.length > 0) {
-        console.log("提示：该快捷命令关联了脚本目录中的文件（未自动删除，如需彻底清理请按需手工删除）：");
+        console.log(
+          t(
+            "提示：该快捷命令关联了脚本目录中的文件（未自动删除，如需彻底清理请按需手工删除）：",
+            "Note: this quick command references script file(s) under the scripts directory (not auto-deleted; remove manually if no longer needed):"
+          )
+        );
         for (const refPath of scriptRefs) {
           console.log(`  ${refPath}`);
         }
       }
       return 0;
     }
-    throw new Error(`未知 workers 子命令: ${sub}`);
+    throw new Error(t(`未知 workers 子命令: ${sub}`, `Unknown workers subcommand: ${sub}`));
   }
 
   if (cmd === "task") {
@@ -837,7 +923,7 @@ async function main() {
     }
     if (sub === "show") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah task show <task_id>");
+      if (!id) throw new Error(t("用法: ah task show <task_id>", "Usage: ah task show <task_id>"));
       const r = await client.getTask(id);
       console.log(JSON.stringify(r.task, null, 2));
       return 0;
@@ -851,9 +937,10 @@ async function main() {
       const hasInputsFlag = flags.inputs !== undefined;
       if (!targets.length || (!inputText && !hasInputsFlag)) {
         throw new Error(
-          isEnLocale(cliLocale)
-            ? "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
-            : "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
+          t(
+            "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]",
+            "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
+          )
         );
       }
       let scriptInputs;
@@ -861,31 +948,46 @@ async function main() {
         const { readJsonObjectFlag } = await import("../src/cli/workers.mjs");
         scriptInputs = readJsonObjectFlag(flags.inputs, "--inputs");
       }
-      const dispatchOpts = await parseDispatchOptions(flags);
+      const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
       let receiptSchema;
       if (flags["receipt-schema"] !== undefined) {
         if (flags["receipt-schema"] === true || !String(flags["receipt-schema"]).trim()) {
-          throw new Error("--receipt-schema 需要指定 JSON 字符串或 @文件路径");
+          throw new Error(
+            t(
+              "--receipt-schema 需要指定 JSON 字符串或 @文件路径",
+              "--receipt-schema requires a JSON string or @filepath"
+            )
+          );
         }
         const rawSchemaSpec = String(flags["receipt-schema"]).trim();
         let rawSchemaText = rawSchemaSpec;
         if (rawSchemaSpec.startsWith("@")) {
           const schemaPath = path.resolve(rawSchemaSpec.slice(1).trim());
           if (!fs.existsSync(schemaPath) || !fs.statSync(schemaPath).isFile()) {
-            throw new Error(`--receipt-schema 文件不存在: ${rawSchemaSpec.slice(1)}`);
+            throw new Error(
+              t(
+                `--receipt-schema 文件不存在: ${rawSchemaSpec.slice(1)}`,
+                `--receipt-schema file does not exist: ${rawSchemaSpec.slice(1)}`
+              )
+            );
           }
           rawSchemaText = fs.readFileSync(schemaPath, "utf8");
         }
         try {
           receiptSchema = JSON.parse(rawSchemaText);
         } catch (err) {
-          throw new Error(`--receipt-schema 不是合法 JSON: ${err.message}`);
+          throw new Error(
+            t(
+              `--receipt-schema 不是合法 JSON: ${err.message}`,
+              `--receipt-schema is not valid JSON: ${err.message}`
+            )
+          );
         }
       }
       let idempotencyKey = "";
       if (flags["idempotency-key"] !== undefined) {
         if (flags["idempotency-key"] === true || !String(flags["idempotency-key"]).trim()) {
-          throw new Error("--idempotency-key 需要指定幂等键");
+          throw new Error(t("--idempotency-key 需要指定幂等键", "--idempotency-key requires a non-empty key"));
         }
         idempotencyKey = String(flags["idempotency-key"]).trim();
       }
@@ -900,14 +1002,18 @@ async function main() {
         if (flags["max-rounds"] !== undefined) {
           const mr = Number(flags["max-rounds"]);
           if (!Number.isInteger(mr) || mr < 2 || mr > 20) {
-            throw new Error("--max-rounds 必须是 2 到 20 之间的整数");
+            throw new Error(
+              t("--max-rounds 必须是 2 到 20 之间的整数", "--max-rounds must be an integer between 2 and 20")
+            );
           }
           coordinator.max_rounds = mr;
         }
         if (flags["max-subtasks"] !== undefined) {
           const ms = Number(flags["max-subtasks"]);
           if (!Number.isInteger(ms) || ms < 1 || ms > 50) {
-            throw new Error("--max-subtasks 必须是 1 到 50 之间的整数");
+            throw new Error(
+              t("--max-subtasks 必须是 1 到 50 之间的整数", "--max-subtasks must be an integer between 1 and 50")
+            );
           }
           coordinator.max_subtasks = ms;
         }
@@ -919,7 +1025,7 @@ async function main() {
         }
       }
       const parentTaskId = flags.parent && flags.parent !== true ? String(flags.parent).trim() : "";
-      const attachments = await uploadLocalAttachments(client, flags.attach);
+      const attachments = await uploadLocalAttachments(client, flags.attach, { locale: cliLocale });
       const r = await client.dispatchTask({
         to: targets,
         title: flags.title || "",
@@ -944,10 +1050,15 @@ async function main() {
       const toRaw = String(flags.to || "");
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       if (!taskId || !targets.length) {
-        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]");
+        throw new Error(
+          t(
+            "用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]",
+            "Usage: ah task relay <task_id> --to <agent1[,agent2]> [--text <instruction>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]"
+          )
+        );
       }
-      const dispatchOpts = await parseDispatchOptions(flags);
-      const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
+      const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
+      const attachments = await uploadLocalAttachments(client, flags.attach, { taskId, locale: cliLocale });
       const r = await client.relayTask(taskId, {
         to: targets,
         title: flags.title || "",
@@ -973,20 +1084,35 @@ async function main() {
       const posBody = isPos2TaskId ? flags._.slice(3).join(" ") : flags._.slice(2).join(" ");
       const body = String(flagText || flagBody || posBody || "").trim();
       if (!id && requestId) {
-        const attachments = await uploadLocalAttachments(client, flags.attach);
+        const attachments = await uploadLocalAttachments(client, flags.attach, { locale: cliLocale });
         if (!body && !attachments.length) {
-          throw new Error("用法: ah task reply --request-id <qreq_id> --text <回复文本> [--idempotency-key <key>] [--attach <file>]");
+          throw new Error(
+            t(
+              "用法: ah task reply --request-id <qreq_id> --text <回复文本> [--idempotency-key <key>] [--attach <file>]",
+              "Usage: ah task reply --request-id <qreq_id> --text <reply> [--idempotency-key <key>] [--attach <file>]"
+            )
+          );
         }
         const r = await client.replyPendingRequest(requestId, { body: body || "", attachments, idempotencyKey });
-        console.log(`✓ 已按 request_id(${requestId}) 回复任务 ${r.task?.id || "-"} -> ${r.task?.state || "submitted"}`);
+        console.log(
+          t(
+            `✓ 已按 request_id(${requestId}) 回复任务 ${r.task?.id || "-"} -> ${r.task?.state || "submitted"}`,
+            `✓ Replied via request_id(${requestId}) to task ${r.task?.id || "-"} -> ${r.task?.state || "submitted"}`
+          )
+        );
         return 0;
       }
-      const attachments = await uploadLocalAttachments(client, flags.attach, { taskId: id });
+      const attachments = await uploadLocalAttachments(client, flags.attach, { taskId: id, locale: cliLocale });
       if (!id || (!body && !attachments.length)) {
-        throw new Error("用法: ah task reply <task_id> <回复文本> [--request-id <qreq_id>] [--idempotency-key <key>] [--attach <file>]");
+        throw new Error(
+          t(
+            "用法: ah task reply <task_id> <回复文本> [--request-id <qreq_id>] [--idempotency-key <key>] [--attach <file>]",
+            "Usage: ah task reply <task_id> <reply> [--request-id <qreq_id>] [--idempotency-key <key>] [--attach <file>]"
+          )
+        );
       }
       const r = await client.replyTask(id, { body: body || "", attachments, requestId, idempotencyKey });
-      console.log(`✓ 已回复任务 ${id} -> ${r.task.state}`);
+      console.log(t(`✓ 已回复任务 ${id} -> ${r.task.state}`, `✓ Replied to task ${id} -> ${r.task.state}`));
       return 0;
     }
     if (sub === "steer") {
@@ -997,26 +1123,43 @@ async function main() {
       const text = String(flagText || flagNote || flagBody || flags._.slice(3).join(" ") || "").trim();
       const idempotencyKey = flags["idempotency-key"] && flags["idempotency-key"] !== true ? String(flags["idempotency-key"]).trim() : "";
       if (!id || !text) {
-        throw new Error("用法: ah task steer <task_id> --text <纠偏指令> [--idempotency-key <key>]");
+        throw new Error(
+          t(
+            "用法: ah task steer <task_id> --text <纠偏指令> [--idempotency-key <key>]",
+            "Usage: ah task steer <task_id> --text <instruction> [--idempotency-key <key>]"
+          )
+        );
       }
       const r = await client.steerTask(id, { text, idempotencyKey });
       if (flags.json) {
         console.log(JSON.stringify(r, null, 2));
         return 0;
       }
-      console.log(`✓ 已向运行中任务 ${id} 发送纠偏 (${r.steer_mode || "native"}): ${r.steer?.steer_id || "-"}`);
+      console.log(
+        t(
+          `✓ 已向运行中任务 ${id} 发送纠偏 (${r.steer_mode || "native"}): ${r.steer?.steer_id || "-"}`,
+          `✓ Sent steer instruction to running task ${id} (${r.steer_mode || "native"}): ${r.steer?.steer_id || "-"}`
+        )
+      );
       return 0;
     }
     if (sub === "cancel") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah task cancel <task_id>");
+      if (!id) throw new Error(t("用法: ah task cancel <task_id>", "Usage: ah task cancel <task_id>"));
       const r = await client.cancelTask(id, flags.reason || "cli cancel");
-      console.log(`✓ 已取消任务 ${id} -> ${r.task.state}`);
+      console.log(t(`✓ 已取消任务 ${id} -> ${r.task.state}`, `✓ Canceled task ${id} -> ${r.task.state}`));
       return 0;
     }
     if (sub === "stop") {
       const contextId = String(flags.context || flags._[2] || "").trim();
-      if (!contextId) throw new Error("用法: ah task stop <context_id> [--root <root_task_id>] [--reason <说明>]");
+      if (!contextId) {
+        throw new Error(
+          t(
+            "用法: ah task stop <context_id> [--root <root_task_id>] [--reason <说明>]",
+            "Usage: ah task stop <context_id> [--root <root_task_id>] [--reason <reason>]"
+          )
+        );
+      }
       const rootTaskId = flags.root && flags.root !== true ? String(flags.root).trim() : "";
       const reason = flags.reason && flags.reason !== true ? String(flags.reason).trim() : "";
       const r = await client.stopCoordinator(contextId, { rootTaskId, reason });
@@ -1027,8 +1170,14 @@ async function main() {
       const cnt = Array.isArray(r.canceled_task_ids) ? r.canceled_task_ids.length : 0;
       console.log(
         r.already_stopped
-          ? `✓ 协作链 ${r.root_task_id || contextId} 已处于停止状态`
-          : `✓ 已停止负责人协作 ${r.root_task_id || contextId}（取消在途任务 ${cnt} 项）`
+          ? t(
+              `✓ 协作链 ${r.root_task_id || contextId} 已处于停止状态`,
+              `✓ Coordinator chain ${r.root_task_id || contextId} is already stopped`
+            )
+          : t(
+              `✓ 已停止负责人协作 ${r.root_task_id || contextId}（取消在途任务 ${cnt} 项）`,
+              `✓ Stopped coordinator chain ${r.root_task_id || contextId} (canceled ${cnt} in-flight task(s))`
+            )
       );
       return 0;
     }
@@ -1036,35 +1185,57 @@ async function main() {
       const id = flags._[2];
       if (id === "--all" || flags.all) {
         const r = await client.resolveAllFailed(flags.context || "");
-        console.log(`✓ 已将 ${r.resolved_count} 条失败任务标为已处理`);
+        console.log(
+          t(
+            `✓ 已将 ${r.resolved_count} 条失败任务标为已处理`,
+            `✓ Marked ${r.resolved_count} failed task(s) as resolved`
+          )
+        );
         return 0;
       }
-      if (!id) throw new Error("用法: ah task resolve <task_id> 或 ah task resolve --all");
+      if (!id) {
+        throw new Error(
+          t(
+            "用法: ah task resolve <task_id> 或 ah task resolve --all",
+            "Usage: ah task resolve <task_id> or ah task resolve --all"
+          )
+        );
+      }
       await client.resolveTask(id);
-      console.log(`✓ 已将任务 ${id} 标为已处理`);
+      console.log(t(`✓ 已将任务 ${id} 标为已处理`, `✓ Marked task ${id} as resolved`));
       return 0;
     }
     if (sub === "retry") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah task retry <task_id>");
+      if (!id) throw new Error(t("用法: ah task retry <task_id>", "Usage: ah task retry <task_id>"));
       const r = await client.retryTask(id);
-      console.log(`✓ 已重试任务 ${id} -> 新任务 ${r.task?.id || "-"}`);
+      console.log(
+        t(
+          `✓ 已重试任务 ${id} -> 新任务 ${r.task?.id || "-"}`,
+          `✓ Retried task ${id} -> new task ${r.task?.id || "-"}`
+        )
+      );
       if (Number(r.dropped_attachments || 0) > 0) {
         const names = Array.isArray(r.dropped_attachment_names) && r.dropped_attachment_names.length
           ? ` (${r.dropped_attachment_names.join(", ")})`
           : "";
-        console.log(`! 注意：原任务中有 ${r.dropped_attachments} 个临时附件已过期，本次重试未携带${names}`);
+        console.log(
+          t(
+            `! 注意：原任务中有 ${r.dropped_attachments} 个临时附件已过期，本次重试未携带${names}`,
+            `! Note: ${r.dropped_attachments} expired temporary attachment(s) from the original task were omitted${names}`
+          )
+        );
       }
       return 0;
     }
     if (sub === "delete" || sub === "rm") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah task delete <task_id>");
+      if (!id) throw new Error(t("用法: ah task delete <task_id>", "Usage: ah task delete <task_id>"));
       await client.deleteTask(id);
-      console.log(`✓ 已删除任务 ${id}`);
+      console.log(t(`✓ 已删除任务 ${id}`, `✓ Deleted task ${id}`));
       return 0;
     }
-    throw new Error(`未知 task 子命令: ${sub}`);
+    throw new Error(t(`未知 task 子命令: ${sub}`, `Unknown task subcommand: ${sub}`));
   }
 
   if (cmd === "workflow" || cmd === "flow") {
@@ -1084,7 +1255,9 @@ async function main() {
         return 0;
       }
       for (const p of r.playbooks || []) {
-        const stepsDesc = (p.steps || []).map((s) => `${s.name}${s.optional ? "(可选)" : ""}`).join(" → ");
+        const stepsDesc = (p.steps || [])
+          .map((s) => `${s.name}${s.optional ? t("(可选)", " (optional)") : ""}`)
+          .join(" → ");
         console.log(`${p.id.padEnd(18)} ${p.icon || "•"} ${p.name} | ${stepsDesc}`);
       }
       return 0;
@@ -1093,15 +1266,20 @@ async function main() {
       const playbookId = flags.playbook || flags._[2] || "";
       const goalText = String(flags.goal || flags.text || flags.prompt || "");
       if (!goalText) {
-        throw new Error("用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
+        throw new Error(
+          t(
+            "用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]",
+            "Usage: ah workflow start --playbook <id> --goal <goal> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]"
+          )
+        );
       }
-      const dispatchOpts = await parseDispatchOptions(flags);
+      const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
       let stepAgents = {};
       if (flags["step-agents"]) {
         stepAgents = JSON.parse(String(flags["step-agents"]));
       }
       const skipSteps = flags.skip ? String(flags.skip).split(",").map((s) => s.trim()).filter(Boolean) : [];
-      const attachments = await uploadLocalAttachments(client, flags.attach);
+      const attachments = await uploadLocalAttachments(client, flags.attach, { locale: cliLocale });
       const r = await client.startWorkflow({
         ...(playbookId ? { playbook_id: playbookId } : {}),
         title: flags.title || "",
@@ -1123,56 +1301,89 @@ async function main() {
       }
       for (const w of r.runs || []) {
         const stepNo = `${Number(w.current_step_index || 0) + 1}/${(w.steps || []).length}`;
-        console.log(`${w.id}  [${w.status.padEnd(15)}]  步骤 ${stepNo}  ${w.context_id} | ${w.title}`);
+        console.log(`${w.id}  [${w.status.padEnd(15)}]  ${t("步骤", "Step")} ${stepNo}  ${w.context_id} | ${w.title}`);
       }
       return 0;
     }
     if (sub === "show") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah workflow show <run_id>");
+      if (!id) throw new Error(t("用法: ah workflow show <run_id>", "Usage: ah workflow show <run_id>"));
       const r = await client.getWorkflow(id);
       console.log(JSON.stringify(r, null, 2));
       return 0;
     }
     if (sub === "confirm") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah workflow confirm <run_id> [--note ...]");
+      if (!id) {
+        throw new Error(t("用法: ah workflow confirm <run_id> [--note ...]", "Usage: ah workflow confirm <run_id> [--note ...]"));
+      }
       const r = await client.confirmWorkflow(id, flags.note || "");
-      console.log(`✓ 已确认通过 ${id} -> 当前状态 ${r.workflow_run?.status}`);
+      console.log(
+        t(
+          `✓ 已确认通过 ${id} -> 当前状态 ${r.workflow_run?.status}`,
+          `✓ Confirmed workflow ${id} -> status ${r.workflow_run?.status}`
+        )
+      );
       return 0;
     }
     if (sub === "send-back") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah workflow send-back <run_id> --step <0-based序号> --feedback <修改意见>");
+      if (!id) {
+        throw new Error(
+          t(
+            "用法: ah workflow send-back <run_id> --step <0-based序号> --feedback <修改意见>",
+            "Usage: ah workflow send-back <run_id> --step <0-based-index> --feedback <feedback>"
+          )
+        );
+      }
       const r = await client.sendBackWorkflow(id, {
         target_step_index: Number(flags.step ?? 0),
         feedback: flags.feedback || flags.text || flags.note || "",
       });
-      console.log(`✓ 已打回 ${id} 至第 ${Number(flags.step ?? 0) + 1} 步 -> 状态 ${r.workflow_run?.status}`);
+      console.log(
+        t(
+          `✓ 已打回 ${id} 至第 ${Number(flags.step ?? 0) + 1} 步 -> 状态 ${r.workflow_run?.status}`,
+          `✓ Sent back workflow ${id} to step ${Number(flags.step ?? 0) + 1} -> status ${r.workflow_run?.status}`
+        )
+      );
       return 0;
     }
     if (sub === "retry") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah workflow retry <run_id>");
+      if (!id) throw new Error(t("用法: ah workflow retry <run_id>", "Usage: ah workflow retry <run_id>"));
       const r = await client.retryWorkflow(id);
-      console.log(`✓ 已重试失败步骤 ${id} -> 状态 ${r.workflow_run?.status}`);
+      console.log(
+        t(
+          `✓ 已重试失败步骤 ${id} -> 状态 ${r.workflow_run?.status}`,
+          `✓ Retried failed step for ${id} -> status ${r.workflow_run?.status}`
+        )
+      );
       return 0;
     }
     if (sub === "skip") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah workflow skip <run_id> [--note ...]");
+      if (!id) {
+        throw new Error(t("用法: ah workflow skip <run_id> [--note ...]", "Usage: ah workflow skip <run_id> [--note ...]"));
+      }
       const r = await client.skipWorkflow(id, flags.note || "");
-      console.log(`✓ 已跳过失败并继续 ${id} -> 状态 ${r.workflow_run?.status}`);
+      console.log(
+        t(
+          `✓ 已跳过失败并继续 ${id} -> 状态 ${r.workflow_run?.status}`,
+          `✓ Skipped failed step and continued ${id} -> status ${r.workflow_run?.status}`
+        )
+      );
       return 0;
     }
     if (sub === "cancel") {
       const id = flags._[2];
-      if (!id) throw new Error("用法: ah workflow cancel <run_id> [--reason ...]");
+      if (!id) {
+        throw new Error(t("用法: ah workflow cancel <run_id> [--reason ...]", "Usage: ah workflow cancel <run_id> [--reason ...]"));
+      }
       const r = await client.cancelWorkflow(id, flags.reason || "");
-      console.log(`✓ 已终止协作 ${id}`);
+      console.log(t(`✓ 已终止协作 ${id}`, `✓ Canceled workflow ${id}`));
       return 0;
     }
-    throw new Error(`未知 workflow 子命令: ${sub}`);
+    throw new Error(t(`未知 workflow 子命令: ${sub}`, `Unknown workflow subcommand: ${sub}`));
   }
 
   if (cmd === "file") {
@@ -1188,10 +1399,12 @@ async function main() {
     });
     if (sub === "upload") {
       const filePath = flags._[2] || flags.file;
-      if (!filePath) throw new Error("用法: ah file upload <filepath> [--task <task_id>]");
+      if (!filePath) {
+        throw new Error(t("用法: ah file upload <filepath> [--task <task_id>]", "Usage: ah file upload <filepath> [--task <task_id>]"));
+      }
       const absPath = path.resolve(String(filePath));
       if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
-        throw new Error(`文件不存在或不可读取: ${filePath}`);
+        throw new Error(t(`文件不存在或不可读取: ${filePath}`, `File does not exist or is unreadable: ${filePath}`));
       }
       const name = path.basename(absPath);
       const r = await client.uploadFile({
@@ -1206,7 +1419,14 @@ async function main() {
     if (sub === "download") {
       const target = String(flags._[2] || flags.id || flags.uri || "").trim();
       const fileId = FILE_ID_RE.test(target) ? target : extractHubFileId(target);
-      if (!fileId) throw new Error("用法: ah file download <file_id|hub://files/...> [--out <filepath>]");
+      if (!fileId) {
+        throw new Error(
+          t(
+            "用法: ah file download <file_id|hub://files/...> [--out <filepath>]",
+            "Usage: ah file download <file_id|hub://files/...> [--out <filepath>]"
+          )
+        );
+      }
       const metaRes = await client.get(`/api/v1/files/${encodeURIComponent(fileId)}/meta`);
       const buf = await client.downloadFile(fileId);
       const outPath = flags.out
@@ -1214,10 +1434,20 @@ async function main() {
         : path.resolve(path.basename(metaRes?.file?.name || `${fileId}.bin`) || `${fileId}.bin`);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       fs.writeFileSync(outPath, buf);
-      console.log(`✓ 已下载文件至: ${outPath} (${buf.byteLength} bytes)`);
+      console.log(
+        t(
+          `✓ 已下载文件至: ${outPath} (${buf.byteLength} bytes)`,
+          `✓ Downloaded file to: ${outPath} (${buf.byteLength} bytes)`
+        )
+      );
       return 0;
     }
-    throw new Error("用法: ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>");
+    throw new Error(
+      t(
+        "用法: ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>",
+        "Usage: ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>"
+      )
+    );
   }
 
   if (cmd === "report") {
@@ -1240,19 +1470,34 @@ async function main() {
       .join(" ")
       .trim();
     if (!rawText && ackIds.length > 0) {
-      rawText = "已确认收到指示";
+      rawText = t("已确认收到指示", "Acknowledged instruction");
     }
 
     if (!reportUrl || !reportToken) {
-      console.error("ah report 警告: 当前未处于受控任务上报环境（缺少 AH_REPORT_URL / AH_REPORT_TOKEN），已跳过上报。");
+      console.error(
+        t(
+          "ah report 警告: 当前未处于受控任务上报环境（缺少 AH_REPORT_URL / AH_REPORT_TOKEN），已跳过上报。",
+          "ah report warning: not inside a managed task reporting environment (missing AH_REPORT_URL / AH_REPORT_TOKEN); skipped."
+        )
+      );
       return 0;
     }
     if (!rawText) {
-      console.error("ah report 警告: 动态内容不能为空，已跳过上报。");
+      console.error(
+        t(
+          "ah report 警告: 动态内容不能为空，已跳过上报。",
+          "ah report warning: activity text cannot be empty; skipped."
+        )
+      );
       return 0;
     }
     if (rawText.length > 2000) {
-      console.error(`ah report 警告: 动态内容超过 2000 字上限（当前 ${rawText.length} 字），已跳过上报。`);
+      console.error(
+        t(
+          `ah report 警告: 动态内容超过 2000 字上限（当前 ${rawText.length} 字），已跳过上报。`,
+          `ah report warning: activity text exceeds the 2000-character limit (${rawText.length} chars); skipped.`
+        )
+      );
       return 0;
     }
 
@@ -1278,7 +1523,12 @@ async function main() {
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        console.error(`ah report 警告: 上报未成功 (${resp.status}${errData?.message ? ` ${errData.message}` : ""})，不阻断主任务。`);
+        console.error(
+          t(
+            `ah report 警告: 上报未成功 (${resp.status}${errData?.message ? ` ${errData.message}` : ""})，不阻断主任务。`,
+            `ah report warning: report failed (${resp.status}${errData?.message ? ` ${errData.message}` : ""}); continuing main task.`
+          )
+        );
         return 0;
       }
       const data = await resp.json().catch(() => ({}));
@@ -1286,13 +1536,18 @@ async function main() {
         console.log(JSON.stringify(data, null, 2));
       } else {
         if (data?.deduplicated || data?.deduped) {
-          console.log("✓ 工作动态已幂等命中");
+          console.log(t("✓ 工作动态已幂等命中", "✓ Activity report deduplicated"));
         } else {
-          console.log(`✓ 已上报工作动态 (${payload.kind})`);
+          console.log(t(`✓ 已上报工作动态 (${payload.kind})`, `✓ Reported activity (${payload.kind})`));
         }
         const pending = Array.isArray(data?.pending_instructions) ? data.pending_instructions : [];
         if (pending.length > 0) {
-          console.log(`[待确认指示 (${pending.length} 条)] 请阅读并在下次执行 ah report --ack <instruction_id> "<进展>" 确认：`);
+          console.log(
+            t(
+              `[待确认指示 (${pending.length} 条)] 请阅读并在下次执行 ah report --ack <instruction_id> "<进展>" 确认：`,
+              `[Pending instructions (${pending.length})] Read and acknowledge on your next report via \`ah report --ack <instruction_id> "<progress>"\`:`
+            )
+          );
           for (const item of pending) {
             const iid = String(item?.instruction_id || "").trim();
             const txt = String(item?.text || "").trim();
@@ -1301,8 +1556,13 @@ async function main() {
         }
       }
     } catch (err) {
-      const msg = err?.name === "TimeoutError" ? "请求超时" : (err?.message || String(err));
-      console.error(`ah report 警告: 上报失败 (${msg})，不阻断主任务。`);
+      const msg = err?.name === "TimeoutError" ? t("请求超时", "request timed out") : (err?.message || String(err));
+      console.error(
+        t(
+          `ah report 警告: 上报失败 (${msg})，不阻断主任务。`,
+          `ah report warning: report failed (${msg}); continuing main task.`
+        )
+      );
     }
     return 0;
   }

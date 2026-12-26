@@ -78,14 +78,16 @@ function detectBrowserNavigatorLocale() {
     const candidates = Array.isArray(navigator.languages) && navigator.languages.length
       ? navigator.languages
       : [navigator.language || navigator.userLanguage || ""];
+    let sawNonEmpty = false;
     for (const lang of candidates) {
       const s = String(lang || "").trim();
       if (!s) continue;
+      sawNonEmpty = true;
       const norm = normalizeLocale(s);
       if (norm) return norm;
-      // 非中文系统默认使用国际通用英文
-      return "en";
     }
+    // 全部偏好语种均非中文/英文时，默认使用国际通用英文（与服务端 parseAcceptLanguage 保持一致）
+    if (sawNonEmpty) return "en";
   } catch {}
   return "";
 }
@@ -146,12 +148,28 @@ export function initLocale({ hubDefaultLocale = "" } = {}) {
   return resolved;
 }
 
+function syncUrlLangParam(locale) {
+  try {
+    if (typeof window === "undefined" || !window.location?.search || typeof window.history?.replaceState !== "function") {
+      return;
+    }
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("lang")) return;
+    url.searchParams.delete("lang");
+    const nextHref = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(window.history.state, "", nextHref);
+  } catch {}
+}
+
 export function setLocale(nextLocale, { persist = true, notify = true } = {}) {
   const resolved = normalizeLocale(nextLocale) || DEFAULT_LOCALE;
   const changed = resolved !== currentLocale;
   currentLocale = resolved;
   syncDocumentLang(resolved);
-  if (persist) writeBrowserLocalePersistence(resolved);
+  if (persist) {
+    writeBrowserLocalePersistence(resolved);
+    syncUrlLangParam(resolved);
+  }
   if (notify && changed) {
     for (const fn of listeners) {
       try {
@@ -375,6 +393,11 @@ const ERROR_CODE_EN = {
   device_paused: "This device is currently paused.",
   agent_paused: "This agent is currently paused.",
   device_settings_disabled: "Remote settings editing is disabled on this device.",
+  not_t3_worker: "This tool is not a T3 Worker and does not support this setting.",
+  device_upgrade_required: "This device client is outdated; run `ah update` on that computer first.",
+  invalid_save_transcript_excerpts: "Execution excerpts setting must be a boolean.",
+  invalid_worker_transcript_excerpts: "Invalid execution excerpts toggle payload.",
+  transcript_excerpts_disabled: "Execution excerpts are disabled for this worker.",
   stale_request: "This approval or question has expired; please refresh and try again.",
   stale_claim: "Task lease expired; please retry.",
   claim_conflict: "Task has already been claimed by another worker.",

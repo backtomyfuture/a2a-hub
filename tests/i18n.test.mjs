@@ -36,6 +36,7 @@ import {
   DEFAULT_LOCALE as WEB_DEFAULT_LOCALE,
   applyStaticShellTranslations,
   getLocale,
+  initLocale,
   isEn,
   localizePlaybook,
   onLocaleChange,
@@ -326,6 +327,74 @@ test("web/i18n: locale switching, error translation, playbook localization, and 
     assert.equal(tabMap.get("schedules").firstChild.nodeValue.trim(), "Automations");
     assert.equal(elements.get("btn-lang-toggle").textContent, "中文");
     assert.equal(elements.get("login-title").textContent, "Sign in to a2a-hub Console");
+
+    // P2-1 & P2-3: 浏览器 navigator.languages 全表扫描 + 切语言清理 ?lang= 查询参数
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    const prevLocation = globalThis.location;
+    const prevDocument = globalThis.document;
+    try {
+      const storage = new Map();
+      const replacedUrls = [];
+      const mockLocation = {
+        href: "http://127.0.0.1:8787/?foo=1&lang=en#threads",
+        search: "?foo=1&lang=en",
+        protocol: "http:",
+      };
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: {
+          localStorage: {
+            getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+            setItem: (k, v) => storage.set(k, String(v)),
+          },
+          location: mockLocation,
+          history: {
+            state: null,
+            replaceState: (_st, _title, nextUrl) => replacedUrls.push(nextUrl),
+          },
+        },
+      });
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: { cookie: "", documentElement: { lang: "", dataset: {} } },
+      });
+      Object.defineProperty(globalThis, "location", {
+        configurable: true,
+        writable: true,
+        value: { href: "http://127.0.0.1:8787/", search: "", protocol: "http:" },
+      });
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: { languages: ["fr-FR", "zh-CN"] },
+      });
+      assert.equal(initLocale(), "zh-CN");
+
+      storage.clear();
+      globalThis.document.cookie = "";
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: { languages: ["fr-FR", "de-DE"] },
+      });
+      assert.equal(initLocale(), "en");
+
+      // persist 切换语言应自动剥离 URL 中的 ?lang= 参数并保留其余 query 与 hash
+      setLocale("zh-CN", { persist: true, notify: false });
+      assert.deepEqual(replacedUrls, ["/?foo=1#threads"]);
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: prevWindow });
+      if (prevNavigator === undefined) delete globalThis.navigator;
+      else Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: prevNavigator });
+      if (prevLocation === undefined) delete globalThis.location;
+      else Object.defineProperty(globalThis, "location", { configurable: true, writable: true, value: prevLocation });
+      if (prevDocument === undefined) delete globalThis.document;
+      else Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: prevDocument });
+    }
   } finally {
     off();
     setLocale("zh-CN", { persist: false, notify: false });
@@ -376,6 +445,19 @@ test("templates: all 15 built-in templates produce clean English metadata & onbo
       assertNoHan(mcp.mcp_prompt, `template ${tpl.id} EN mcp_prompt`);
     } else {
       assert.ok(prompt.includes("https://hub.example.test"), `${tpl.id} EN HTTP prompt must contain hub URL`);
+      if (tpl.id === "muse" || tpl.id === "xiaodou") {
+        // P1-3: CLI 写凭据须先收紧 umask 077 消除默认权限窗口，且避免自相矛盾文案
+        assert.ok(prompt.includes("(umask 077 && mkdir -p"), `${tpl.id} EN prompt must protect agent.token with umask 077`);
+        assert.equal(prompt.includes("never print token in logs or command history"), false);
+      } else {
+        // P1-1: 所有非 CLI HTTP 英文接入模板必须在 claim 后每个动作示例携带 claim_token，防止重试任务报 409 stale_claim
+        assert.match(prompt, /\/heartbeat with \{"claim_token":"<claim_token>"/, `${tpl.id} heartbeat must include claim_token`);
+        assert.match(prompt, /\/activities with \{"claim_token":"<claim_token>"/, `${tpl.id} activities must include claim_token`);
+        assert.match(prompt, /\/complete \{"claim_token":"<claim_token>"/, `${tpl.id} complete must include claim_token`);
+        assert.match(prompt, /\/fail \{"claim_token":"<claim_token>"/, `${tpl.id} fail must include claim_token`);
+        assert.match(prompt, /\/ask \{"claim_token":"<claim_token>"/, `${tpl.id} ask must include claim_token`);
+        assert.match(prompt, /\/auth \{"claim_token":"<claim_token>"/, `${tpl.id} auth must include claim_token`);
+      }
     }
   }
 });
@@ -566,6 +648,55 @@ test("HTTP + OAuth + Approval Page + Settings AH_LOCALE + API locale integration
     assert.equal(approvePost.status, 200);
     assert.ok(approvePost.raw.includes("Approved"));
     assertNoHan(approvePost.raw, "Approval link POST EN page");
+
+    // 5b. P1-1 协议实证：重试后未带新 claim_token 会 409 stale_claim，按英文模板携带最新 claim_token 可顺利完成
+    const { token: retryBotTok } = rt.store.createAgent({
+      id: "retry-bot",
+      name: "Retry Bot",
+      approval_policy: "never",
+    });
+    const retryTask = rt.taskService.dispatchTasks({
+      to: "retry-bot",
+      title: "Retry claim_token check",
+      inputText: "Run once",
+      maxRetries: 2,
+    }).tasks[0];
+    const authHdr = { Authorization: `Bearer ${retryBotTok}`, "Content-Type": "application/json" };
+    const claim1 = await rawHttpRequest(rt.url, `/api/v1/tasks/${retryTask.id}/claim`, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({}),
+    });
+    assert.equal(claim1.status, 200);
+    assert.ok(claim1.json?.task?.claim_token);
+    const fail1 = await rawHttpRequest(rt.url, `/api/v1/tasks/${retryTask.id}/fail`, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({ claim_token: claim1.json.task.claim_token, error: "transient", retryable: true }),
+    });
+    assert.equal(fail1.status, 200);
+    const claim2 = await rawHttpRequest(rt.url, `/api/v1/tasks/${retryTask.id}/claim`, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({}),
+    });
+    assert.equal(claim2.status, 200);
+    assert.ok(claim2.json?.task?.claim_token);
+    assert.notEqual(claim2.json.task.claim_token, claim1.json.task.claim_token);
+    const completeStale = await rawHttpRequest(rt.url, `/api/v1/tasks/${retryTask.id}/complete`, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({ summary: "Missing token", text: "Missing token" }),
+    });
+    assert.equal(completeStale.status, 409);
+    assert.equal(completeStale.json?.error, "stale_claim");
+    const completeOk = await rawHttpRequest(rt.url, `/api/v1/tasks/${retryTask.id}/complete`, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({ claim_token: claim2.json.task.claim_token, summary: "Done", text: "Done with latest claim_token" }),
+    });
+    assert.equal(completeOk.status, 200);
+    assert.equal(completeOk.json?.task?.state, "completed");
 
     // 6. 独立 ah ui 回环服务允许提供 /i18n.js
     const localUiDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-local-i18n-"));
@@ -996,6 +1127,55 @@ test("Web views & components: zero Chinese character leaks in English mode", () 
     renderDeviceDrawer(cDevDrawer, () => {});
     assertNoHan(cDevDrawer.innerHTML, "renderDeviceDrawer EN (cached ZH doctor report)");
 
+    // PR #241: T3 执行摘要 5 态控件在英文模式下零中文泄漏
+    const t3State = {
+      ...sampleState,
+      devices: [
+        {
+          ...sampleState.devices[0],
+          capabilities: {
+            ...sampleState.devices[0].capabilities,
+            supports_worker_transcript_toggle: true,
+          },
+        },
+      ],
+      agents: [
+        ...sampleState.agents,
+        {
+          id: "mac-mini--t3",
+          name: "T3 Code",
+          role: "worker",
+          kind: "device-worker",
+          device_id: "mac-mini",
+          worker_key: "t3",
+          enabled: true,
+          online: true,
+          last_seen_at: now - 5_000,
+          capabilities: {
+            cli_type: "t3",
+            save_transcript_excerpts: true,
+          },
+        },
+      ],
+    };
+    store.state = t3State;
+    for (const variant of [
+      { online: true, remote: true, supports: true, enabled: true },
+      { online: true, remote: true, supports: true, enabled: false },
+      { online: true, remote: false, supports: true, enabled: true },
+      { online: false, remote: true, supports: true, enabled: true },
+      { online: true, remote: true, supports: false, enabled: true },
+    ]) {
+      t3State.devices[0].online = variant.online;
+      t3State.devices[0].capabilities.remote_settings_enabled = variant.remote;
+      t3State.devices[0].capabilities.supports_worker_transcript_toggle = variant.supports;
+      t3State.agents[2].capabilities.save_transcript_excerpts = variant.enabled;
+      const cT3Dev = mockContainer();
+      renderDeviceDrawer(cT3Dev, () => {});
+      assertNoHan(cT3Dev.innerHTML, `renderDeviceDrawer EN T3 variant ${JSON.stringify(variant)}`);
+    }
+    store.state = sampleState;
+
     store.selectedScheduleKey = "__hub__:::nightly-sync";
     for (const tab of ["run", "history", "edit"]) {
       store.scheduleDrawerTab = tab;
@@ -1094,6 +1274,29 @@ test("CLI: ah --help / --all / mcp / setup respect --lang en and AH_LOCALE=en", 
     assert.equal(badConc.status, 1);
     assert.match(badConc.stderr, /--max-concurrent must be an integer/);
     assertNoHan(badConc.stderr, "ah setup --lang en --max-concurrent abc stderr");
+
+    // P1-2: report / workflow / file / inbox / present / schedule / agents / task / workers --lang en 零中文
+    const enCliProbes = [
+      { args: ["report", "--lang", "en"], status: 0, expectStderr: /ah report warning:/ },
+      { args: ["workflow", "show", "--lang", "en"], status: 1, expectStderr: /Usage: ah workflow show/ },
+      { args: ["file", "upload", "--lang", "en"], status: 1, expectStderr: /Usage: ah file upload/ },
+      { args: ["inbox", "show", "--lang", "en"], status: 1, expectStderr: /Usage: ah inbox show/ },
+      { args: ["present", "approve", "--lang", "en"], status: 1, expectStderr: /Usage: ah present approve/ },
+      { args: ["schedule", "ok", "--lang", "en"], status: 1, expectStderr: /Usage: ah schedule ok/ },
+      { args: ["agents", "pause", "--lang", "en"], status: 1, expectStderr: /Usage: ah agents pause/ },
+      { args: ["task", "delete", "--lang", "en"], status: 1, expectStderr: /Usage: ah task delete/ },
+      { args: ["workers", "remove", "--lang", "en"], status: 1, expectStderr: /Usage: ah workers remove/ },
+    ];
+    for (const p of enCliProbes) {
+      const res = spawnSync(process.execPath, [AH_BIN, ...p.args, "--config", joinDir], {
+        encoding: "utf8",
+        env: { ...process.env, AH_REPORT_URL: "", AH_REPORT_TOKEN: "" },
+      });
+      assert.equal(res.status, p.status, `ah ${p.args.join(" ")} exit code`);
+      assert.match(res.stderr, p.expectStderr, `ah ${p.args.join(" ")} stderr`);
+      assertNoHan(res.stdout, `ah ${p.args.join(" ")} stdout`);
+      assertNoHan(res.stderr, `ah ${p.args.join(" ")} stderr`);
+    }
 
     // runDeviceJoin & runAgentSetup 尊重 locale: "en"
     const joinLogs = [];

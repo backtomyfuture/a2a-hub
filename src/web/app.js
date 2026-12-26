@@ -334,6 +334,8 @@ function renderAll() {
 
 subscribe(renderAll);
 
+let localeReloadSeq = 0;
+
 onLocaleChange(() => {
   applyStaticShellTranslations();
   syncThemeButton();
@@ -343,10 +345,13 @@ onLocaleChange(() => {
   lastRenderedModalKey = "";
   renderAll();
   if (store.state && (!store.session?.auth_required || store.session?.authenticated)) {
+    const reqSeq = ++localeReloadSeq;
+    const reqLocale = getLocale();
     void Promise.all([
       api.templates().catch(() => null),
       api.workerPresets().catch(() => null),
     ]).then(([tplRes, presetRes]) => {
+      if (reqSeq !== localeReloadSeq || getLocale() !== reqLocale) return;
       const patch = {};
       if (tplRes?.templates) patch.templates = tplRes.templates;
       if (presetRes?.presets) patch.workerPresets = presetRes.presets;
