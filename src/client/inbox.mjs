@@ -554,14 +554,18 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
         ...(flags.window ? { window_key: String(flags.window) } : {}),
         duration_ms: durationMs,
         ...(ok
-          ? { summary: flags.summary || lastLine(execRes.outTail) || t("执行成功", "Succeeded") }
+          ? {
+              summary: (flags.summary ? String(flags.summary) : lastLine(execRes.outTail) || t("执行成功", "Succeeded")).slice(0, 600),
+            }
           : {
-              error:
-                flags.error ||
-                lastLine(execRes.errTail) ||
-                (execRes.signal
-                  ? t(`进程被信号终止 (${execRes.signal})`, `Process terminated by signal (${execRes.signal})`)
-                  : lastLine(execRes.outTail) || t(`命令退出码 ${execRes.code}`, `Command exited with code ${execRes.code}`)),
+              error: (
+                flags.error
+                  ? String(flags.error)
+                  : lastLine(execRes.errTail) ||
+                    (execRes.signal
+                      ? t(`进程被信号终止 (${execRes.signal})`, `Process terminated by signal (${execRes.signal})`)
+                      : lastLine(execRes.outTail) || t(`命令退出码 ${execRes.code}`, `Command exited with code ${execRes.code}`))
+              ).slice(0, 1200),
             }),
       });
     } catch (err) {

@@ -130,8 +130,8 @@ function resolveScheduleId(args, { required = true } = {}) {
     if (!required) return "";
     throw makeToolError("缺少 schedule_id", "missing_schedule_id", 400);
   }
-  if (!SCHEDULE_ID_RE.test(id)) {
-    throw makeToolError("schedule_id 仅允许字母、数字、点、下划线和短横线", "invalid_schedule_id", 400);
+  if (!SCHEDULE_ID_RE.test(id) || id === "." || id === "..") {
+    throw makeToolError("schedule_id 仅允许字母、数字、点、下划线和短横线，且不可为 . 或 ..", "invalid_schedule_id", 400);
   }
   return id;
 }
@@ -296,8 +296,8 @@ function inspectScheduleHookView(ctx, args) {
   if (!scheduleId) {
     throw makeToolError("请提供 schedule_id（或 id）", "missing_schedule_id", 400);
   }
-  if (!SCHEDULE_ID_RE.test(scheduleId)) {
-    throw makeToolError("schedule_id 仅允许字母、数字、点、下划线和短横线", "invalid_schedule_id", 400);
+  if (!SCHEDULE_ID_RE.test(scheduleId) || scheduleId === "." || scheduleId === "..") {
+    throw makeToolError("schedule_id 仅允许字母、数字、点、下划线和短横线，且不可为 . 或 ..", "invalid_schedule_id", 400);
   }
   const hook = ctx.schedules.getHookAccessInfo(scheduleId, { actor: ctx.rawActor });
   return {
@@ -1872,6 +1872,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       resSch = ctx.schedules.upsertForAgent(targetAgentId, scheduleId, body, {
         actor: ctx.rawActor,
         requireCadenceOnNew: !isHubFlow,
+        expectedDriver: !isHubFlow ? "edge" : null,
       });
     }
 

@@ -92,6 +92,10 @@ const MAX_EDGE_DURATION_MS = 86_400_000;
 const EDGE_RATE_WINDOW_MS = 60_000;
 const EDGE_ID_RE = /^[A-Za-z0-9._-]+$/;
 
+function isValidScheduleId(id) {
+  return Boolean(id && EDGE_ID_RE.test(id) && id !== "." && id !== "..");
+}
+
 const NON_OWNER_EDGE_FORBIDDEN_FIELDS = [
   "last_task_id",
   "pinned_context_id",
@@ -2063,8 +2067,8 @@ export class ScheduleService {
     } = {}
   ) {
     const cleanScheduleId = String(scheduleId || "").trim();
-    if (!cleanScheduleId || !EDGE_ID_RE.test(cleanScheduleId)) {
-      throw makeHttpError("schedule_id 仅允许字母、数字、点、下划线和短横线", 400, "invalid_schedule_id");
+    if (!isValidScheduleId(cleanScheduleId)) {
+      throw makeHttpError("schedule_id 仅允许字母、数字、点、下划线和短横线，且不可为 . 或 ..", 400, "invalid_schedule_id");
     }
     scheduleId = cleanScheduleId;
     return this.store.transaction(() => {
@@ -2072,8 +2076,8 @@ export class ScheduleService {
     if (mustExist && !existing) {
       throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
     }
-    if (expectedDriver === "edge" && existing && existing.driver !== "edge") {
-      throw makeHttpError("该定时条目由中台统一派发 (driver=hub)，请勿使用 Edge 管理命令修改", 409, "hub_schedule_managed_by_hub");
+    if ((expectedDriver === "edge" || body.driver === "edge") && existing && existing.driver !== "edge") {
+      throw makeHttpError("该定时条目由中台统一派发 (driver=hub)，不可作为 Edge 条目覆写或转换", 409, "hub_schedule_managed_by_hub");
     }
     if (expectedDriver === "hub" && existing && existing.driver !== "hub") {
       throw this._edgeSelfManagedError();
@@ -2112,7 +2116,7 @@ export class ScheduleService {
           }
         }
       }
-      if (!existing) {
+      if (!existing || existing.driver !== "edge") {
         // 原子配额：同一事务内校验并写入，显式创建与首次打卡建档共享 20 条上限。
         const currentCount =
           typeof this.store.countEdgeSchedulesForAgent === "function"
@@ -3714,8 +3718,8 @@ export class ScheduleService {
     this._assertEdgeWriteAllowed(agentId, actor);
     const isOwner = this._isOwner(actor);
     const sid = String(scheduleId || "").trim();
-    if (!sid || !EDGE_ID_RE.test(sid)) {
-      throw makeHttpError("schedule_id 仅允许字母、数字、点、下划线和短横线", 400, "invalid_schedule_id");
+    if (!isValidScheduleId(sid)) {
+      throw makeHttpError("schedule_id 仅允许字母、数字、点、下划线和短横线，且不可为 . 或 ..", 400, "invalid_schedule_id");
     }
     const agent = this.store.getAgent(agentId);
     const isController = agent?.kind === "controller";

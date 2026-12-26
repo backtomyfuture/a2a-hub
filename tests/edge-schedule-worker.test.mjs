@@ -941,3 +941,190 @@ test("11. 门禁专项回归：_edge_schedule防注入、CLI护Hub、Leader提�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("12. 复验门禁专项回归：P1-A 禁转Hub/满配额防越界、P1-B DELETE?driver=edge护Hub、P1-C 取消重试恢复后新败必告警、P2-A 禁./..、P2-B CLI长末行截断", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-edge-recheck-"));
+  const alerts = [];
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: {
+      AH_API_TOKEN: "owner_tok",
+      AH_FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test-recheck",
+    },
+    withDeviceDaemon: false,
+  });
+  rt.notifier.fetchFn = async (_url, opts) => {
+    alerts.push(JSON.parse(opts.body));
+    return { ok: true, status: 200 };
+  };
+  try {
+    const owner = new GatewayClient(rt.url, { token: "owner_tok" });
+    const lRes = await owner.post("/api/v1/agents", { id: "lead-r", name: "Leader R", role: "leader", platform: "generic-http" });
+    const wRes = await owner.post("/api/v1/agents", { id: "w-r", name: "Worker R", role: "worker", platform: "generic-http" });
+    const leaderMcp = new GatewayClient(rt.url, { token: issueOAuthToken(rt.store, "lead-r") });
+    const leaderRest = new GatewayClient(rt.url, { token: lRes.token });
+    const workerMcp = new GatewayClient(rt.url, { token: issueOAuthToken(rt.store, "w-r") });
+    const workerRest = new GatewayClient(rt.url, { token: wRes.token });
+
+    // P1-A: 归属 Leader 自身的 Hub 定时严禁被 Leader MCP/REST/Web Edge 登记静默转为 Edge（即使满 20 配额也不得绕过）
+    await owner.upsertSchedule("lead-r", "lead-hub-daily", {
+      name: "Leader 归属 Hub",
+      driver: "hub",
+      every: "1h",
+      task_template: { to: ["w-r"], input_text: "hub work" },
+    });
+    for (let i = 1; i <= MAX_EDGE_SCHEDULES_PER_AGENT; i++) {
+      const r = await mcpCall(leaderMcp, i, "a2a_create_schedule", {
+        driver: "edge",
+        schedule_id: `lead-e-${i}`,
+        name: `LE ${i}`,
+        every: "1h",
+      });
+      assert.equal(r.result.isError, false);
+    }
+    const mcpConvert = await mcpCall(leaderMcp, 30, "a2a_create_schedule", {
+      driver: "edge",
+      schedule_id: "lead-hub-daily",
+      name: "企图转 Edge",
+      every: "1d",
+    });
+    assert.equal(mcpConvert.result.isError, true);
+    assert.equal(sc(mcpConvert).error, "hub_schedule_managed_by_hub");
+    assert.equal(rt.store.getSchedule("lead-r", "lead-hub-daily").driver, "hub");
+    assert.equal(rt.store.getSchedule("lead-r", "lead-hub-daily").interval_min, 60);
+    assert.equal(rt.store.countEdgeSchedulesForAgent("lead-r"), MAX_EDGE_SCHEDULES_PER_AGENT);
+
+    // Web 登记弹窗（机主提交 driver: "edge", expected_driver: "edge"）也必须拦截不覆盖已有 Hub
+    await assert.rejects(
+      () =>
+        owner.upsertSchedule("lead-r", "lead-hub-daily", {
+          name: "Web 误覆盖",
+          driver: "edge",
+          expected_driver: "edge",
+          every: "1d",
+        }),
+      (e) => e.status === 409 && e.code === "hub_schedule_managed_by_hub"
+    );
+    assert.equal(rt.store.getSchedule("lead-r", "lead-hub-daily").driver, "hub");
+
+    // P1-B: REST DELETE /api/v1/schedules/:id?driver=edge 绝不可回落误删同名 Hub
+    await owner.post("/api/v1/schedules", {
+      id: "hub-only-del",
+      name: "纯 Hub 定时",
+      driver: "hub",
+      every: "1h",
+      task_template: { to: ["w-r"], input_text: "keep me" },
+    });
+    await assert.rejects(
+      () => owner.del("/api/v1/schedules/hub-only-del?driver=edge"),
+      (e) => e.status === 400 && e.code === "missing_agent_id"
+    );
+    await assert.rejects(
+      () => leaderRest.del("/api/v1/schedules/hub-only-del?driver=edge"),
+      (e) => e.status === 404 && e.code === "not_found"
+    );
+    await assert.rejects(
+      () => owner.del("/api/v1/schedules/lead-hub-daily?agent_id=lead-r&driver=edge"),
+      (e) => e.status === 409 && e.code === "hub_schedule_managed_by_hub"
+    );
+    assert.ok(rt.store.getSchedule("__hub__", "hub-only-del"), "DELETE?driver=edge 绝不能误删 Hub");
+    assert.ok(rt.store.getSchedule("lead-r", "lead-hub-daily"), "带 agent_id 的 DELETE?driver=edge 绝不能误删具体 Agent 归属的 Hub");
+
+    // P1-C: 失败 -> 机主重试 -> 机主取消重试(留未解决 canceled) -> Edge completed 恢复 healthy -> 再次失败必须告警
+    alerts.length = 0;
+    const f1 = await mcpCall(workerMcp, 40, "a2a_schedule_checkin", {
+      schedule_id: "cancel-recover",
+      every: "1h",
+      outcome: "failed",
+      error: "first fail",
+    });
+    assert.equal(f1.result.isError, false);
+    const f1TaskId = sc(f1).task_id;
+    await waitForAlertCount(alerts, 1);
+
+    const retried = await owner.post(`/api/v1/tasks/${f1TaskId}/retry`, {});
+    const retryTaskId = retried.tasks[0].id;
+    await owner.post(`/api/v1/tasks/${retryTaskId}/cancel`, { reason: "owner canceled retry" });
+    assert.equal(rt.store.getTask(retryTaskId).state, "canceled");
+    assert.equal(rt.store.getTask(retryTaskId).resolved_at, null);
+
+    const okRec = await mcpCall(workerMcp, 41, "a2a_schedule_checkin", {
+      schedule_id: "cancel-recover",
+      outcome: "completed",
+      summary: "back to healthy",
+    });
+    assert.equal(okRec.result.isError, false);
+    assert.equal(rt.store.getTask(retryTaskId).resolved_at, null, "canceled 重试记录保留待机主显式 ack");
+
+    const f2 = await mcpCall(workerMcp, 42, "a2a_schedule_checkin", {
+      schedule_id: "cancel-recover",
+      outcome: "failed",
+      error: "new independent fail",
+    });
+    assert.equal(f2.result.isError, false);
+    await waitForAlertCount(alerts, 2);
+
+    // 紧接着的连续失败仍应被抑制（累计保持 2 条）
+    const f3 = await mcpCall(workerMcp, 43, "a2a_schedule_checkin", {
+      schedule_id: "cancel-recover",
+      outcome: "failed",
+      error: "consecutive fail",
+    });
+    assert.equal(f3.result.isError, false);
+    await waitForAlertCount(alerts, 2);
+
+    // P2-A: 特殊路径段 "." 与 ".." 跨 REST / MCP 全部拒收 400 invalid_schedule_id
+    for (const badId of [".", ".."]) {
+      await assert.rejects(
+        () => workerRest.post("/api/v1/schedules", { id: badId, name: "Dot", driver: "edge", every: "1h" }),
+        (e) => e.status === 400 && e.code === "invalid_schedule_id"
+      );
+      const mcpBadCreate = await mcpCall(workerMcp, 50, "a2a_create_schedule", {
+        schedule_id: badId,
+        name: "Dot",
+        every: "1h",
+      });
+      assert.equal(mcpBadCreate.result.isError, true);
+      assert.equal(sc(mcpBadCreate).error, "invalid_schedule_id");
+      const mcpBadCheckin = await mcpCall(workerMcp, 51, "a2a_schedule_checkin", {
+        schedule_id: badId,
+        every: "1h",
+        outcome: "completed",
+      });
+      assert.equal(mcpBadCheckin.result.isError, true);
+      assert.equal(sc(mcpBadCheckin).error, "invalid_schedule_id");
+    }
+
+    // P2-B: CLI `ah schedule run` 被包裹命令末行超过 600 字符时主动截断并成功打卡，不因 invalid_summary 漏打卡
+    const cliCfgDir = path.join(dir, "worker-cli");
+    fs.mkdirSync(cliCfgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliCfgDir, "config.json"),
+      JSON.stringify({ mode: "agent", hubUrl: rt.url, agentId: "w-r", agentToken: wRes.token }),
+      { mode: 0o600 }
+    );
+    const cliErrs = [];
+    const cliIo = { log() {}, error: (s) => cliErrs.push(String(s)), stdout: { write() {} }, stderr: { write() {} } };
+    const exitCode = await runScheduleCommand(
+      [
+        "run",
+        "cli-long-line",
+        "--every",
+        "1h",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log('X'.repeat(900))",
+      ],
+      { configDir: cliCfgDir, io: cliIo }
+    );
+    assert.equal(exitCode, 0);
+    assert.equal(cliErrs.length, 0, `超长末行不应导致上报失败: ${cliErrs.join("; ")}`);
+    const longLineSch = rt.store.getSchedule("w-r", "cli-long-line");
+    assert.ok(longLineSch && longLineSch.last_outcome === "completed");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

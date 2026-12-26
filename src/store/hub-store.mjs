@@ -2407,12 +2407,13 @@ export class HubStore {
 
   hasUnresolvedEdgeFailure(agentId, scheduleId, { sinceCreatedAt = null } = {}) {
     const hasSince = sinceCreatedAt !== null && sinceCreatedAt !== undefined && Number.isFinite(Number(sinceCreatedAt));
-    // 使用入账/完成时刻 COALESCE(completed_at, created_at) 判定生命周期，避免首次失败带 duration_ms 时回推 created_at 早于 schedule.created_at 导致漏去重。
+    // 仅按执行失败态（failed/rejected）做连续失败告警去重，与机主手动取消重试产生的 canceled 解耦；
+    // 使用入账/完成时刻 COALESCE(completed_at, created_at) 判定生命周期，避免带 duration_ms 的首次失败漏去重。
     const sql = hasSince
       ? `
         SELECT 1 FROM tasks
         WHERE to_agent_id = ? AND schedule_id = ?
-          AND state IN ('failed', 'rejected', 'canceled')
+          AND state IN ('failed', 'rejected')
           AND resolved_at IS NULL
           AND COALESCE(completed_at, created_at) >= ?
           AND ${this._edgeTaskSqlPredicate()}
@@ -2421,7 +2422,7 @@ export class HubStore {
       : `
         SELECT 1 FROM tasks
         WHERE to_agent_id = ? AND schedule_id = ?
-          AND state IN ('failed', 'rejected', 'canceled')
+          AND state IN ('failed', 'rejected')
           AND resolved_at IS NULL
           AND ${this._edgeTaskSqlPredicate()}
         LIMIT 1

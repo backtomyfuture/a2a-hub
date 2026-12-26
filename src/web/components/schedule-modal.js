@@ -339,6 +339,7 @@ export function renderScheduleModal(root, refreshFn) {
     const payload = {
       name,
       driver: "edge",
+      expected_driver: "edge",
       every: String(fd.get("every") || "1d"),
       summary: String(fd.get("summary") || "").trim(),
       triggerable: Boolean(fd.get("triggerable")),
