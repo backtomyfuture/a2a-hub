@@ -684,7 +684,9 @@ test("5. 绑定独立 Worker Agent 全链路：工具隔离、?token= 拒收、�
     assert.ok(toolNames.includes("a2a_claim_task"));
     assert.ok(toolNames.includes("a2a_submit_receipt"));
     assert.equal(toolNames.includes("a2a_dispatch_task"), false);
-    assert.equal(toolNames.includes("a2a_create_schedule"), false);
+    assert.equal(toolNames.includes("a2a_run_schedule_now"), false);
+    assert.ok(toolNames.includes("a2a_create_schedule"), "Worker 可见瘦身版 a2a_create_schedule");
+    assert.ok(toolNames.includes("a2a_schedule_checkin"), "Worker 可见 a2a_schedule_checkin");
 
     // 允许调用 /api/v1/files 上传与下载
     const uploadRes = await rawHttpRequest(rt.url, "/api/v1/files", {

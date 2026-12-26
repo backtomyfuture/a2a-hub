@@ -60,6 +60,9 @@ export function buildMcpPrompt({ agent, template }) {
       "## 3. 兜底 routine（防漏推与保活）",
       `- 另建一条每 ${pollMin} 分钟触发的定时 routine，调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`；无待办时**静默结束，不要展开汇报**），认领到任务则按第 2 节处理并提交回执。`,
       `- 不要创建短于 ${pollMin} 分钟的定时任务。`,
+      ...(isLeader
+        ? []
+        : ["- **自管定时打卡（可选）**：仅在机主要求时，用 `a2a_create_schedule` 登记业务自管定时并用 `a2a_schedule_checkin` 上报结果（不要重复创建外部定时任务，也不要把本兜底/保活轮询 routine 登记进去）。"]),
     ],
     extraSections: isLeader
       ? [

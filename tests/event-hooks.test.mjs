@@ -268,10 +268,15 @@ test("event hooks lifecycle, never missed, HTTP/MCP Leader read-only and owner-o
     await assert.rejects(() => device.post("/api/v1/schedules/wifi-checkin/trigger", {}), (e) => e.status === 403);
     await assert.rejects(() => device.del("/api/v1/schedules/wifi-checkin"), (e) => e.status === 403);
 
-    // Worker MCP does not expose a2a_inspect or a2a_create_schedule
+    // Worker MCP does not expose a2a_inspect or a2a_run_schedule_now, and its a2a_create_schedule is slimmed (no trigger/steps/driver)
     const workerOAuthTok = issueTestOAuthToken(rt.store, "worker-evt");
     const workerMcpList = await mcpCall(rt.url, workerOAuthTok, "tools/list", {});
-    assert.equal(workerMcpList.tools.some((t) => t.name === "a2a_inspect" || t.name === "a2a_create_schedule"), false);
+    assert.equal(workerMcpList.tools.some((t) => t.name === "a2a_inspect" || t.name === "a2a_run_schedule_now"), false);
+    const workerCreateTool = workerMcpList.tools.find((t) => t.name === "a2a_create_schedule");
+    assert.ok(workerCreateTool, "Worker 应可见瘦身版 a2a_create_schedule");
+    assert.equal("trigger" in (workerCreateTool.inputSchema?.properties || {}), false);
+    assert.equal("steps" in (workerCreateTool.inputSchema?.properties || {}), false);
+    assert.equal("driver" in (workerCreateTool.inputSchema?.properties || {}), false);
 
     // Leader deletes one and Owner triggers/deletes the other cleanly
     await muse.del("/api/v1/schedules/muse-hook");

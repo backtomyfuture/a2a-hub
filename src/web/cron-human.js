@@ -282,6 +282,9 @@ function formatExplicitMonthDayCron(rawExpr) {
 export function formatHumanSchedule(sch) {
   const en = isEn();
   if (!sch || typeof sch !== "object") return en ? "No schedule" : "未设排期";
+  if (sch.driver === "edge" && sch.cadence_configured === false) {
+    return en ? "Log check-ins only" : "仅记录打卡";
+  }
   if (sch.trigger_type === "event" || sch.task_template?.trigger?.type === "event") {
     const deb = Number(sch.task_template?.trigger?.debounce_sec || 0);
     if (en) return deb > 0 ? `Event trigger · ${deb}s debounce` : "Event trigger · Instant";

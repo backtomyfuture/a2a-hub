@@ -101,8 +101,13 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     const leaderNames = await listToolNames(leader, 2);
     const ctlNames = await listToolNames(mcpCtl, 3);
 
+    for (const name of ["a2a_list_schedules", "a2a_create_schedule", "a2a_delete_schedule", "a2a_schedule_checkin"]) {
+      assert.ok(workerNames.includes(name), `Worker 的 tools/list 应包含瘦身自管定时工具 ${name}`);
+      assert.ok(leaderNames.includes(name), `Leader 的 tools/list 应包含 ${name}`);
+    }
+    assert.equal(workerNames.includes("a2a_run_schedule_now"), false, "Worker 的 tools/list 不得出现 a2a_run_schedule_now");
+    assert.equal(ctlNames.includes("a2a_schedule_checkin"), false, "控制端的 tools/list 不得出现 a2a_schedule_checkin");
     for (const name of SCHEDULE_TOOLS) {
-      assert.equal(workerNames.includes(name), false, `Worker 的 tools/list 不得出现 ${name}`);
       assert.ok(leaderNames.includes(name), `Leader 的 tools/list 应包含 ${name}`);
       assert.ok(ctlNames.includes(name), `控制端的 tools/list 应包含 ${name}`);
     }
@@ -112,10 +117,13 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     const deleteTool = (leaderToolsRes.result.tools || []).find((t) => t.name === "a2a_delete_schedule");
     assert.equal(deleteTool?.annotations?.destructiveHint, true);
 
-    // Worker 直接调用被角色过滤拒绝
-    const workerDenied = await callTool(workerMcp, 10, "a2a_list_schedules", {});
-    assert.equal(workerDenied.result.isError, true);
-    assert.equal(content(workerDenied).error, "leader_required");
+    // Worker 可只读查自身自管定时（不含 Hub 定时），不可调用 Leader 专属 a2a_run_schedule_now
+    const workerListOk = await callTool(workerMcp, 10, "a2a_list_schedules", {});
+    assert.equal(workerListOk.result.isError, false);
+    assert.equal(content(workerListOk).ok, true);
+    const workerRunDenied = await callTool(workerMcp, 101, "a2a_run_schedule_now", { schedule_id: "morning-brief" });
+    assert.equal(workerRunDenied.result.isError, true);
+    assert.equal(content(workerRunDenied).error, "leader_required");
 
     // 非 OAuth 凭据（device / owner / ah_ag_）访问 /api/v1/mcp 均返回 401
     for (const badClient of [device, owner, new GatewayClient(rt.url, { token: leaderCreated.token })]) {

@@ -48,8 +48,9 @@ POST /api/v1/agents/register
 - 若通过 MCP 接入，请直接调用 `a2a_read_file` 与 `a2a_upload_file`（内联上限 512KB / 524288 字节；更大文件请改由具备 HTTP 凭据的客户端直接 `POST /api/v1/files` 一步直传，最高 50MB）。
 
 ## 5. 自管定时任务状态报备（可选，零介入省 Token）
-若本节点有独立运行的定时任务（无需中台调度，仅让中台记录状态并在失败或超时未报时告警），每次跑完统一调用 `/api/v1/schedules/*`（已收口，不再使用 `/api/v1/agents/:id/schedules/*`）报备即可（首次上报自动建档，Token 自动绑定身份）：
-- **跑完成功**：`POST /api/v1/schedules/<schedule_id>/runs` `{"name":"iPad续签","every":"6d","summary":"续签成功"}`
+若本节点有独立运行的定时任务（无需中台调度，仅让中台记录状态并在失败或超时未报时告警），统一通过 `/api/v1/schedules/*`（或 MCP 工具 `a2a_create_schedule` / `a2a_list_schedules` / `a2a_delete_schedule` / `a2a_schedule_checkin`，不再使用 `/api/v1/agents/:id/schedules/*`）登记与报备（Token/OAuth 自动绑定自身身份；每 Agent 最多 20 条，频率下限 5 分钟；无频率且仅需记录打卡时须显式传 `enabled: false`）：
+- **显式登记**：`PUT /api/v1/schedules/<schedule_id>` `{"name":"iPad续签","every":"6d"}`（或 MCP `a2a_create_schedule`）
+- **跑完成功**：`POST /api/v1/schedules/<schedule_id>/runs` `{"name":"iPad续签","every":"6d","summary":"续签成功"}`（或 MCP `a2a_schedule_checkin`；兼容旧版 HTTP `/runs` 空体 `{}` 首次建档）
 - **跑完失败**：`POST /api/v1/schedules/<schedule_id>/runs` `{"name":"iPad续签","every":"6d","error":"证书异常"}`
 - **空转无动作**：`POST /api/v1/schedules/<schedule_id>/runs` `{"every":"15m","noop":true}`
-- 装有 `ah` CLI 的环境可直接包裹原命令（0 Token）：`ah schedule run <schedule_id> --name "iPad续签" --every 6d -- <原命令与参数>`。
+- 装有 `ah` CLI 的环境可直接包裹原命令（0 Token）：`ah schedule run <schedule_id> --name "iPad续签" --every 6d -- <原命令与参数>`，也支持 `register` / `pause` / `resume` / `delete`（均需明确 `--agent <id>` 或 agent 模式配置）。

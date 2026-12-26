@@ -769,9 +769,9 @@ test("模块 4 (#73 阶段 B): OAuth 控制端 clientInfo.name 采集、设置�
   }
 });
 
-test("模块 6 (#67): 全部 19 个 MCP 工具 annotations 与 outputSchema 逐项语义对齐", () => {
-  assert.equal(MCP_TOOL_REGISTRY.length, 19);
-  assert.equal(Object.keys(MCP_OUTPUT_SCHEMAS).length, 19);
+test("模块 6 (#67): 全部 20 个 MCP 工具 annotations 与 outputSchema 逐项语义对齐", () => {
+  assert.equal(MCP_TOOL_REGISTRY.length, 20);
+  assert.equal(Object.keys(MCP_OUTPUT_SCHEMAS).length, 20);
 
   const byName = new Map(MCP_TOOL_REGISTRY.map((e) => [e.tool.name, e.tool]));
 
@@ -822,7 +822,7 @@ test("模块 6 (#67): 全部 19 个 MCP 工具 annotations 与 outputSchema 逐�
     assert.equal(ann?.openWorldHint, false);
   }
 
-  for (const name of ["a2a_upload_file", "a2a_check_updates", "a2a_claim_task", "a2a_submit_receipt"]) {
+  for (const name of ["a2a_upload_file", "a2a_check_updates", "a2a_claim_task", "a2a_submit_receipt", "a2a_schedule_checkin"]) {
     const ann = byName.get(name)?.annotations;
     assert.equal(ann?.readOnlyHint, false);
     assert.equal(ann?.destructiveHint, false);

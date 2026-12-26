@@ -294,7 +294,7 @@ export function startHubHttpServer({
         : {
             actorKind: "agent",
             agentId: actor.id,
-            role: actor.role || "worker",
+            role: actor.role ?? "",
             agent: actor.agent,
             rawActor: actor,
             telemetry: telemetry ?? null,

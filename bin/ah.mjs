@@ -165,7 +165,7 @@ const HELP_COMMANDS = {
       创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
       显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号）`,
-  schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
+  schedule: `  ah schedule <register <id> --name <名称> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       在任务执行中通过本机代理上报一条工作动态并确认收到的指示（仅在受控任务环境生效，失败不阻断主任务）`,
@@ -220,7 +220,7 @@ const HELP_COMMANDS_EN = {
       Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs)`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
       Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based)`,
-  schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
+  schedule: `  ah schedule <register <id> --name <name> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       Report mid-run progress or key findings via the local proxy inside a managed task`,

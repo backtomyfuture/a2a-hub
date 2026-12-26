@@ -718,6 +718,13 @@ test("Phase 1-C Eval (Issue #158): 负责人协作轮次期间 Edge 打卡 (ok/f
     });
     assert.equal(hubSch.schedule.id, "p1c-hub-job");
 
+    // 预先登记一条自身 Edge 定时，用于验证绑定期间允许纯结果打卡/一致重传，严禁静默新建或篡改元信息
+    await leader.upsertSchedule("p1c-leader", "edge-pre-bound", {
+      name: "已登记自管打卡",
+      driver: "edge",
+      every: "30m",
+    });
+
     // 构造一个处于 working / input-required / auth-required 轮次中的 Leader，逐一验证
     const init = await owner.dispatchTask({
       to: "p1c-leader",
@@ -728,42 +735,53 @@ test("Phase 1-C Eval (Issue #158): 负责人协作轮次期间 Edge 打卡 (ok/f
     const claimed = await leader.claimTask(roundTask.id); // working 状态
 
     const verifyBoundState = async (label, idx) => {
-      // 1) 首次上报自动建档（带 --name/--every，且故意带 triggerable:true）-> 200，triggerable 被强制为 false
-      const schId1 = `edge-auto-${idx}`;
-      const rFirst = await leader.reportScheduleRun("p1c-leader", schId1, {
-        outcome: "completed",
-        name: `巡检 ${label}`,
-        every: "30m",
-        triggerable: true,
-        summary: "first auto-register ok",
-        full: true,
-      });
-      assert.equal(rFirst.outcome, "completed");
-      assert.equal(rFirst.schedule.driver, "edge");
-      assert.equal(rFirst.schedule.triggerable, false, `${label}: 绑定期间首次建档强制 triggerable=false`);
-      assert.equal(rFirst.triggerable_clamped, true, `${label}: 绑定期间强制降级 triggerable 应显式返回提示`);
+      rt.schedules._edgeCheckinRateMap.clear();
+      // 1) 绑定期间借首次打卡静默新建 -> 严禁，409 coordinator_active_round_bound
+      const schIdNew = `edge-auto-${idx}`;
+      await assert.rejects(
+        () =>
+          leader.reportScheduleRun("p1c-leader", schIdNew, {
+            outcome: "completed",
+            name: `巡检 ${label}`,
+            every: "30m",
+            summary: "blocked silent create",
+            full: true,
+          }),
+        (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
+      );
 
-      // 2) 不带排期字段的 ok / noop / fail 上报 -> 200
-      const rOk = await leader.reportScheduleRun("p1c-leader", schId1, { outcome: "completed", summary: "ok" });
+      // 2) 已登记 Edge 的纯结果打卡（ok / noop / fail）以及完全一致的元信息重传 -> 200
+      const rOk = await leader.reportScheduleRun("p1c-leader", "edge-pre-bound", { outcome: "completed", summary: "ok" });
       assert.equal(rOk.outcome, "completed");
-      const rNoop = await leader.reportScheduleRun("p1c-leader", schId1, { outcome: "noop", summary: "noop" });
+      const rSameMeta = await leader.reportScheduleRun("p1c-leader", "edge-pre-bound", {
+        outcome: "completed",
+        name: "已登记自管打卡",
+        every: "30m",
+        summary: "same meta ok",
+      });
+      assert.equal(rSameMeta.outcome, "completed");
+      const rNoop = await leader.reportScheduleRun("p1c-leader", "edge-pre-bound", { outcome: "noop", summary: "noop" });
       assert.equal(rNoop.outcome, "noop");
-      const rFail = await leader.reportScheduleRun("p1c-leader", schId1, { outcome: "failed", error: "edge check err" });
+      const rFail = await leader.reportScheduleRun("p1c-leader", "edge-pre-bound", { outcome: "failed", error: "edge check err" });
       assert.equal(rFail.outcome, "failed");
 
-      // 3) 带 cron_expr / name 更新的 ok 上报 -> 200，health 正常
-      const rCron = await leader.reportScheduleRun("p1c-leader", schId1, {
-        outcome: "completed",
-        name: `巡检 ${label} 更新`,
-        cron_expr: "0 * * * *",
-        summary: "recovered",
-        full: true,
-      });
-      assert.equal(rCron.schedule.cron_expr, "0 * * * *");
+      // 3) 绑定期间借打卡修改既有 Edge 排期或名称 -> 409 coordinator_active_round_bound
+      await assert.rejects(
+        () =>
+          leader.reportScheduleRun("p1c-leader", "edge-pre-bound", {
+            outcome: "completed",
+            name: `巡检 ${label} 更新`,
+            cron_expr: "0 * * * *",
+            summary: "mutate blocked",
+            full: true,
+          }),
+        (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
+      );
       const listRes = await owner.get("/api/v1/schedules");
-      const matched = listRes.schedules.find((s) => s.id === schId1);
+      const matched = listRes.schedules.find((s) => s.id === "edge-pre-bound");
       assert.ok(matched);
-      assert.equal(matched.health, "healthy");
+      assert.equal(matched.cron_expr, "");
+      assert.equal(matched.name, "已登记自管打卡");
 
       // 4) 同一绑定状态下：模板创建/修改/删除/手动触发仍必须严格 409 coordinator_active_round_bound
       await assert.rejects(
@@ -778,7 +796,7 @@ test("Phase 1-C Eval (Issue #158): 负责人协作轮次期间 Edge 打卡 (ok/f
         (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
       );
       await assert.rejects(
-        () => leader.upsertSchedule("p1c-leader", schId1, { name: "try edit template" }),
+        () => leader.upsertSchedule("p1c-leader", "edge-pre-bound", { name: "try edit template" }),
         (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
       );
       await assert.rejects(
@@ -810,23 +828,23 @@ test("Phase 1-C Eval (Issue #158): 负责人协作轮次期间 Edge 打卡 (ok/f
     assert.equal((await owner.getTask(roundTask.id)).task.state, "auth-required");
     await verifyBoundState("auth-required", 3);
 
-    // 验证 CLI `ah schedule ok` 在绑定期间也能 200 成功
+    // 验证 CLI `ah schedule ok` 对已登记 Edge 纯结果打卡在绑定期间 200 成功
     const ahBin = path.resolve("bin/ah.mjs");
     const cliOk = await execFileAsync(process.execPath, [
       ahBin,
-      "schedule", "ok", "edge-cli-bound",
+      "schedule", "ok", "edge-pre-bound",
       "--hub", rt.url,
       "--token", leaderAg.token,
       "--agent", "p1c-leader",
-      "--name", "CLI 绑定打卡",
-      "--every", "60m",
       "--summary", "cli edge ok",
     ]);
     const cliParsed = JSON.parse(cliOk.stdout);
     assert.equal(cliParsed.outcome, "completed");
-    const cliSch = rt.store.getSchedule("p1c-leader", "edge-cli-bound");
+    const cliSch = rt.store.getSchedule("p1c-leader", "edge-pre-bound");
     assert.ok(cliSch);
     assert.equal(cliSch.triggerable, false);
+    const cliView = rt.schedules.listWithStatus("p1c-leader", Date.now(), { driver: "edge" }).find((s) => s.id === "edge-pre-bound");
+    assert.equal(cliView?.health, "healthy", "成功打卡后应恢复为 healthy");
 
     // 收尾审批完成
     await owner.post(`/api/v1/approvals/${roundTask.id}/decide`, { decision: "approve" });

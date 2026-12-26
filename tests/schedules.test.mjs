@@ -2130,8 +2130,10 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     });
     await owner.put("/api/v1/schedules/agent1-edge", { agent_id: "agent-1", enabled: false });
     const a1RestSchedules = await a1.get("/api/v1/schedules?agent_id=agent-1");
-    assert.ok(a1RestSchedules.schedules.some((s) => s.id === "hub-for-a1" && s.agent_id === "__hub__"));
+    assert.equal(a1RestSchedules.schedules.some((s) => s.id === "hub-for-a1"), false, "Worker 不应看到 Hub 定时");
     assert.deepEqual(a1RestSchedules.muted_schedules, ["agent1-edge"]);
+    const ownerA1Schedules = await owner.get("/api/v1/schedules?agent_id=agent-1");
+    assert.ok(ownerA1Schedules.schedules.some((s) => s.id === "hub-for-a1" && s.agent_id === "__hub__"));
 
     // P1-4: 多步定时任一步骤目标全禁用时 tick() 记 skipped_paused 而非 failed
     const baseNow = Date.parse("2026-12-01T00:00:00Z");

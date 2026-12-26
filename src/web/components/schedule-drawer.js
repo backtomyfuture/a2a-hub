@@ -105,21 +105,32 @@ function findLatestRunId(sch) {
 
 function healthInfo(sch) {
   const h = sch.health || "idle";
+  const isEdge = sch.driver === "edge";
+  const isUnscheduledEdge = isEdge && sch.cadence_configured === false;
+  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: tr("上次失败", "Last Run Failed") };
+  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: tr("待你介入", "Needs Attention") };
+  if (isUnscheduledEdge) {
+    return { dot: "is-idle", pill: "pill", text: tr("仅记录打卡", "Log check-ins only") };
+  }
   if (h === "paused") {
     return {
       dot: "is-idle",
       pill: "pill",
-      text: sch.driver === "edge" ? tr("已关闭逾期提醒", "Overdue alerts off") : tr("已暂停运行", "Paused"),
+      text: isEdge ? tr("已关闭逾期提醒", "Overdue alerts off") : tr("已暂停运行", "Paused"),
     };
   }
   if (h === "running") return { dot: "is-run", pill: "pill pill-primary", text: tr("执行中", "Running") };
-  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: tr("待你介入", "Needs Attention") };
   if (h === "missed") return { dot: "is-fail", pill: "pill pill-danger", text: tr("超时未报", "Overdue") };
-  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: tr("上次失败", "Last Run Failed") };
   if (isScheduleNotifyDeliveryIssue(sch)) {
     return { dot: "is-warn", pill: "pill pill-warning", text: tr("已完成，通知未送达", "Completed · Notification Failed") };
   }
-  if (h === "healthy") return { dot: "is-ok", pill: "pill pill-success", text: tr("正常", "Healthy") };
+  if (h === "healthy") {
+    return {
+      dot: "is-ok",
+      pill: "pill pill-success",
+      text: isEdge ? tr("正常监测", "Monitoring") : tr("正常", "Healthy"),
+    };
+  }
   return {
     dot: "is-idle",
     pill: "pill",
@@ -1128,10 +1139,28 @@ export function renderScheduleDrawer(root, refreshFn) {
   const cachedWfDetail = latestRunId ? wfDetailCache.get(latestRunId) || null : null;
 
   const edgeAgent = !isHub ? agentMap.get(sch.agent_id) : null;
-  const edgePeriodRaw = sch.cron_expr ? `${sch.cron_expr} · ${sch.timezone || "Asia/Shanghai"}` : `${formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
-  const edgePresetEvery = EDGE_EVERY_PRESETS.find((p) => p.min === sch.interval_min)?.id || `${sch.interval_min || 60}m`;
+  const isUnscheduledEdge = !isHub && sch.cadence_configured === false;
+  const edgePeriodRaw = isUnscheduledEdge
+    ? tr("仅记录打卡（未设置预期周期）", "Log check-ins only (no expected schedule)")
+    : sch.cron_expr
+      ? `${sch.cron_expr} · ${sch.timezone || "Asia/Shanghai"}`
+      : `${formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
+  const edgePresetEvery = isUnscheduledEdge
+    ? ""
+    : EDGE_EVERY_PRESETS.find((p) => p.min === sch.interval_min)?.id || `${sch.interval_min || 60}m`;
   const snippets = !isHub
-    ? buildEdgeQuickSnippets({ hubUrl: store.state?.hub_url, schId: sch.id, schName: sch.name, every: edgePresetEvery })
+    ? buildEdgeQuickSnippets({
+        hubUrl: store.state?.hub_url,
+        schId: sch.id,
+        schName: sch.name,
+        every: edgePresetEvery,
+        agent: edgeAgent,
+        templates: store.templates || [],
+        cronExpr: isUnscheduledEdge ? "" : sch.cron_expr || "",
+        timezone: sch.timezone || "",
+        isExisting: true,
+        cadenceConfigured: !isUnscheduledEdge,
+      })
     : null;
 
   const closeDrawer = () => {
@@ -1156,7 +1185,7 @@ export function renderScheduleDrawer(root, refreshFn) {
           </div>
           <div class="auto-drawer-head-actions">
             ${canTrigger ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} ${tr("立即运行", "Run Now")}</button>` : ""}
-            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" title="${escapeHtml(!isHub ? (sch.enabled ? tr("仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知", "Only silences hub overdue alerts; the agent's own schedule keeps running and failures may still notify") : tr("恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知", "Resume hub overdue alerts; the agent's schedule keeps running and failures may still notify")) : (sch.enabled ? tr("暂停此中台任务的后续运行", "Pause future runs of this automation") : tr("恢复此中台任务的后续运行", "Resume future runs of this automation")))}">${sch.enabled ? (!isHub ? tr("关闭逾期提醒", "Mute Overdue") : tr("暂停运行", "Pause")) : (!isHub ? tr("恢复逾期提醒", "Unmute Overdue") : tr("恢复运行", "Resume"))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" ${isUnscheduledEdge ? "disabled" : ""} title="${escapeHtml(isUnscheduledEdge ? tr("未配置预期周期（仅记录打卡），请先让助手设置周期后再开启逾期提醒", "No expected cadence configured (log check-ins only). Ask the agent to set a cadence before enabling overdue alerts.") : !isHub ? (sch.enabled ? tr("仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知", "Only silences hub overdue alerts; the agent's own schedule keeps running and failures may still notify") : tr("恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知", "Resume hub overdue alerts; the agent's schedule keeps running and failures may still notify")) : (sch.enabled ? tr("暂停此中台任务的后续运行", "Pause future runs of this automation") : tr("恢复此中台任务的后续运行", "Resume future runs of this automation")))}">${sch.enabled ? (!isHub ? tr("关闭逾期提醒", "Mute Overdue") : tr("暂停运行", "Pause")) : (!isHub ? tr("恢复逾期提醒", "Unmute Overdue") : tr("恢复运行", "Resume"))}</button>
             <button type="button" class="btn btn-ghost btn-sm btn-icon btn-danger-ghost" id="sch-drawer-delete" title="${tr("移除定时", "Delete Automation")}" aria-label="${tr("移除定时", "Delete Automation")}">${uiIcon("trash", 14)}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="sch-drawer-close">${tr("关闭", "Close")}</button>
           </div>
@@ -1250,7 +1279,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                     <label class="field"><span>${tr("显示名称", "Display Name")}</span><input type="text" name="name" value="${escapeHtml(sch.name)}" required /></label>
                     <label class="field"><span>${tr("备注说明（选填）", "Notes (optional)")}</span><input type="text" name="summary" value="${escapeHtml(sch.summary || "")}" placeholder="${tr("例如：每周自动续签开发证书", "e.g. Auto-renew dev certificates weekly")}" /></label>
                     <label class="field"><span>${tr("超时宽限期（秒，留空则按周期自动计算）", "Overdue grace period (seconds; leave blank for auto)")}</span><input type="number" name="grace_sec" min="0" max="86400" value="${sch.grace_sec ?? ""}" placeholder="${en ? `Auto (currently ${escapeHtml(sch.effective_grace_sec ?? "-")}s)` : `自动（当前 ${escapeHtml(sch.effective_grace_sec ?? "-")} 秒）`}" /></label>
-                    <label class="row" style="font-size:13px;cursor:pointer;align-items:flex-start"><input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} /><span>${tr("开启逾期提醒（关闭后仅静默逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知）", "Enable overdue alerts (disabling only silences overdue alerts; the agent's own schedule keeps running and failures may still notify)")}</span></label>
+                    <label class="row" style="font-size:13px;cursor:${isUnscheduledEdge ? "not-allowed" : "pointer"};align-items:flex-start;${isUnscheduledEdge ? "opacity:.7" : ""}"><input type="checkbox" name="enabled" value="1" ${sch.enabled && !isUnscheduledEdge ? "checked" : ""} ${isUnscheduledEdge ? "disabled" : ""} /><span>${isUnscheduledEdge ? tr("开启逾期提醒（当前为「仅记录打卡」且未配置预期周期，请先让助手设置周期后再开启）", "Enable overdue alerts (currently log check-ins only with no cadence; ask the agent to set a cadence first)") : tr("开启逾期提醒（关闭后仅静默逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知）", "Enable overdue alerts (disabling only silences overdue alerts; the agent's own schedule keeps running and failures may still notify)")}</span></label>
                     <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="triggerable" value="1" ${sch.triggerable ? "checked" : ""} /><span>${tr("显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）", "Show \"Run Now\" button (enable only if this agent listens for new hub tasks)")}</span></label>
                     <div style="text-align:right"><button type="submit" class="btn btn-primary">${tr("保存观测设置", "Save Monitor Settings")}</button></div>
                   </form>`
@@ -1261,6 +1290,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                     <div class="stack-sm">
                       <div class="row-between"><strong style="font-size:12px">${tr("方式 A：Bot 提示词片段", "Option A: Agent Prompt Snippet")}</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-bot">${tr("复制提示词", "Copy Prompt")}</button></div>
                       <div class="code-box" id="sch-drawer-bot-code">${escapeHtml(snippets.botPrompt)}</div>
+                      ${snippets.isMcp && !snippets.mcpAuthorized ? `<div class="muted" style="font-size:11px">${tr("提示：该助手尚未完成 MCP 连接授权，请先在助手详情完成 MCP 连接后再发送这段指令。", "Note: This agent has not completed MCP authorization yet. Connect MCP in the agent drawer before sending this snippet.")}</div>` : ""}
                     </div>
                     <div class="stack-sm">
                       <div class="row-between"><strong style="font-size:12px">${tr("方式 B：ah schedule run 包装命令（0 Token）", "Option B: ah schedule run Wrapper Command (0 tokens)")}</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-cli">${tr("复制命令", "Copy Command")}</button></div>
@@ -1327,13 +1357,14 @@ export function renderScheduleDrawer(root, refreshFn) {
   });
 
   root.querySelector("#sch-drawer-delete")?.addEventListener("click", async () => {
-    if (
-      !confirm(
-        isEn()
+    const confirmMsg = !isHub
+      ? (isEn()
+          ? `Deleting stops the hub from tracking "${sch.name}"; the agent's own schedule keeps running and future check-ins may re-register it. Remove?`
+          : `删除后中台将停止跟踪这项任务；助手自己的定时任务仍会继续执行，后续打卡可能重新登记。确认移除「${sch.name}」吗？`)
+      : (isEn()
           ? `Delete automation "${sch.name}"? Past task history will be kept.`
-          : `确认移除定时「${sch.name}」吗？历史任务记录仍保留。`
-      )
-    ) {
+          : `确认移除定时「${sch.name}」吗？历史任务记录仍保留。`);
+    if (!confirm(confirmMsg)) {
       return;
     }
     try {

@@ -415,11 +415,11 @@ test("4. MCP 协议、角色 ACL、Templates/Skills 契约审计与零依赖守�
   const workerTools = getMcpToolsForRole("worker");
   const unknownTools = getMcpToolsForRole("unknown-role");
 
-  assert.equal(leaderTools.length, 19);
+  assert.equal(leaderTools.length, 20);
   assert.equal(controllerTools.length, 14);
-  assert.equal(workerTools.length, 7);
-  assert.equal(unknownTools.length, 7, "未知角色应按 worker 最小权限兜底");
-  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  assert.equal(workerTools.length, 11);
+  assert.equal(unknownTools.length, 7, "未知角色应按最小权限 7 工具兜底");
+  assert.equal(MCP_TOOL_REGISTRY.length, 20);
 
   for (const entry of MCP_TOOL_REGISTRY) {
     const tool = entry.tool;
@@ -432,8 +432,8 @@ test("4. MCP 协议、角色 ACL、Templates/Skills 契约审计与零依赖守�
     assert.equal(typeof tool.annotations.openWorldHint, "boolean", `${tool.name} annotations.openWorldHint 缺失`);
   }
 
-  // 4b) Templates 与 Skills 契约审计：禁止残留已移除的旧 MCP 工具名，且所有出现的 MCP 工具名均在 19 工具注册表中
-  // 注：a2a_get_thread 为现行 19 个活跃工具之一（见 src/core/mcp/tools.mjs），并非废弃工具。
+  // 4b) Templates 与 Skills 契约审计：禁止残留已移除的旧 MCP 工具名，且所有出现的 MCP 工具名均在 20 工具注册表中
+  // 注：a2a_get_thread 为现行 20 个活跃工具之一（见 src/core/mcp/tools.mjs），并非废弃工具。
   const activeToolNames = new Set(MCP_TOOL_REGISTRY.map((e) => e.tool.name));
   assert.equal(activeToolNames.has("a2a_get_thread"), true);
 

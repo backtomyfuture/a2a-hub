@@ -595,7 +595,7 @@ test("6. 并发 HTTP/MCP/Gzip 负载下事件循环稳定性：30 并发全 200�
         }).then(async (r) => {
           assert.equal(r.status, 200);
           const json = await r.json();
-          assert.equal(json.result?.tools?.length, 19);
+          assert.equal(json.result?.tools?.length, 20);
         })
       );
     }
