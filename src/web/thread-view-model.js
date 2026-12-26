@@ -651,14 +651,20 @@ function getActorDisplayName(actorId, agentMap, controllerMap = null) {
   });
 }
 
+const BARE_PROGRESS_STAGE_RE = /^(?:running|working|submitted|queued|pending|ok|done|step)$/i;
+
 function formatTaskProgressText(progress) {
   if (!progress || typeof progress !== "object") return "";
   const parts = [];
-  if (progress.stage && String(progress.stage).trim()) parts.push(String(progress.stage).trim());
+  const rawStage = String(progress.stage || "").trim();
   const detailText = String(progress.detail || progress.message || "").trim();
-  if (detailText) parts.push(detailText);
   const rawPct = progress.pct ?? progress.percent;
-  if (typeof rawPct === "number" && Number.isFinite(rawPct)) {
+  const hasPct = typeof rawPct === "number" && Number.isFinite(rawPct);
+  if (rawStage && (detailText || hasPct || !BARE_PROGRESS_STAGE_RE.test(rawStage))) {
+    parts.push(rawStage);
+  }
+  if (detailText) parts.push(detailText);
+  if (hasPct) {
     const clamped = Math.max(0, Math.min(100, Math.round(rawPct)));
     parts.push(`${clamped}%`);
   }
@@ -1311,10 +1317,131 @@ function buildNodeTimeline(task, taskActivities = []) {
   return items;
 }
 
+// 统一识别执行过程条目类型，供预览摘要、时间线标签与里程碑样式共用（零猜测，仅基于结构化元数据与服务端固定前缀）。
+export function classifyProcessActivity(item) {
+  if (!item || typeof item !== "object") {
+    return { category: "progress", milestoneKind: "", milestoneStatus: "", subject: "" };
+  }
+  const isTranscript = item.source_type === "runtime_transcript";
+  const tMeta = isTranscript && item.transcript_meta && typeof item.transcript_meta === "object"
+    ? item.transcript_meta
+    : null;
+  const body = String(item.body || "").trim();
+  if (isTranscript && tMeta?.kind === "milestone") {
+    if (body.startsWith("子任务启动")) {
+      return {
+        category: "milestone",
+        milestoneKind: "subagent",
+        milestoneStatus: "started",
+        subject: body.replace(/^子任务启动[：:]?\s*/, "").trim(),
+      };
+    }
+    if (body.startsWith("子任务完成")) {
+      return {
+        category: "milestone",
+        milestoneKind: "subagent",
+        milestoneStatus: "completed",
+        subject: body.replace(/^子任务完成[：:]?\s*/, "").trim(),
+      };
+    }
+    if (body.startsWith("子任务失败")) {
+      return {
+        category: "milestone",
+        milestoneKind: "subagent",
+        milestoneStatus: "failed",
+        subject: body.replace(/^子任务失败[：:]?\s*/, "").trim(),
+      };
+    }
+    if (body.startsWith("子任务中断")) {
+      return {
+        category: "milestone",
+        milestoneKind: "subagent",
+        milestoneStatus: "interrupted",
+        subject: body.replace(/^子任务中断[：:]?\s*/, "").trim(),
+      };
+    }
+    if (body.startsWith("计划进度")) {
+      return {
+        category: "milestone",
+        milestoneKind: "todo",
+        milestoneStatus: "progress",
+        subject: body,
+      };
+    }
+    return { category: "milestone", milestoneKind: "other", milestoneStatus: "info", subject: body };
+  }
+  if (isTranscript) {
+    return { category: "excerpt", milestoneKind: "", milestoneStatus: "", subject: body };
+  }
+  const kind = String(item.kind || "progress");
+  if (kind === "finding") return { category: "finding", milestoneKind: "", milestoneStatus: "", subject: body };
+  if (kind === "system" || item.source_type === "system") return { category: "system", milestoneKind: "", milestoneStatus: "", subject: body };
+  return { category: "progress", milestoneKind: "", milestoneStatus: "", subject: body };
+}
+
+function buildNodeProcessSummary(timeline = []) {
+  const list = Array.isArray(timeline) ? timeline : [];
+  const subagentNames = new Set();
+  const completedSubagents = new Set();
+  let subagentEventCount = 0;
+  let todoCount = 0;
+  let excerptCount = 0;
+  let activityCount = 0;
+  for (const ev of list) {
+    if (!ev || ev.source !== "activity") continue;
+    activityCount += 1;
+    const info = classifyProcessActivity(ev.raw || ev);
+    if (info.category === "milestone") {
+      if (info.milestoneKind === "subagent") {
+        subagentEventCount += 1;
+        if (info.subject) {
+          subagentNames.add(info.subject);
+          if (info.milestoneStatus === "completed") completedSubagents.add(info.subject);
+        }
+      } else if (info.milestoneKind === "todo") {
+        todoCount += 1;
+      }
+    } else if (info.category === "excerpt" || info.category === "finding" || info.category === "progress") {
+      excerptCount += 1;
+    }
+  }
+  const subagentCount = subagentNames.size || (subagentEventCount > 0 ? Math.ceil(subagentEventCount / 2) : 0);
+  const en = isEn();
+  const parts = [];
+  if (subagentCount > 0) {
+    parts.push(en ? `${subagentCount} ${subagentCount === 1 ? "subagent" : "subagents"}` : `${subagentCount} 个子任务`);
+  }
+  if (todoCount > 0) {
+    parts.push(en ? `${todoCount} plan ${todoCount === 1 ? "update" : "updates"}` : `${todoCount} 条计划进度`);
+  }
+  if (excerptCount > 0) {
+    parts.push(en ? `${excerptCount} stage ${excerptCount === 1 ? "update" : "updates"}` : `${excerptCount} 条阶段进展`);
+  }
+  let summaryText = parts.join(" · ");
+  if (!summaryText && activityCount > 0) {
+    summaryText = en ? `${activityCount} process ${activityCount === 1 ? "event" : "events"}` : `${activityCount} 条执行动态`;
+  } else if (!summaryText && list.length > 0) {
+    summaryText = en ? `${list.length} ${list.length === 1 ? "event" : "events"}` : `${list.length} 条过程记录`;
+  }
+  return {
+    totalCount: list.length,
+    activityCount,
+    subagentCount,
+    completedSubagentCount: completedSubagents.size,
+    todoCount,
+    excerptCount,
+    summaryText,
+  };
+}
+
 function buildProcessNode(task, { agentMap = null, controllerMap = null, activitiesByTask = null, followUps = [], triggerActivity = null, roleLabel = "", now = Date.now() } = {}) {
   const taskActs = activitiesByTask instanceof Map
     ? (activitiesByTask.get(task.id) || [])
     : (activitiesByTask?.[task.id] || []);
+  const timeline = buildNodeTimeline(task, taskActs);
+  const sortedActivityEvents = timeline.filter((ev) => ev.source === "activity");
+  const latestSortedAct = sortedActivityEvents.length ? sortedActivityEvents[sortedActivityEvents.length - 1] : null;
+  const processSummary = buildNodeProcessSummary(timeline);
   const quality = evaluateReceiptQualityVM(task);
   const isActive = task.state === "working" || task.state === "submitted";
   const isTerminal = TERMINAL_STATES.has(task.state);
@@ -1358,6 +1485,7 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     return tr("已完成", "Completed");
   };
 
+  const t3Pulse = task.progress?.t3_pulse && typeof task.progress.t3_pulse === "object" ? task.progress.t3_pulse : null;
   const shortResult =
     task.state === "completed"
       ? completedFallbackResult().slice(0, 120)
@@ -1370,10 +1498,12 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
             : task.state === "input-required"
               ? tr("等待补充回复", "Awaiting reply")
               : task.state === "working"
-                ? (progressText ||
-                    (taskActs.length
-                      ? String(taskActs[taskActs.length - 1].body || tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")).slice(0, 120)
-                      : tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")))
+                ? (latestSortedAct?.body
+                    ? localizeHubSystemText(String(latestSortedAct.body)).slice(0, 120)
+                    : (progressText ||
+                        (t3Pulse?.summary
+                          ? String(t3Pulse.summary).slice(0, 120)
+                          : tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet"))))
                 : tr("排队等待开始", "Queued to start");
 
   const createdAtMs = Number(task.created_at || 0);
@@ -1402,8 +1532,12 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     if (completedAtMs >= claimedAtMs) execDurationMs = completedAtMs - claimedAtMs;
   }
 
-  const recentActivities = isActive ? taskActs.slice(-3) : [];
-  const t3Pulse = task.progress?.t3_pulse && typeof task.progress.t3_pulse === "object" ? task.progress.t3_pulse : null;
+  const recentActivities = isActive
+    ? sortedActivityEvents.slice(-4).map((ev) => ({
+        ...(ev.raw && typeof ev.raw === "object" ? ev.raw : ev),
+        created_at: ev.timeMs !== null ? ev.timeMs : (ev.created_at || ""),
+      }))
+    : [];
   const receiptMeta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
   const receiptData = task.receipt?.data && typeof task.receipt.data === "object" ? task.receipt.data : null;
   const t3ThreadLink = String(receiptMeta?.thread_link || receiptData?.thread_link || t3Pulse?.thread_link || "").trim();
@@ -1445,7 +1579,8 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     execDurationMs,
     recentActivities,
     allActivities: taskActs,
-    timeline: buildNodeTimeline(task, taskActs),
+    timeline,
+    processSummary,
     cleanInput,
     receiptText,
     receiptSummary,
@@ -1706,10 +1841,21 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     for (const t of workingTasks) {
       const list = activitiesByTask instanceof Map ? (activitiesByTask.get(t.id) || []) : (activitiesByTask?.[t.id] || []);
       for (const act of list) {
-        activeActs.push({ ...act, task_id: t.id, agent_name: getActorDisplayName(t.to_agent_id, agentMap, controllerMap) });
+        activeActs.push({
+          ...act,
+          _timeMs: parseMixedTimestampMs(act?.created_at) ?? 0,
+          task_id: t.id,
+          agent_name: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+        });
       }
     }
-    activeActs.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+    activeActs.sort((a, b) => {
+      if (b._timeMs !== a._timeMs) return b._timeMs - a._timeMs;
+      const bId = Number(b.id);
+      const aId = Number(a.id);
+      if (Number.isFinite(bId) && Number.isFinite(aId) && bId !== aId) return bId - aId;
+      return 0;
+    });
     const latestFinding = activeActs.find((a) => a.kind === "finding") || null;
     const latestAct = latestFinding || activeActs[0] || null;
     const taskWithProgress = workingTasks.find((t) => formatTaskProgressText(t.progress));
@@ -1801,7 +1947,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           ? `Step ${wfStepIndex}/${wfStepTotal}${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${actTag}`
           : `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${actTag}`
         : `${latestAct.agent_name} ${actTag}`;
-      detailLine = String(latestAct.body || "").slice(0, 160);
+      detailLine = localizeHubSystemText(String(latestAct.body || "")).slice(0, 160);
     } else if (taskProgressLine) {
       signalType = "activity";
       headline = isWfSerial
@@ -1862,7 +2008,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       signalType,
       headline,
       detailLine,
-      latestActivityAt: latestAct ? Number(latestAct.created_at || 0) : 0,
+      latestActivityAt: latestAct ? (latestAct._timeMs || parseMixedTimestampMs(latestAct.created_at) || 0) : 0,
       workingCount: workingTasks.length,
       queuedCount: activeTasks.length - workingTasks.length,
       canSteerCoordinator: Boolean(activeCoordinator),
@@ -2062,6 +2208,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           };
         } else {
           const fullText = String(getTaskReceiptText(latestCompleted) || latestCompleted.receipt?.summary || "").trim();
+          const preview = buildTextPreview(fullText, 12, 900);
           const deliverables = collectUniqueDeliverables([latestCompleted]);
           const resultAttachments = collectResultAttachments([latestCompleted], deliverables);
           const structuredResult = extractStructuredReceiptVM(latestCompleted);
@@ -2071,6 +2218,8 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             taskId: latestCompleted.id,
             receiptQuality: quality,
             fullText,
+            previewText: preview.preview,
+            isLong: preview.isLong,
             deliverables,
             resultAttachments,
             structuredResult,

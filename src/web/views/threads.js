@@ -7,11 +7,12 @@ import { bindTaskActionEvents } from "../components/task-actions.js";
 import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
 import { bindWorkflowActionEvents, updateWorkflowActionDisabledState } from "../components/workflow-actions.js";
-import { isEn, tr } from "../i18n.js";
+import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { setState, store } from "../state.js";
 import {
   buildThreadListModel,
   buildThreadViewModel,
+  classifyProcessActivity,
   evaluateReceiptQualityVM,
   stripProtocolNoise,
 } from "../thread-view-model.js";
@@ -22,6 +23,7 @@ import {
   buildControllerMap,
   copyText,
   escapeHtml,
+  formatClockTime,
   formatDateTime,
   formatRelativeTime,
   isLoopbackHostname,
@@ -1207,11 +1209,14 @@ function isTaskNonTerminal(taskId) {
   return !["completed", "failed", "canceled", "rejected"].includes(st);
 }
 
-// 终态摘录晚到时仅精准失效目标任务缓存；若该节点当前处于选中且已展开态则刷新，绝不刷新 state 或推进水位。
+// 终态摘录晚到或运行中里程碑到达时精准失效目标任务缓存；
+// 对已展开节点触发全分页重拉，对运行中节点或单任务直派节点立即刷新可见时间线，绝不刷新全局 state 或推进水位。
 export function invalidateTaskActivitiesCache({ taskId = "", contextId = "" } = {}) {
   const tid = String(taskId || "").trim();
   const cid = String(contextId || "").trim();
   if (!tid && !cid) return;
+  let isActiveTask = false;
+  let isSingleNodeMatch = false;
   if (tid) {
     const prev = nodeActivitiesCache.get(tid);
     if (prev) {
@@ -1227,19 +1232,30 @@ export function invalidateTaskActivitiesCache({ taskId = "", contextId = "" } = 
     }
     const detailTasks = store.selectedThreadDetail?.tasks || [];
     const targetTask = detailTasks.find((t) => t?.id === tid);
+    isActiveTask = Boolean(
+      targetTask && !["completed", "failed", "canceled", "rejected"].includes(targetTask.state)
+    );
+    isSingleNodeMatch = Boolean(
+      cid &&
+      store.selectedThreadDetail?.context_id === cid &&
+      detailTasks.length === 1 &&
+      targetTask
+    );
     const rootId = String(targetTask?.root_task_id || targetTask?.params?._coord_subtask?.root_task_id || tid).trim();
     if (rootId && threadActivitiesCache.has(rootId)) {
-      threadActivitiesCache.delete(rootId);
+      const cachedChain = threadActivitiesCache.get(rootId);
+      if (cachedChain) {
+        // 仅置 loadedAt=0 标为待重取，保留已有 items 避免界面闪白
+        threadActivitiesCache.set(rootId, { ...cachedChain, loadedAt: 0 });
+      }
     }
   }
-  if (
-    tid &&
-    cid &&
-    store.activeTab === "threads" &&
-    store.selectedThreadId === cid &&
-    getExpandedSet(store.threadExpandedNodes, cid).has(tid)
-  ) {
-    void loadNodeActivities(tid, { contextId: cid, force: true });
+  if (tid && cid && store.activeTab === "threads" && store.selectedThreadId === cid) {
+    if (getExpandedSet(store.threadExpandedNodes, cid).has(tid)) {
+      void loadNodeActivities(tid, { contextId: cid, force: true });
+    } else if ((isActiveTask || isSingleNodeMatch) && store.selectedThreadDetail?.context_id === cid) {
+      void ensureDetailActivities(store.selectedThreadDetail, { force: true });
+    }
   }
 }
 
@@ -1808,7 +1824,7 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
       pageHostname,
       localDeviceId,
       renderTaskT3PulseFn: renderTaskT3Pulse,
-      renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, taskTitleMap),
+      renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, taskTitleMap, { compactInNode: true }),
       getNodeActivityStateFn: (tid) => nodeActivitiesCache.get(tid) || null,
     });
   }
@@ -2391,10 +2407,12 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     setState({});
   });
 
-  container.querySelector("[data-toggle-full-reply]")?.addEventListener("click", () => {
-    const cur = Boolean(store.threadExpandedReply?.[cid]);
-    store.threadExpandedReply = { ...(store.threadExpandedReply || {}), [cid]: !cur };
-    setState({});
+  container.querySelectorAll("[data-toggle-full-reply]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cur = Boolean(store.threadExpandedReply?.[cid]);
+      store.threadExpandedReply = { ...(store.threadExpandedReply || {}), [cid]: !cur };
+      setState({});
+    });
   });
 
   // 扇出多意见：一键综合
@@ -2733,33 +2751,59 @@ export function renderActivityEvidence(evidence) {
   return `<div class="activity-evidence-row">${chips.join("")}</div>`;
 }
 
-export function renderActivityItem(item, agentMap, taskTitleMap = null) {
+export function renderActivityItem(item, agentMap, taskTitleMap = null, opts = {}) {
   const en = isEn();
-  const kind = String(item?.kind || "progress");
+  const info = classifyProcessActivity(item);
   const isTranscript = item?.source_type === "runtime_transcript";
-  const isFinding = !isTranscript && kind === "finding";
-  const isSystem = !isTranscript && (kind === "system" || item?.source_type === "system");
-  const kindLabel = isTranscript
-    ? tr("助手执行过程摘录", "Execution Excerpt")
-    : isFinding
-      ? tr("关键发现", "Key Finding")
-      : isSystem
-        ? tr("系统事件", "System Event")
-        : tr("常规进度", "Progress");
-  const kindTone = isTranscript
-    ? "pill-transcript"
-    : isFinding
-      ? "pill-warning"
-      : isSystem
-        ? "pill-primary"
-        : "";
-  const cls = isTranscript
-    ? "is-transcript"
-    : isFinding
-      ? "is-finding"
-      : isSystem
-        ? "is-system"
-        : "is-progress";
+  const isMilestone = info.category === "milestone";
+  const isFinding = info.category === "finding";
+  const isSystem = info.category === "system";
+
+  let kindLabel = tr("常规进度", "Progress");
+  let kindTone = "";
+  let cls = "is-progress";
+  if (isMilestone) {
+    if (info.milestoneKind === "subagent") {
+      if (info.milestoneStatus === "completed") {
+        kindLabel = tr("子任务完成", "Subagent Done");
+        kindTone = "pill-milestone-done";
+        cls = "is-transcript is-milestone is-milestone-done";
+      } else if (info.milestoneStatus === "failed") {
+        kindLabel = tr("子任务失败", "Subagent Failed");
+        kindTone = "pill-milestone-fail";
+        cls = "is-transcript is-milestone is-milestone-fail";
+      } else if (info.milestoneStatus === "interrupted") {
+        kindLabel = tr("子任务中断", "Subagent Interrupted");
+        kindTone = "pill-milestone-fail";
+        cls = "is-transcript is-milestone is-milestone-fail";
+      } else {
+        kindLabel = tr("子任务启动", "Subagent Started");
+        kindTone = "pill-milestone";
+        cls = "is-transcript is-milestone";
+      }
+    } else if (info.milestoneKind === "todo") {
+      kindLabel = tr("计划进度", "Plan Progress");
+      kindTone = "pill-milestone";
+      cls = "is-transcript is-milestone";
+    } else {
+      kindLabel = tr("执行里程碑", "Milestone");
+      kindTone = "pill-milestone";
+      cls = "is-transcript is-milestone";
+    }
+  } else if (isTranscript) {
+    kindLabel = tr("助手执行过程摘录", "Execution Excerpt");
+    kindTone = "pill-transcript";
+    cls = "is-transcript";
+  } else if (isFinding) {
+    kindLabel = tr("关键发现", "Key Finding");
+    kindTone = "pill-warning";
+    cls = "is-finding";
+  } else if (isSystem) {
+    kindLabel = tr("系统事件", "System Event");
+    kindTone = "pill-primary";
+    cls = "is-system";
+  }
+
   const actorId = String(item?.actor_id || item?.actor_agent_id || "").trim();
   const actorAgent = actorId && agentMap
     ? (typeof agentMap.get === "function" ? agentMap.get(actorId) : agentMap[actorId])
@@ -2770,7 +2814,7 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
       ? tr("Hub 系统", "Hub System")
       : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? tr("Hub 系统", "Hub System") : tr("未知成员", "Unknown Agent")));
   const taskId = String(item?.task_id || "").trim();
-  const rawTitle = taskId && taskTitleMap
+  const rawTitle = !opts?.compactInNode && taskId && taskTitleMap
     ? (typeof taskTitleMap.get === "function" ? taskTitleMap.get(taskId) : taskTitleMap[taskId])
     : "";
   const taskTitle = String(rawTitle || "").trim();
@@ -2783,6 +2827,7 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
     : null;
   const seqPrefix = tMeta && typeof tMeta.seq === "number" ? (en ? `#${tMeta.seq + 1}` : `顺序 #${tMeta.seq + 1}`) : "";
   const exactTime = Number.isFinite(createdAtMs) ? formatDateTime(createdAtMs) : "";
+  const clockTime = Number.isFinite(createdAtMs) ? formatClockTime(createdAtMs) : "";
   let timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
   let timeTitle = exactTime;
   if (isTranscript) {
@@ -2795,8 +2840,9 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
       timeTitle = exactTime
         ? (en ? `Captured time (source message had no timestamp): ${exactTime}` : `采集时间（原消息无时间戳）：${exactTime}`)
         : tr("原消息无时间戳", "Source message had no timestamp");
-    } else if (seqPrefix && timeText) {
-      timeText = `${seqPrefix} · ${timeText}`;
+    } else if (clockTime) {
+      // 有准确原消息时间戳时直接展示时刻与相对时间，避免工作态里程碑与终态摘录各自从 #1 起号导致混排撞号。
+      timeText = timeText ? `${clockTime} · ${timeText}` : clockTime;
       timeTitle = exactTime ? (en ? `Message time: ${exactTime}` : `消息时间：${exactTime}`) : "";
     } else if (seqPrefix) {
       timeText = seqPrefix;
@@ -2811,7 +2857,11 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
         ${taskTitleChip}
         <span class="muted activity-time" title="${escapeHtml(timeTitle)}">${escapeHtml(timeText)}</span>
       </div>
-      <div class="activity-item-body">${escapeHtml(item?.body || "")}</div>
+      ${
+        isMilestone
+          ? `<div class="activity-item-body">${escapeHtml(localizeHubSystemText(item?.body || ""))}</div>`
+          : `<div class="activity-item-body">${escapeHtml(item?.body || "")}</div>`
+      }
       ${isTranscript ? "" : renderActivityEvidence(item?.evidence)}
     </div>
   `;

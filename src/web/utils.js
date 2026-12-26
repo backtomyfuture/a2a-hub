@@ -1,7 +1,7 @@
 import { api } from "./api.js";
 import { isEn, tr } from "./i18n.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
-import { formatActorDisplayName } from "./thread-view-model.js";
+import { formatActorDisplayName, parseMixedTimestampMs } from "./thread-view-model.js";
 
 export { escapeHtml };
 
@@ -84,7 +84,9 @@ export function parseCoordinatorGuardrails({ rawRounds, rawSubtasks, allowedAgen
 export function formatRelativeTime(ms) {
   const en = isEn();
   if (!ms) return en ? "Never active" : "从未活跃";
-  const diff = Math.max(0, Date.now() - Number(ms));
+  const ts = parseMixedTimestampMs(ms);
+  if (ts === null) return en ? "Never active" : "从未活跃";
+  const diff = Math.max(0, Date.now() - ts);
   const sec = Math.floor(diff / 1000);
   if (sec < 10) return en ? "just now" : "刚刚";
   if (sec < 60) return en ? `${sec}s ago` : `${sec}秒前`;
@@ -97,8 +99,10 @@ export function formatRelativeTime(ms) {
 
 export function formatDateTime(ms) {
   if (!ms) return "-";
+  const ts = parseMixedTimestampMs(ms);
+  if (ts === null) return "-";
   try {
-    return new Date(Number(ms)).toLocaleString(isEn() ? "en-US" : "zh-CN", {
+    return new Date(ts).toLocaleString(isEn() ? "en-US" : "zh-CN", {
       hour12: false,
       month: "2-digit",
       day: "2-digit",
@@ -108,6 +112,22 @@ export function formatDateTime(ms) {
     });
   } catch {
     return String(ms);
+  }
+}
+
+export function formatClockTime(ms) {
+  if (!ms) return "";
+  const ts = parseMixedTimestampMs(ms);
+  if (ts === null) return "";
+  try {
+    return new Date(ts).toLocaleTimeString(isEn() ? "en-US" : "zh-CN", {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
   }
 }
 
