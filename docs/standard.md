@@ -62,7 +62,7 @@
   - `POST /api/v1/schedules/:sid/runs`（`agent` / `controller` 自动绑定自身身份，或 `owner` 指定 `agent_id`；默认返回精简 JSON，传 `full=1` 返回完整详情）
   - `POST /api/v1/schedules/:sid/trigger`（支持 `agent_id`，未传按 Hub 处理；Hub 限 `owner` / `leader`，Edge 严格限 `owner` 且仅对 `triggerable=true` 开放）
   - `POST /api/v1/schedules/:sid/ack`（支持 `agent_id`，未传按 Hub 处理；`failing` 仅消红旧失败不动排期，`missed` 清除超时告警并顺延至下个周期窗口）
-  - MCP 映射（仅 Leader / 机主可见，Worker 不可见，权限与上列 REST 一致）：`a2a_list_schedules`、`a2a_create_schedule`（upsert，暂停走 `enabled: false`）、`a2a_delete_schedule`、`a2a_run_schedule_now`（对应 `.../trigger`）
+  - MCP 映射（共 20 个工具；Leader 20、Controller 14、Worker 11、缺失/未知角色严守 7 最小权限工具）：`a2a_list_schedules`（Worker 瘦身版仅只读查自身 `edge`，不刷 `last_seen_at` 与水位）、`a2a_create_schedule`（upsert，暂停走 `enabled: false`；Worker 瘦身版仅管自身 `edge`，无频率须显式 `enabled: false`）、`a2a_delete_schedule`（Worker 仅删自身 `edge`）、`a2a_schedule_checkin`（Worker/Leader 共享轻量自管打卡，直通 `recordEdgeRun`，首次打卡可自动建档）、`a2a_run_schedule_now`（仅 Leader/Controller 可见，对应 `.../trigger`）
 - **任务、线程、审批与文件**：
   - `POST /api/v1/tasks`（支持单目标、`to: [...]` 并发扇出，或追加 `summarize_by` 启动并行+自动汇总协作，`owner`、`leader` 或 `controller`；后两者 `from_node` 锁定为自身 id）
   - `POST /api/v1/tasks/claim`（`controller` 不可认领工人任务）

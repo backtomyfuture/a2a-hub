@@ -409,6 +409,7 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
     const body = {
       agent_id: edgeAgentId,
       driver: "edge",
+      expected_driver: "edge",
       ...(flags.name !== undefined && flags.name !== true ? { name: String(flags.name) } : {}),
       ...(flags.every !== undefined && flags.every !== true ? { every: String(flags.every) } : {}),
       ...(flags.cron !== undefined && flags.cron !== true ? { cron_expr: String(flags.cron) } : {}),
@@ -435,7 +436,7 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
       );
     }
     const edgeAgentId = requireEdgeAgentId();
-    const r = await client.deleteSchedule(edgeAgentId, scheduleId);
+    const r = await client.deleteSchedule(edgeAgentId, scheduleId, { driver: "edge" });
     io.log(JSON.stringify(r, null, 2));
     return 0;
   }
@@ -451,21 +452,12 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
       );
     }
     const edgeAgentId = requireEdgeAgentId();
-    const listed = await client.get(`/api/v1/schedules?agent_id=${encodeURIComponent(edgeAgentId)}`);
-    const exists = (listed?.schedules || []).find(
-      (s) => s.id === scheduleId && s.agent_id === edgeAgentId && s.driver === "edge"
-    );
-    if (!exists) {
-      throw new Error(
-        t(
-          `未找到自管定时条目: ${edgeAgentId}/${scheduleId}`,
-          `Self-managed schedule not found: ${edgeAgentId}/${scheduleId}`
-        )
-      );
-    }
+    // 事务级强校验 expected_driver="edge" + must_exist=true，消除查询与写入间的 TOCTOU 竞态并绝不误改归属具体 Agent 的 Hub 定时。
     const r = await client.upsertSchedule(edgeAgentId, scheduleId, {
       agent_id: edgeAgentId,
       driver: "edge",
+      expected_driver: "edge",
+      must_exist: true,
       enabled: sub === "resume",
     });
     io.log(JSON.stringify(r, null, 2));

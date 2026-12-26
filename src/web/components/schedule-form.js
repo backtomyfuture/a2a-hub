@@ -154,9 +154,13 @@ export function buildEdgeQuickSnippets({
         : cleanCron
           ? `cron_expr="${cleanCron}"${cleanTz ? `、timezone="${cleanTz}"` : ""}`
           : `every="${safeEvery}"`;
+      // Leader 调 a2a_create_schedule 默认走 Hub 语义，新建自身 Edge 定时必须显式指定 driver="edge" 防止覆盖同名 Hub；Worker 瘦身 Schema 自动锁死 Edge。
+      const isLeaderAgent = agent?.role === "leader";
+      const driverClauseEn = isLeaderAgent ? 'driver="edge", ' : "";
+      const driverClauseZh = isLeaderAgent ? 'driver="edge"，' : "";
       mcpPrompt = isEn()
-        ? `Register "${safeName}" on a2a-hub via a2a_schedule_checkin (or a2a_create_schedule) using schedule_id="${safeId}", name="${safeName}", ${cadenceClauseEn}, and report outcome="completed"|"failed"|"noop" with a brief summary or error after each run. Do not create a duplicate external scheduled job.`
-        : `请通过 MCP 工具 a2a_create_schedule（或首次执行后用 a2a_schedule_checkin）把「${safeName}」登记到中台（schedule_id="${safeId}"，name="${safeName}"，${cadenceClauseZh}），此后每次执行完调用 a2a_schedule_checkin 上报结果（outcome="completed"|"failed"|"noop"，附简短 summary 或 error）；不要重复创建外部定时任务。`;
+        ? `Register "${safeName}" on a2a-hub via a2a_create_schedule (or a2a_schedule_checkin on first run) using ${driverClauseEn}schedule_id="${safeId}", name="${safeName}", ${cadenceClauseEn}, and report outcome="completed"|"failed"|"noop" with a brief summary or error after each run. Do not create a duplicate external scheduled job.`
+        : `请通过 MCP 工具 a2a_create_schedule（或首次执行后用 a2a_schedule_checkin）把「${safeName}」登记到中台（${driverClauseZh}schedule_id="${safeId}"，name="${safeName}"，${cadenceClauseZh}），此后每次执行完调用 a2a_schedule_checkin 上报结果（outcome="completed"|"failed"|"noop"，附简短 summary 或 error）；不要重复创建外部定时任务。`;
     }
   }
 

@@ -287,8 +287,11 @@ export class GatewayClient {
     return this.put(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, body);
   }
 
-  deleteSchedule(agentId, scheduleId) {
-    const qs = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : "";
+  deleteSchedule(agentId, scheduleId, { driver = "" } = {}) {
+    const params = new URLSearchParams();
+    if (agentId) params.set("agent_id", agentId);
+    if (driver) params.set("driver", driver);
+    const qs = params.toString() ? `?${params.toString()}` : "";
     return this.del(`/api/v1/schedules/${encodeURIComponent(scheduleId)}${qs}`);
   }
 

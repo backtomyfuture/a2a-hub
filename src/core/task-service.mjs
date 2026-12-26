@@ -1079,6 +1079,7 @@ export class TaskService {
     triggered_by_activity_id = null,
     notifyOnComplete = undefined,
     notify_on_complete = undefined,
+    isEdgeScheduleTrigger = false,
   } = {}) {
     const targetsRaw = Array.isArray(to) ? to : to ? [to] : [];
     const targets = [...new Set(targetsRaw.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -1126,6 +1127,11 @@ export class TaskService {
     return this.store.transaction(() => {
       const cleanBaseParams = stripUntrustedCoordinatorParams(params);
       delete cleanBaseParams._timeout_explicit;
+      // 保留内部标记 _edge_schedule 仅由受信任的 Edge 反向触发/重试入口写入，剥离一切外部业务参数注入。
+      delete cleanBaseParams._edge_schedule;
+      if (isEdgeScheduleTrigger) {
+        cleanBaseParams._edge_schedule = 1;
+      }
       if (rawNotifyOnComplete !== undefined) {
         if (rawNotifyOnComplete === true) cleanBaseParams.notify_on_complete = true;
         else if (rawNotifyOnComplete === false) delete cleanBaseParams.notify_on_complete;
@@ -1368,20 +1374,21 @@ export class TaskService {
         });
 
         if (effectiveScheduleId && touchScheduleRunAt && !coordConfig && !subtaskCtx) {
-          const schDriver =
-            Number(finalParams?._edge_schedule) === 1
+          const schDriver = isHubScheduleTask({ run_id: runId, source: effectiveSource, params: finalParams })
+            ? "hub"
+            : isEdgeScheduleTrigger || effectiveSource === "edge_cron" || effectiveSource === "manual"
               ? "edge"
-              : isHubScheduleTask({ run_id: runId, source: effectiveSource, params: finalParams })
-                ? "hub"
-                : null;
-          this.store.recordScheduleTaskActivity(agent.id, effectiveScheduleId, {
-            taskId,
-            touchRunAt: true,
-            clearAlert: true,
-            contextId: finalContextId,
-            driver: schDriver,
-            now,
-          });
+              : null;
+          if (schDriver) {
+            this.store.recordScheduleTaskActivity(agent.id, effectiveScheduleId, {
+              taskId,
+              touchRunAt: true,
+              clearAlert: true,
+              contextId: finalContextId,
+              driver: schDriver,
+              now,
+            });
+          }
         }
 
         created.push(task);
@@ -2725,14 +2732,13 @@ export class TaskService {
 
       // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
       if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
-        const schDriver =
-          task.source === "edge_cron" || Number(task.params?._edge_schedule) === 1
+        const schDriver = isHubScheduleTask(task)
+          ? "hub"
+          : task.source === "edge_cron" || Number(task.params?._edge_schedule) === 1 || task.source === "manual"
             ? "edge"
-            : isHubScheduleTask(task)
-              ? "hub"
-              : null;
+            : null;
         const isRetry = Boolean(task.parent_task_id);
-        if (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task, schDriver)) {
+        if (schDriver && (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task, schDriver))) {
           const durationMs = task.created_at ? Math.max(0, now - Number(task.created_at)) : undefined;
           const failedSibling = this.store.hasFailedScheduleSiblingTask(task.schedule_id, task.context_id, {
             driver: schDriver,
@@ -3207,14 +3213,13 @@ export class TaskService {
 
       // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
       if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
-        const schDriver =
-          task.source === "edge_cron" || Number(task.params?._edge_schedule) === 1
+        const schDriver = isHubScheduleTask(task)
+          ? "hub"
+          : task.source === "edge_cron" || Number(task.params?._edge_schedule) === 1 || task.source === "manual"
             ? "edge"
-            : isHubScheduleTask(task)
-              ? "hub"
-              : null;
+            : null;
         const isRetry = Boolean(task.parent_task_id);
-        if (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task, schDriver)) {
+        if (schDriver && (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task, schDriver))) {
           this.store.recordScheduleTaskActivity(task.to_agent_id, task.schedule_id, {
             taskId: task.id,
             outcome: "failed",
@@ -3888,6 +3893,11 @@ export class TaskService {
         stepIndex: effectiveStepIndex,
         source: task.source || "direct",
         scheduleId: task.schedule_id || null,
+        isEdgeScheduleTrigger: Boolean(
+          task.schedule_id &&
+            !isHubScheduleTask(task) &&
+            (task.source === "edge_cron" || Number(task.params?._edge_schedule) === 1 || task.source === "manual")
+        ),
         touchScheduleRunAt: false,
         timeoutSec: task.timeout_sec,
         maxRetries: task.max_retries,

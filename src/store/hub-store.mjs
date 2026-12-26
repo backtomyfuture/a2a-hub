@@ -2389,9 +2389,9 @@ export class HubStore {
   _hubTaskSqlPredicate(alias = "") {
     const p = alias ? `${alias}.` : "";
     const validParams = `(${p}params_json IS NOT NULL AND json_valid(${p}params_json))`;
+    // 优先判断可信 Hub 归属（run_id、Hub 编排 source、可信 coordinator _origin），不被任何业务 params._edge_schedule 劫持。
     return `(
       COALESCE(${p}source, '') != 'edge_cron'
-      AND COALESCE(CASE WHEN ${validParams} THEN json_extract(${p}params_json, '$._edge_schedule') ELSE 0 END, 0) != 1
       AND (
         ${p}run_id IS NOT NULL
         OR COALESCE(${p}source, '') IN ('hub_cron', 'hub_event', 'workflow', 'coordinator')
@@ -2407,13 +2407,14 @@ export class HubStore {
 
   hasUnresolvedEdgeFailure(agentId, scheduleId, { sinceCreatedAt = null } = {}) {
     const hasSince = sinceCreatedAt !== null && sinceCreatedAt !== undefined && Number.isFinite(Number(sinceCreatedAt));
+    // 使用入账/完成时刻 COALESCE(completed_at, created_at) 判定生命周期，避免首次失败带 duration_ms 时回推 created_at 早于 schedule.created_at 导致漏去重。
     const sql = hasSince
       ? `
         SELECT 1 FROM tasks
         WHERE to_agent_id = ? AND schedule_id = ?
           AND state IN ('failed', 'rejected', 'canceled')
           AND resolved_at IS NULL
-          AND created_at >= ?
+          AND COALESCE(completed_at, created_at) >= ?
           AND ${this._edgeTaskSqlPredicate()}
         LIMIT 1
       `
@@ -2628,16 +2629,10 @@ export class HubStore {
     }
 
     if (!ownerAgentId) {
+      // 未显式指定 driver 时仅匹配归属该 agentId 的直接行，严禁在归属不明时跨驱动回写 __hub__ 行。
       const directRow = this.stmt("SELECT agent_id FROM schedules WHERE agent_id = ? AND id = ?").get(targetAid, sid);
       if (directRow) {
         ownerAgentId = directRow.agent_id;
-      } else {
-        const virtualHubRow = this.stmt(
-          "SELECT agent_id FROM schedules WHERE agent_id = '__hub__' AND id = ? AND driver = 'hub'"
-        ).get(sid);
-        if (virtualHubRow) {
-          ownerAgentId = virtualHubRow.agent_id;
-        }
       }
     }
     if (!ownerAgentId && contextId) {

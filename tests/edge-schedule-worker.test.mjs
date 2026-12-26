@@ -52,6 +52,18 @@ function sc(res) {
   return res?.result?.structuredContent || {};
 }
 
+async function waitForAlertCount(alerts, expected, { timeoutMs = 800 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (alerts.length < expected && Date.now() < deadline) {
+    await new Promise((r) => setImmediate(r));
+  }
+  // 额外让出若干事件循环轮次确认无延迟多发
+  for (let i = 0; i < 5; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(alerts.length, expected);
+}
+
 test("1 & 2. 角色工具矩阵、Leader wire<=38500B 与 Worker 隐藏字段/COMPAT_ALIASES/EXEC_CONTROL_KEYS 无副作用拦截", async () => {
   const leaderTools = getMcpToolsForRole("leader");
   const controllerTools = getMcpToolsForRole("controller");
@@ -518,25 +530,21 @@ test("7, 8. 20 条原子配额、≥5m 下限、跨入口 10 次/分限流（幂
     const f1 = await mcpCall(wMcp, 70, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "err 1" });
     const f2 = await mcpCall(wMcp, 71, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "err 2" });
     assert.ok(sc(f1).task_id && sc(f2).task_id);
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(alerts.length, 1, "连续未解决失败应只推送 1 次告警");
+    await waitForAlertCount(alerts, 1);
 
     // 成功打卡消红后，再次失败应立即重新推送
     await mcpCall(wMcp, 72, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "completed", summary: "recovered" });
     await mcpCall(wMcp, 73, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "err 3" });
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(alerts.length, 2, "恢复后再次失败应重新推送告警");
+    await waitForAlertCount(alerts, 2);
 
     // noop 与 ack 恢复后再次失败也应重新推送；missed 态下连续失败继续抑制
     await mcpCall(wMcp, 74, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "noop", summary: "noop ok" });
     await mcpCall(wMcp, 75, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "err 4" });
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(alerts.length, 3, "noop 消红后再次失败应重新推送");
+    await waitForAlertCount(alerts, 3);
 
     await owner.post("/api/v1/schedules/quota-2/ack", { agent_id: "wg" });
     await mcpCall(wMcp, 76, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "err 5" });
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(alerts.length, 4, "ack 消红后再次失败应重新推送");
+    await waitForAlertCount(alerts, 4);
 
     // 删除后同名重建（含紧邻同毫秒重建）：旧生命周期失败不得抑制新生命周期首次失败告警
     rt.schedules._edgeCheckinRateMap.clear();
@@ -545,14 +553,12 @@ test("7, 8. 20 条原子配额、≥5m 下限、跨入口 10 次/分限流（幂
     const reReg = await mcpCall(wMcp, 78, "a2a_create_schedule", { schedule_id: "quota-2", name: "重建条目", every: "1h" });
     assert.equal(reReg.result.isError, false);
     await mcpCall(wMcp, 79, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "fresh lifecycle fail" });
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(alerts.length, 5, "删除同名重建后的首次失败必须正常推送告警");
+    await waitForAlertCount(alerts, 5);
 
     // missed 态下连续失败仍应抑制重复推送
     rt.store.stmt("UPDATE schedules SET next_run_at = ? WHERE agent_id = 'wg' AND id = 'quota-2'").run(Date.now() - 86_400_000);
     await mcpCall(wMcp, 80, "a2a_schedule_checkin", { schedule_id: "quota-2", outcome: "failed", error: "still failing while missed" });
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(alerts.length, 5, "missed 态下连续失败不得重复推送告警");
+    await waitForAlertCount(alerts, 5);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -605,7 +611,7 @@ test("10. CLI register/pause/resume/delete（防误伤 Hub）与 Web MCP/HTTP �
     // pause 不存在的条目报错不新建
     await assert.rejects(
       () => runScheduleCommand(["pause", "nonexistent", "--agent", "wcli"], { configDir: cliCfgDir, io }),
-      /未找到|not found/i
+      (e) => e?.code === "not_found" || /不存在|未找到|not found/i.test(String(e?.message || ""))
     );
     assert.equal(rt.store.getSchedule("wcli", "nonexistent"), null);
 
@@ -699,6 +705,237 @@ test("10. CLI register/pause/resume/delete（防误伤 Hub）与 Web MCP/HTTP �
     const afterUnsched = rt.schedules.listWithStatus("wcli", Date.now(), { driver: "edge" }).find((s) => s.id === "unsched-web");
     assert.equal(afterUnsched.cadence_configured, false, "按抽屉片段打卡后必须保持仅记录打卡语义");
     assert.equal(afterUnsched.enabled, false);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("11. 门禁专项回归：_edge_schedule防注入、CLI护Hub、Leader提示词、Coordinator无频率、耗时去重、旧Edge不回写Hub、空角色HTTP网关与非法ID", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-edge-gate-"));
+  const alerts = [];
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: {
+      AH_API_TOKEN: "owner_tok",
+      AH_FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test-gate",
+    },
+    withDeviceDaemon: false,
+  });
+  rt.notifier.fetchFn = async (_url, opts) => {
+    alerts.push(JSON.parse(opts.body));
+    return { ok: true, status: 200 };
+  };
+  try {
+    const owner = new GatewayClient(rt.url, { token: "owner_tok" });
+    const lRes = await owner.post("/api/v1/agents", { id: "lead-g", name: "Leader G", role: "leader", platform: "generic-http" });
+    const wRes = await owner.post("/api/v1/agents", { id: "w-g", name: "Worker G", role: "worker", platform: "generic-http" });
+    const leaderMcp = new GatewayClient(rt.url, { token: issueOAuthToken(rt.store, "lead-g") });
+    const leaderRest = new GatewayClient(rt.url, { token: lRes.token });
+    const workerMcp = new GatewayClient(rt.url, { token: issueOAuthToken(rt.store, "w-g") });
+    const workerRest = new GatewayClient(rt.url, { token: wRes.token });
+
+    // 1) P1-1: 业务 params._edge_schedule=1 绝不能劫持 Hub workflow 归属并污染同名 Edge
+    const wEdge = await mcpCall(workerMcp, 1, "a2a_create_schedule", {
+      schedule_id: "spoof-job",
+      name: "W Edge",
+      every: "1h",
+    });
+    assert.equal(wEdge.result.isError, false);
+    const hubSpoof = await mcpCall(leaderMcp, 2, "a2a_create_schedule", {
+      schedule_id: "spoof-job",
+      name: "Hub Spoof",
+      driver: "hub",
+      every: "1h",
+      to: ["w-g"],
+      input_text: "hub run",
+      params: { _edge_schedule: 1, safe_key: "ok" },
+    });
+    assert.equal(hubSpoof.result.isError, false);
+    const trigSpoof = await mcpCall(leaderMcp, 3, "a2a_run_schedule_now", { schedule_id: "spoof-job" });
+    assert.equal(trigSpoof.result.isError, false);
+    const hubSpoofTask = sc(trigSpoof).task;
+    assert.equal(hubSpoofTask.params?._edge_schedule, undefined, "外部 params._edge_schedule 必须被剥离");
+    assert.equal(rt.store.getSchedule("w-g", "spoof-job").last_task_id, null, "Hub 任务不得篡改同名 Edge last_task_id");
+    const wEdgeView = rt.schedules.listWithStatus("w-g", Date.now(), { driver: "edge" }).find((s) => s.id === "spoof-job");
+    assert.equal((wEdgeView.recent_runs || []).some((r) => r.id === hubSpoofTask.id), false, "Hub 任务不得串入同名 Edge 历史");
+
+    // 2) P1-2: CLI register/pause/resume/delete 面对归属具体 Agent 的 Hub 定时一律拒绝，不得转换或误删
+    await owner.upsertSchedule("w-g", "agent-owned-hub", {
+      name: "归属 w-g 的 Hub 定时",
+      driver: "hub",
+      every: "1h",
+      task_template: { to: ["w-g"], input_text: "keep hub" },
+    });
+    assert.equal(rt.store.getSchedule("w-g", "agent-owned-hub").driver, "hub");
+    const cliCfgDir = path.join(dir, "cli-cfg");
+    fs.mkdirSync(cliCfgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliCfgDir, "config.json"),
+      JSON.stringify({ mode: "hub", hubUrl: rt.url, apiToken: "owner_tok" }),
+      { mode: 0o600 }
+    );
+    const io = { log() {}, error() {} };
+    for (const argv of [
+      ["register", "agent-owned-hub", "--agent", "w-g", "--every", "1h"],
+      ["pause", "agent-owned-hub", "--agent", "w-g"],
+      ["resume", "agent-owned-hub", "--agent", "w-g"],
+      ["delete", "agent-owned-hub", "--agent", "w-g"],
+    ]) {
+      await assert.rejects(
+        () => runScheduleCommand(argv, { configDir: cliCfgDir, io }),
+        (e) => e.status === 409 && e.code === "hub_schedule_managed_by_hub"
+      );
+    }
+    assert.equal(rt.store.getSchedule("w-g", "agent-owned-hub")?.driver, "hub", "归属具体 Agent 的 Hub 定时必须毫发无损");
+
+    // 3) P1-3: Web 为 Leader 生成的新建 Edge MCP 提示词显式带 driver="edge"，不会覆盖同名 Hub
+    const templates = [{ id: "grok-bot", connect_mode: "mcp" }];
+    const leaderSnip = buildEdgeQuickSnippets({
+      hubUrl: rt.url,
+      schId: "shared-daily",
+      schName: "Leader Edge",
+      every: "1d",
+      agent: { id: "lead-g", role: "leader", platform: "grok-bot", kind: "cloud", oauth_grants: [{ id: "g" }] },
+      templates,
+      isExisting: false,
+    });
+    assert.ok(leaderSnip.botPrompt.includes('driver="edge"'), "Leader 新建 Edge 提示词必须显式带 driver=\"edge\"");
+    const workerSnip = buildEdgeQuickSnippets({
+      hubUrl: rt.url,
+      schId: "shared-daily",
+      schName: "Worker Edge",
+      every: "1d",
+      agent: { id: "w-g", role: "worker", platform: "grok-bot", kind: "cloud", oauth_grants: [{ id: "g" }] },
+      templates,
+      isExisting: false,
+    });
+    assert.equal(workerSnip.botPrompt.includes('driver="edge"'), false, "Worker 提示词应保持瘦身参数不带 driver");
+    await owner.post("/api/v1/schedules", {
+      id: "shared-daily",
+      name: "Hub 原名",
+      driver: "hub",
+      every: "1h",
+      task_template: { to: ["w-g"], input_text: "hub" },
+    });
+    const leaderEdgeRes = await mcpCall(leaderMcp, 4, "a2a_create_schedule", {
+      driver: "edge",
+      schedule_id: "shared-daily",
+      name: "Leader Edge",
+      every: "1d",
+    });
+    assert.equal(leaderEdgeRes.result.isError, false);
+    assert.equal(rt.store.getSchedule("__hub__", "shared-daily").name, "Hub 原名");
+    assert.equal(rt.store.getSchedule("__hub__", "shared-daily").interval_min, 60);
+    assert.equal(rt.store.getSchedule("lead-g", "shared-daily").driver, "edge");
+
+    // 4) P1-4: Coordinator 活跃轮次内对无频率 Edge 传 every="1h"（与占位 60m 相同）必须被 409 拦截
+    const unschedEdge = await mcpCall(leaderMcp, 5, "a2a_create_schedule", {
+      driver: "edge",
+      schedule_id: "unsched-bound",
+      name: "无频率条目",
+      enabled: false,
+    });
+    assert.equal(unschedEdge.result.isError, false);
+    const coordInit = await owner.dispatchTask({
+      to: "lead-g",
+      input_text: "coord round",
+      coordinator: { enabled: true, max_rounds: 3 },
+    });
+    await leaderRest.claimTask(coordInit.tasks[0].id);
+    const bypassAttempt = await mcpCall(leaderMcp, 6, "a2a_schedule_checkin", {
+      schedule_id: "unsched-bound",
+      outcome: "completed",
+      every: "1h",
+      summary: "try flip cadence",
+    });
+    assert.equal(bypassAttempt.result.isError, true);
+    assert.equal(sc(bypassAttempt).error, "coordinator_active_round_bound");
+    const stillUnsched = rt.schedules.listWithStatus("lead-g", Date.now(), { driver: "edge" }).find((s) => s.id === "unsched-bound");
+    assert.equal(stillUnsched.cadence_configured, false, "活跃轮次内不得清除 _edge_unscheduled 语义");
+
+    // 5) P1-5: 首次失败打卡带 duration_ms=30000 后连续失败必须正确去重，删除重建后带 duration_ms 首次失败必须重新推送
+    alerts.length = 0;
+    rt.schedules._edgeCheckinRateMap.clear();
+    const d1 = await mcpCall(workerMcp, 10, "a2a_schedule_checkin", {
+      schedule_id: "dur-fail",
+      every: "1h",
+      outcome: "failed",
+      error: "timeout 1",
+      duration_ms: 30_000,
+    });
+    const d2 = await mcpCall(workerMcp, 11, "a2a_schedule_checkin", {
+      schedule_id: "dur-fail",
+      outcome: "failed",
+      error: "timeout 2",
+      duration_ms: 30_000,
+    });
+    const d3 = await mcpCall(workerMcp, 12, "a2a_schedule_checkin", {
+      schedule_id: "dur-fail",
+      outcome: "failed",
+      error: "timeout 3",
+      duration_ms: 30_000,
+    });
+    assert.equal(d1.result.isError, false);
+    assert.equal(d2.result.isError, false);
+    assert.equal(d3.result.isError, false);
+    await waitForAlertCount(alerts, 1);
+
+    await mcpCall(workerMcp, 13, "a2a_delete_schedule", { schedule_id: "dur-fail" });
+    await mcpCall(workerMcp, 14, "a2a_schedule_checkin", {
+      schedule_id: "dur-fail",
+      every: "1h",
+      outcome: "failed",
+      error: "recreated timeout",
+      duration_ms: 30_000,
+    });
+    await waitForAlertCount(alerts, 2);
+
+    // 6) P1-6: 升级前未带 _edge_schedule 标记的 Edge 反向触发 manual 任务在 Edge 删除后失败，绝不可误回写同名 Hub
+    await owner.post("/api/v1/schedules", {
+      id: "legacy-col",
+      name: "同名 Hub",
+      driver: "hub",
+      every: "1h",
+      task_template: { to: ["w-g"], input_text: "hub" },
+    });
+    const legacyTaskRes = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["w-g"],
+      title: "旧版 Edge 手动触发",
+      inputText: "legacy edge",
+      source: "manual",
+      scheduleId: "legacy-col",
+      touchScheduleRunAt: false,
+    });
+    const legacyTask = legacyTaskRes.tasks[0];
+    assert.equal(legacyTask.params?._edge_schedule, undefined);
+    const legacyClaim = await workerRest.claimTask(legacyTask.id);
+    await workerRest.fail(legacyTask.id, { error: "legacy edge fail", claim_token: legacyClaim.task.claim_token });
+    const hubLegacy = rt.store.getSchedule("__hub__", "legacy-col");
+    assert.equal(hubLegacy.last_task_id, null, "旧版无标记 Edge manual 任务不得回写同名 Hub last_task_id");
+    assert.equal(hubLegacy.last_outcome, null, "旧版无标记 Edge manual 任务不得回写同名 Hub last_outcome");
+
+    // 7) P1-7: 真实 HTTP OAuth MCP 网关中，空角色 Agent 严守 7 最小权限工具，绝不提权为 worker (11)
+    await owner.post("/api/v1/agents", { id: "empty-role-ag", name: "Corrupt Role", role: "worker" });
+    rt.store.stmt("UPDATE agents SET role = '' WHERE id = 'empty-role-ag'").run();
+    const emptyRoleMcp = new GatewayClient(rt.url, { token: issueOAuthToken(rt.store, "empty-role-ag") });
+    const emptyList = await emptyRoleMcp.post("/api/v1/mcp", { jsonrpc: "2.0", id: 20, method: "tools/list" });
+    assert.equal((emptyList.result?.tools || []).length, 7, "HTTP MCP 网关中空角色必须严守 7 工具");
+    const emptyCreate = await mcpCall(emptyRoleMcp, 21, "a2a_create_schedule", {
+      schedule_id: "should-deny",
+      every: "1h",
+    });
+    assert.equal(emptyCreate.result.isError, true);
+    assert.equal(sc(emptyCreate).error, "leader_required");
+
+    // 8) P2-1: REST POST /api/v1/schedules 拒收含非法路径字符的 schedule_id（如 "a/b"）
+    await assert.rejects(
+      () => workerRest.post("/api/v1/schedules", { id: "a/b", name: "Bad ID", driver: "edge", every: "1h" }),
+      (e) => e.status === 400 && e.code === "invalid_schedule_id"
+    );
+    assert.equal(rt.store.getSchedule("w-g", "a/b"), null);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

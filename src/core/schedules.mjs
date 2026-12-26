@@ -694,7 +694,7 @@ export class ScheduleService {
     const secretKeys = tpl.check ? extractSecretParamKeys(tpl.check) : new Set();
     const safeParams = {};
     for (const [pk, pv] of Object.entries(rawParams)) {
-      if (pk === "_seen_ids" || secretKeys.has(pk)) continue;
+      if (pk === "_seen_ids" || pk === "_edge_schedule" || secretKeys.has(pk)) continue;
       safeParams[pk] = pv;
     }
     const { receipt_schema: _omitLegacySumSchema, ...safeParamsForSum } = safeParams;
@@ -2029,13 +2029,20 @@ export class ScheduleService {
     };
   }
 
-  upsertForAgent(agentId, scheduleId, body = {}, { actor = null, now = Date.now(), requireCadenceOnNew = false } = {}) {
+  upsertForAgent(
+    agentId,
+    scheduleId,
+    body = {},
+    { actor = null, now = Date.now(), requireCadenceOnNew = false, expectedDriver = null, mustExist = false } = {}
+  ) {
     return this._upsertForAgentInternal(agentId, scheduleId, body, {
       actor,
       now,
       skipCoordinatorGuard: false,
       fromRecordEdgeRun: false,
       requireCadenceOnNew,
+      expectedDriver,
+      mustExist,
     });
   }
 
@@ -2045,10 +2052,32 @@ export class ScheduleService {
     agentId,
     scheduleId,
     body = {},
-    { actor = null, now = Date.now(), skipCoordinatorGuard = false, fromRecordEdgeRun = false, requireCadenceOnNew = false } = {}
+    {
+      actor = null,
+      now = Date.now(),
+      skipCoordinatorGuard = false,
+      fromRecordEdgeRun = false,
+      requireCadenceOnNew = false,
+      expectedDriver = null,
+      mustExist = false,
+    } = {}
   ) {
+    const cleanScheduleId = String(scheduleId || "").trim();
+    if (!cleanScheduleId || !EDGE_ID_RE.test(cleanScheduleId)) {
+      throw makeHttpError("schedule_id 仅允许字母、数字、点、下划线和短横线", 400, "invalid_schedule_id");
+    }
+    scheduleId = cleanScheduleId;
     return this.store.transaction(() => {
     const existing = this.store.getSchedule(agentId, scheduleId);
+    if (mustExist && !existing) {
+      throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
+    }
+    if (expectedDriver === "edge" && existing && existing.driver !== "edge") {
+      throw makeHttpError("该定时条目由中台统一派发 (driver=hub)，请勿使用 Edge 管理命令修改", 409, "hub_schedule_managed_by_hub");
+    }
+    if (expectedDriver === "hub" && existing && existing.driver !== "hub") {
+      throw this._edgeSelfManagedError();
+    }
     const isOwner = this._isOwner(actor);
     const isVirtualHub = agentId === HUB_SCHEDULE_OWNER;
     if (isVirtualHub) {
@@ -3595,10 +3624,7 @@ export class ScheduleService {
           to: targets,
           title: taskTitle,
           inputText: nonCoordPromptText,
-          params: {
-            ...(tpl.params && typeof tpl.params === "object" ? tpl.params : {}),
-            _edge_schedule: 1,
-          },
+          params: tpl.params && typeof tpl.params === "object" ? tpl.params : {},
           model: tpl.model || "",
           thinkingLevel: edgeThinking,
           workspace: tpl.workspace || "",
@@ -3609,6 +3635,7 @@ export class ScheduleService {
           source,
           scheduleId: sch.id,
           idempotencyKey,
+          isEdgeScheduleTrigger: true,
           actor,
         });
       }
@@ -3798,14 +3825,19 @@ export class ScheduleService {
         if (nextGrace !== curGrace) differs = true;
       }
       if (body.enabled !== undefined && Boolean(body.enabled) !== Boolean(schRecord.enabled)) differs = true;
-      if (cronArg && cronArg !== (schRecord.cron_expr || "")) differs = true;
-      if (hasEvery) {
-        const everyMin = Math.max(1, Math.round(parseStrictEveryMinutes(body.every)));
-        if (schRecord.cron_expr || everyMin !== Number(schRecord.interval_min || 60)) differs = true;
-      }
-      if (hasInterval) {
-        const intMin = Math.max(1, Math.round(parseStrictIntervalMin(body.interval_min)));
-        if (schRecord.cron_expr || intMin !== Number(schRecord.interval_min || 60)) differs = true;
+      const existingUnscheduled = isEdgeUnscheduled(schRecord);
+      if (existingUnscheduled && (cronArg || hasEvery || hasInterval)) {
+        differs = true;
+      } else {
+        if (cronArg && cronArg !== (schRecord.cron_expr || "")) differs = true;
+        if (hasEvery) {
+          const everyMin = Math.max(1, Math.round(parseStrictEveryMinutes(body.every)));
+          if (schRecord.cron_expr || everyMin !== Number(schRecord.interval_min || 60)) differs = true;
+        }
+        if (hasInterval) {
+          const intMin = Math.max(1, Math.round(parseStrictIntervalMin(body.interval_min)));
+          if (schRecord.cron_expr || intMin !== Number(schRecord.interval_min || 60)) differs = true;
+        }
       }
       if (differs) {
         this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
@@ -3813,6 +3845,11 @@ export class ScheduleService {
         });
       }
     };
+    const isBoundByCoordinator = Boolean(
+      !isOwner &&
+        actor?.id &&
+        this.taskService?.coordinatorService?.listBoundCoordinatorRoundsForAgent?.(actor.id)?.length > 0
+    );
     assertCoordinatorEdgeCheckinBoundary(preSch);
 
     // ③ 共享内存滑动窗口限流（仅非机主受 10 次/分钟限制，机主豁免）
@@ -3869,8 +3906,9 @@ export class ScheduleService {
               requireCadenceOnNew: strictCadenceOnCreate,
             }
           ).schedule;
-        } else if (hasMetaChangeInput) {
-          // 仅当显式传入非空的排期字段时才更新，防止普通 ok/fail 上报空串清空既有 cron 或重置时区；
+        } else if (hasMetaChangeInput && !isBoundByCoordinator) {
+          // 仅当显式传入非空的排期字段且未处于 Coordinator 活跃轮次时才更新，
+          // 防止普通 ok/fail 上报空串清空既有 cron 或重置时区，也防止绑定轮次内一致重传触发元信息写盘；
           // 既有条目打卡绝不修改 enabled。
           sch = this._upsertForAgentInternal(
             agentId,
@@ -4760,13 +4798,19 @@ export class ScheduleService {
     });
   }
 
-  deleteForAgent(agentId, scheduleId, { actor = null } = {}) {
+  deleteForAgent(agentId, scheduleId, { actor = null, expectedDriver = null } = {}) {
     return this.store.transaction(() => {
       this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
         actionLabel: "删除定时任务",
       });
       const existing = this.store.getSchedule(agentId, scheduleId);
       if (!existing) return false;
+      if (expectedDriver === "edge" && existing.driver !== "edge") {
+        throw makeHttpError("该定时条目由中台统一派发 (driver=hub)，请勿使用 Edge 管理命令删除", 409, "hub_schedule_managed_by_hub");
+      }
+      if (expectedDriver === "hub" && existing.driver !== "hub") {
+        throw this._edgeSelfManagedError();
+      }
       const isOwner = this._isOwner(actor);
       const isLeader = this._isLeader(actor);
       if (existing.driver === "hub") {

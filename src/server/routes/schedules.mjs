@@ -96,8 +96,14 @@ export async function handleScheduleRoutes(ctx) {
 
     if (targetAgentId) {
       if (!requireSelfOrOwner(res, actor, targetAgentId, "无权创建其他 Agent 的定时条目")) return true;
+      const expectedDriver = body?.expected_driver === "edge" || body?.expected_driver === "hub" ? body.expected_driver : null;
       const resSch = withFullHookUrl(
-        schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, { actor, requireCadenceOnNew: true }),
+        schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, {
+          actor,
+          requireCadenceOnNew: true,
+          expectedDriver,
+          mustExist: Boolean(body?.must_exist),
+        }),
         ctx
       );
       return sendJson(res, 201, { ok: true, ...resSch });
@@ -256,13 +262,21 @@ export async function handleScheduleRoutes(ctx) {
     if (targetAgentId) {
       if (!requireSelfOrOwner(res, actor, targetAgentId, "无权修改其他 Agent 的定时条目")) return true;
       if (method === "PUT") {
+        const expectedDriver = body?.expected_driver === "edge" || body?.expected_driver === "hub" ? body.expected_driver : null;
         const resSch = withFullHookUrl(
-          schedules.upsertForAgent(targetAgentId, scheduleId, body, { actor, requireCadenceOnNew: true }),
+          schedules.upsertForAgent(targetAgentId, scheduleId, body, {
+            actor,
+            requireCadenceOnNew: true,
+            expectedDriver,
+            mustExist: Boolean(body?.must_exist),
+          }),
           ctx
         );
         return sendJson(res, 200, { ok: true, ...resSch });
       }
-      const ok = schedules.deleteForAgent(targetAgentId, scheduleId, { actor });
+      const rawDelDriver = String(url.searchParams.get("driver") || url.searchParams.get("expected_driver") || "").trim().toLowerCase();
+      const expectedDriver = rawDelDriver === "edge" || rawDelDriver === "hub" ? rawDelDriver : null;
+      const ok = schedules.deleteForAgent(targetAgentId, scheduleId, { actor, expectedDriver });
       if (!ok) return sendError(res, 404, "定时条目不存在", "not_found");
       return sendJson(res, 200, { ok: true });
     }
