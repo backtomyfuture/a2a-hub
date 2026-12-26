@@ -605,11 +605,11 @@ test("P1-3 短期单次授权（HTTP + 同进程）、近 2 MiB 回执、权限/
       (e) => e.status === 403 && e.code === "grant_expired"
     );
 
-    // 6) 单任务累计上限 10 条（预埋 9 条后只允许再入库 1 条）
+    // 6) 单任务累计上限（预埋 T3_TRANSCRIPT_MAX_ITEMS - 1 条后只允许再入库 1 条）
     const tCap = (await hub.owner.dispatchTask({ to: "mac-p1--t3", input_text: "cap test" })).tasks[0];
     const cCap = await hub.deviceClient.claimTask(tCap.id);
     const compCap = await hub.deviceClient.complete(tCap.id, { text: "ok", claimToken: cCap.task.claim_token });
-    for (let i = 0; i < 9; i += 1) {
+    for (let i = 0; i < T3_TRANSCRIPT_MAX_ITEMS - 1; i += 1) {
       hub.rt.store.appendTaskActivity({
         task_id: tCap.id,
         root_task_id: tCap.id,
@@ -617,7 +617,7 @@ test("P1-3 短期单次授权（HTTP + 同进程）、近 2 MiB 回执、权限/
         actor_id: "mac-p1--t3",
         kind: "system",
         body: `预埋 ${i}`,
-        dedupe_key: `${T3_TRANSCRIPT_DEDUPE_PREFIX}00000000:0${i}:c:${String(i).padStart(16, "0")}`,
+        dedupe_key: `${T3_TRANSCRIPT_DEDUPE_PREFIX}00000000:${String(i).padStart(2, "0")}:c:${String(i).padStart(16, "0")}`,
       });
     }
     const capRes = await hub.deviceClient.submitTranscriptExcerpts(tCap.id, {
@@ -682,8 +682,8 @@ test("P1-3 短期单次授权（HTTP + 同进程）、近 2 MiB 回执、权限/
       (e) => e.status === 400 && e.code === "reserved_dedupe_key"
     );
 
-    // 9) normalizeServerTranscriptItems 超 10 条拒绝
-    const tooMany = normalizeServerTranscriptItems(Array.from({ length: 11 }, (_, i) => ({ text: `t${i}` })));
+    // 9) normalizeServerTranscriptItems 超上限拒绝
+    const tooMany = normalizeServerTranscriptItems(Array.from({ length: T3_TRANSCRIPT_MAX_ITEMS + 1 }, (_, i) => ({ text: `t${i}` })));
     assert.equal(tooMany.ok, false);
     assert.equal(tooMany.code, "too_many_excerpts");
   } finally {
@@ -744,14 +744,15 @@ test("P1-4 delivery_hint 仅被当前有效 claim_token 的真实 progress/findi
   }
 });
 
-test("P1-5 本机 Worker save_transcript_excerpts 默认关、非布尔拒绝、缺省保留与同步元信息隔离", async () => {
+test("P1-5 本机 Worker save_transcript_excerpts 默认开启、显式关闭、非布尔拒绝、缺省保留与同步元信息隔离", async () => {
   const cfgDir = makeTempDir("ah-p1-localnode-");
   try {
     saveWorkersJson(cfgDir, [
       { key: "t3", preset: "t3", platform: "t3", command: "t3", model: "openai/gpt-5", workspace_root: "/tmp/ws" },
       { key: "claude", preset: "claude", platform: "claude", command: "claude" },
     ]);
-    assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, false);
+    assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, true);
+    assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: false }).metadata.save_transcript_excerpts, false);
     assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: true }).metadata.save_transcript_excerpts, true);
     assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "claude", preset: "claude" }).metadata, false);
 
@@ -785,7 +786,7 @@ test("P1-5 本机 Worker save_transcript_excerpts 默认关、非布尔拒绝、
       const list1 = await call("GET", "/local-api/v1/workers");
       const t3w1 = list1.json.workers.find((w) => w.key === "t3");
       const clw1 = list1.json.workers.find((w) => w.key === "claude");
-      assert.equal(t3w1.save_transcript_excerpts, false);
+      assert.equal(t3w1.save_transcript_excerpts, true);
       assert.equal("save_transcript_excerpts" in clw1, false);
 
       const badBool = await call("PUT", "/local-api/v1/workers/t3", { kind: "agent", preset: "t3", command: "t3", save_transcript_excerpts: "yes" });
@@ -1461,7 +1462,7 @@ test("P1-R2-1 (F1) MCP 回答后紧接并发第三方 run 时严禁劫持 runId�
     const client = {
       async callTool(name, args) {
         if (name === "t3_thread_read") {
-          if (args.limit === 1) {
+          if (args.view === "activity" || args.limit === 1) {
             return {
               thread: answered
                 ? { threadId: "thr", ...afterThread, status: "running", itemCount: 9 }
@@ -1672,7 +1673,8 @@ test("P1-R2-4 (F4) 保守标签与特殊 token 过滤（含命名空间/转义/�
 
 test("P1-R2-5 (F6 + F7) CLI 同 run 回答追问放弃历史摘录；T3 摘录开关严格统一为非脚本 isT3Worker", async () => {
   // F7: custom-key preset=t3 与 script t3 不得暴露 save_transcript_excerpts 元数据或面板开关
-  assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, false);
+  assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, true);
+  assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: false }).metadata.save_transcript_excerpts, false);
   assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "my-custom", preset: "t3" }).metadata, false);
   assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "t3", kind: "script", command: "node a.mjs" }).metadata, false);
   const panelSrc = fs.readFileSync(path.join(process.cwd(), "src/web/components/local-node-panel.js"), "utf8");
@@ -1693,7 +1695,7 @@ test("P1-R2-5 (F6 + F7) CLI 同 run 回答追问放弃历史摘录；T3 摘录�
     try {
       const list = await (await fetch(`http://127.0.0.1:${srv.address().port}/local-api/v1/workers`, { headers: { host: `127.0.0.1:${srv.address().port}` } })).json();
       const byKey = new Map(list.workers.map((w) => [w.key, w]));
-      assert.equal(byKey.get("t3").save_transcript_excerpts, false);
+      assert.equal(byKey.get("t3").save_transcript_excerpts, true);
       assert.equal("save_transcript_excerpts" in byKey.get("custom-t3"), false);
       assert.equal("save_transcript_excerpts" in byKey.get("script-t3"), false);
     } finally {

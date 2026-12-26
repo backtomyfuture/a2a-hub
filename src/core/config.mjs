@@ -626,6 +626,7 @@ export {
   probeCliModelCatalog,
   probeCliModels,
   resolveSpecBinary,
+  resolveT3TranscriptExcerptsEnabled,
   resolveWorkerCliSpec,
   resolveT3SettingsPath,
   resolveWorkerSteerMode,

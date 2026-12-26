@@ -13,6 +13,7 @@ import {
   loadAppEnv,
   loadConfigJson,
   loadWorkersJson,
+  resolveT3TranscriptExcerptsEnabled,
   saveConfigJson,
   writeLockedAppEnvVars,
 } from "../../core/config.mjs";
@@ -225,7 +226,7 @@ function listLocalWorkersPayload({ configDir, env, homeDir }) {
         enabled: w.enabled !== false,
       };
       if (kind !== "script" && isT3) {
-        item.save_transcript_excerpts = w.save_transcript_excerpts === true;
+        item.save_transcript_excerpts = resolveT3TranscriptExcerptsEnabled(w);
         item.t3_status = sanitizeT3Status(
           inspectT3McpStatus({ configDir, worker: w, command: w.command, homeDir, env })
         );
@@ -652,10 +653,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       if (body.save_transcript_excerpts !== undefined && typeof body.save_transcript_excerpts !== "boolean") {
         return sendError(res, 400, "save_transcript_excerpts 必须是布尔值", "invalid_save_transcript_excerpts");
       }
-      const nextSaveTranscript =
-        body.save_transcript_excerpts !== undefined
-          ? body.save_transcript_excerpts
-          : existingWorker?.save_transcript_excerpts === true;
+      const hasExistingTranscript = Boolean(
+        existingWorker && Object.prototype.hasOwnProperty.call(existingWorker, "save_transcript_excerpts")
+      );
 
       const flags = {
         key: workerKey,
@@ -687,7 +687,16 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       const entry = prepared?.entry || prepared;
       const entryKind = prepared?.kind || kind;
       if (entryKind === "agent" && isT3Worker(entry)) {
-        entry.save_transcript_excerpts = Boolean(nextSaveTranscript);
+        if (body.save_transcript_excerpts !== undefined) {
+          entry.save_transcript_excerpts = body.save_transcript_excerpts;
+        } else if (hasExistingTranscript) {
+          entry.save_transcript_excerpts = existingWorker.save_transcript_excerpts;
+        } else {
+          // 未传且原有未写时保持省略，由 resolveT3TranscriptExcerptsEnabled 默认开启而不物化 false。
+          delete entry.save_transcript_excerpts;
+        }
+      } else {
+        delete entry.save_transcript_excerpts;
       }
       let dryTestResult = null;
       const shouldDryTest = Boolean(body.dry_test || body.dryTest);

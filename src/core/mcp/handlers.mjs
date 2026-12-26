@@ -7,6 +7,7 @@ import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { computeIdempotencyHash, readIdempotencyWithHash, saveIdempotencyWithHash, TERMINAL_STATES } from "../task-service.mjs";
 import { normalizeReceiptTransfer } from "../receipt-schema.mjs";
+import { truncateWithoutSplittingRedacted } from "../t3-transcript.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../access.mjs";
 import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage } from "../../store/files.mjs";
@@ -20,6 +21,7 @@ import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
   evaluateReceiptSchemaValidation,
+  presentTaskActivity,
   presentTaskFailure,
 } from "./present.mjs";
 import { clampWaitSec, makeToolError } from "./util.mjs";
@@ -390,6 +392,21 @@ function inspectTaskView(ctx, args) {
   const approvals = rawMessages.filter((msg) => INSPECT_APPROVAL_KINDS.has(msg.kind));
   const subtasks = listReadableTasks(ctx, { parent_task_id: taskId, limit: 200 })
     .map((task) => deduplicateTaskMessages(tagTaskMine(task, actorId)));
+  const recentPack = typeof ctx.store.listRecentTaskActivities === "function"
+    ? ctx.store.listRecentTaskActivities(detail.id, { limit: 8 })
+    : { items: [], total: 0 };
+  const recentActivities = (Array.isArray(recentPack?.items) ? recentPack.items : []).map((act) => {
+    const presented = presentTaskActivity(act);
+    const rawBody = typeof presented?.body === "string" ? presented.body : String(presented?.body ?? "");
+    return {
+      id: Number(presented?.id ?? 0),
+      kind: String(presented?.kind || ""),
+      source_type: String(presented?.source_type || ""),
+      body: truncateWithoutSplittingRedacted(rawBody, 200),
+      created_at: String(presented?.created_at || ""),
+    };
+  });
+  const activityCount = Math.max(0, Number(recentPack?.total || 0));
   return withFromNodeName({
     ok: true,
     view: "task",
@@ -406,6 +423,8 @@ function inspectTaskView(ctx, args) {
     task: tagged,
     approvals,
     subtasks,
+    recent_activities: recentActivities,
+    activity_count: activityCount,
   }, ctx.store);
 }
 

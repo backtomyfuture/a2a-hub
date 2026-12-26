@@ -229,7 +229,10 @@ export function createInProcessDeviceClient({
       return { ok: true, task };
     },
 
-    async heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids } = {}) {
+    async heartbeat(
+      taskId,
+      { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids, steerResults, steer_results } = {}
+    ) {
       const existing = assertTaskOperable(taskId);
       const task = wrapServiceCall(() =>
         taskService.heartbeat(taskId, {
@@ -240,6 +243,7 @@ export function createInProcessDeviceClient({
           actor: deviceActor,
           requireClaimTokenOnRetry: true,
           ackSteerIds: ackSteerIds ?? ack_steer_ids ?? [],
+          steerResults: steerResults ?? steer_results ?? [],
         })
       );
       const slimTask = {
@@ -313,11 +317,16 @@ export function createInProcessDeviceClient({
       return { ok: true, task, ...(transcriptGrant ? { transcript_grant: transcriptGrant } : {}) };
     },
 
-    async submitTranscriptExcerpts(taskId, { grantToken, grant_token, items = [], partial = false } = {}) {
+    async submitTranscriptExcerpts(
+      taskId,
+      { grantToken, grant_token, claimToken, claim_token, phase = "", items = [], partial = false } = {}
+    ) {
       const res = wrapServiceCall(() =>
         taskService.submitTranscriptExcerpts(taskId, {
           deviceId,
           grantToken: grantToken ?? grant_token ?? "",
+          claimToken: claimToken ?? claim_token ?? "",
+          phase: String(phase || "").trim(),
           items,
           partial: Boolean(partial),
           actor: deviceActor,

@@ -226,10 +226,10 @@ export function mountLocalNodePanel(container, {
                     <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
                       <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
                       <span>
-                        <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认关闭）", " (off by default)")}<br>
+                        <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认开启）", " (on by default)")}<br>
                         <span class="ln-muted">${tr(
-                          "保存执行过程摘要，方便任务完成后回看。仅保存助手公开的阶段性回复。开启后会将已脱敏摘录上传至 Hub，已有相应任务读取权限的角色可能读到；关闭时不新增历史文字上传，不影响原有实时进度。",
-                          "Save redacted execution excerpts for post-task review. Only public assistant milestone replies are saved and uploaded to the Hub (readable by roles with task read access). Turning this off stops uploading new excerpts without affecting live progress."
+                          "保存执行过程摘要（默认开启）：仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程、工具原文或子任务正文），脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；可随时关闭。",
+                          "Save execution summary excerpts (on by default): stores only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted and uploaded to Hub for roles with task read access (including Leaders); can be turned off anytime."
                         )}</span>
                       </span>
                     </label>

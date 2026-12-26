@@ -346,6 +346,8 @@ export async function handleTaskRoutes(ctx) {
     const result = taskService.submitTranscriptExcerpts(taskId, {
       deviceId: actor.id,
       grantToken: body.grant_token ?? body.grantToken ?? "",
+      claimToken: body.claim_token ?? body.claimToken ?? "",
+      phase: body.phase ?? "",
       items: body.items,
       partial: Boolean(body.partial),
       actor,
@@ -405,6 +407,7 @@ export async function handleTaskRoutes(ctx) {
           progress: body.progress || {},
           leaseSec: body.lease_sec,
           ackSteerIds: body.ack_steer_ids ?? body.ackSteerIds ?? [],
+          steerResults: body.steer_results ?? body.steerResults ?? [],
           actor,
           requireClaimTokenOnRetry: true,
         });

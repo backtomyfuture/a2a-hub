@@ -23,6 +23,7 @@ import {
   readEnvFileCached,
   resolveClientToken,
   resolveSpecBinary,
+  resolveT3TranscriptExcerptsEnabled,
   resolveWorkerSchemaRepairConfig,
   resolveWorkerSteerMode,
   sanitizeCommandError,
@@ -56,7 +57,14 @@ import {
   t3ServerRuntimePath,
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
-import { extractT3TranscriptExcerpts, T3_TRANSCRIPT_MAX_CHARS, T3_TRANSCRIPT_MAX_ITEMS } from "../core/t3-transcript.mjs";
+import {
+  extractT3TranscriptExcerpts,
+  T3_TRANSCRIPT_BATCH_MAX_BYTES,
+  T3_TRANSCRIPT_MAX_CHARS,
+  T3_TRANSCRIPT_MAX_ITEMS,
+  T3_TRANSCRIPT_WORKING_MAX_ITEMS,
+  trimTranscriptBatchToBytes,
+} from "../core/t3-transcript.mjs";
 import {
   classifyFailure,
   isBareWrapperErrorText,
@@ -71,6 +79,8 @@ import {
   isActivityBodyWithinLimit,
   isTransientCliFailure,
   mergeUsageRecord,
+  normalizeSteerResultEntry,
+  normalizeSteerResultReason,
   parseCliOutput,
   parseT3ThreadShowOutput,
   redactActivityEvidence,
@@ -78,6 +88,7 @@ import {
   renderWorkerCommand,
   runIdsMatch,
   sanitizePulseSummary,
+  STEER_RESULT_STATUSES,
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
@@ -921,13 +932,21 @@ export class DeviceDaemon {
     return [...this._activeTasks.keys()];
   }
 
+  _isTranscriptEnabledForWorker(workerKey, fallbackWorker = null) {
+    try {
+      this._loadWorkersIfChanged();
+    } catch {}
+    const current = this.workers.find((w) => w && w.key === workerKey);
+    return resolveT3TranscriptExcerptsEnabled(current || fallbackWorker);
+  }
+
   async flushTranscriptUploads() {
     if (this._transcriptUploads.size === 0) return;
     await Promise.allSettled([...this._transcriptUploads]);
   }
 
   // 终态回执确认后独立异步补写受限过程摘录：
-  // 默认关闭（worker.save_transcript_excerpts !== true）；MCP 复用已读结果（零额外读取），CLI 最多补 1 次 30 条只读查询（<=5s），
+  // T3 Worker 默认开启（可显式设 save_transcript_excerpts: false 关闭）；MCP 复用已读/增量缓存结果，CLI 最多补 1 次 30 条只读查询（<=5s），
   // 全程不延迟正式回执、续租或后续领单，任何异常仅记录不含凭据/正文的脱敏诊断。
   _scheduleTranscriptUpload({
     task,
@@ -941,7 +960,7 @@ export class DeviceDaemon {
     resumeAfterQuestion = false,
   } = {}) {
     if (!task?.id || !worker || !isT3Worker(worker)) return;
-    if (worker.save_transcript_excerpts !== true) return;
+    if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
     if (!grant || typeof grant.token !== "string" || !grant.token.startsWith("ah_tr_")) return;
     if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
     if (this._transcriptAbort?.signal?.aborted) return;
@@ -962,6 +981,7 @@ export class DeviceDaemon {
 
     const job = (async () => {
       try {
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
         let readRes = mcpTranscriptRead?.readRes || null;
         if (!readRes) {
           const cliAbort = new AbortController();
@@ -986,26 +1006,49 @@ export class DeviceDaemon {
           }
         }
         if (!readRes || this._transcriptAbort?.signal?.aborted) return;
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
 
+        // 预算协商：兼容旧 Hub 返回的 10/240 grant，新 Hub 使用 30/500。
         const maxItems = Math.min(T3_TRANSCRIPT_MAX_ITEMS, Math.max(1, Number(grant.max_items) || T3_TRANSCRIPT_MAX_ITEMS));
         const maxChars = Math.min(T3_TRANSCRIPT_MAX_CHARS, Math.max(16, Number(grant.max_chars) || T3_TRANSCRIPT_MAX_CHARS));
         const extracted = extractT3TranscriptExcerpts(readRes, {
           allowedRunIds: effectiveRunIds,
           threadId: cleanThreadId,
+          finalRunId: String(mcpTranscriptRead?.finalRunId || "").trim(),
+          delegatedIntermediateRunIds: Array.isArray(mcpTranscriptRead?.delegatedIntermediateRunIds)
+            ? mcpTranscriptRead.delegatedIntermediateRunIds
+            : [],
           finalReplyTexts: Array.isArray(mcpTranscriptRead?.finalReplyTexts)
             ? mcpTranscriptRead.finalReplyTexts
             : (Array.isArray(finalReplyTexts) ? finalReplyTexts : []),
           isCompleted: effectiveCompleted,
+          initialPartial: Boolean(mcpTranscriptRead?.partial),
           ...(mcpTranscriptRead?.preAnswerBoundary ? { preAnswerBoundary: mcpTranscriptRead.preAnswerBoundary } : {}),
           maxItems,
           maxChars,
         });
-        if (!extracted.items.length || this._transcriptAbort?.signal?.aborted) return;
+        if (this._transcriptAbort?.signal?.aborted || !this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+        const allowEmptyPartialNotice =
+          extracted.items.length === 0 &&
+          extracted.partial &&
+          !(extracted.skippedReasons?.pre_answer_boundary_unknown > 0) &&
+          (Boolean(mcpTranscriptRead?.partial) || Number(extracted.skippedReasons?.truncated || 0) > 0);
+        if (!extracted.items.length && !allowEmptyPartialNotice) return;
+
+        const trimmed = trimTranscriptBatchToBytes(
+          {
+            grant_token: grant.token,
+            items: extracted.items,
+            partial: extracted.partial,
+          },
+          T3_TRANSCRIPT_BATCH_MAX_BYTES
+        );
+        if (!trimmed.items.length && !allowEmptyPartialNotice) return;
 
         await this.client.submitTranscriptExcerpts(task.id, {
           grantToken: grant.token,
-          items: extracted.items,
-          partial: extracted.partial,
+          items: trimmed.items,
+          partial: trimmed.partial,
           timeoutMs: 5000,
           signal: this._transcriptAbort?.signal || null,
         });
@@ -1601,6 +1644,59 @@ export class DeviceDaemon {
                 appliedParts.push(`worker_enabled(${wk}=${enabled})`);
               }
             }
+            if (!result && validated.patch.worker_transcript_excerpts) {
+              const { worker_key: wk, enabled } = validated.patch.worker_transcript_excerpts;
+              let missing = false;
+              let notT3 = false;
+              let workerChanged = false;
+              mutateWorkersJson(
+                this.configDir,
+                (workers) => {
+                  const target = workers.find((w) => w && w.key === wk);
+                  if (!target) {
+                    missing = true;
+                    return { abort: true };
+                  }
+                  const isScript =
+                    String(target.kind || "agent").trim().toLowerCase() === "script" ||
+                    String(target.type || "").trim().toLowerCase() === "script";
+                  if (isScript || !isT3Worker(target)) {
+                    notT3 = true;
+                    return { abort: true };
+                  }
+                  const nextEnabled = Boolean(enabled);
+                  if (target.save_transcript_excerpts !== nextEnabled) {
+                    workerChanged = true;
+                  }
+                  target.save_transcript_excerpts = nextEnabled;
+                  return workers;
+                },
+                { fsImpl: this.fsImpl }
+              );
+              if (missing) {
+                result = {
+                  request_id: requestId,
+                  at: Date.now(),
+                  ok: false,
+                  code: "worker_not_found",
+                  message: `该电脑上找不到 Worker: ${wk}`,
+                  operator,
+                };
+              } else if (notT3) {
+                result = {
+                  request_id: requestId,
+                  at: Date.now(),
+                  ok: false,
+                  code: "not_t3_worker",
+                  message: "仅支持修改 T3 Worker 的执行过程留痕开关",
+                  operator,
+                };
+              } else {
+                this._workersMtime = null;
+                if (workerChanged) changedKeys.push(`worker_transcript_excerpts:${wk}`);
+                appliedParts.push(`worker_transcript_excerpts(${wk}=${enabled})`);
+              }
+            }
             if (!result) {
               result = {
                 request_id: requestId,
@@ -1766,6 +1862,7 @@ export class DeviceDaemon {
         imessage_wake_enabled: this._reportImessageWake(),
         remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.remoteSettingsSource || "default",
+        supports_worker_transcript_toggle: true,
         imessage_config: {
           supported: this.platform === "darwin",
           enabled: Boolean(this.imessageWakeEnabled),
@@ -2479,6 +2576,8 @@ export class DeviceDaemon {
     // 记录因超上限或无续跑能力而本机无法消费的 steer_id：不上报 ack（不谎称已执行），但随 poll seen_steer_ids 上报防止 0ms 空转
     const suppressedSteerIds = new Set();
     const pendingAckSteerIds = [];
+    const pendingSteerResults = [];
+    const inflightSteerHeartbeats = new Set();
     const pendingRestartSteers = [];
     const appliedSteerTexts = [];
     let steerRestartCount = 0;
@@ -2496,6 +2595,7 @@ export class DeviceDaemon {
         const warm = this.warmPool?.steerActiveTask?.(task.id, { steerId, text });
         return {
           delivered: Boolean(warm?.delivered),
+          status: warm?.delivered ? "steered" : (warm?.reason === "too_late" ? "too_late" : "failed"),
           ...(warm?.delivered ? { via: "native" } : {}),
           ...(warm?.reason ? { reason: warm.reason } : {}),
         };
@@ -2555,15 +2655,69 @@ export class DeviceDaemon {
           : (payload.progress && typeof payload.progress === "object" ? payload.progress : { stage: "running" });
         const mergedProgress = pulseSnap ? { ...baseProgress, t3_pulse: pulseSnap } : baseProgress;
         const acks = pendingAckSteerIds.splice(0, pendingAckSteerIds.length);
-        return Promise.resolve(this.client.heartbeat(id, {
+        const results = pendingSteerResults.splice(0, pendingSteerResults.length);
+        const reqPromise = Promise.resolve(this.client.heartbeat(id, {
           ...payload,
           progress: mergedProgress,
           ...(acks.length ? { ackSteerIds: acks } : {}),
+          ...(results.length ? { steerResults: results } : {}),
         })).catch((err) => {
           if (acks.length) pendingAckSteerIds.unshift(...acks);
+          if (results.length) pendingSteerResults.unshift(...results);
           throw err;
         });
+        // 追踪携带纠偏 ack/结果 的在途心跳，防止终态提交看到空数组后抢先落库「结果未确认」。
+        if (acks.length > 0 || results.length > 0) {
+          inflightSteerHeartbeats.add(reqPromise);
+          void reqPromise.finally(() => inflightSteerHeartbeats.delete(reqPromise)).catch(() => {});
+        }
+        return reqPromise;
       },
+    };
+    const recordSteerResult = (sid, rawStatus, { via = "", reason = "" } = {}) => {
+      const safeStatus = STEER_RESULT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
+      const safeReason = reason ? normalizeSteerResultReason(reason, safeStatus === "unknown" ? "unknown" : "steer_failed") : "";
+      const entry = normalizeSteerResultEntry({
+        steer_id: sid,
+        status: safeStatus,
+        ...(via ? { via } : {}),
+        ...(safeReason ? { reason: safeReason } : {}),
+      });
+      if (!entry) return;
+      pendingSteerResults.push(entry);
+      // 日志仅记录结构化状态字段（不含纠偏正文），确保排障可见且不泄密。
+      const meta = `task=${task.id} steer=${entry.steer_id} status=${entry.status}${entry.via ? ` via=${entry.via}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""}`;
+      if (entry.status === "failed" || entry.status === "unknown" || entry.status === "too_late") {
+        this.logger.warn?.(`[device-daemon] 纠偏结果 ${meta}`);
+      } else {
+        this.logger.info?.(`[device-daemon] 纠偏结果 ${meta}`);
+      }
+    };
+    const flushSteerTelemetry = async () => {
+      // 1) 独立短预算（2500ms）等待在途纠偏心跳落定；失败或超时均不阻塞终态回执。
+      if (inflightSteerHeartbeats.size > 0) {
+        const snapshot = [...inflightSteerHeartbeats];
+        let waitTimer = null;
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise((resolve) => {
+            waitTimer = setTimeout(resolve, 2500);
+            if (typeof waitTimer.unref === "function") waitTimer.unref();
+          }),
+        ]).finally(() => {
+          if (waitTimer) clearTimeout(waitTimer);
+        });
+      }
+      // 2) 若在途心跳失败回滚了待上报项，或仍有未发送项，单次短超时补发（禁多轮 20s 退避重试）。
+      if ((pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
+        await hbClient.heartbeat(task.id, {
+          claimToken,
+          leaseSec: taskLivenessLeaseSec(),
+          timeoutMs: 2500,
+          noRetry: true,
+          signal: AbortSignal.timeout(2500),
+        }).catch(() => {});
+      }
     };
     const drainNativeSteers = async () => {
       if (nativeSteerDraining) return;
@@ -2578,11 +2732,11 @@ export class DeviceDaemon {
           nativeSteerQueue.shift();
           const sid = item.steer_id;
           const stext = item.text;
-          let deliveredRes = { delivered: false, reason: "steer_failed" };
+          let deliveredRes = { delivered: false, status: "failed", reason: "steer_failed" };
           try {
             deliveredRes = await activeExec.steer(stext, { steerId: sid });
           } catch (err) {
-            deliveredRes = { delivered: false, reason: err?.code || err?.message || "steer_failed" };
+            deliveredRes = { delivered: false, status: "unknown", reason: normalizeSteerResultReason(err?.code, "unknown") };
           }
           inflightSteerIds.delete(sid);
           if (deliveredRes?.reason === "t3_mcp_unauthorized") {
@@ -2594,6 +2748,10 @@ export class DeviceDaemon {
             pendingAckSteerIds.push(sid);
             appliedSteerTexts.push(stext);
             steeredVia = deliveredRes.via || "native";
+            const okStatus = STEER_RESULT_STATUSES.has(deliveredRes.status)
+              ? deliveredRes.status
+              : (steeredVia === "queued" ? "queued" : (steeredVia === "started" || steeredVia === "restart" ? "started" : "steered"));
+            recordSteerResult(sid, okStatus, { via: steeredVia });
             if (!hb.isAborted()) void hb.flush?.();
             continue;
           }
@@ -2604,6 +2762,13 @@ export class DeviceDaemon {
             attemptAbort?.abort(new Error("steer_restart"));
           } else {
             suppressedSteerIds.add(sid);
+            const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
+              ? deliveredRes.status
+              : (deliveredRes?.reason === "too_late" || deliveredRes?.reason === "task_finished" ? "too_late" : "failed");
+            recordSteerResult(sid, failStatus, {
+              reason: deliveredRes?.reason || (failStatus === "unknown" ? "unknown" : "steer_failed"),
+            });
+            if (!hb.isAborted()) void hb.flush?.();
           }
         }
       } finally {
@@ -2632,17 +2797,19 @@ export class DeviceDaemon {
             handledAny = true;
           } else {
             suppressedSteerIds.add(sid);
+            recordSteerResult(sid, "failed", { reason: "limit_reached" });
             handledAny = true;
           }
         } else {
           suppressedSteerIds.add(sid);
+          recordSteerResult(sid, "failed", { reason: "unsupported" });
           handledAny = true;
         }
       }
       if (workerSteerMode === "native" && nativeSteerQueue.length > 0) {
         void drainNativeSteers();
       }
-      if (flushAck && pendingAckSteerIds.length > 0 && !hb.isAborted()) {
+      if (flushAck && (pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
         void hb.flush?.();
       }
       return handledAny;
@@ -2900,14 +3067,138 @@ export class DeviceDaemon {
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
+      let milestoneSeq = 0;
+      let milestoneUploadChain = Promise.resolve();
+      let milestoneStopped = false;
+      const stopWorkingMilestones = () => {
+        milestoneStopped = true;
+        t3Transport?.stopTranscriptCollection?.();
+      };
+      const flushWorkingMilestones = async (maxWaitMs = 1500) => {
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+          stopWorkingMilestones();
+          return;
+        }
+        const pending = milestoneUploadChain;
+        let timer = null;
+        try {
+          await Promise.race([
+            pending.catch(() => {}),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, Math.max(1, Math.trunc(Number(maxWaitMs) || 1500)));
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+          milestoneStopped = true;
+        }
+      };
+      const enqueueWorkingMilestones = (batch) => {
+        if (!isT3 || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
+        if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+          stopWorkingMilestones();
+          return;
+        }
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+          stopWorkingMilestones();
+          return;
+        }
+        const batchOverflow = batch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? batch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : batch;
+        const chunk = selected.map((m) => ({
+          ...m,
+          seq: milestoneSeq++,
+        }));
+        const uploadJob = milestoneUploadChain.then(async () => {
+          if (milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+            stopWorkingMilestones();
+            return;
+          }
+          const trimmed = trimTranscriptBatchToBytes(
+            {
+              phase: "working",
+              claim_token: claimToken,
+              items: chunk,
+              partial: batchOverflow,
+            },
+            T3_TRANSCRIPT_BATCH_MAX_BYTES
+          );
+          if (!trimmed.items.length) return;
+          const sig = this._transcriptAbort?.signal
+            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal])
+            : hb.signal;
+          try {
+            await this.client.submitTranscriptExcerpts(task.id, {
+              phase: "working",
+              claimToken,
+              items: trimmed.items,
+              partial: trimmed.partial,
+              timeoutMs: 5000,
+              signal: sig,
+            });
+          } catch (err) {
+            const code = String(err?.code || err?.name || "milestone_upload_failed").slice(0, 64);
+            // 若开关已关或任务已离开运行态/租约失效，立刻停采并丢弃缓存。
+            if (code === "transcript_excerpts_disabled" || code === "task_not_working" || code === "stale_claim") {
+              stopWorkingMilestones();
+              return;
+            }
+            this.logger.warn?.(`[device-daemon] 工作态里程碑上报已跳过 (${task.id}): ${code}`);
+          }
+        });
+        milestoneUploadChain = uploadJob;
+        this._transcriptUploads.add(uploadJob);
+        void uploadJob.finally(() => {
+          this._transcriptUploads.delete(uploadJob);
+        });
+      };
       const mcpInspectFn = async (_w, threadId, opts = {}) => {
         if (!t3Transport) return null;
         try {
-          return await t3Transport.readPulse(threadId, {
+          const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
+          if (!transcriptOn && !milestoneStopped && resolveT3TranscriptExcerptsEnabled(worker)) {
+            stopWorkingMilestones();
+          }
+          if (transcriptOn && typeof t3Transport.syncActivity === "function") {
+            await t3Transport.syncActivity({
+              signal: opts.signal,
+              maxPages: 3,
+              recheckActive: true,
+              collectExcerpts: true,
+            }).catch(() => null);
+          }
+          let confirmed = typeof t3Transport.getConfirmedRunIds === "function"
+            ? t3Transport.getConfirmedRunIds()
+            : (opts.confirmedRunIds || []);
+          let pulse = await t3Transport.readPulse(threadId, {
             signal: opts.signal,
             strictRunId: Boolean(opts.strictRunId),
-            confirmedRunIds: opts.confirmedRunIds,
+            confirmedRunIds: confirmed,
           });
+          // 即使关闭了过程摘录开关，只要出现未确认的新运行（如委派唤醒轮），仍运行一次纯因果核验以修复 t3_pulse。
+          if (!transcriptOn && pulse?.thread && typeof t3Transport.syncActivity === "function") {
+            const candidateRun = String(pulse.thread.activeRunId || pulse.thread.latestRunId || "").trim();
+            if (candidateRun && !confirmed.includes(candidateRun)) {
+              const syncRes = await t3Transport.syncActivity({
+                signal: opts.signal,
+                maxPages: 3,
+                recheckActive: false,
+                collectExcerpts: false,
+              }).catch(() => null);
+              if (syncRes?.promotedRunIds?.length > 0) {
+                confirmed = t3Transport.getConfirmedRunIds();
+                pulse = await t3Transport.readPulse(threadId, {
+                  signal: opts.signal,
+                  strictRunId: Boolean(opts.strictRunId),
+                  confirmedRunIds: confirmed,
+                });
+              }
+            }
+          }
+          return pulse;
         } catch {
           return null;
         }
@@ -2932,6 +3223,7 @@ export class DeviceDaemon {
       attemptAbort = new AbortController();
       const runSignal = AbortSignal.any([hb.signal, attemptAbort.signal]);
       const onAbortInterrupt = () => {
+        stopWorkingMilestones();
         void activeExec.interrupt(hb.signal.reason?.message || "canceled");
       };
       if (!hb.signal.aborted) hb.signal.addEventListener("abort", onAbortInterrupt, { once: true });
@@ -2947,6 +3239,7 @@ export class DeviceDaemon {
           fsImpl: this.fsImpl,
         });
         usedT3Mcp = true;
+        const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
         return await t3Transport.executeTask({
           task,
           promptText: prompt,
@@ -2960,6 +3253,9 @@ export class DeviceDaemon {
           sessionId: sessId,
           timeoutSec,
           signal: runSignal,
+          saveTranscriptExcerpts: transcriptOn,
+          isTranscriptEnabled: () => !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+          onMilestones: enqueueWorkingMilestones,
           onSessionId: (tid) => {
             streamedSessionId = tid;
             t3Pulse?.activateThread(tid);
@@ -3029,8 +3325,6 @@ export class DeviceDaemon {
             pendingAckSteerIds.push(s.steer_id);
             appliedSteerTexts.push(s.text);
           }
-          // 触发 restart 续跑后立刻非阻塞 ack，避免在 60s 心跳盲区内服务端残留未确认 pending_steers
-          if (pendingAckSteerIds.length > 0) void hb.flush?.();
           steerRestartCount += 1;
           ran = true;
           const prevRestartParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
@@ -3038,6 +3332,12 @@ export class DeviceDaemon {
           const activeSess = prevRestartParsed.sessionId || streamedSessionId || effectivePrevSessionId;
           if (activeSess) effectivePrevSessionId = activeSess;
           const useResumeForSteer = Boolean(activeSess && effectiveResumeCmd);
+          const restartVia = useResumeForSteer ? "restart" : "cold_restart";
+          for (const s of batch) {
+            recordSteerResult(s.steer_id, "started", { via: restartVia });
+          }
+          // 触发 restart 续跑后立刻非阻塞上报 ack 与 steer_results，避免在 60s 心跳盲区内残留未确认 pending_steers
+          if (pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) void hb.flush?.();
           const steerBlock = [
             "### 运行中纠偏指令",
             ...appliedSteerTexts.map((t) => `- ${t}`),
@@ -3269,10 +3569,9 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
-        // 收尾前若有已生效但尚未随心跳上报的 steer ack，先尽力 flush 一次
-        if (pendingAckSteerIds.length > 0 && !hb.isAborted()) {
-          await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
-        }
+        // 收尾前关闭纠偏排空门控，并尽力把已产生的 ack 与纠偏结果随心跳上报。
+        steerDrainOpen = false;
+        await flushSteerTelemetry();
 
         let text = finalParsed.text || "(执行完成，无输出文本)";
         const initialTextForDeliverables = text;
@@ -3431,6 +3730,8 @@ export class DeviceDaemon {
           text === initialTextForDeliverables ? text : `${initialTextForDeliverables}\n${text}`;
         const deliverables = filterSafeHubDeliverables(extractDeliverables(deliverableSourceText));
 
+        // 终态前有界等待最后一批工作态里程碑落定，避免紧接 complete() 触发 409 task_not_working 丢失。
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "completed";
         const completeRes = await this.client.complete(task.id, {
@@ -3471,9 +3772,8 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
-        if (pendingAckSteerIds.length > 0 && !hb.isAborted()) {
-          await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
-        }
+        steerDrainOpen = false;
+        await flushSteerTelemetry();
         t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
@@ -3481,6 +3781,7 @@ export class DeviceDaemon {
           rememberReceipt();
           return;
         }
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "input-required";
         await this.client.ask(task.id, {
@@ -3530,6 +3831,8 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
+        steerDrainOpen = false;
+        await flushSteerTelemetry();
         t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
@@ -3685,6 +3988,7 @@ export class DeviceDaemon {
               });
         const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "failed";
         const failRes = await this.client.fail(task.id, {
