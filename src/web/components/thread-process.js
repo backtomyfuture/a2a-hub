@@ -5,6 +5,7 @@
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { renderMarkdown } from "../markdown.js";
 import {
+  classifyProcessActivity,
   explainFailureVM,
   getWorkflowDisplayName,
   redactSensitiveDisplayText,
@@ -14,6 +15,7 @@ import {
   actorDisplayName,
   agentDisplayName,
   escapeHtml,
+  formatClockTime,
   formatDateTime,
   formatDuration,
   formatRelativeTime,
@@ -712,6 +714,7 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
   }
 
   if (res.mode === "direct_reply") {
+    const shownText = !replyExpanded && res.isLong ? res.previewText : res.fullText;
     const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
     const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
     const hasStructured = Boolean(res.structuredResult);
@@ -719,19 +722,31 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
       <section class="tr-section tr-result-section" data-result-section>
         <div class="tr-section-head">
           <span class="tr-section-title">${en ? `Reply · ${escapeHtml(res.authorName)}` : `答复 · ${escapeHtml(res.authorName)}`}</span>
+          ${
+            res.isLong
+              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply>${replyExpanded ? tr("收起全文", "Collapse") : tr("查看完整答复", "View full reply")}</button>`
+              : ""
+          }
         </div>
         ${
-          res.fullText
-            ? `<div class="tr-result-body md-content">${renderMarkdown(res.fullText)}</div>`
+          shownText
+            ? `<div class="tr-result-body md-content">${renderMarkdown(shownText)}</div>`
             : `<div class="tr-result-hint muted">${
                 hasDelivs || hasExtraAttachments || hasStructured
                   ? tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")
                   : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
               }</div>`
         }
+        ${
+          res.isLong && !replyExpanded
+            ? `<div class="tr-reply-expand-bar">
+                <button type="button" class="btn btn-secondary btn-sm" data-toggle-full-reply>${tr("展开完整答复 ▾", "Expand full reply ▾")}</button>
+              </div>`
+            : ""
+        }
         ${hasDelivs ? renderDeliverablesChips(res.deliverables) : ""}
         ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
-        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !res.fullText && !hasDelivs && !hasExtraAttachments }) : ""}
+        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments }) : ""}
       </section>
     `;
   }
@@ -924,7 +939,150 @@ function renderNodeTimelineSection(node, { agentMap = null, controllerMap = null
   `;
 }
 
-function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null, threadIsActive = false, activityState = null } = {}) {
+function renderCompactProcessEventLine(ev, { showRelativeTime = false } = {}) {
+  const isMsg = ev?.source === "message";
+  let tagCls = "is-progress";
+  let tagText = tr("进展", "Update");
+  let bodyText = "";
+
+  if (isMsg) {
+    const safeKind = String(ev.kind || "msg").replace(/[^a-z0-9_-]/gi, "") || "msg";
+    tagCls = `is-msg-${safeKind}`;
+    tagText = messageKindLabel(ev.kind);
+    const rawBody = ev.kind === "error" ? redactSensitiveDisplayText(ev.body || "") : String(ev.body || "");
+    bodyText = ev.kind === "auth_request" || ev.kind === "auth_decision"
+      ? localizeHubSystemText(rawBody)
+      : rawBody;
+  } else {
+    const rawAct = ev?.raw && typeof ev.raw === "object" ? ev.raw : ev;
+    const info = classifyProcessActivity(rawAct);
+    if (info.category === "milestone") {
+      if (info.milestoneKind === "subagent") {
+        if (info.milestoneStatus === "completed") {
+          tagCls = "is-sub-done";
+          tagText = tr("✓ 子任务完成", "✓ Subagent");
+        } else if (info.milestoneStatus === "failed") {
+          tagCls = "is-sub-fail";
+          tagText = tr("✕ 子任务失败", "✕ Failed");
+        } else if (info.milestoneStatus === "interrupted") {
+          tagCls = "is-sub-fail";
+          tagText = tr("✕ 子任务中断", "✕ Interrupted");
+        } else {
+          tagCls = "is-sub-start";
+          tagText = tr("▶ 子任务启动", "▶ Subagent");
+        }
+        bodyText = info.subject || localizeHubSystemText(String(rawAct?.body || ""));
+      } else if (info.milestoneKind === "todo") {
+        tagCls = "is-todo";
+        tagText = tr("☑ 计划进度", "☑ Plan");
+        bodyText = localizeHubSystemText(String(rawAct?.body || ""));
+      } else {
+        tagCls = "is-todo";
+        tagText = tr("里程碑", "Milestone");
+        bodyText = localizeHubSystemText(String(rawAct?.body || ""));
+      }
+    } else if (info.category === "excerpt") {
+      tagCls = "is-excerpt";
+      tagText = tr("阶段进展", "Update");
+      bodyText = String(rawAct?.body || "");
+    } else if (info.category === "finding") {
+      tagCls = "is-finding";
+      tagText = tr("发现", "Finding");
+      bodyText = String(rawAct?.body || "");
+    } else if (info.category === "system") {
+      tagCls = "is-system";
+      tagText = tr("系统", "System");
+      bodyText = localizeHubSystemText(String(rawAct?.body || ""));
+    } else {
+      tagCls = "is-progress";
+      tagText = tr("进展", "Progress");
+      bodyText = String(rawAct?.body || "");
+    }
+  }
+
+  const tsVal = ev?.timeMs !== null && ev?.timeMs !== undefined ? ev.timeMs : ev?.created_at;
+  const exactTime = formatDateTime(tsVal);
+  const timeText = showRelativeTime ? formatRelativeTime(tsVal) : formatClockTime(tsVal);
+  const timeTitle = exactTime && exactTime !== "-" ? exactTime : "";
+  return `
+    <div class="tr-proc-line ${tagCls}">
+      <span class="tr-proc-tag ${tagCls}">${escapeHtml(tagText)}</span>
+      <span class="tr-proc-text">${escapeHtml(bodyText)}</span>
+      ${timeText ? `<span class="tr-proc-time muted" title="${escapeHtml(timeTitle)}">${escapeHtml(timeText)}</span>` : ""}
+    </div>
+  `;
+}
+
+function renderInlineProcessPreview(node, { isSingleDirect = false, activityState = null } = {}) {
+  if (!node || node.isActive || !Array.isArray(node.timeline) || node.timeline.length === 0) return "";
+  const en = isEn();
+  const totalCount = node.timeline.length;
+  const hasMore = Boolean(activityState?.hasMore);
+  const countLabel = hasMore ? `${totalCount}+` : String(totalCount);
+
+  if (isSingleDirect) {
+    // 单节点直派（典型如 Muse -> T3 Code 整包编排）：直接在「协作过程」展开清晰的过程时间线，避免用户面对空白折叠行找不到内部子代理与阶段进展。
+    const maxPreview = 12;
+    const shown = node.timeline.slice(0, maxPreview);
+    const hiddenCount = Math.max(0, totalCount - shown.length);
+    const summaryLine = (hiddenCount > 0 || hasMore)
+      ? `<div class="tr-proc-preview-head">
+          <span class="muted">${escapeHtml(node.processSummary?.summaryText || (en ? `${countLabel} events` : `共 ${countLabel} 条记录`))}</span>
+          <button type="button" class="btn btn-ghost btn-sm tr-proc-more-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${
+            en ? `View all (${countLabel}) →` : `查看全部记录（${countLabel}）→`
+          }</button>
+        </div>`
+      : "";
+    return `
+      <div class="tr-node-proc-preview is-direct" data-node-process-preview="${escapeHtml(node.taskId)}">
+        ${summaryLine}
+        <div class="tr-proc-preview-list">
+          ${shown.map((ev) => renderCompactProcessEventLine(ev, { showRelativeTime: false })).join("")}
+        </div>
+        ${
+          hiddenCount > 0 || hasMore
+            ? `<div class="tr-proc-preview-foot">
+                <button type="button" class="btn btn-ghost btn-sm tr-proc-more-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${
+                  hiddenCount > 0
+                    ? (en ? `Show ${hiddenCount} more step(s) →` : `展开其余 ${hiddenCount} 条过程记录 →`)
+                    : (en ? `Load full process (${countLabel}) →` : `加载完整执行过程（${countLabel}）→`)
+                }</button>
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  // 多节点协作线程：在折叠节点下方展示紧凑摘要与最近 2 条动态，既保持骨架清晰又绝不把 T3 内部过程藏成黑箱。
+  const previewSlice = node.timeline.slice(-2);
+  const summaryBadge = node.processSummary?.summaryText || (en ? `${countLabel} events` : `共 ${countLabel} 条过程`);
+  return `
+    <div class="tr-node-proc-preview is-compact" data-node-process-preview="${escapeHtml(node.taskId)}">
+      <div class="tr-proc-preview-head">
+        <span class="tr-proc-summary-chip">${escapeHtml(summaryBadge)}</span>
+        <button type="button" class="btn btn-ghost btn-sm tr-proc-more-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${
+          en ? `View all (${countLabel}) →` : `展开全部（${countLabel}）→`
+        }</button>
+      </div>
+      <div class="tr-proc-preview-list">
+        ${previewSlice.map((ev) => renderCompactProcessEventLine(ev, { showRelativeTime: false })).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderNodeDetail(
+  node,
+  {
+    agentMap = null,
+    controllerMap = null,
+    renderActivityItemFn = null,
+    threadIsActive = false,
+    activityState = null,
+    duplicatePromptAndReply = false,
+  } = {}
+) {
   const en = isEn();
   const runtimeParts = [
     node.runtimeInfo.model ? (en ? `Model: ${node.runtimeInfo.model}` : `模型：${node.runtimeInfo.model}`) : "",
@@ -949,6 +1107,34 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
 
   const nodeEvidence = node.failureInfo ? (node.failureInfo.rawEvidence || node.failureInfo.error_text || "") : "";
   const showNodeEvidence = nodeEvidence && nodeEvidence !== node.failureInfo?.summary;
+
+  const inputBlockHtml = node.cleanInput
+    ? `<div class="tr-detail-block">
+        <div class="tr-detail-label">${tr("收到的任务", "Received Prompt")}</div>
+        <div class="tr-detail-md md-content">${renderMarkdown(node.cleanInput)}</div>
+      </div>`
+    : "";
+  const replyBlockHtml = receiptBody
+    ? `<div class="tr-detail-block">
+        <div class="tr-detail-label">${tr("完整答复", "Full Reply")}</div>
+        <div class="tr-detail-md md-content">${renderMarkdown(receiptBody)}</div>
+      </div>`
+    : (node.state === "completed" && hasNodeOutputs
+        ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div></div>`
+        : (node.state === "completed" && node.receiptQuality === "empty"
+            ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")}</div></div>`
+            : ""));
+
+  const foldedPromptReplyHtml = duplicatePromptAndReply && (inputBlockHtml || replyBlockHtml)
+    ? `<details class="tr-subfold">
+        <summary>${tr("原始任务与完整回执", "Prompt & Full Reply")}</summary>
+        <div class="stack-sm">
+          ${inputBlockHtml}
+          ${replyBlockHtml}
+        </div>
+      </details>`
+    : "";
+
   return `
     <div class="tr-node-detail" data-node-detail="${escapeHtml(node.taskId)}">
       ${
@@ -963,31 +1149,14 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
             </div>`
           : ""
       }
-      ${
-        node.cleanInput
-          ? `<div class="tr-detail-block">
-              <div class="tr-detail-label">${tr("收到的任务", "Received Prompt")}</div>
-              <div class="tr-detail-md md-content">${renderMarkdown(node.cleanInput)}</div>
-            </div>`
-          : ""
-      }
       ${timelineHtml}
-      ${
-        receiptBody
-          ? `<div class="tr-detail-block">
-              <div class="tr-detail-label">${tr("完整答复", "Full Reply")}</div>
-              <div class="tr-detail-md md-content">${renderMarkdown(receiptBody)}</div>
-            </div>`
-          : (node.state === "completed" && hasNodeOutputs
-              ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div></div>`
-              : (node.state === "completed" && node.receiptQuality === "empty"
-                  ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")}</div></div>`
-                  : ""))
-      }
+      ${duplicatePromptAndReply ? "" : inputBlockHtml}
+      ${duplicatePromptAndReply ? "" : replyBlockHtml}
       ${node.deliverables.length ? renderDeliverablesChips(node.deliverables) : ""}
       ${node.businessAttachments.length ? `<div class="tr-detail-block"><div class="tr-detail-label">${tr("业务附件", "Attachments")}</div>${renderAttachmentsBar(node.businessAttachments)}</div>` : ""}
       ${node.structuredResult ? renderStructuredResultBox(node.structuredResult, { open: !receiptBody && !node.businessAttachments.length && !node.deliverables.length }) : ""}
       <div class="tr-detail-subfolds">
+        ${foldedPromptReplyHtml}
         ${
           runtimeParts.length || engChipsHtml || deleteTaskBtnHtml
             ? `<details class="tr-subfold">
@@ -1039,8 +1208,13 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     threadIsActive = false,
     threadTitle = "",
     threadMode = "",
+    totalNodesInThread = 0,
+    requirementTaskId = "",
+    resultTaskId = "",
+    resultHasText = false,
   } = ctx;
   const isExpanded = expandedNodeIds.has(node.taskId);
+  const isSingleDirect = threadMode === "direct" && totalNodesInThread === 1;
   const activityState = typeof getNodeActivityStateFn === "function" ? getNodeActivityStateFn(node.taskId) : null;
   const isSearchHit = highlightTaskId && highlightTaskId === node.taskId;
   const activeT3Html = node.isActive && typeof renderTaskT3PulseFn === "function"
@@ -1051,18 +1225,12 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
   const inlineActivitiesHtml = node.isActive && node.recentActivities.length
     ? `<div class="tr-node-live-acts">
         ${node.recentActivities
-          .map(
-            (act) => `
-              <div class="tr-live-act-line${act.kind === "finding" ? " is-finding" : ""}">
-                ${act.kind === "finding" ? `<span class="tr-finding-tag">${tr("发现", "Finding")}</span>` : `<span class="tr-prog-dot"></span>`}
-                <span class="truncate">${escapeHtml(act.body || "")}</span>
-                <span class="muted" style="font-size:11px;flex-shrink:0">${escapeHtml(formatRelativeTime(act.created_at))}</span>
-              </div>
-            `
-          )
+          .map((act) => renderCompactProcessEventLine({ source: "activity", raw: act, created_at: act.created_at }, { showRelativeTime: true }))
           .join("")}
       </div>`
-    : "";
+    : (!node.isActive && !isExpanded && node.timeline.length > 0
+        ? renderInlineProcessPreview(node, { isSingleDirect, activityState })
+        : "");
 
   const triggerHint = node.triggerActivity
     ? `<div class="tr-trigger-hint muted">${
@@ -1098,16 +1266,31 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
   const omitNodeTitle =
     threadMode === "direct" &&
     String(node.title || "").trim() === String(threadTitle || "").trim();
+  const rowSummaryText =
+    isSingleDirect && node.state === "completed" && node.processSummary?.summaryText
+      ? node.processSummary.summaryText
+      : node.shortResult;
   const showNodeTitle = Boolean(
     node.title &&
       !omitNodeTitle &&
-      node.title !== node.shortResult &&
+      node.title !== rowSummaryText &&
       node.title !== node.taskId
   );
   const origin = getTrustedTaskOrigin(node.task);
   const originChipHtml = origin
     ? `<span class="tl-origin-chip${origin.isEvent ? " is-event" : ""}">${escapeHtml(origin.label)}</span>`
     : "";
+  const timelineCount = node.timeline.length;
+  const countTag = timelineCount > 0 ? (activityState?.hasMore ? `${timelineCount}+` : String(timelineCount)) : "";
+  const procBtnLabel = isExpanded
+    ? (countTag ? (en ? `Hide log (${countTag})` : `收起过程 (${countTag})`) : tr("收起过程", "Hide log"))
+    : (countTag ? (en ? `View log (${countTag})` : `查看过程 (${countTag})`) : tr("查看过程", "View log"));
+  const duplicatePromptAndReply = Boolean(
+    isSingleDirect &&
+    node.taskId === requirementTaskId &&
+    node.taskId === resultTaskId &&
+    resultHasText
+  );
   return `
     <div
       class="tr-node${isExpanded ? " is-expanded" : ""}${isSearchHit ? " is-search-hit" : ""}${depth > 0 ? " is-nested" : ""}"
@@ -1122,15 +1305,15 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
         <span class="pill tr-node-status ${pillTone}">${escapeHtml(pillText)}</span>
         ${schemaFailChipHtml}
         ${showNodeTitle ? `<span class="tr-node-title truncate" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` : ""}
-        <span class="tr-node-summary truncate">${escapeHtml(node.shortResult)}</span>
+        <span class="tr-node-summary truncate">${escapeHtml(rowSummaryText)}</span>
         ${terminalT3Html}
-        <button type="button" class="btn btn-ghost btn-sm tr-view-proc-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${isExpanded ? tr("收起过程", "Hide log") : tr("查看过程", "View log")}</button>
+        <button type="button" class="btn btn-ghost btn-sm tr-view-proc-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${escapeHtml(procBtnLabel)}</button>
         ${skipSubtaskBtnHtml}
         ${nodeTimingLabel ? `<span class="tr-node-dur muted">${escapeHtml(nodeTimingLabel)}</span>` : ""}
       </div>
       ${inlineActivitiesHtml}
       ${activeT3Html ? `<div class="tr-node-t3">${activeT3Html}</div>` : ""}
-      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn, threadIsActive, activityState }) : ""}
+      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn, threadIsActive, activityState, duplicatePromptAndReply }) : ""}
       ${followUpsHtml}
     </div>
   `;
@@ -1146,6 +1329,10 @@ function renderProcessSkeleton(vm, ctx) {
     threadIsActive: vm.header.isActive,
     threadTitle: vm.header.title,
     threadMode: vm.header.threadMode,
+    totalNodesInThread: Array.isArray(vm.rawTasks) ? vm.rawTasks.length : 0,
+    requirementTaskId: vm.requirement?.taskId || "",
+    resultTaskId: vm.resultSection?.taskId || "",
+    resultHasText: Boolean(vm.resultSection?.fullText),
   };
 
   const loadOlderBtn = pagination?.has_more

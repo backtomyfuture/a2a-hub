@@ -524,6 +524,25 @@ export function localizeHubSystemText(raw) {
   m = /^快捷命令「([^」]+)」配置为每次执行前确认（approval_policy=([^）]+)）$/.exec(trimmed);
   if (m) return `Quick command "${m[1]}" is configured to require confirmation before every run (approval_policy=${m[2]})`;
 
+  // Hub 服务端基于结构化里程碑生成的固定中文进度模板
+  m = /^子任务启动(?:[：:]\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[1] ? `Subagent started: ${m[1].trim()}` : "Subagent started";
+
+  m = /^子任务完成(?:[：:]\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[1] ? `Subagent completed: ${m[1].trim()}` : "Subagent completed";
+
+  m = /^子任务失败(?:[：:]\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[1] ? `Subagent failed: ${m[1].trim()}` : "Subagent failed";
+
+  m = /^子任务中断(?:[：:]\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[1] ? `Subagent interrupted: ${m[1].trim()}` : "Subagent interrupted";
+
+  m = /^计划进度（(\d+\/\d+)）[：:]\s*进行中「([\s\S]+)」$/.exec(trimmed);
+  if (m) return `Plan progress (${m[1]}): in progress "${m[2]}"`;
+
+  m = /^计划进度[：:]\s*已完成\s*(\d+\/\d+)\s*项$/.exec(trimmed);
+  if (m) return `Plan progress: ${m[1]} completed`;
+
   m = /^快捷命令「([^」]+)」配置为执行前需机主审批（无额外参数）$/.exec(trimmed);
   if (m) return `Quick command "${m[1]}" requires owner approval before execution (no extra parameters)`;
 

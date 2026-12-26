@@ -2629,10 +2629,37 @@ button.home-onboarding-action:hover {
   border-left: 3px solid var(--border-strong);
   background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
 }
+.activity-item.is-milestone {
+  border-left: 3px solid var(--primary);
+  background: color-mix(in srgb, var(--primary-soft) 24%, var(--surface));
+}
+.activity-item.is-milestone-done {
+  border-left: 3px solid var(--success);
+  background: color-mix(in srgb, var(--success-soft) 24%, var(--surface));
+}
+.activity-item.is-milestone-fail {
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger-soft) 24%, var(--surface));
+}
 .pill-transcript {
   background: var(--surface-2);
   color: var(--muted);
   border: 1px solid var(--border-strong);
+}
+.pill-milestone {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid color-mix(in srgb, var(--primary) 28%, transparent);
+}
+.pill-milestone-done {
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid color-mix(in srgb, var(--success) 28%, transparent);
+}
+.pill-milestone-fail {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
 }
 .tr-view-proc-btn {
   flex-shrink: 0;
@@ -3517,10 +3544,120 @@ a.activity-evidence-chip:hover {
   font-variant-numeric: tabular-nums;
 }
 .tr-node-live-acts {
-  padding: 0 12px 8px 31px;
+  padding: 2px 12px 9px 28px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
+}
+.tr-node-proc-preview {
+  padding: 6px 12px 10px 26px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tr-node-proc-preview.is-compact {
+  background: color-mix(in srgb, var(--surface-2) 35%, transparent);
+}
+.tr-proc-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.tr-proc-summary-chip {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.tr-proc-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, var(--border-strong) 80%, transparent);
+}
+.tr-proc-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  line-height: 1.45;
+  min-width: 0;
+  max-width: 100%;
+}
+.tr-proc-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.tr-proc-tag.is-sub-start,
+.tr-proc-tag.is-todo {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 26%, transparent);
+}
+.tr-proc-tag.is-sub-done {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 26%, transparent);
+}
+.tr-proc-tag.is-sub-fail {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
+}
+.tr-proc-tag.is-finding {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+}
+.tr-proc-tag.is-excerpt {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border);
+}
+.tr-proc-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.tr-proc-line.is-sub-start .tr-proc-text,
+.tr-proc-line.is-sub-done .tr-proc-text {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.tr-proc-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+.tr-proc-preview-foot {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+.tr-proc-more-btn {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  height: auto;
+}
+.tr-reply-expand-bar {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 4px;
 }
 .tr-live-act-line {
   display: flex;
