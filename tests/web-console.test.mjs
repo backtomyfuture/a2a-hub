@@ -5367,7 +5367,18 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
       ],
       step_states: [
         { index: 0, key: "a", name: "分支A起草", status: "waiting_confirm", round: 1, review_ref: "ref_A1", can_revise: true, summary: "A内容" },
-        { index: 1, key: "b", name: "分支B脚本", status: "waiting_confirm", round: 1, review_ref: "ref_B1", can_revise: false, summary: "B产出" },
+        {
+          index: 1,
+          key: "b",
+          name: "分支B脚本",
+          status: "waiting_confirm",
+          round: 1,
+          review_ref: "ref_B1",
+          can_revise: false,
+          revise_block_code: "revise_not_supported_script",
+          revise_block_reason: "脚本步骤不支持一键修改，请确认或终止后重新运行",
+          summary: "B产出",
+        },
         { index: 2, key: "c", name: "汇总排版", status: "pending" },
       ],
     };
@@ -5377,7 +5388,7 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
     assert.doesNotMatch(dagHtml, />ref ref_/);
     assert.ok(dagHtml.includes("确认此步"));
     assert.ok(dagHtml.includes("将向原助手重新派单，请确认上次没有发送、发布或写入外部系统"));
-    assert.ok(dagHtml.includes("固定脚本步骤不支持一键修改"));
+    assert.ok(dagHtml.includes("脚本步骤不支持一键修改"));
     assert.ok(dagHtml.includes("终止协作将取消整个协作的全部在途任务"));
     assert.equal(dagHtml.includes('data-wf-step-key="wf_dag_ab::0::ref_A1"'), true);
     assert.equal(dagHtml.includes('data-wf-step-key="wf_dag_ab::1::ref_B1"'), true);
@@ -5412,7 +5423,7 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
       fetchCalls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null });
       reviseAttempt += 1;
       await new Promise((r) => { releaseRevise = r; });
-      return { ok: false, status: 409, json: async () => ({ ok: false, error: "stale_review_ref", message: "交付版本已变化" }) };
+      return { ok: false, status: 409, json: async () => ({ ok: false, error: "review_ref_mismatch", message: "交付版本已变化" }) };
     };
     const makeBtn = (attrs) => {
       const listeners = new Map();

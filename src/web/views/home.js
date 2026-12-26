@@ -9,7 +9,12 @@ import { resetDispatchModalState } from "../components/dispatch-modal.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
-import { bindWorkflowActionEvents, isWorkflowActionBusy, renderWorkflowActionControls } from "../components/workflow-actions.js";
+import {
+  bindWorkflowActionEvents,
+  renderWorkflowActionControls,
+  syncActionButtonDisabled,
+  updateWorkflowActionDisabledState,
+} from "../components/workflow-actions.js";
 import {
   buildHomeViewModel,
   defaultTestPrompt,
@@ -403,8 +408,9 @@ function restoreDraftsAndFocus(container, snap, { pollConnected = true } = {}) {
 // 断线或请求提交中时禁用审批/确认/回复提交按钮，避免把过期审批提交给服务端。
 function applyActionDisabledState(container, { pollConnected = true } = {}) {
   const disconnected = !pollConnected;
+  updateWorkflowActionDisabledState(container, { prefix: "wf", pollConnected });
   container.querySelectorAll(
-    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-wf-confirm], [data-wf-revise], [data-wf-retry], [data-wf-skip], [data-wf-cancel], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
+    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
   ).forEach((btn) => {
     const tid =
       btn.getAttribute("data-decide-approve") ||
@@ -415,15 +421,6 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
       btn.getAttribute("data-cancel-task") ||
       btn.closest?.("[data-reply-form]")?.getAttribute?.("data-reply-form") ||
       "";
-    const wfRunId =
-      btn.getAttribute("data-wf-confirm") ||
-      btn.getAttribute("data-wf-revise") ||
-      btn.getAttribute("data-wf-retry") ||
-      btn.getAttribute("data-wf-skip") ||
-      btn.getAttribute("data-wf-cancel") ||
-      "";
-    const wfStepIdx = btn.getAttribute("data-wf-step-index");
-    const wfReviewRef = btn.getAttribute("data-wf-review-ref") || "";
     const homeCid = btn.getAttribute("data-home-cancel-thread") || "";
     const busy =
       (tid &&
@@ -432,25 +429,13 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
           homeInFlightKeys.has(`retry:${tid}`) ||
           homeInFlightKeys.has(`resolve:${tid}`) ||
           homeInFlightKeys.has(`cancel:${tid}`))) ||
-      (wfRunId && isWorkflowActionBusy(wfRunId, wfStepIdx !== null && wfStepIdx !== "" ? Number(wfStepIdx) : null, wfReviewRef)) ||
       (homeCid && homeInFlightKeys.has(`cancel-thread:${homeCid}`));
-    const missingRef = Boolean((btn.hasAttribute?.("data-wf-confirm") || btn.hasAttribute?.("data-wf-revise")) && !String(btn.getAttribute("data-wf-review-ref") || "").trim());
-    const shouldDisable = Boolean(disconnected || busy || missingRef);
-    btn.disabled = shouldDisable;
-    if (disconnected && !btn.getAttribute("data-orig-title")) {
-      btn.setAttribute("data-orig-title", btn.getAttribute("title") || "");
-      btn.setAttribute("title", tr("连接已中断，恢复并核对最新状态后再操作", "Disconnected. Reconnect and verify state before taking action."));
-    } else if (!disconnected && btn.getAttribute("data-orig-title") !== null) {
-      const orig = btn.getAttribute("data-orig-title");
-      if (orig) btn.setAttribute("title", orig);
-      else btn.removeAttribute?.("title");
-      btn.removeAttribute?.("data-orig-title");
-    }
+    syncActionButtonDisabled(btn, { disconnected, busy: Boolean(busy) });
   });
   const loadMoreBtn = container.querySelector?.("#home-load-more-pending");
-  if (loadMoreBtn) loadMoreBtn.disabled = Boolean(disconnected || extraPagingState.loading);
+  if (loadMoreBtn) syncActionButtonDisabled(loadMoreBtn, { disconnected, busy: Boolean(extraPagingState.loading) });
   const onboardingSendBtn = container.querySelector?.("#home-onboarding-send");
-  if (onboardingSendBtn) onboardingSendBtn.disabled = Boolean(disconnected || onboardingSending);
+  if (onboardingSendBtn) syncActionButtonDisabled(onboardingSendBtn, { disconnected, busy: Boolean(onboardingSending) });
 }
 
 // 供 app.js 在用户正在输入时原地同步断线/重连状态条，而不破坏焦点与 IME 组字。
@@ -763,10 +748,17 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
   const step = steps[stepIdx] || {};
   const stepState = stepStates[stepIdx] || {};
   const stepTitle = localizeHubSystemText(step.name || stepState.name || "") || tr("当前步骤", "Current step");
+  const waitingTaskIds = new Set(
+    stepStates
+      .filter((ss) => ss?.status === "waiting_confirm")
+      .flatMap((ss) => (Array.isArray(ss.task_ids) ? ss.task_ids : []))
+  );
   const pool = Array.isArray(run.step_tasks) ? run.step_tasks : [];
   const stepTasks = !multiWaiting && stepState.task_ids?.length
     ? pool.filter((task) => stepState.task_ids.includes(task.id))
-    : pool;
+    : isErr && waitingTaskIds.size > 0
+      ? pool.filter((task) => !waitingTaskIds.has(task.id))
+      : pool;
 
   const allAtts = [];
   const previewParts = [];
@@ -780,9 +772,9 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
         const errDetail = resolveTaskFailureInfo(stTask)?.summary || redactSensitiveDisplayText(stTask.error_message);
         previewParts.push(en ? `**${label}** failed: ${errDetail}` : `**${label}** 失败：${errDetail}`);
       }
-    }
-    for (const att of stTask.receipt?.attachments || stTask.attachments || []) {
-      allAtts.push(att);
+      for (const att of stTask.receipt?.attachments || stTask.attachments || []) {
+        allAtts.push(att);
+      }
     }
   }
   const fallbackBody = en
@@ -822,7 +814,7 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
             </div>`
           : ""
       }
-      ${renderAttachmentsBar(allAtts)}
+      ${multiWaiting ? "" : renderAttachmentsBar(allAtts)}
       ${renderWorkflowActionControls(run, {
         prefix: "wf",
         agentMap,

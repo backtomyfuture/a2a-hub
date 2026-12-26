@@ -1635,6 +1635,69 @@ export class HubStore {
     return Boolean(this.stmt("SELECT 1 FROM messages WHERE task_id = ? AND kind IN ('auth_request', 'auth_decision') LIMIT 1").get(taskId));
   }
 
+  // 批量判定哪些任务存在审批历史（仅走 idx_messages_task_kind 覆盖索引，不读正文与 data_json）。
+  listApprovalHistoryTaskIds(taskIds = [], { chunkSize = 200 } = {}) {
+    const ids = [...new Set((Array.isArray(taskIds) ? taskIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    const matched = new Set();
+    if (!ids.length) return matched;
+    const safeChunk = Math.max(1, Math.min(Number(chunkSize || 200), 500));
+    for (let i = 0; i < ids.length; i += safeChunk) {
+      const slice = ids.slice(i, i + safeChunk);
+      const placeholders = slice.map(() => "?").join(",");
+      const sql = `SELECT DISTINCT task_id FROM messages WHERE task_id IN (${placeholders}) AND kind IN ('auth_request', 'auth_decision')`;
+      const rows = this.stmtForIn(sql, slice.length).all(...slice);
+      for (const r of rows) {
+        if (r?.task_id) matched.add(String(r.task_id));
+      }
+    }
+    return matched;
+  }
+
+  // 批量查询待确认步骤校验所需的最小任务元信息（不含 input_text、receipt_json 与附件）。
+  listTaskReviewMetaByIds(taskIds = [], { chunkSize = 200 } = {}) {
+    const ids = [...new Set((Array.isArray(taskIds) ? taskIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    const map = new Map();
+    if (!ids.length) return map;
+    const safeChunk = Math.max(1, Math.min(Number(chunkSize || 200), 500));
+    for (let i = 0; i < ids.length; i += safeChunk) {
+      const slice = ids.slice(i, i + safeChunk);
+      const placeholders = slice.map(() => "?").join(",");
+      const sql = `
+        SELECT id, run_id, step_index, state, to_agent_id,
+               CASE
+                 WHEN json_valid(params_json) AND json_type(params_json, '$.require_approval') IN ('true', 'object', 'array') THEN 1
+                 WHEN json_valid(params_json) AND json_type(params_json, '$.require_approval') IN ('integer', 'real')
+                   AND json_extract(params_json, '$.require_approval') != 0 THEN 1
+                 WHEN json_valid(params_json) AND json_type(params_json, '$.require_approval') = 'text'
+                   AND json_extract(params_json, '$.require_approval') != '' THEN 1
+                 ELSE 0
+               END AS require_approval,
+               CASE
+                 WHEN json_valid(params_json) AND json_type(params_json, '$.worker_kind') = 'text'
+                   THEN json_extract(params_json, '$.worker_kind')
+                 ELSE ''
+               END AS worker_kind
+        FROM tasks
+        WHERE id IN (${placeholders})
+      `;
+      const rows = this.stmtForIn(sql, slice.length).all(...slice);
+      for (const r of rows) {
+        map.set(String(r.id), {
+          id: String(r.id),
+          run_id: r.run_id ?? null,
+          step_index: r.step_index ?? null,
+          state: r.state,
+          to_agent_id: r.to_agent_id,
+          params: {
+            require_approval: Boolean(r.require_approval),
+            ...(r.worker_kind ? { worker_kind: String(r.worker_kind) } : {}),
+          },
+        });
+      }
+    }
+    return map;
+  }
+
   // 按给定 taskId 列表分块（每批 200）批量查询消息，避免超长线程全量扫 context_id。
   listMessagesByTaskIds(taskIds = [], { chunkSize = 200 } = {}) {
     const ids = [...new Set((Array.isArray(taskIds) ? taskIds : []).map((x) => String(x || "").trim()).filter(Boolean))];

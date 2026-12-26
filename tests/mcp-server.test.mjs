@@ -1586,10 +1586,12 @@ test("issue #243 MCP: 下线 a2a_list_playbooks，a2a_start_workflow 强校验�
       { goal_text: "旧指令覆盖", steps: validSteps, instruction_overrides: {} },
       { goal_text: "旧确认覆盖", steps: validSteps, confirm_overrides: {} },
       { goal_text: "旧跳过确认", steps: validSteps, skip_confirm: false },
+      { goal_text: "旧驼峰参数", steps: validSteps, skipConfirm: false },
     ];
     for (let i = 0; i < badPayloads.length; i++) {
       const res = await callMcp(leaderMcp, 10 + i, "a2a_start_workflow", badPayloads[i]);
       assert.equal(res.result?.isError, true, `payload #${i} 应失败`);
+      if (badPayloads[i].steps?.length) assert.equal(res.result.structuredContent.error, "legacy_workflow_field_removed");
     }
     assert.equal(rt.store.listTasks({ limit: 50 }).length, 0, "拒绝路径不得创建任何任务");
     assert.equal(rt.store.listWorkflowRuns({ limit: 50 }).length, 0, "拒绝路径不得创建任何协作流");

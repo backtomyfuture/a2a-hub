@@ -2,6 +2,7 @@
 // review_ref 仅用于乐观并发版本比对，不承担鉴权；不新增表、令牌存储或过期定时器。
 
 import crypto from "node:crypto";
+import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { ACTIVE_WORKFLOW_STATUSES, TERMINAL_STATES } from "./run-runtime.mjs";
 import { isScriptWorker } from "./script-worker.mjs";
@@ -35,7 +36,6 @@ export const FORBIDDEN_REVIEW_OVERRIDE_FIELDS = Object.freeze([
 ]);
 
 const REVIEW_REF_CONTROL_RE = /[\r\n\u0000-\u001f\u007f]/;
-const APPROVAL_MESSAGE_KINDS = new Set(["auth_request", "auth_decision"]);
 
 // 检查并拒绝已下线的模板与覆盖字段（含 null、""、[]、{}、false）。
 export function assertNoLegacyWorkflowStartFields(input) {
@@ -159,6 +159,33 @@ export function deriveReviewRef({ runId, stepIndex, round, taskIds }) {
   return crypto.createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 32);
 }
 
+function reviewTaskIds(state) {
+  return [...new Set([state.task_ids, state.all_task_ids].flatMap((ids) =>
+    Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()) : []
+  ))];
+}
+
+// 只在本次读取内复用首页预览和历史审批数据。写路径仍直接使用事务内的 store。
+export function buildOwnerReviewContext(runs, store, { taskMap = new Map(), agentMap, deviceMap } = {}) {
+  const ids = new Set();
+  for (const run of runs) {
+    for (const state of run.step_states || []) {
+      if (state?.status === "waiting_confirm") {
+        for (const id of reviewTaskIds(state)) ids.add(id);
+      }
+    }
+  }
+  const missing = [...ids].filter((id) => !taskMap.has(id));
+  const history = missing.length ? store.listTaskReviewMetaByIds(missing) : new Map();
+  const approvals = store.listApprovalHistoryTaskIds([...ids]);
+  return {
+    getTask: (id) => taskMap.get(id) ?? history.get(id),
+    getAgent: (id) => agentMap ? agentMap.get(id) : store.getAgent(id),
+    getDevice: (id) => deviceMap ? deviceMap.get(id) : store.getDevice(id),
+    hasTaskApprovalHistory: (id) => approvals.has(id),
+  };
+}
+
 // 仅当交付状态完整（活跃运行、waiting_confirm、round>=1、有序非空 task_ids 且关联任务全部存在）时生成标识。
 export function getStepReviewRef(run, stepIndex, { store = null } = {}) {
   if (!run || !run.id || typeof run.id !== "string") return null;
@@ -179,7 +206,7 @@ export function getStepReviewRef(run, stepIndex, { store = null } = {}) {
     taskIds.push(tid.trim());
   }
 
-  if (store && typeof store.getTask === "function") {
+  if (store) {
     for (const tid of taskIds) {
       const task = store.getTask(tid);
       if (task?.run_id !== run.id || task.step_index !== stepIndex || !TERMINAL_STATES.has(task.state)) return null;
@@ -198,41 +225,20 @@ export function matchesReviewRef(expected, actual) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function stepHistoryRequiredApproval(step, taskIds, allTaskIds, store) {
-  if (step?.params?.require_approval) return true;
-  const historyIds = [
-    ...new Set(
-      [...(Array.isArray(taskIds) ? taskIds : []), ...(Array.isArray(allTaskIds) ? allTaskIds : [])]
-        .filter((id) => typeof id === "string" && id.trim())
-        .map((id) => id.trim())
-    ),
-  ];
-  if (!historyIds.length || !store) return false;
-
-  if (typeof store.getTask === "function") {
-    for (const tid of historyIds) {
-      const t = store.getTask(tid);
-      if (!t) continue;
-      if (t.params?.require_approval || t.state === "auth-required") return true;
-    }
-  }
-  if (typeof store.hasTaskApprovalHistory === "function") {
-    return historyIds.some((id) => store.hasTaskApprovalHistory(id));
-  }
-  if (typeof store.listMessagesByTaskIds === "function") {
-    const msgs = store.listMessagesByTaskIds(historyIds);
-    if (msgs.some((m) => APPROVAL_MESSAGE_KINDS.has(m?.kind))) return true;
-  } else if (typeof store.listMessages === "function") {
-    for (const tid of historyIds) {
-      const msgs = store.listMessages(tid) || [];
-      if (msgs.some((m) => APPROVAL_MESSAGE_KINDS.has(m?.kind))) return true;
-    }
-  }
-  return false;
+function stepHistoryRequiredApproval(step, state, store) {
+  if (step.params?.require_approval) return true;
+  return reviewTaskIds(state).some((id) => {
+    const task = store.getTask(id);
+    return task?.params?.require_approval || task?.state === "auth-required" || store.hasTaskApprovalHistory(id);
+  });
 }
 
 // 判定指定待确认步骤是否允许机主发起「仅修改当前步」。
-export function evaluateStepReviseEligibility(run, stepIndex, { store = null } = {}) {
+export function evaluateStepReviseEligibility(
+  run,
+  stepIndex,
+  { store = null, reviewRef = undefined } = {}
+) {
   const deny = (code, reason, statusCode = 409) => ({
     can_revise: false,
     code,
@@ -253,8 +259,10 @@ export function evaluateStepReviseEligibility(run, stepIndex, { store = null } =
   if (!step || !stepState || stepState.status !== "waiting_confirm") {
     return deny("invalid_step_state", "当前步骤不在待确认状态，无法修改", 409);
   }
-  const reviewRef = getStepReviewRef(run, stepIndex, { store });
-  if (!reviewRef) {
+  const effectiveReviewRef = reviewRef !== undefined
+    ? reviewRef
+    : getStepReviewRef(run, stepIndex, { store });
+  if (!effectiveReviewRef) {
     return deny("delivery_incomplete", "当前交付状态不完整或关联任务缺失，请刷新或终止后重试", 409);
   }
 
@@ -290,7 +298,7 @@ export function evaluateStepReviseEligibility(run, stepIndex, { store = null } =
   if (!targetAgentId) {
     return deny("revise_agent_missing", "无法确认原执行助手，请终止后重新安排", 409);
   }
-  const curTask = store && typeof store.getTask === "function" ? store.getTask(taskIds[0]) : null;
+  const curTask = store?.getTask(taskIds[0]);
   if (!curTask) {
     return deny("delivery_incomplete", "原交付任务已缺失，请刷新或终止后重试", 409);
   }
@@ -301,7 +309,7 @@ export function evaluateStepReviseEligibility(run, stepIndex, { store = null } =
     return deny("revise_agent_mismatch", "原执行助手与当前交付任务不一致，无法安全修改", 409);
   }
 
-  const agent = store && typeof store.getAgent === "function" ? store.getAgent(targetAgentId) : null;
+  const agent = store?.getAgent(targetAgentId);
   if (!agent) {
     return deny("revise_agent_missing", `原执行助手不存在: ${targetAgentId}`, 404);
   }
@@ -314,7 +322,7 @@ export function evaluateStepReviseEligibility(run, stepIndex, { store = null } =
   }
   if (
     agent.approval_policy === "always" ||
-    stepHistoryRequiredApproval(step, taskIds, stepState.all_task_ids, store)
+    stepHistoryRequiredApproval(step, stepState, store)
   ) {
     return deny("revise_not_supported_approval", "该步骤曾要求高危执行审批，不支持一键修改；请确认或终止后单独派单", 409);
   }
@@ -337,27 +345,52 @@ export function evaluateStepReviseEligibility(run, stepIndex, { store = null } =
   if (String(agent.metadata?.command_error || "").trim()) {
     return deny("revise_agent_unavailable", `原执行助手启动配置异常: ${agent.name || targetAgentId}`, 409);
   }
-  if (agent.device_id && store && typeof store.getDevice === "function") {
+  if (agent.device_id) {
     const dev = store.getDevice(agent.device_id);
     if (dev && !dev.enabled) {
       return deny("revise_agent_unavailable", `原执行助手所属电脑已停用: ${dev.name || agent.device_id}`, 409);
     }
   }
 
+  // 复用派发端真实校验（模型、思考等级、工作区与 blocking 约束），确保读面 can_revise 与写入 /revise 一致。
+  const stepLabel = `第 ${stepIndex + 1} 步（${step.name || step.key || stepIndex + 1}）`;
+  const resolved = resolveEffectiveDispatchConfig(agent, {
+    model: String(step.model || "").trim(),
+    thinkingLevel: step.thinking_level || "",
+    overrideSource: "step",
+  });
+  try {
+    assertAgentAcceptsDispatch(agent, {
+      model: resolved.effective_model,
+      thinkingLevel: resolved.effective_thinking,
+      workspace: step.workspace || "",
+      stepLabel,
+      modelSource: resolved.model_source,
+    });
+  } catch (err) {
+    return deny(
+      err?.code || "revise_agent_unavailable",
+      err?.message || `原执行助手当前不可接收修改任务: ${agent.name || targetAgentId}`,
+      err?.statusCode || err?.status || 400
+    );
+  }
+
   return { can_revise: true, code: "", reason: "", statusCode: 200 };
 }
 
 // 仅用于机主可操作的待确认步骤读面；绝不向非机主或非 waiting_confirm 步骤附加 review_ref / can_revise。
-export function decorateWorkflowRunForOwnerReview(run, store = null) {
+export function decorateWorkflowRunForOwnerReview(run, store = null, reviewContext = null) {
   if (!run || typeof run !== "object") return run;
   const rawStates = Array.isArray(run.step_states) ? run.step_states : [];
   if (!rawStates.length || !ACTIVE_WORKFLOW_STATUSES.has(run.status)) return run;
+  if (!rawStates.some((ss) => ss && ss.status === "waiting_confirm")) return run;
 
+  const ctx = reviewContext || (store ? buildOwnerReviewContext([run], store) : null);
   let changed = false;
   const nextStates = rawStates.map((ss, idx) => {
     if (!ss || ss.status !== "waiting_confirm") return ss;
     changed = true;
-    const reviewRef = getStepReviewRef(run, idx, { store });
+    const reviewRef = getStepReviewRef(run, idx, { store: ctx });
     if (!reviewRef) {
       return {
         ...ss,
@@ -366,7 +399,7 @@ export function decorateWorkflowRunForOwnerReview(run, store = null) {
         revise_block_reason: "当前交付状态不完整或关联任务缺失，请刷新或终止后重试",
       };
     }
-    const elig = evaluateStepReviseEligibility(run, idx, { store });
+    const elig = evaluateStepReviseEligibility(run, idx, { store: ctx, reviewRef });
     return {
       ...ss,
       review_ref: reviewRef,

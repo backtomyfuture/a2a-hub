@@ -272,6 +272,7 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
   let showPayload = null;
   let confirmStatus = 200;
   let reviseStatus = 200;
+  let skipStatus = "running";
   const mock = await startMockWorkflowServer((req) => {
     if (req.method === "GET" && req.pathname === "/api/v1/workflows/runs/wfr_9") {
       return { status: 200, body: { ok: true, run: showPayload, tasks: [] } };
@@ -284,6 +285,9 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
       if (reviseStatus !== 200) return { status: reviseStatus, body: { ok: false, error: "review_ref_mismatch", message: "版本已变化" } };
       return { status: 200, body: { ok: true, workflow_run: { id: "wfr_9", status: "running", step_states: [{ status: "running", round: 2 }] } } };
     }
+    if (req.method === "POST" && req.pathname === "/api/v1/workflows/runs/wfr_9/skip") {
+      return { status: 200, body: { ok: true, workflow_run: { id: "wfr_9", status: skipStatus } } };
+    }
     if (req.method === "POST" && req.pathname === "/api/v1/workflows/runs/wfr_9/bad") {
       return { status: 400, body: { ok: false, error: "unexpected_field" } };
     }
@@ -293,7 +297,7 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
   try {
     const base = ["--hub", mock.url, "--token", "tok", "--config", tmpDir];
 
-    // 1) show 输出可复制命令（区分 can_revise=true 与 false），并标注零基序号
+    // 1) show 输出可复制命令（区分 can_revise=true 与 false），并标注零基序号与后端不可修改原因
     showPayload = {
       id: "wfr_9",
       status: "waiting_confirm",
@@ -303,10 +307,19 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
       steps: [
         { key: "draft", name: "起草", agents: ["writer"], confirm_after: true },
         { key: "multi", name: "会审", agents: ["a", "b"], confirm_after: true },
+        { key: "legacy", name: "脚本", agents: ["sc1"], confirm_after: true },
       ],
       step_states: [
         { status: "waiting_confirm", round: 1, review_ref: "ref_draft_v1", can_revise: true },
-        { status: "waiting_confirm", round: 1, review_ref: "ref_multi_v1", can_revise: false },
+        {
+          status: "waiting_confirm",
+          round: 1,
+          review_ref: "ref_multi_v1",
+          can_revise: false,
+          revise_block_code: "revise_not_supported_multi_agent",
+          revise_block_reason: "多执行者步骤不支持一键修改，请确认或终止后单独派单",
+        },
+        { status: "waiting_confirm", round: 1, review_ref: "ref_legacy_v1", can_revise: false },
       ],
     };
     const showRes = await runAh(["workflow", "show", "wfr_9", ...base]);
@@ -318,7 +331,13 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
     assert.match(showRes.stdout, /2\. \[step=1\] 会审/);
     assert.match(showRes.stdout, /ah workflow confirm wfr_9 --step 1 --review-ref ref_multi_v1/);
     assert.doesNotMatch(showRes.stdout, /ah workflow revise wfr_9 --step 1/);
-    assert.match(showRes.stdout, /不可用/);
+    assert.match(showRes.stdout, /不可用（多执行者步骤不支持一键修改，请确认或终止后单独派单）/);
+    assert.match(showRes.stdout, /不可用（当前步不支持一键修改，可确认继续或终止协作）/);
+
+    const showEnRes = await runAh(["workflow", "show", "wfr_9", "--lang", "en", ...base]);
+    assert.equal(showEnRes.status, 0, showEnRes.stderr);
+    assert.match(showEnRes.stdout, /unavailable \(多执行者步骤不支持一键修改，请确认或终止后单独派单\)/);
+    assert.match(showEnRes.stdout, /unavailable \(this step cannot be revised in place; confirm or cancel instead\)/);
 
     // --json 保持纯净 JSON
     const showJson = await runAh(["workflow", "show", "wfr_9", "--json", ...base]);
@@ -349,6 +368,10 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
       ["workflow", "confirm", "wfr_9", "--step", "-1", "--review-ref", "r1", ...base],
       ["workflow", "confirm", "wfr_9", "--step=-1", "--review-ref", "r1", ...base],
       ["workflow", "confirm", "wfr_9", "--step", "1.5", "--review-ref", "r1", ...base],
+      ["workflow", "confirm", "wfr_9", "--step", "0e0", "--review-ref", "r1", ...base],
+      ["workflow", "confirm", "wfr_9", "--step", "0x0", "--review-ref", "r1", ...base],
+      ["workflow", "confirm", "wfr_9", "--step", "+0", "--review-ref", "r1", ...base],
+      ["workflow", "confirm", "wfr_9", "--step", "99999999999999999999999", "--review-ref", "r1", ...base],
       ["workflow", "confirm", "wfr_9", "--step", "abc", "--review-ref", "r1", ...base],
       ["workflow", "confirm", "wfr_9", "--step", "", "--review-ref", "r1", ...base],
       ["workflow", "confirm", "wfr_9", "--step", "0", ...base],
@@ -422,6 +445,20 @@ test("issue #243 CLI show/confirm/revise 与 GatewayClient 严格契约", async 
     assert.notEqual(conflictRes.status, 0);
     assert.equal(mock.requests.length, 1, "409 冲突不得自动重试或拉取新版");
     confirmStatus = 200;
+
+    // 3b) skip 反馈区分 waiting_confirm 与推进/完成
+    skipStatus = "waiting_confirm";
+    const skipConfirmRes = await runAh(["workflow", "skip", "wfr_9", ...base]);
+    assert.equal(skipConfirmRes.status, 0, skipConfirmRes.stderr);
+    assert.match(skipConfirmRes.stdout, /待确认交付后继续/);
+    skipStatus = "running";
+    const skipAdvanceRes = await runAh(["workflow", "skip", "wfr_9", ...base]);
+    assert.equal(skipAdvanceRes.status, 0, skipAdvanceRes.stderr);
+    assert.match(skipAdvanceRes.stdout, /已跳过失败并继续/);
+    skipStatus = "completed";
+    const skipDoneRes = await runAh(["workflow", "skip", "wfr_9", ...base]);
+    assert.equal(skipDoneRes.status, 0, skipDoneRes.stderr);
+    assert.match(skipDoneRes.stdout, /协作已完成/);
 
     // 4) GatewayClient 方法契约
     const client = new GatewayClient(mock.url, { token: "tok" });

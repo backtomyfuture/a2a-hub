@@ -293,7 +293,7 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
             </div>
             ${renderWorkflowActionControls(run, {
               prefix: "wf",
-              tasks: vm.tasks || [],
+              tasks: vm.rawTasks || [],
               agentMap,
               controllerMap,
               showDeliveryPreview: true,
@@ -338,7 +338,7 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
               prefix: "wf",
               showErrorSummary: false,
               hideRetry: !isGateBlocked && fInfo.canDirectRetry === false,
-              tasks: vm.tasks || [],
+              tasks: vm.rawTasks || [],
               agentMap,
               controllerMap,
               showDeliveryPreview: true,

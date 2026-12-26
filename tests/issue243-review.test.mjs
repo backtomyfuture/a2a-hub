@@ -139,3 +139,22 @@ test("#243 任务记录与首页共用同一交付版本，确认和修改竞争
   const run = await h.read(id);
   assert.equal(run.step_states.flatMap((s) => s.all_task_ids || s.task_ids || []).length, 2);
 });
+
+test("#244 等待期间另一分支已完成，修改并确认后恢复派单，重启不重复派发", async (t) => {
+  const h = await sandbox(t);
+  const { workflow_run: { id }, tasks } = await h.start([
+    { ...draft, depends_on: [] },
+    { key: "research", name: "research", agents: ["b"], depends_on: [] },
+    { ...next, depends_on: ["research"] },
+  ]);
+  h.done(tasks[0]);
+  h.done(tasks[1], "research complete");
+  const revision = await h.post(id, "revise", { ...await h.review(id, 0), feedback: "补充来源" });
+  assert.deepEqual(revision.tasks.map((task) => task.to_agent_id), ["a"]);
+  h.done(revision.tasks[0]);
+  const result = await h.post(id, "confirm", await h.review(id, 0));
+  assert.deepEqual(result.tasks.map((task) => task.to_agent_id), ["c"]);
+  assert.match(result.tasks[0].input_text, /research complete/);
+  await h.restart();
+  assert.deepEqual((await h.read(id)).step_states[2].task_ids, [result.tasks[0].id]);
+});

@@ -15,6 +15,7 @@ import {
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { normalizeGateRule } from "./gate-rules.mjs";
+import { LEGACY_WORKFLOW_START_FIELDS } from "./workflow-review.mjs";
 import { normalizeWorkflowSteps } from "./workflow-steps.mjs";
 import {
   normalizeNotifyRule,
@@ -134,12 +135,7 @@ const HUB_STEP_ALLOWED_KEYS = new Set([
 ]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
-  "playbook_id",
-  "step_agents",
-  "skip_steps",
-  "instruction_overrides",
-  "confirm_overrides",
-  "skip_confirm",
+  ...LEGACY_WORKFLOW_START_FIELDS,
 ]);
 const TOP_TEMPLATE_KEYS = new Set([
   "check",

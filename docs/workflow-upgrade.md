@@ -37,6 +37,10 @@ Stop calling `a2a_list_playbooks`, `hub://playbooks`, the old template routes an
 
 机主在控制台检查原稿，选择确认、提出修改意见或终止。修改会重新派单，若已执行外部操作，先核对结果，避免重复发送。修改最多运行 5 轮（含第一版），不能改派或重开已结束的流程。通知链接打开控制台，不能直接批准。需要跨步返工时可终止后交给总管重新安排。
 
+并行流程中，已经派出的其他任务可以继续执行。等待机主确认时，即使另一分支已完成，新步骤也可能要等确认后才派发。要求修改会重新派发当前步，不能代替确认。如需两条分支互不等待，请分开启动。
+
+In parallel workflows, tasks already dispatched may continue. New steps on another branch may wait for owner confirmation even when their own dependencies are complete. Requesting a revision does not release the checkpoint. Start separate workflows for fully independent progress.
+
 Inspect the current version with `ah workflow show <id>` or `GET /api/v1/workflows/runs/:id`. Use the zero-based step index and the matching `run.step_states[index].review_ref` from that version. Submit to `/confirm` with optional `note`, or to `/revise` with required `feedback` when allowed. Review the latest output after a conflict. Never auto-retry with a fresh reference.
 
 ```sh

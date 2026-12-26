@@ -1265,7 +1265,8 @@ async function main() {
     ];
     const legacyCheckpointFlags = ["target_step_index", "target-step-index", "agents", "force"];
     const parseStrictStepIndex = () => {
-      if (flags.step === undefined || flags.step === true || String(flags.step).trim() === "") {
+      const raw = flags.step !== undefined && flags.step !== true ? String(flags.step).trim() : "";
+      if (!raw) {
         throw new Error(
           t(
             "缺少 --step <0-based序号>（CLI 与 HTTP 均使用零基序号）",
@@ -1273,16 +1274,15 @@ async function main() {
           )
         );
       }
-      const n = Number(String(flags.step).trim());
-      if (!Number.isInteger(n) || n < 0) {
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
         throw new Error(
           t(
-            `--step 必须是非负整数（零基序号，收到 ${flags.step}）`,
-            `--step must be a non-negative 0-based integer (got ${flags.step})`
+            `--step 必须是非负十进制整数（零基序号，收到 ${flags.step}）`,
+            `--step must be a non-negative decimal 0-based integer (got ${flags.step})`
           )
         );
       }
-      return n;
+      return Number(raw);
     };
     const parseStrictReviewRef = () => {
       const raw = flags["review-ref"];
@@ -1306,6 +1306,12 @@ async function main() {
           )
         );
       }
+    };
+    const parseCheckpointArgs = (actionName, usageMsg) => {
+      assertNoLegacyCheckpointFlags(actionName);
+      const id = flags._[2];
+      if (!id) throw new Error(usageMsg);
+      return { id, stepIndex: parseStrictStepIndex(), reviewRef: parseStrictReviewRef() };
     };
 
     if (sub === "playbooks" || sub === "templates") {
@@ -1459,11 +1465,14 @@ async function main() {
                 `     revise:  ah workflow revise ${run.id} --step ${i} --review-ref ${ref} --feedback "${t("<修改意见>", "<feedback>")}"`
               );
             } else {
+              const reason = typeof st.revise_block_reason === "string" ? st.revise_block_reason.trim() : "";
               console.log(
-                `     revise:  ${t(
-                  "不可用（当前步不支持一键修改，可确认继续或终止协作）",
-                  "unavailable (this step cannot be revised in place; confirm or cancel instead)"
-                )}`
+                reason
+                  ? `     revise:  ${t(`不可用（${reason}）`, `unavailable (${reason})`)}`
+                  : `     revise:  ${t(
+                      "不可用（当前步不支持一键修改，可确认继续或终止协作）",
+                      "unavailable (this step cannot be revised in place; confirm or cancel instead)"
+                    )}`
               );
             }
           }
@@ -1472,18 +1481,13 @@ async function main() {
       return 0;
     }
     if (sub === "confirm") {
-      const id = flags._[2];
-      assertNoLegacyCheckpointFlags("confirm");
-      if (!id) {
-        throw new Error(
-          t(
-            "用法: ah workflow confirm <run_id> --step <0-based序号> --review-ref <ref> [--note ...]",
-            "Usage: ah workflow confirm <run_id> --step <0-based-index> --review-ref <ref> [--note ...]"
-          )
-        );
-      }
-      const stepIndex = parseStrictStepIndex();
-      const reviewRef = parseStrictReviewRef();
+      const { id, stepIndex, reviewRef } = parseCheckpointArgs(
+        "confirm",
+        t(
+          "用法: ah workflow confirm <run_id> --step <0-based序号> --review-ref <ref> [--note ...]",
+          "Usage: ah workflow confirm <run_id> --step <0-based-index> --review-ref <ref> [--note ...]"
+        )
+      );
       if (flags.note === true) {
         throw new Error(t("--note 需要指定文本内容", "--note requires a text value"));
       }
@@ -1507,18 +1511,13 @@ async function main() {
       return 0;
     }
     if (sub === "revise") {
-      const id = flags._[2];
-      assertNoLegacyCheckpointFlags("revise");
-      if (!id) {
-        throw new Error(
-          t(
-            '用法: ah workflow revise <run_id> --step <0-based序号> --review-ref <ref> --feedback "<修改意见>"',
-            'Usage: ah workflow revise <run_id> --step <0-based-index> --review-ref <ref> --feedback "<feedback>"'
-          )
-        );
-      }
-      const stepIndex = parseStrictStepIndex();
-      const reviewRef = parseStrictReviewRef();
+      const { id, stepIndex, reviewRef } = parseCheckpointArgs(
+        "revise",
+        t(
+          '用法: ah workflow revise <run_id> --step <0-based序号> --review-ref <ref> --feedback "<修改意见>"',
+          'Usage: ah workflow revise <run_id> --step <0-based-index> --review-ref <ref> --feedback "<feedback>"'
+        )
+      );
       const rawFeedback = flags.feedback;
       const feedback = rawFeedback !== undefined && rawFeedback !== true ? String(rawFeedback).trim() : "";
       if (!feedback) {
@@ -1567,11 +1566,22 @@ async function main() {
         throw new Error(t("用法: ah workflow skip <run_id> [--note ...]", "Usage: ah workflow skip <run_id> [--note ...]"));
       }
       const r = await client.skipWorkflow(id, flags.note || "");
+      const nextStatus = r?.workflow_run?.status || r?.run?.status || "-";
       console.log(
-        t(
-          `✓ 已跳过失败并继续 ${id} -> 状态 ${r.workflow_run?.status}`,
-          `✓ Skipped failed step and continued ${id} -> status ${r.workflow_run?.status}`
-        )
+        nextStatus === "waiting_confirm"
+          ? t(
+              `✓ 已解除异常，待确认交付后继续 ${id} -> 状态 ${nextStatus}`,
+              `✓ Issue cleared; awaiting delivery confirmation for ${id} -> status ${nextStatus}`
+            )
+          : nextStatus === "completed"
+            ? t(
+                `✓ 已跳过失败，协作已完成 ${id} -> 状态 ${nextStatus}`,
+                `✓ Skipped failed step; workflow completed for ${id} -> status ${nextStatus}`
+              )
+            : t(
+                `✓ 已跳过失败并继续 ${id} -> 状态 ${nextStatus}`,
+                `✓ Skipped failed step and continued ${id} -> status ${nextStatus}`
+              )
       );
       return 0;
     }

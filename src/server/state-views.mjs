@@ -2,7 +2,7 @@
 
 import { DAEMON_VERSION, loadWorkersJsonCached, resolveWorkerCliSpec, resolveWorkerSteerMode } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
-import { decorateWorkflowRunForOwnerReview } from "../core/workflow-review.mjs";
+import { buildOwnerReviewContext, decorateWorkflowRunForOwnerReview } from "../core/workflow-review.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { hydrateTaskMessages } from "../core/task-present.mjs";
@@ -238,7 +238,11 @@ function _queryPendingConfirmRuns(store, status, { limit = PENDING_CONFIRM_PER_S
   };
 }
 
-function _hydratePendingConfirmRuns(store, confirmRuns = []) {
+function _hydratePendingConfirmRuns(
+  store,
+  confirmRuns = [],
+  { agentMap, deviceMap } = {}
+) {
   if (!confirmRuns.length) return [];
   // 收集当前步及全部 waiting_confirm 并行分支的任务，确保 DAG 多待办可同时预览并派生 review_ref。
   const confirmTaskIds = [
@@ -257,12 +261,20 @@ function _hydratePendingConfirmRuns(store, confirmRuns = []) {
   for (let i = 0; i < confirmTaskIds.length; i += CHUNK_SIZE) {
     const slice = confirmTaskIds.slice(i, i + CHUNK_SIZE);
     const ph = slice.map(() => "?").join(",");
-    const rows = _storeStmtForIn(store, `SELECT * FROM tasks WHERE id IN (${ph})`, slice.length).all(...slice);
+    const rows = _storeStmtForIn(
+      store,
+      `SELECT id, run_id, step_index, to_agent_id, state, params_json, receipt_json, error_message, attachments_json FROM tasks WHERE id IN (${ph})`,
+      slice.length
+    ).all(...slice);
     for (const row of rows) {
       const parsedReceipt = parseJson(row.receipt_json, null);
       const parsedAtts = parseJson(row.attachments_json, []);
+      const parsedParams = parseJson(row.params_json, null);
       confirmTaskMap.set(row.id, {
         id: row.id,
+        run_id: row.run_id,
+        step_index: row.step_index,
+        params: parsedParams,
         to_agent_id: row.to_agent_id,
         state: row.state,
         receipt: parsedReceipt,
@@ -272,8 +284,19 @@ function _hydratePendingConfirmRuns(store, confirmRuns = []) {
     }
   }
 
+  // 分页请求没有首页快照，按页一次性加载助手与设备。
+  const reviewContext = confirmRuns.some((r) => r.step_states?.some((ss) => ss?.status === "waiting_confirm"))
+    ? buildOwnerReviewContext(confirmRuns, store, {
+        taskMap: confirmTaskMap,
+        agentMap: agentMap ?? new Map(store.listAgents({ includeControllers: true }).map((a) => [a.id, a])),
+        deviceMap: deviceMap ?? new Map(store.listDevices().map((d) => [d.id, d])),
+      })
+    : null;
+
   return confirmRuns.map((r) => {
-    const decorated = decorateWorkflowRunForOwnerReview(r, store);
+    const decorated = reviewContext
+      ? decorateWorkflowRunForOwnerReview(r, store, reviewContext)
+      : r;
     const curIdx = Number(decorated.current_step_index ?? 0);
     const states = Array.isArray(decorated.step_states) ? decorated.step_states : [];
     const previewTaskIds = [
@@ -631,11 +654,13 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     };
   });
 
-  const controllers = store.listAgents({ kind: "controller" }).map((c) => ({
+  const controllersRaw = store.listAgents({ kind: "controller" });
+  const controllers = controllersRaw.map((c) => ({
     id: c.id,
     name: c.name,
     revoked: !c.enabled || Boolean(c.metadata?.revoked_at),
   }));
+  const reviewAgentMap = new Map([...agentsRaw, ...controllersRaw].map((a) => [a.id, a]));
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
   // 查询层分池 200 条快照：先拉取手动活跃/待办/异常线程，再补普通手动线程与定时线程，
@@ -893,7 +918,14 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   const pausedErrorTotal = wfPendingCountMap.get("paused_error") || 0;
   const waitingConfirmPage = _queryPendingConfirmRuns(store, "waiting_confirm", { limit: PENDING_CONFIRM_PER_STATE_CAP });
   const pausedErrorPage = _queryPendingConfirmRuns(store, "paused_error", { limit: PENDING_CONFIRM_PER_STATE_CAP });
-  const pendingConfirms = _hydratePendingConfirmRuns(store, [...waitingConfirmPage.items, ...pausedErrorPage.items]);
+  const pendingConfirms = _hydratePendingConfirmRuns(
+    store,
+    [...waitingConfirmPage.items, ...pausedErrorPage.items],
+    {
+      agentMap: reviewAgentMap,
+      deviceMap: devMap,
+    }
+  );
 
   const pendingContextTotal = Number(
     _storeStmt(

@@ -10,7 +10,7 @@ import {
   redactSensitiveDisplayText,
   resolveTaskFailureInfo,
 } from "../thread-view-model.js";
-import { actorDisplayName, copyText, escapeHtml, isScriptAgent, showToast } from "../utils.js";
+import { actorDisplayName, copyText, escapeHtml, renderAttachmentsBar, showToast } from "../utils.js";
 
 // 草稿按「runId::stepIndex::reviewRef」严格隔离，防止跨步骤或跨交付版本串用。
 const wfConfirmDrafts = new Map();
@@ -128,7 +128,7 @@ function isConflictError(err) {
   const status = Number(err?.status || 0);
   const code = String(err?.code || "").toLowerCase();
   if (status === 409) return true;
-  return /stale_review_ref|review_ref_conflict|review_ref_mismatch|step_not_waiting_confirm|invalid_step_state|delivery_incomplete|downstream_already_started/.test(code);
+  return /^(review_ref_mismatch|invalid_step_state|delivery_incomplete|downstream_already_started)$/.test(code);
 }
 
 function collectWaitingConfirmSteps(run) {
@@ -224,52 +224,95 @@ function resolveNextStepAction(run, stepIndex) {
   };
 }
 
-function resolveCannotReviseReason(step, stepState, stepTasks, agentMap) {
-  const rawServerReason = String(
-    stepState?.revise_block_reason ||
-    stepState?.revise_blocked_reason ||
-    stepState?.cannot_revise_reason ||
-    stepState?.revise_reason ||
-    ""
-  ).trim();
-  const blockCode = String(stepState?.revise_block_code || "").trim();
-  if (rawServerReason || blockCode) {
-    return isEn() && blockCode
-      ? translateErrorMessage(rawServerReason, blockCode)
-      : localizeHubSystemText(rawServerReason);
+function buildDisabledAttrs({ disconnected = false, busy = false, missingRef = false } = {}) {
+  if (!disconnected && !busy && !missingRef) return "";
+  if (missingRef) return "disabled";
+  if (busy) return 'disabled data-busy-disabled="1"';
+  return 'disabled data-offline-disabled="1"';
+}
+
+export function syncActionButtonDisabled(btn, { disconnected = false, busy = false, missingRef = false } = {}) {
+  if (!btn) return;
+  const getAttr = (k) => (typeof btn.getAttribute === "function" ? btn.getAttribute(k) : null);
+  const setAttr = (k, v) => btn.setAttribute?.(k, v);
+  const removeAttr = (k) => btn.removeAttribute?.(k);
+
+  if (disconnected) {
+    if (!btn.disabled) {
+      btn.disabled = true;
+      setAttr("data-offline-disabled", "1");
+    } else if (busy && getAttr("data-offline-disabled") !== "1") {
+      setAttr("data-busy-disabled", "1");
+    }
+    if (getAttr("data-orig-title") === null) {
+      setAttr("data-orig-title", getAttr("title") || "");
+      setAttr("title", tr("连接已中断，恢复并核对最新状态后再操作", "Disconnected. Reconnect and verify state before taking action."));
+    }
+    return;
   }
 
-  const round = Math.max(1, Number(stepState?.round || 1));
-  const maxRounds = Math.max(1, Number(stepState?.max_rounds || step?.max_rounds || DEFAULT_MAX_REVISE_ROUNDS));
-  if (round >= maxRounds) {
+  if (getAttr("data-orig-title") !== null) {
+    const orig = getAttr("data-orig-title");
+    if (orig) setAttr("title", orig);
+    else removeAttr("title");
+    removeAttr("data-orig-title");
+  }
+
+  const offlineOwned = getAttr("data-offline-disabled") === "1";
+  const busyOwned = getAttr("data-busy-disabled") === "1";
+  if (offlineOwned) removeAttr("data-offline-disabled");
+
+  if (missingRef) {
+    if (busyOwned) removeAttr("data-busy-disabled");
+    btn.disabled = true;
+  } else if (busy) {
+    setAttr("data-busy-disabled", "1");
+    btn.disabled = true;
+  } else if (offlineOwned || busyOwned) {
+    // 仅解除因断线或本组件 busy 锁定而禁用的按钮，避免重连后误放开原本已被禁用的按钮。
+    if (busyOwned) removeAttr("data-busy-disabled");
+    btn.disabled = false;
+  }
+}
+
+export function updateWorkflowActionDisabledState(container, { prefix = "wf", pollConnected = true } = {}) {
+  if (!container || typeof container.querySelectorAll !== "function") return;
+  const disconnected = !pollConnected;
+  const attrs = ["confirm", "revise", "retry", "skip", "cancel"].map((action) => `data-${prefix}-${action}`);
+  container.querySelectorAll(attrs.map((attr) => `[${attr}]`).join(", ")).forEach((btn) => {
+    const attr = attrs.find((key) => btn.getAttribute(key));
+    if (!attr) return;
+    const wfRunId = btn.getAttribute(attr);
+    const rawStepIdx = btn.getAttribute("data-wf-step-index");
+    const wfStepIdx = rawStepIdx ? Number(rawStepIdx) : null;
+    const wfReviewRef = btn.getAttribute("data-wf-review-ref") || "";
+    const missingRef = (attr === attrs[0] || attr === attrs[1]) && !wfReviewRef.trim();
+    const busy = Boolean(wfRunId && isWorkflowActionBusy(wfRunId, wfStepIdx, wfReviewRef));
+    syncActionButtonDisabled(btn, { disconnected, busy, missingRef });
+  });
+}
+
+function resolveCannotReviseReason(stepState) {
+  const rawServerReason = String(stepState?.revise_block_reason || "").trim();
+  const blockCode = String(stepState?.revise_block_code || "").trim();
+  if (rawServerReason) {
+    if (!isEn()) return rawServerReason;
+    const localized = localizeHubSystemText(rawServerReason);
+    // 后端新增的能力变化原因若暂未被前端逐句翻译，避免在英文界面泄漏中文，回退到错误码或通用英文提示。
+    if (localized && !/[\u4e00-\u9fff]/.test(localized)) return localized;
+  }
+  if (isEn() && blockCode) {
+    const mapped = translateErrorMessage("", blockCode);
+    if (mapped && mapped !== "Request failed.") return mapped;
+  }
+  if (blockCode) {
     return isEn()
-      ? `Reached the ${maxRounds}-round limit for this step. You can confirm it or stop the workflow.`
-      : `已达到本步最多 ${maxRounds} 轮修改上限，仍可确认继续或终止协作。`;
-  }
-  if (Array.isArray(step?.branches) && step.branches.length > 0) {
-    return tr(
-      "此步骤包含异构分支，暂不支持一键修改；你仍可确认继续或终止后重新派单。",
-      "One-click revision is unavailable for steps with heterogeneous branches. You can still confirm or stop and re-dispatch."
-    );
-  }
-  const agents = Array.isArray(step?.agents) ? step.agents : [];
-  if (agents.length > 1 || (Array.isArray(stepTasks) && stepTasks.length > 1)) {
-    return tr(
-      "此步骤包含多位并行执行者，暂不支持一键修改；你仍可确认继续或终止后重新派单。",
-      "One-click revision is unavailable for multi-agent parallel steps. You can still confirm or stop and re-dispatch."
-    );
-  }
-  const singleId = stepTasks?.[0]?.to_agent_id || agents[0] || "";
-  const singleAg = singleId && agentMap instanceof Map ? agentMap.get(singleId) : singleId && agentMap ? agentMap[singleId] : null;
-  if (singleAg && isScriptAgent(singleAg)) {
-    return tr(
-      "固定脚本步骤不支持一键修改；你仍可确认继续或终止后重新派单。",
-      "One-click revision is unavailable for script shortcut steps. You can still confirm or stop and re-dispatch."
-    );
+      ? `One-click revision is unavailable for this step (${blockCode}). You can still confirm or stop and re-dispatch.`
+      : `当前步骤暂不支持一键修改（${blockCode}），你仍可确认继续或终止后重新派单。`;
   }
   return tr(
-    "当前步骤不支持一键修改（可能含脚本、多助手/分支、已达轮次上限、下游已执行或曾涉及高危审批/外部写风险）。你仍可确认继续，或终止后重新派单。",
-    "One-click revision is unavailable for this step (e.g., script, multi-agent/branch, round limit, downstream already started, or approval/external-write risk). You can still confirm or stop and re-dispatch."
+    "当前步骤不支持一键修改，你仍可确认继续或终止后重新派单。",
+    "One-click revision is unavailable for this step. You can still confirm or stop and re-dispatch."
   );
 }
 
@@ -351,7 +394,9 @@ function renderWaitingStepCard(
   const conflictKey = makeStepConflictKey(id, stepIndex);
   const conflict = wfConflictDrafts.get(conflictKey) || null;
   const stepBusy = isStepBusy(id, stepIndex, reviewRef);
-  const disabledAttr = !pollConnected || stepBusy ? "disabled" : "";
+  const inputDisabledAttr = !pollConnected || stepBusy ? "disabled" : "";
+  const confirmBtnDisabledAttrs = buildDisabledAttrs({ disconnected: !pollConnected, busy: stepBusy, missingRef: !reviewRef });
+  const reviseBtnDisabledAttrs = buildDisabledAttrs({ disconnected: !pollConnected, busy: stepBusy });
   const stepName = localizeHubSystemText(step?.name || stepState?.name || "") || (en ? `Step ${stepIndex + 1}` : `第 ${stepIndex + 1} 步`);
   const serialTotal = getReliableWorkflowStepTotal(run);
   const stepHeading = serialTotal
@@ -393,6 +438,16 @@ function renderWaitingStepCard(
         </div>`
       : "";
 
+  const stepAttachments = [];
+  if (multiWaiting) {
+    for (const t of stepTasks) {
+      for (const att of t?.receipt?.attachments || t?.attachments || []) {
+        stepAttachments.push(att);
+      }
+    }
+  }
+  const stepAttsHtml = stepAttachments.length ? renderAttachmentsBar(stepAttachments) : "";
+
   const conflictHtml = conflict
     ? `<div class="wf-conflict-banner" role="alert" data-wf-conflict="${escapeHtml(conflictKey)}">
         <div class="wf-conflict-head">
@@ -432,7 +487,7 @@ function renderWaitingStepCard(
               data-wf-run-id="${escapeHtml(id)}"
               data-wf-step-index="${stepIndex}"
               data-wf-review-ref="${escapeHtml(reviewRef)}"
-              ${disabledAttr}
+              ${inputDisabledAttr}
             />
             <button
               type="button"
@@ -441,11 +496,11 @@ function renderWaitingStepCard(
               data-wf-step-index="${stepIndex}"
               data-wf-review-ref="${escapeHtml(reviewRef)}"
               data-wf-step-key="${escapeHtml(stepKey)}"
-              ${disabledAttr}
+              ${reviseBtnDisabledAttrs}
             >${tr("提出修改意见", "Request Revision")}</button>
           </div>
         </div>`
-      : `<div class="wf-revise-disabled-note">${escapeHtml(resolveCannotReviseReason(step, stepState, stepTasks, agentMap))}</div>`;
+      : `<div class="wf-revise-disabled-note">${escapeHtml(resolveCannotReviseReason(stepState))}</div>`;
 
   return `
     <div class="wf-review-step" data-wf-step-group="${escapeHtml(stepKey)}" data-wf-step-index="${stepIndex}" data-wf-review-ref="${escapeHtml(reviewRef)}">
@@ -461,6 +516,7 @@ function renderWaitingStepCard(
         </div>
       </div>
       ${deliveryHtml}
+      ${stepAttsHtml}
       ${conflictHtml}
       ${missingRefHtml}
       <div class="wf-action-bar">
@@ -487,7 +543,7 @@ function renderWaitingStepCard(
           data-wf-step-key="${escapeHtml(stepKey)}"
           data-wf-action-kind="${escapeHtml(nextInfo.actionKind)}"
           data-wf-last-step="${nextInfo.actionKind === "confirm_complete" ? "1" : "0"}"
-          ${!reviewRef || !pollConnected || stepBusy ? "disabled" : ""}
+          ${confirmBtnDisabledAttrs}
         >
           ${uiIcon("check", 12)} ${escapeHtml(nextInfo.buttonLabel)}
         </button>
@@ -517,7 +573,7 @@ export function renderWorkflowActionControls(
   const id = String(run.id || "");
   const effectiveConnected = pollConnected !== undefined ? Boolean(pollConnected) : store.pollConnected !== false;
   const runBusy = wfInFlightKeys.has(`run:${id}`);
-  const runDisabledAttr = !effectiveConnected || runBusy ? "disabled" : "";
+  const runDisabledAttr = buildDisabledAttrs({ disconnected: !effectiveConnected, busy: runBusy });
   const curIdx = Number(run.current_step_index ?? 0);
   const waitingEntries = collectWaitingConfirmSteps(run);
 
@@ -641,23 +697,24 @@ async function runLockedAction(btn, lockKey, busyLabel, fn, { scopeSelector = "[
   buttons.forEach((b) => {
     b.disabled = true;
   });
+  function restoreButtons() {
+    buttons.forEach((b, i) => {
+      b.disabled = prevDisabled[i] || !store.pollConnected;
+      if (!store.pollConnected && !prevDisabled[i]) b.setAttribute?.("data-offline-disabled", "1");
+    });
+    btn.innerHTML = origHtml;
+  }
   btn.textContent = busyLabel;
   try {
     const outcome = await fn();
     if (outcome?.cancelled) {
-      buttons.forEach((b, i) => {
-        b.disabled = store.pollConnected ? prevDisabled[i] : true;
-      });
-      btn.innerHTML = origHtml;
+      restoreButtons();
     }
   } catch (err) {
     if (isConflictError(err) && typeof onConflict === "function") {
       await onConflict(err);
     } else {
-      buttons.forEach((b, i) => {
-        b.disabled = store.pollConnected ? prevDisabled[i] : true;
-      });
-      btn.innerHTML = origHtml;
+      restoreButtons();
       showToast(redactSensitiveDisplayText(err?.message || tr("操作失败", "Action failed")), true);
     }
   } finally {
@@ -819,8 +876,9 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
     btn.addEventListener("click", () => {
       const id = btn.getAttribute(`data-${prefix}-skip`);
       void runLockedAction(btn, `run:${id}`, tr("推进中...", "Advancing..."), async () => {
+        let res;
         try {
-          await api.skipWorkflow(id);
+          res = await api.skipWorkflow(id);
         } catch (err) {
           if (err?.code === "no_completed_output_to_skip") {
             if (
@@ -833,13 +891,20 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
             ) {
               return { cancelled: true };
             }
-            await api.skipWorkflow(id, { force: true });
+            res = await api.skipWorkflow(id, { force: true });
           } else {
             throw err;
           }
         }
         clearWorkflowActionDrafts(id);
-        showToast(tr("已跳过当前失败并推进下一步", "Skipped failed step and advanced"));
+        const nextStatus = res?.workflow_run?.status || res?.run?.status || "";
+        showToast(
+          nextStatus === "waiting_confirm"
+            ? tr("已解除异常，请确认当前交付后继续", "Issue cleared — please confirm the current delivery to continue")
+            : nextStatus === "completed"
+              ? tr("已跳过当前失败，协作已完成", "Skipped failed step — workflow completed")
+              : tr("已跳过当前失败并推进下一步", "Skipped failed step and advanced")
+        );
         await reloadFn?.();
         return { cancelled: false };
       });

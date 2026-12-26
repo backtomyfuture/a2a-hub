@@ -6,7 +6,7 @@ import { resetScheduleModalState } from "../components/schedule-modal.js";
 import { bindTaskActionEvents } from "../components/task-actions.js";
 import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
-import { bindWorkflowActionEvents } from "../components/workflow-actions.js";
+import { bindWorkflowActionEvents, updateWorkflowActionDisabledState } from "../components/workflow-actions.js";
 import { isEn, tr } from "../i18n.js";
 import { setState, store } from "../state.js";
 import {
@@ -1847,6 +1847,7 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   `;
 
   restoreInteractionSnapshot(container, snap);
+  updateWorkflowActionDisabledState(container, { prefix: "wf", pollConnected: store.pollConnected });
   bindSidebarEvents(container, refreshFn);
   container.querySelector("[data-retry-load-thread]")?.addEventListener("click", () => {
     detailErrorState = { contextId: "", message: "" };

@@ -36,6 +36,7 @@ import {
 import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
+  reviewReceiptData,
   formatDeliverablesLine,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
@@ -81,6 +82,14 @@ import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import { validateGitBaseRef, validateWorkspaceIsolation, validateWorkspaceName } from "./workspace.mjs";
 
 export { ACTIVE_WORKFLOW_STATUSES, resolveEffectiveFlowAction };
+
+function mergeConfirmNotes(existingNote, newNote) {
+  const prev = String(existingNote || "").trim();
+  const next = String(newNote || "").trim();
+  if (!prev) return next;
+  if (!next || next === prev) return prev;
+  return `跳过说明：${prev}\n确认备注：${next}`;
+}
 
 export class WorkflowService {
   constructor(store, taskService, { fileStore = null } = {}) {
@@ -177,23 +186,31 @@ export class WorkflowService {
     return `${raw.slice(0, maxLen)}…`;
   }
 
-  _formatTaskHandoffBody(t, { maxPerTask = 16000, preferTransfer = true, fallbackError = false } = {}) {
+  _formatTaskHandoffBody(
+    t,
+    { maxPerTask = 16000, preferTransfer = true, fallbackError = false, includeReceiptData = false } = {}
+  ) {
     if (!t) return "";
+    const rawText = String(t.receipt?.text || "").trim();
+    const rawSummary = String(t.receipt?.summary || "").trim();
+    // 结构化原稿不可按字符节选，长内容由既有交接附件机制承载。
+    const data = includeReceiptData && (!rawText || t.params?.receipt_schema) && t.state === "completed" ? reviewReceiptData(t) : undefined;
+    const dataBlock = data === undefined ? "" : `结构化回执数据（receipt.data）：\n${JSON.stringify(data, null, 2)}`;
     const transfer =
       preferTransfer && t.state === "completed"
         ? normalizeReceiptTransfer(t.receipt?.transfer, { strict: false })
         : null;
     if (transfer) {
-      const summaryLine = String(t.receipt?.summary || "").trim();
       const transferLines = formatReceiptTransferLines(transfer, {
         agentId: t.to_agent_id,
         taskId: t.id,
       });
       const delivLine = formatDeliverablesLine(t);
-      const fullTextLen = String(t.receipt?.text || "").trim().length;
+      const fullTextLen = rawText.length;
       const parts = [];
-      if (summaryLine) parts.push(`摘要：${summaryLine}`);
+      if (rawSummary) parts.push(`摘要：${rawSummary}`);
       parts.push(...transferLines);
+      if (dataBlock) parts.push(dataBlock);
       if (delivLine) parts.push(delivLine);
       if (fullTextLen > 0) {
         parts.push(
@@ -202,19 +219,17 @@ export class WorkflowService {
       }
       return parts.join("\n");
     }
-    const raw = String(
-      t.receipt?.text || t.receipt?.summary || (fallbackError ? t.error_message : "") || ""
-    ).trim();
+    const raw = rawText || rawSummary || (fallbackError ? String(t.error_message || "").trim() : "");
     const text = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
     // 交付物（PR/文档链接）随正文交接，与 Coordinator 口径一致；仅交交付物的回执也不会丢失
-    return [text, formatDeliverablesLine(t)].filter(Boolean).join("\n");
+    return [text, dataBlock, formatDeliverablesLine(t)].filter(Boolean).join("\n");
   }
 
-  _formatTasksOutput(tasks, { maxPerTask = 16000, preferTransfer = true } = {}) {
+  _formatTasksOutput(tasks, { maxPerTask = 16000, preferTransfer = true, includeReceiptData = false } = {}) {
     const validTasks = tasks.filter((t) => t && t.state === "completed" && evaluateReceiptQuality(t) !== "empty");
     const parts = [];
     for (const t of validTasks) {
-      const body = this._formatTaskHandoffBody(t, { maxPerTask, preferTransfer });
+      const body = this._formatTaskHandoffBody(t, { maxPerTask, preferTransfer, includeReceiptData });
       const label = this._agentDisplayName(t.to_agent_id);
       if (validTasks.length <= 1) {
         if (body) parts.push(body);
@@ -268,7 +283,8 @@ export class WorkflowService {
         }
       }
       if (Array.isArray(reviewTasks) && reviewTasks.length) {
-        const reviewOutput = this._formatTasksOutput(reviewTasks, { maxPerTask: 12000 });
+        // 与事务内 _buildStepInput 保持完全相同的格式化参数，确保锁外预暂存的长 JSON 原稿可被直接复用。
+        const reviewOutput = this._formatTasksOutput(reviewTasks, { maxPerTask: 12000, includeReceiptData: true });
         if (reviewOutput && reviewOutput.length > HANDOFF_INLINE_LIMIT) {
           const pkg = prepareHandoffPackage(this.fileStore, {
             handoffText: reviewOutput,
@@ -739,7 +755,7 @@ export class WorkflowService {
     }
 
     if (Array.isArray(reviewTasks) && reviewTasks.length) {
-      const reviewOutput = this._formatTasksOutput(reviewTasks, { maxPerTask: 12000 });
+      const reviewOutput = this._formatTasksOutput(reviewTasks, { maxPerTask: 12000, includeReceiptData: true });
       const revAttRes = this._collectValidTaskAttachments(reviewTasks, {
         contextId: run.context_id,
         allowedInitFileIds,
@@ -1014,6 +1030,7 @@ export class WorkflowService {
           gate_blocked: false,
           flow_action: "",
           skip_reason: "",
+          // 新一轮派发（含 revise）会替换旧交付及其跳过/门控状态，不沿用上一轮的跳过备注。
           confirm_note: "",
           feedback: feedback || "",
           error: "",
@@ -2670,10 +2687,12 @@ export class WorkflowService {
         }
 
         const cleanNote = String(note || "").trim();
+        // 空确认保留此前 skip 写入的说明；两者均有且不同则按时间顺序并列保留。
+        const effectiveNote = mergeConfirmNotes(stepStates[targetIdx].confirm_note, cleanNote);
         stepStates[targetIdx] = {
           ...stepStates[targetIdx],
           status: "completed",
-          confirm_note: cleanNote,
+          confirm_note: effectiveNote,
           completed_at: stepStates[targetIdx].completed_at || Date.now(),
         };
         // DAG 下严禁硬编码 status="running"，交由 _advanceOrComplete 统一推导权威聚合状态，避免踩踏并发 waiting_confirm/paused_error
@@ -2681,7 +2700,7 @@ export class WorkflowService {
           step_states: stepStates,
           ...(!isDag ? { error_message: null } : {}),
         });
-        const res = this._advanceOrComplete(updated, { confirmNote: cleanNote, preStagedByStep: preStaged.byStep });
+        const res = this._advanceOrComplete(updated, { confirmNote: effectiveNote, preStagedByStep: preStaged.byStep });
         if (res.run && res.run.status !== run.status && res.run.status !== "completed" && res.run.status !== "running") {
           this._syncScheduleActivity(res.run, res.run.status);
         }

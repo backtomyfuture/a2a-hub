@@ -3796,7 +3796,7 @@ export class TaskService {
             curTaskIds.includes(task.id);
           if (!isCurrentStepTask) {
             throw makeHttpError(
-              "该任务属于多步协作的旧轮次或非当前暂停步骤，请在协作横幅中使用「退回修改」或「重试失败项」",
+              "该任务属于多步协作的旧轮次或非当前暂停步骤，请在协作横幅中使用「提出修改意见」或「重试失败项」",
               409,
               "obsolete_workflow_task"
             );
