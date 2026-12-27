@@ -212,7 +212,7 @@ function renderDoctorBody(report, { loading = false, error = "" } = {}) {
               .map((c) => {
                 const levelKey = String(c.level || "INFO").trim().toUpperCase();
                 const meta = doctorLevelMeta(levelKey);
-                return `<div class="row" style="align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">
+                return `<div class="row" style="align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"${c.category ? ` data-doctor-category="${escapeHtml(c.category)}"` : ""}${c.code ? ` data-doctor-code="${escapeHtml(c.code)}"` : ""}>
                   <span class="pill ${meta.cls}" style="flex-shrink:0">${escapeHtml(meta.label)}</span>
                   <span style="word-break:break-word">${escapeHtml(localizeHubSystemText(c.message || ""))}</span>
                 </div>`;

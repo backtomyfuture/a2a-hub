@@ -792,6 +792,7 @@ export class DeviceDaemon {
     imessageWakeEnabled = undefined,
     imessageSenderFn = sendMacImessage,
     collectDoctorReportFn = undefined,
+    probeLoginFn = undefined,
     warmPool = null,
     maxWarmWorkers = 4,
     warmIdleTtlMs = 5 * 60_000,
@@ -863,6 +864,8 @@ export class DeviceDaemon {
     this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
     this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
+    // 未显式注入时，仅真实 runner 默认执行内置 CLI 登录探测，避免单测误调本机真实 CLI。
+    this.probeLoginFn = probeLoginFn;
     this._appEnvInitialized = false;
     this._lastCliDirEnvSig = "";
     this._refreshAppEnvState();
@@ -1834,6 +1837,10 @@ export class DeviceDaemon {
     if (this._doctorInFlight) return await this._doctorInFlight;
     const run = (async () => {
       try {
+        const effectiveProbeLoginFn =
+          this.probeLoginFn !== undefined
+            ? this.probeLoginFn
+            : (this.runner !== runDetachedCommand ? null : undefined);
         const raw = await this.collectDoctorReportFn({
           configDir: this.configDir,
           env: this._effectiveCliEnv(),
@@ -1842,6 +1849,7 @@ export class DeviceDaemon {
           fsImpl: this.fsImpl,
           skipHubProbe: true,
           requestId,
+          ...(effectiveProbeLoginFn !== undefined ? { probeLoginFn: effectiveProbeLoginFn } : {}),
         });
         const sanitized = sanitizeDoctorReport({ ...(raw || {}), request_id: requestId });
         if (typeof this.client?.reportDoctorReport === "function") {

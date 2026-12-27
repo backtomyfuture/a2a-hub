@@ -10,11 +10,76 @@ import {
   REMOTE_EDITABLE_ENV_KEYS,
 } from "./node-config.mjs";
 import { redactSensitiveText } from "./receipt.mjs";
+import { isEnLocale } from "./i18n.mjs";
 import { validateImessageTarget } from "./wake-channels.mjs";
 
 export const MAX_DOCTOR_CHECKS = 50;
 export const MAX_DOCTOR_MESSAGE_LEN = 240;
 export const MAX_SETTINGS_TARGETS = 64;
+
+export const ALLOWED_LOGIN_CLIS = Object.freeze(new Set(["claude", "codex"]));
+export const ALLOWED_LOGIN_STATUS_CODES = Object.freeze(
+  new Set(["logged_in", "login_required", "unknown"])
+);
+
+const LOGIN_DOCTOR_LABELS = Object.freeze({
+  claude: "Claude Code",
+  codex: "Codex CLI",
+  "": "CLI",
+});
+
+const LOGIN_DOCTOR_ZH_TEXT = Object.freeze({
+  logged_in: {
+    claude: "已登录（登录不代表当前有可用额度）",
+    codex: "已登录（登录不代表当前有可用额度）",
+    "": "已登录（登录不代表当前有可用额度）",
+  },
+  login_required: {
+    claude: "需登录；请在本机终端运行 claude auth login 完成登录（登录不代表当前有可用额度）",
+    codex: "需登录；请在本机终端运行 codex login 完成登录（登录不代表当前有可用额度）",
+    "": "需登录；请在本机终端重新登录后重试（登录不代表当前有可用额度）",
+  },
+  unknown: {
+    claude: "暂无法确认；请确认本机 CLI 版本支持 auth status 后在终端检查（登录不代表当前有可用额度）",
+    codex: "暂无法确认；请确认本机 CLI 版本支持 login status 后在终端检查（登录不代表当前有可用额度）",
+    "": "暂无法确认；请在本机终端检查登录状态（登录不代表当前有可用额度）",
+  },
+});
+
+const LOGIN_DOCTOR_EN_TEXT = Object.freeze({
+  logged_in: {
+    claude: "Signed in (signed-in status does not guarantee available quota).",
+    codex: "Signed in (signed-in status does not guarantee available quota).",
+    "": "Signed in (signed-in status does not guarantee available quota).",
+  },
+  login_required: {
+    claude: "Sign-in required. Run `claude auth login` in a local terminal (signed-in status does not guarantee available quota).",
+    codex: "Sign-in required. Run `codex login` in a local terminal (signed-in status does not guarantee available quota).",
+    "": "Sign-in required. Sign in again in a local terminal and retry (signed-in status does not guarantee available quota).",
+  },
+  unknown: {
+    claude: "Unable to confirm. Check that the local CLI supports `auth status` and retry in a local terminal (signed-in status does not guarantee available quota).",
+    codex: "Unable to confirm. Check that the local CLI supports `login status` and retry in a local terminal (signed-in status does not guarantee available quota).",
+    "": "Unable to confirm. Check login status in a local terminal (signed-in status does not guarantee available quota).",
+  },
+});
+
+const EN_LOGIN_MESSAGE_PREFIX_RE = /^(?:Claude Code|Codex CLI|CLI)(?: \(#\d+\))? login status:/;
+
+export function formatCliLoginDoctorMessage({ cli = "", code = "unknown", locale = "zh-CN", slot = 0 } = {}) {
+  const normCli = ALLOWED_LOGIN_CLIS.has(String(cli || "").trim().toLowerCase())
+    ? String(cli || "").trim().toLowerCase()
+    : "";
+  const normCode = ALLOWED_LOGIN_STATUS_CODES.has(String(code || "").trim().toLowerCase())
+    ? String(code || "").trim().toLowerCase()
+    : "unknown";
+  const normSlot = Number.isInteger(slot) && slot >= 2 && slot <= MAX_DOCTOR_CHECKS ? slot : 0;
+  const label = `${LOGIN_DOCTOR_LABELS[normCli]}${normSlot ? ` (#${normSlot})` : ""}`;
+  if (isEnLocale(locale)) {
+    return `${label} login status: ${LOGIN_DOCTOR_EN_TEXT[normCode][normCli]}`;
+  }
+  return `${label} 登录状态：${LOGIN_DOCTOR_ZH_TEXT[normCode][normCli]}`;
+}
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(["imessage", "worker_enabled", "worker_transcript_excerpts"]);
 const ALLOWED_IMESSAGE_KEYS = new Set(["enabled", "targets"]);
@@ -204,7 +269,7 @@ export function redactDoctorMessage(raw, maxLen = MAX_DOCTOR_MESSAGE_LEN) {
 // 清洗并双重脱敏设备 doctor 自检报告（设备上报前与 Hub 接收时各跑一次，限制条数与单条长度）。
 export function sanitizeDoctorReport(
   raw,
-  { requestId = "", maxChecks = MAX_DOCTOR_CHECKS, maxMessageLen = MAX_DOCTOR_MESSAGE_LEN, now = Date.now() } = {}
+  { requestId = "", maxChecks = MAX_DOCTOR_CHECKS, maxMessageLen = MAX_DOCTOR_MESSAGE_LEN, now = Date.now(), locale = "" } = {}
 ) {
   const src = isPlainObject(raw) ? raw : {};
   const rawChecks = Array.isArray(src.checks) ? src.checks : [];
@@ -220,6 +285,35 @@ export function sanitizeDoctorReport(
     const level = ALLOWED_DOCTOR_LEVELS.has(rawLevel) ? rawLevel : "INFO";
     const rawCat = String(item.category || "general").trim().toLowerCase();
     const category = SAFE_CATEGORY_RE.test(rawCat) ? rawCat : "general";
+    if (category === "login") {
+      // 登录检查项一律按白名单 cli/code 重建固定文案，绝不透传原始输出、邮箱、组织、路径、令牌或异常信息。
+      const rawCli = String(item.cli || "").trim().toLowerCase();
+      const cli = ALLOWED_LOGIN_CLIS.has(rawCli) ? rawCli : "";
+      const rawCode = String(item.code || "").trim().toLowerCase();
+      const code = ALLOWED_LOGIN_STATUS_CODES.has(rawCode) ? rawCode : "unknown";
+      const rawSlot = Number(item.slot);
+      const slot = Number.isInteger(rawSlot) && rawSlot >= 2 && rawSlot <= MAX_DOCTOR_CHECKS ? rawSlot : 0;
+      const rawMsg = String(item.message !== undefined ? item.message : item.msg ?? "");
+      const useEn = locale ? isEnLocale(locale) : EN_LOGIN_MESSAGE_PREFIX_RE.test(rawMsg.trim());
+      const fixedLevel = code === "logged_in" ? "OK" : "WARN";
+      const message = formatCliLoginDoctorMessage({
+        cli,
+        code,
+        locale: useEn ? "en" : "zh-CN",
+        slot,
+      });
+      checks.push({
+        level: fixedLevel,
+        category: "login",
+        ...(cli ? { cli } : {}),
+        code,
+        ...(slot ? { slot } : {}),
+        message,
+      });
+      if (fixedLevel === "OK") summary.ok += 1;
+      else summary.warn += 1;
+      continue;
+    }
     const message = redactDoctorMessage(item.message !== undefined ? item.message : item.msg, maxMessageLen);
     if (!message) continue;
     checks.push({ level, category, message });

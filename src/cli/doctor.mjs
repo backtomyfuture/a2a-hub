@@ -1,12 +1,14 @@
 // 只读健康自检（ah doctor）。
 // 检查配置完整性、密钥文件权限、SQLite 数据库与 Hub 连通性，绝不修改任何状态。
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
+  isStandardBuiltinWorkerTemplate,
   isT3Worker,
   loadConfigJson,
   loadOwnerToken,
@@ -16,20 +18,32 @@ import {
   readLiveHubUrl,
   resolveNoDeviceSetting,
   resolveT3SettingsPath,
+  resolveWorkerCliSpec,
   validateWorkerCommand,
   whichBinary,
 } from "../core/config.mjs";
 import { inspectT3McpStatus } from "../core/t3-mcp-auth.mjs";
 import {
   readNodeAppEnvState,
+  resolveEffectiveCliEnv,
   resolveImessageWakeEnabled,
   resolveRemoteDeviceSettingsWithSource,
 } from "../core/node-config.mjs";
 import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
-import { buildProcEnv, resolveNodeCmdShim, splitCommandLine } from "../core/proc.mjs";
+import {
+  buildProcEnv,
+  createBoundedCapture,
+  killProcessGroup,
+  resolveNodeCmdShim,
+  splitCommandLine,
+} from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
-import { sanitizeDoctorReport } from "../core/device-settings.mjs";
+import {
+  ALLOWED_LOGIN_STATUS_CODES,
+  formatCliLoginDoctorMessage,
+  sanitizeDoctorReport,
+} from "../core/device-settings.mjs";
 import { isEnLocale, localizeHubSystemText } from "../core/i18n.mjs";
 import { parseImessageWakeTargets } from "../core/wake-channels.mjs";
 
@@ -152,6 +166,502 @@ async function defaultProbeT3Worker(binPath, worker, { env = process.env, homeDi
   });
 }
 
+export const LOGIN_PROBE_TIMEOUT_MS = 3000;
+export const LOGIN_PROBE_MAX_CONCURRENCY = 4;
+const LOGIN_PROBE_KILL_GRACE_MS = 200;
+const LOGIN_PROBE_FORCE_RESOLVE_MS = 100;
+const LOGIN_PROBE_DRAIN_GRACE_MS = 150;
+const LOGIN_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
+const WIN_UNSAFE_BATCH_PATH_RE = /[\r\n"&|<>^%]/;
+const UNSUPPORTED_SUBCOMMAND_RE =
+  /\b(?:unknown|unrecognized|invalid|unexpected)\s+(?:command|subcommand|option|flag|argument)\b|\bdid you mean\b|\bcommand not found\b|\btoo many arguments\b|^\s*usage:\s*(?:claude|codex)\b/im;
+
+const LOGIN_PROBE_ARGS = Object.freeze({
+  claude: Object.freeze(["auth", "status"]),
+  codex: Object.freeze(["login", "status"]),
+});
+
+const LOGIN_ENV_KEYS = Object.freeze({
+  claude: Object.freeze([
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+  ]),
+  codex: Object.freeze([
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "CODEX_HOME",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+  ]),
+});
+
+function getEnvValueCaseAware(env, key, isWin = false) {
+  if (!env || typeof env !== "object") return "";
+  if (!isWin) return env[key] === undefined ? "" : String(env[key]);
+  const upper = key.toUpperCase();
+  const found = Object.keys(env).find((k) => k.toUpperCase() === upper);
+  return found && env[found] !== undefined ? String(env[found]) : "";
+}
+
+// 构造跨平台登录探测 spawn 参数：直接执行固定子命令且优先用 resolveNodeCmdShim 解包 Windows .cmd，
+// 避免 POSIX shell 回退与 Windows cmd.exe DEP0190 参数拼接风险。
+export function buildCliLoginSpawnSpec(
+  cliKey,
+  binPath,
+  {
+    env = process.env,
+    homeDir = os.homedir(),
+    platform = process.platform,
+    fsImpl = fs,
+    execPath = process.execPath,
+  } = {}
+) {
+  const probeArgs = LOGIN_PROBE_ARGS[cliKey];
+  const resolvedBin = String(binPath || "").trim();
+  if (!probeArgs || !resolvedBin) return null;
+
+  const isWin = platform === "win32";
+  const procEnv = buildProcEnv(env, platform);
+  let cwd = homeDir || os.tmpdir();
+  try {
+    if (!fsImpl.statSync(cwd)?.isDirectory?.()) cwd = os.tmpdir();
+  } catch {
+    cwd = os.tmpdir();
+  }
+
+  if (isWin) {
+    const isBatch = /\.(?:cmd|bat)$/i.test(resolvedBin);
+    if (isBatch) {
+      const shim = resolveNodeCmdShim(resolvedBin, { fsImpl, execPath });
+      if (shim) {
+        return {
+          file: shim.node,
+          args: [...shim.args, ...probeArgs],
+          options: {
+            shell: false,
+            cwd,
+            env: procEnv,
+            detached: false,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        };
+      }
+      if (WIN_UNSAFE_BATCH_PATH_RE.test(resolvedBin)) return null;
+      return {
+        file: getEnvValueCaseAware(procEnv, "ComSpec", true) || "cmd.exe",
+        args: ["/d", "/c", resolvedBin, ...probeArgs],
+        options: {
+          shell: false,
+          cwd,
+          env: procEnv,
+          detached: false,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      };
+    }
+    return {
+      file: resolvedBin,
+      args: [...probeArgs],
+      options: {
+        shell: false,
+        cwd,
+        env: procEnv,
+        detached: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    };
+  }
+
+  return {
+    file: resolvedBin,
+    args: [...probeArgs],
+    options: {
+      shell: false,
+      cwd,
+      env: procEnv,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  };
+}
+
+// 严格解析 claude auth status / codex login status 输出，仅返回枚举状态码，丢弃一切账户与原始文本。
+export function parseCliLoginStatusOutput(
+  cliKey,
+  { code = null, signal = null, timedOut = false, stdout = "", stderr = "", truncated = false } = {}
+) {
+  if (
+    timedOut ||
+    signal ||
+    truncated ||
+    code === null ||
+    code === undefined ||
+    typeof code !== "number" ||
+    !Number.isInteger(code)
+  ) {
+    return "unknown";
+  }
+  const stdoutTrim = String(stdout || "").trim();
+  const stderrTrim = String(stderr || "").trim();
+
+  if (cliKey === "claude") {
+    if (stdoutTrim) {
+      try {
+        const parsed = JSON.parse(stdoutTrim);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (parsed.loggedIn === true) return code === 0 ? "logged_in" : "unknown";
+          if (parsed.loggedIn === false) return "login_required";
+        }
+        return "unknown";
+      } catch {
+        // 非 JSON 输出仅在非零退出且明确提示未登录（且非不支持子命令）时判需登录
+      }
+    }
+    if (code !== 0) {
+      const combined = `${stderrTrim}\n${stdoutTrim}`;
+      if (UNSUPPORTED_SUBCOMMAND_RE.test(combined)) return "unknown";
+      if (/^(?:not logged in|please (?:log ?in|sign ?in)|unauthenticated)\b/i.test(stdoutTrim || stderrTrim)) {
+        return "login_required";
+      }
+    }
+    return "unknown";
+  }
+
+  if (cliKey === "codex") {
+    const primary = stderrTrim || stdoutTrim;
+    if (code === 0) {
+      // 实测 Codex 0.180.0 成功信息输出在 stderr 且以 "Logged in" 开头。
+      if (/^logged in\b/i.test(stderrTrim)) return "logged_in";
+      if (!stderrTrim && /^logged in\b/i.test(stdoutTrim)) return "logged_in";
+      if (/^(?:not logged in|logged out)\b/i.test(primary)) return "login_required";
+      return "unknown";
+    }
+    const combined = `${stderrTrim}\n${stdoutTrim}`;
+    if (UNSUPPORTED_SUBCOMMAND_RE.test(combined)) return "unknown";
+    if (/^(?:not logged in|logged out)\b/i.test(stderrTrim)) return "login_required";
+    if (!stderrTrim && /^(?:not logged in|logged out)\b/i.test(stdoutTrim)) return "login_required";
+    return "unknown";
+  }
+
+  return "unknown";
+}
+
+// 按规范化真实二进制路径 + 相关登录环境变量哈希去重，避免保存或泄漏路径与密钥明文。
+export function buildLoginProbeDedupKey(
+  cliKey,
+  binPath,
+  { env = process.env, platform = process.platform, fsImpl = fs } = {}
+) {
+  const isWin = platform === "win32";
+  let realBin = String(binPath || "").trim();
+  try {
+    if (realBin && typeof fsImpl.realpathSync === "function") {
+      realBin = String(fsImpl.realpathSync(realBin) || realBin);
+    }
+  } catch {
+    // 注入假路径时回退原路径
+  }
+  const normBin = isWin || /^[A-Za-z]:[\\/]/.test(realBin) || realBin.includes("\\")
+    ? realBin.replace(/\\/g, "/").toLowerCase()
+    : realBin;
+  const keys = LOGIN_ENV_KEYS[cliKey] || [];
+  const envPairs = keys.map((k) => [k, getEnvValueCaseAware(env, k, isWin)]);
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify([cliKey, normBin, envPairs]), "utf8")
+    .digest("hex");
+}
+
+function probeProcessGroupState(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return "gone";
+  try {
+    process.kill(-pid, 0);
+    return "alive";
+  } catch (err) {
+    return err?.code === "EPERM" ? "eperm" : "gone";
+  }
+}
+
+function isProcessGroupAlive(pid) {
+  return probeProcessGroupState(pid) === "alive";
+}
+
+// 独立短超时（<=3s）只读执行登录状态检查，超限时短宽限 SIGTERM -> SIGKILL 并回收管道，仅返回固定状态码。
+export async function probeCliLoginStatus(
+  cliKey,
+  binPath,
+  {
+    env = process.env,
+    homeDir = os.homedir(),
+    platform = process.platform,
+    fsImpl = fs,
+    execPath = process.execPath,
+    spawnFn = spawn,
+    timeoutMs = LOGIN_PROBE_TIMEOUT_MS,
+    killGraceMs = LOGIN_PROBE_KILL_GRACE_MS,
+  } = {}
+) {
+  const spec = buildCliLoginSpawnSpec(cliKey, binPath, { env, homeDir, platform, fsImpl, execPath });
+  if (!spec) return { code: "unknown" };
+
+  const clampedTimeoutMs = Math.min(
+    LOGIN_PROBE_TIMEOUT_MS,
+    Math.max(50, Math.trunc(Number(timeoutMs) || LOGIN_PROBE_TIMEOUT_MS))
+  );
+  const clampedGraceMs = Math.min(
+    250,
+    Math.max(20, Math.trunc(Number(killGraceMs) || LOGIN_PROBE_KILL_GRACE_MS))
+  );
+
+  return await new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnFn(spec.file, spec.args, spec.options);
+    } catch {
+      resolve({ code: "unknown" });
+      return;
+    }
+
+    const outCap = createBoundedCapture(LOGIN_PROBE_MAX_OUTPUT_BYTES, 0);
+    const errCap = createBoundedCapture(LOGIN_PROBE_MAX_OUTPUT_BYTES, 0);
+    const usePosixGroup = process.platform !== "win32" && spec.options?.detached === true;
+    let settled = false;
+    let terminating = false;
+    let exitGroupSignaled = false;
+    let timedOut = false;
+    let exited = false;
+    let closed = false;
+    let exitCode = null;
+    let exitSignal = null;
+    let timeoutTimer = null;
+    let killTimer = null;
+    let forceTimer = null;
+    let exitDrainTimer = null;
+    let exitKillTimer = null;
+    let reapPollTimer = null;
+
+    const clearTimers = () => {
+      for (const timer of [timeoutTimer, killTimer, forceTimer, exitDrainTimer, exitKillTimer, reapPollTimer]) {
+        if (timer) clearTimeout(timer);
+      }
+      timeoutTimer = null;
+      killTimer = null;
+      forceTimer = null;
+      exitDrainTimer = null;
+      exitKillTimer = null;
+      reapPollTimer = null;
+    };
+
+    const dropStdio = () => {
+      for (const stream of [child.stdout, child.stderr]) {
+        try { stream?.destroy(); } catch { /* 已关闭 */ }
+      }
+    };
+
+    const killTree = (sig) => {
+      if (usePosixGroup || process.platform === "win32") {
+        killProcessGroup(child, sig, { exited });
+        return;
+      }
+      if (!exited) {
+        try { child.kill(sig); } catch { /* 已退出 */ }
+      }
+    };
+
+    const finish = (statusCode) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      resolve({
+        code: ALLOWED_LOGIN_STATUS_CODES.has(statusCode) ? statusCode : "unknown",
+      });
+    };
+
+    const resolveFromCaptured = (code, sig) => {
+      const outSnap = outCap.snapshot();
+      const errSnap = errCap.snapshot();
+      finish(
+        parseCliLoginStatusOutput(cliKey, {
+          code,
+          signal: sig,
+          timedOut,
+          stdout: outSnap.text,
+          stderr: errSnap.text,
+          truncated: Boolean(outSnap.truncation || errSnap.truncation),
+        })
+      );
+    };
+
+    // 发送 SIGKILL 后短轮询直到进程组彻底回收（ESRCH；兼容 macOS 退场瞬间瞬态 EPERM），
+    // 既确保返回前无残留孙进程，又守住 <=3.5s 总预算。
+    const finishAfterGroupReap = (onDone) => {
+      if (!usePosixGroup || probeProcessGroupState(child.pid) === "gone") {
+        onDone();
+        return;
+      }
+      const deadline = Date.now() + LOGIN_PROBE_FORCE_RESOLVE_MS;
+      const poll = () => {
+        if (settled) return;
+        if (probeProcessGroupState(child.pid) === "gone" || Date.now() >= deadline) {
+          onDone();
+          return;
+        }
+        reapPollTimer = setTimeout(poll, 10);
+      };
+      reapPollTimer = setTimeout(poll, 10);
+    };
+
+    const terminate = () => {
+      if (settled || terminating) return;
+      terminating = true;
+      if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
+      if (exitKillTimer) { clearTimeout(exitKillTimer); exitKillTimer = null; }
+      killTree("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        killTimer = null;
+        if (usePosixGroup && closed && !isProcessGroupAlive(child.pid)) {
+          dropStdio();
+          finish("unknown");
+          return;
+        }
+        killTree("SIGKILL");
+        dropStdio();
+        if (usePosixGroup) {
+          finishAfterGroupReap(() => finish("unknown"));
+          return;
+        }
+        if (exited) {
+          finish("unknown");
+          return;
+        }
+        forceTimer = setTimeout(() => {
+          finish("unknown");
+        }, LOGIN_PROBE_FORCE_RESOLVE_MS);
+      }, clampedGraceMs);
+    };
+
+    child.stdout?.on("data", (chunk) => outCap.push(chunk));
+    child.stderr?.on("data", (chunk) => errCap.push(chunk));
+    child.on("error", () => finish("unknown"));
+    child.on("exit", (code, sig) => {
+      if (settled) return;
+      // 即使已进入 terminating 也必须标记 exited，避免 Windows 对已退出的旧 PID 二次 taskkill。
+      if (!exited) {
+        exited = true;
+        exitCode = code;
+        exitSignal = sig;
+      }
+      if (terminating) return;
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+      // 孙进程仍占着 stdout/stderr 时短排空并清理同组残留，避免 doctor 卡死。
+      exitDrainTimer = setTimeout(() => {
+        if (settled || terminating) return;
+        exitDrainTimer = null;
+        if (!usePosixGroup) {
+          dropStdio();
+          resolveFromCaptured(exitCode, exitSignal);
+          return;
+        }
+        exitGroupSignaled = true;
+        killTree("SIGTERM");
+        exitKillTimer = setTimeout(() => {
+          if (settled) return;
+          exitKillTimer = null;
+          if (closed && !isProcessGroupAlive(child.pid)) {
+            dropStdio();
+            resolveFromCaptured(exitCode, exitSignal);
+            return;
+          }
+          killTree("SIGKILL");
+          dropStdio();
+          finishAfterGroupReap(() => resolveFromCaptured(exitCode, exitSignal));
+        }, LOGIN_PROBE_FORCE_RESOLVE_MS);
+      }, LOGIN_PROBE_DRAIN_GRACE_MS);
+    });
+    child.on("close", (code, sig) => {
+      closed = true;
+      // 已向 POSIX 进程组发信号且仍有同组孙进程存活时，保留 killTimer/exitKillTimer 等待清理完再返回。
+      if (usePosixGroup && (terminating || exitGroupSignaled) && isProcessGroupAlive(child.pid)) {
+        return;
+      }
+      resolveFromCaptured(exited ? exitCode : code, exited ? exitSignal : sig);
+    });
+
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      terminate();
+    }, clampedTimeoutMs);
+  });
+}
+
+// 按有界并发执行去重后的登录探测，并保持结果与目标发现顺序一致。
+export async function runCliLoginProbes(
+  targets,
+  {
+    probeFn = probeCliLoginStatus,
+    concurrency = LOGIN_PROBE_MAX_CONCURRENCY,
+    env = process.env,
+    homeDir = os.homedir(),
+    platform = process.platform,
+    fsImpl = fs,
+    timeoutMs = LOGIN_PROBE_TIMEOUT_MS,
+  } = {}
+) {
+  const list = Array.isArray(targets) ? targets : [];
+  if (!list.length || typeof probeFn !== "function") return [];
+  const limit = Math.max(
+    1,
+    Math.min(LOGIN_PROBE_MAX_CONCURRENCY, Math.trunc(Number(concurrency) || LOGIN_PROBE_MAX_CONCURRENCY))
+  );
+  const results = new Array(list.length);
+  let nextIdx = 0;
+
+  const workerLoop = async () => {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= list.length) break;
+      const item = list[idx];
+      try {
+        const res = await probeFn(item.cli, item.binPath, {
+          env: item.env || env,
+          homeDir,
+          platform,
+          fsImpl,
+          timeoutMs,
+        });
+        const rawCode = typeof res === "string" ? res : res?.code;
+        const normCode = String(rawCode || "").trim().toLowerCase();
+        results[idx] = { code: ALLOWED_LOGIN_STATUS_CODES.has(normCode) ? normCode : "unknown" };
+      } catch {
+        results[idx] = { code: "unknown" };
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, () => workerLoop()));
+  return results;
+}
+
 function isMode0600(filePath) {
   try {
     if (process.platform === "win32") return true;
@@ -167,6 +677,9 @@ async function collectRawDoctorChecks({
   fetchFn = globalThis.fetch,
   whichFn = whichBinary,
   probeT3Fn = undefined,
+  probeLoginFn = undefined,
+  loginProbeTimeoutMs = LOGIN_PROBE_TIMEOUT_MS,
+  loginProbeConcurrency = LOGIN_PROBE_MAX_CONCURRENCY,
   env = process.env,
   homeDir = os.homedir(),
   platform = process.platform,
@@ -174,17 +687,21 @@ async function collectRawDoctorChecks({
   systemUnitDir = "/etc/systemd/system",
   skipHubProbe = false,
   locale = "",
+  remote = false,
 } = {}) {
   const en = isEnLocale(locale);
   const t = (zhText, enText) => (en ? enText : zhText);
+  const cliEnv = resolveEffectiveCliEnv(configDir, env);
   const checks = [];
-  const push = (level, msg) => checks.push({ level, msg });
+  const push = (level, msg, extra = null) => checks.push(extra ? { level, msg, ...extra } : { level, msg });
 
   const cfgPath = path.join(configDir, "config.json");
   if (!fs.existsSync(cfgPath)) {
-    push("FAIL", t(`缺少 ${cfgPath}，请先运行 ah up 或 ah join <url>`, `Missing ${cfgPath}; run \`ah up\` or \`ah join <url>\` first`));
+    const targetCfg = remote ? "config.json" : cfgPath;
+    push("FAIL", t(`缺少 ${targetCfg}，请先运行 ah up 或 ah join <url>`, `Missing ${targetCfg}; run \`ah up\` or \`ah join <url>\` first`));
   } else {
-    push("OK", t(`已加载配置 ${cfgPath}`, `Loaded config ${cfgPath}`));
+    const targetCfg = remote ? "config.json" : cfgPath;
+    push("OK", t(`已加载配置 ${targetCfg}`, `Loaded config ${targetCfg}`));
   }
   const cfg = loadConfigJson(configDir);
   const mode = cfg.mode || "hub";
@@ -193,6 +710,7 @@ async function collectRawDoctorChecks({
   const envPath = path.join(configDir, "app.env");
   if (fs.existsSync(envPath)) {
     if (isMode0600(envPath)) push("OK", t("app.env 权限符合 0600 安全要求", "app.env permissions meet 0600 security requirement"));
+    else if (remote) push("WARN", t("app.env 权限过宽，建议在本机执行 chmod 600 app.env", "app.env permissions are too open; run `chmod 600 app.env` locally"));
     else push("WARN", t(`app.env 权限过宽，建议执行 chmod 600 ${envPath}`, `app.env permissions are too open; run \`chmod 600 ${envPath}\``));
   }
 
@@ -224,6 +742,7 @@ async function collectRawDoctorChecks({
     const dbPath = path.join(configDir, "hub.db");
     if (fs.existsSync(dbPath)) {
       if (isMode0600(dbPath)) push("OK", t("hub.db 存在且权限安全", "hub.db exists with safe permissions"));
+      else if (remote) push("WARN", t("建议限制 hub.db 权限为 0600", "Recommend restricting hub.db permissions to 0600"));
       else push("WARN", t(`建议限制 hub.db 权限为 0600 (${dbPath})`, `Recommend restricting hub.db permissions to 0600 (${dbPath})`));
     } else {
       push("INFO", t("hub.db 尚未创建（将在首次启动 Hub 后初始化）", "hub.db not created yet (initialized on first Hub start)"));
@@ -263,12 +782,53 @@ async function collectRawDoctorChecks({
   if (mode === "hub" || mode === "device") {
     const workers = loadWorkersJson(configDir);
     const enabledWorkers = workers.filter((w) => w && w.enabled !== false);
+    const effectiveProbeLogin =
+      typeof probeLoginFn === "function"
+        ? probeLoginFn
+        : (probeLoginFn !== null && whichFn === whichBinary && fsImpl === fs ? probeCliLoginStatus : null);
+    const seenLoginProbes = new Set();
+    const loginTargets = [];
     push("OK", t(`workers.json 共配置 ${workers.length} 个本地 Agent（启用 ${enabledWorkers.length} 个）`, `workers.json has ${workers.length} local agents configured (${enabledWorkers.length} enabled)`));
     for (const w of enabledWorkers) {
       const label = w.key || w.name || t("(未命名)", "(unnamed)");
       const check = validateWorkerCommand(w, { env, homeDir, platform, fsImpl, whichFn });
       if (check.ok) {
-        push("OK", t(`Worker ${label} CLI 可用: ${check.resolved}`, `Worker ${label} CLI available: ${check.resolved}`));
+        push(
+          "OK",
+          remote
+            ? t(`Worker ${label} CLI 可用`, `Worker ${label} CLI available`)
+            : t(`Worker ${label} CLI 可用: ${check.resolved}`, `Worker ${label} CLI available: ${check.resolved}`)
+        );
+        if (effectiveProbeLogin) {
+          const cliSpec = resolveWorkerCliSpec(w);
+          const isClaudeOrCodex = Boolean(cliSpec && (cliSpec.key === "claude" || cliSpec.key === "codex"));
+          if (isClaudeOrCodex) {
+            const cmdMatch = isStandardBuiltinWorkerTemplate(w, {
+              commandTemplate: w.command,
+              cliSpec,
+              platform,
+            });
+            const resumeStr = String(w.resume_command || "").trim();
+            const resumeMatch = !resumeStr
+              ? { matched: true }
+              : isStandardBuiltinWorkerTemplate(w, {
+                  commandTemplate: resumeStr,
+                  cliSpec,
+                  platform,
+                });
+            if (cmdMatch.matched && resumeMatch.matched) {
+              const dedupKey = buildLoginProbeDedupKey(cliSpec.key, check.resolved, {
+                env: cliEnv,
+                platform,
+                fsImpl,
+              });
+              if (!seenLoginProbes.has(dedupKey)) {
+                seenLoginProbes.add(dedupKey);
+                loginTargets.push({ cli: cliSpec.key, binPath: check.resolved, env: cliEnv });
+              }
+            }
+          }
+        }
         if (isT3Worker(w)) {
           const effectiveProbeT3 =
             typeof probeT3Fn === "function"
@@ -306,6 +866,14 @@ async function collectRawDoctorChecks({
                     `Workspace for worker ${label} is not registered in T3 Code (open ~/.t3/scratch in T3 Code or run \`t3 project add <dir>\`)`
                   )
                 );
+              } else if (remote) {
+                push(
+                  "WARN",
+                  t(
+                    `Worker ${label} T3 Code 服务探活未通过（请在本机运行 ah doctor 查看详情）`,
+                    `T3 Code server probe failed for worker ${label} (run \`ah doctor\` locally for details)`
+                  )
+                );
               } else {
                 push(
                   "WARN",
@@ -327,9 +895,56 @@ async function collectRawDoctorChecks({
           }
         }
       } else if (check.code === "not_found" || check.code === "missing_command") {
-        push("WARN", t(`Worker ${label} CLI 不可用或缺失: ${check.bin || "(未配置 command)"}`, `Worker ${label} CLI unavailable or missing: ${check.bin || "(command not set)"}`));
+        push(
+          "WARN",
+          remote
+            ? t(`Worker ${label} CLI 不可用或缺失`, `Worker ${label} CLI unavailable or missing`)
+            : t(`Worker ${label} CLI 不可用或缺失: ${check.bin || "(未配置 command)"}`, `Worker ${label} CLI unavailable or missing: ${check.bin || "(command not set)"}`)
+        );
       } else {
-        push("WARN", t(`Worker ${label} CLI 不可执行: ${check.reason}`, `Worker ${label} CLI not executable: ${check.reason}`));
+        push(
+          "WARN",
+          remote
+            ? t(`Worker ${label} CLI 不可执行（请在本机运行 ah doctor 查看详情）`, `Worker ${label} CLI not executable (run \`ah doctor\` locally for details)`)
+            : t(`Worker ${label} CLI 不可执行: ${check.reason}`, `Worker ${label} CLI not executable: ${check.reason}`)
+        );
+      }
+    }
+
+    if (effectiveProbeLogin && loginTargets.length > 0) {
+      const cliTotals = new Map();
+      for (const target of loginTargets) {
+        cliTotals.set(target.cli, (cliTotals.get(target.cli) || 0) + 1);
+      }
+      const probeResults = await runCliLoginProbes(loginTargets, {
+        probeFn: effectiveProbeLogin,
+        concurrency: loginProbeConcurrency,
+        env: cliEnv,
+        homeDir,
+        platform,
+        fsImpl,
+        timeoutMs: loginProbeTimeoutMs,
+      });
+      const cliSeenIdx = new Map();
+      for (let i = 0; i < loginTargets.length; i += 1) {
+        const target = loginTargets[i];
+        const nextNum = (cliSeenIdx.get(target.cli) || 0) + 1;
+        cliSeenIdx.set(target.cli, nextNum);
+        const slot = (cliTotals.get(target.cli) || 0) > 1 ? nextNum : 0;
+        const code = probeResults[i]?.code || "unknown";
+        const level = code === "logged_in" ? "OK" : "WARN";
+        const fixedMsg = formatCliLoginDoctorMessage({
+          cli: target.cli,
+          code,
+          locale: en ? "en" : "zh-CN",
+          slot,
+        });
+        push(level, fixedMsg, {
+          category: "login",
+          cli: target.cli,
+          code,
+          ...(slot >= 2 ? { slot } : {}),
+        });
       }
     }
 
@@ -362,70 +977,110 @@ async function collectRawDoctorChecks({
       if (trustedRes.status === "absent") {
         push(
           "INFO",
-          t(
-            `T3 可信文件夹清单未配置 (${trustedRes.filePath})，T3 Worker 当前回退 workspace_root 扫描模式`,
-            `T3 trusted folders list not configured (${trustedRes.filePath}); falling back to workspace_root scan mode`
-          )
+          remote
+            ? t(
+                "T3 可信文件夹清单未配置，T3 Worker 当前回退 workspace_root 扫描模式",
+                "T3 trusted folders list not configured; falling back to workspace_root scan mode"
+              )
+            : t(
+                `T3 可信文件夹清单未配置 (${trustedRes.filePath})，T3 Worker 当前回退 workspace_root 扫描模式`,
+                `T3 trusted folders list not configured (${trustedRes.filePath}); falling back to workspace_root scan mode`
+              )
         );
       } else if (trustedRes.status === "empty_explicit") {
         push(
           "INFO",
-          t(
-            `T3 可信文件夹清单已显式配置为空 (${trustedRes.filePath})，T3 工作区暴露已关闭（不回退 workspace_root）`,
-            `T3 trusted folders list is explicitly empty (${trustedRes.filePath}); workspace exposure disabled (no fallback to workspace_root)`
-          )
+          remote
+            ? t(
+                "T3 可信文件夹清单已显式配置为空，T3 工作区暴露已关闭（不回退 workspace_root）",
+                "T3 trusted folders list is explicitly empty; workspace exposure disabled (no fallback to workspace_root)"
+              )
+            : t(
+                `T3 可信文件夹清单已显式配置为空 (${trustedRes.filePath})，T3 工作区暴露已关闭（不回退 workspace_root）`,
+                `T3 trusted folders list is explicitly empty (${trustedRes.filePath}); workspace exposure disabled (no fallback to workspace_root)`
+              )
         );
       } else if (trustedRes.status === "ok") {
         if (trustedRes.warnings.length === 0) {
           push(
             "OK",
-            t(
-              `T3 可信文件夹清单正常 (${trustedRes.filePath}): 已加载 ${trustedRes.workspaces.length} 个工作区`,
-              `T3 trusted folders list healthy (${trustedRes.filePath}): loaded ${trustedRes.workspaces.length} workspace(s)`
-            )
+            remote
+              ? t(
+                  `T3 可信文件夹清单正常: 已加载 ${trustedRes.workspaces.length} 个工作区`,
+                  `T3 trusted folders list healthy: loaded ${trustedRes.workspaces.length} workspace(s)`
+                )
+              : t(
+                  `T3 可信文件夹清单正常 (${trustedRes.filePath}): 已加载 ${trustedRes.workspaces.length} 个工作区`,
+                  `T3 trusted folders list healthy (${trustedRes.filePath}): loaded ${trustedRes.workspaces.length} workspace(s)`
+                )
           );
         } else {
           push(
             "OK",
-            t(
-              `T3 可信文件夹清单生效 (${trustedRes.filePath}): 已加载 ${trustedRes.workspaces.length} 个工作区（跳过 ${trustedRes.warnings.length} 条异常/冲突项）`,
-              `T3 trusted folders list active (${trustedRes.filePath}): loaded ${trustedRes.workspaces.length} workspace(s) (${trustedRes.warnings.length} invalid/conflicting skipped)`
-            )
+            remote
+              ? t(
+                  `T3 可信文件夹清单生效: 已加载 ${trustedRes.workspaces.length} 个工作区（跳过 ${trustedRes.warnings.length} 条异常/冲突项）`,
+                  `T3 trusted folders list active: loaded ${trustedRes.workspaces.length} workspace(s) (${trustedRes.warnings.length} invalid/conflicting skipped)`
+                )
+              : t(
+                  `T3 可信文件夹清单生效 (${trustedRes.filePath}): 已加载 ${trustedRes.workspaces.length} 个工作区（跳过 ${trustedRes.warnings.length} 条异常/冲突项）`,
+                  `T3 trusted folders list active (${trustedRes.filePath}): loaded ${trustedRes.workspaces.length} workspace(s) (${trustedRes.warnings.length} invalid/conflicting skipped)`
+                )
           );
           for (const itemWarn of trustedRes.warnings) {
             push(
               "WARN",
-              t(
-                `T3 可信文件夹项已跳过 [${itemWarn.code}]: ${itemWarn.message}`,
-                `Skipped T3 trusted folder entry [${itemWarn.code}]: ${localizeHubSystemText(itemWarn.message, locale)}`
-              )
+              remote
+                ? t(
+                    `T3 可信文件夹项已跳过 [${itemWarn.code}]`,
+                    `Skipped T3 trusted folder entry [${itemWarn.code}]`
+                  )
+                : t(
+                    `T3 可信文件夹项已跳过 [${itemWarn.code}]: ${itemWarn.message}`,
+                    `Skipped T3 trusted folder entry [${itemWarn.code}]: ${localizeHubSystemText(itemWarn.message, locale)}`
+                  )
             );
           }
         }
       } else if (trustedRes.status === "all_filtered_empty") {
         push(
           "WARN",
-          t(
-            `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：${trustedRes.filePath} 共 ${trustedRes.rawCount} 项但全部被过滤，请修复后重试`,
-            `T3 trusted folders list invalid (fail-closed, exposing [] without fallback): all ${trustedRes.rawCount} entries in ${trustedRes.filePath} were filtered out`
-          )
+          remote
+            ? t(
+                `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：共 ${trustedRes.rawCount} 项但全部被过滤，请在本机修复后重试`,
+                `T3 trusted folders list invalid (fail-closed, exposing [] without fallback): all ${trustedRes.rawCount} entries were filtered out; fix locally and retry`
+              )
+            : t(
+                `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：${trustedRes.filePath} 共 ${trustedRes.rawCount} 项但全部被过滤，请修复后重试`,
+                `T3 trusted folders list invalid (fail-closed, exposing [] without fallback): all ${trustedRes.rawCount} entries in ${trustedRes.filePath} were filtered out`
+              )
         );
         for (const itemWarn of trustedRes.warnings) {
           push(
             "WARN",
-            t(
-              `T3 可信文件夹项已跳过 [${itemWarn.code}]: ${itemWarn.message}`,
-              `Skipped T3 trusted folder entry [${itemWarn.code}]: ${localizeHubSystemText(itemWarn.message, locale)}`
-            )
+            remote
+              ? t(
+                  `T3 可信文件夹项已跳过 [${itemWarn.code}]`,
+                  `Skipped T3 trusted folder entry [${itemWarn.code}]`
+                )
+              : t(
+                  `T3 可信文件夹项已跳过 [${itemWarn.code}]: ${itemWarn.message}`,
+                  `Skipped T3 trusted folder entry [${itemWarn.code}]: ${localizeHubSystemText(itemWarn.message, locale)}`
+                )
           );
         }
       } else if (trustedRes.status === "error") {
         push(
           "WARN",
-          t(
-            `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：${trustedRes.errorMessage}`,
-            `T3 trusted folders list error (fail-closed, exposing [] without fallback): ${trustedRes.errorMessage}`
-          )
+          remote
+            ? t(
+                "T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：请在本机运行 ah doctor 查看详情",
+                "T3 trusted folders list error (fail-closed, exposing [] without fallback): run `ah doctor` locally for details"
+              )
+            : t(
+                `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：${trustedRes.errorMessage}`,
+                `T3 trusted folders list error (fail-closed, exposing [] without fallback): ${trustedRes.errorMessage}`
+              )
         );
       }
 
@@ -441,10 +1096,15 @@ async function collectRawDoctorChecks({
           const labels = overridden.map((w) => w.key || w.name || "t3").join(en ? ", " : "、");
           push(
             "INFO",
-            t(
-              `Worker ${labels} 的 workspace_root 配置已被 T3 可信文件夹清单覆盖忽略（如需恢复 workspace_root 模式请移除 ${trustedRes.filePath}）`,
-              `workspace_root for worker ${labels} is overridden by T3 trusted folders list (remove ${trustedRes.filePath} to restore)`
-            )
+            remote
+              ? t(
+                  `Worker ${labels} 的 workspace_root 配置已被 T3 可信文件夹清单覆盖忽略`,
+                  `workspace_root for worker ${labels} is overridden by T3 trusted folders list`
+                )
+              : t(
+                  `Worker ${labels} 的 workspace_root 配置已被 T3 可信文件夹清单覆盖忽略（如需恢复 workspace_root 模式请移除 ${trustedRes.filePath}）`,
+                  `workspace_root for worker ${labels} is overridden by T3 trusted folders list (remove ${trustedRes.filePath} to restore)`
+                )
           );
         }
       }
@@ -466,10 +1126,15 @@ async function collectRawDoctorChecks({
     if (!svcInfo.nodeExec || !svcInfo.nodeExists) {
       push(
         "WARN",
-        t(
-          `自启服务（${svcInfo.kind}）指向的 Node 二进制已不存在: ${svcInfo.nodeExec || "(未解析)"}；请运行 ah service --config ${configDir} 刷新`,
-          `Autostart service (${svcInfo.kind}) points to missing Node binary: ${svcInfo.nodeExec || "(unresolved)"}; run \`ah service --config ${configDir}\` to refresh`
-        )
+        remote
+          ? t(
+              `自启服务（${svcInfo.kind}）指向的 Node 二进制已不存在；请在本机运行 ah service 刷新`,
+              `Autostart service (${svcInfo.kind}) points to missing Node binary; re-run \`ah service\` locally to refresh`
+            )
+          : t(
+              `自启服务（${svcInfo.kind}）指向的 Node 二进制已不存在: ${svcInfo.nodeExec || "(未解析)"}；请运行 ah service --config ${configDir} 刷新`,
+              `Autostart service (${svcInfo.kind}) points to missing Node binary: ${svcInfo.nodeExec || "(unresolved)"}; run \`ah service --config ${configDir}\` to refresh`
+            )
       );
     } else if (svcInfo.nodeIsVersioned) {
       const resolved = resolveStableNodeExec({
@@ -482,23 +1147,38 @@ async function collectRawDoctorChecks({
       if (resolved.isStable && !sameExecPath(resolved.execPath, svcInfo.nodeExec, platform)) {
         push(
           "WARN",
-          t(
-            `自启服务（${svcInfo.kind}）仍使用易失的版本化 Node 路径: ${svcInfo.nodeExec}；升级 Node 后可能无法拉起，建议运行 ah service --config ${configDir} 刷新为稳定路径（${resolved.execPath}）`,
-            `Autostart service (${svcInfo.kind}) uses a versioned Node path: ${svcInfo.nodeExec}; run \`ah service --config ${configDir}\` to switch to stable path (${resolved.execPath})`
-          )
+          remote
+            ? t(
+                `自启服务（${svcInfo.kind}）仍使用易失的版本化 Node 路径；建议在本机运行 ah service 刷新为稳定路径`,
+                `Autostart service (${svcInfo.kind}) uses a versioned Node path; re-run \`ah service\` locally to switch to a stable path`
+              )
+            : t(
+                `自启服务（${svcInfo.kind}）仍使用易失的版本化 Node 路径: ${svcInfo.nodeExec}；升级 Node 后可能无法拉起，建议运行 ah service --config ${configDir} 刷新为稳定路径（${resolved.execPath}）`,
+                `Autostart service (${svcInfo.kind}) uses a versioned Node path: ${svcInfo.nodeExec}; run \`ah service --config ${configDir}\` to switch to stable path (${resolved.execPath})`
+              )
         );
       } else {
         // 如纯 nvm 环境无稳定入口，刷新后仍为原路径，降级为 INFO 避免产生无法消除的常驻告警。
         push(
           "INFO",
-          t(
-            `自启服务（${svcInfo.kind}）使用版本管理器 Node 路径: ${svcInfo.nodeExec}（当前未找到稳定软链入口）；切换或清理该 Node 版本后请重新运行 ah service --config ${configDir}`,
-            `Autostart service (${svcInfo.kind}) uses a version-manager Node path: ${svcInfo.nodeExec} (no stable symlink found); re-run \`ah service --config ${configDir}\` after switching Node versions`
-          )
+          remote
+            ? t(
+                `自启服务（${svcInfo.kind}）使用版本管理器 Node 路径（当前未找到稳定软链入口）；切换或清理该 Node 版本后请在本机重新运行 ah service`,
+                `Autostart service (${svcInfo.kind}) uses a version-manager Node path (no stable symlink found); re-run \`ah service\` locally after switching Node versions`
+              )
+            : t(
+                `自启服务（${svcInfo.kind}）使用版本管理器 Node 路径: ${svcInfo.nodeExec}（当前未找到稳定软链入口）；切换或清理该 Node 版本后请重新运行 ah service --config ${configDir}`,
+                `Autostart service (${svcInfo.kind}) uses a version-manager Node path: ${svcInfo.nodeExec} (no stable symlink found); re-run \`ah service --config ${configDir}\` after switching Node versions`
+              )
         );
       }
     } else {
-      push("OK", t(`自启服务（${svcInfo.kind}）Node 路径稳定: ${svcInfo.nodeExec}`, `Autostart service (${svcInfo.kind}) Node path is stable: ${svcInfo.nodeExec}`));
+      push(
+        "OK",
+        remote
+          ? t(`自启服务（${svcInfo.kind}）Node 路径稳定`, `Autostart service (${svcInfo.kind}) Node path is stable`)
+          : t(`自启服务（${svcInfo.kind}）Node 路径稳定: ${svcInfo.nodeExec}`, `Autostart service (${svcInfo.kind}) Node path is stable: ${svcInfo.nodeExec}`)
+      );
     }
   }
 
@@ -517,7 +1197,12 @@ async function collectRawDoctorChecks({
           push("WARN", t(`Hub 探针返回 HTTP ${resp.status}: ${checkUrl}`, `Hub probe returned HTTP ${resp.status}: ${checkUrl}`));
         }
       } catch (err) {
-        push("WARN", t(`Hub 暂不可达 (${checkUrl}): ${err?.message || err}`, `Hub currently unreachable (${checkUrl}): ${err?.message || err}`));
+        push(
+          "WARN",
+          remote
+            ? t(`Hub 暂不可达 (${checkUrl})`, `Hub currently unreachable (${checkUrl})`)
+            : t(`Hub 暂不可达 (${checkUrl}): ${err?.message || err}`, `Hub currently unreachable (${checkUrl}): ${err?.message || err}`)
+        );
       }
     }
   }
@@ -532,6 +1217,9 @@ export async function collectDoctorReport({
   fetchFn = globalThis.fetch,
   whichFn = whichBinary,
   probeT3Fn = undefined,
+  probeLoginFn = undefined,
+  loginProbeTimeoutMs = LOGIN_PROBE_TIMEOUT_MS,
+  loginProbeConcurrency = LOGIN_PROBE_MAX_CONCURRENCY,
   env = process.env,
   homeDir = os.homedir(),
   platform = process.platform,
@@ -547,6 +1235,9 @@ export async function collectDoctorReport({
     fetchFn,
     whichFn,
     probeT3Fn,
+    probeLoginFn,
+    loginProbeTimeoutMs,
+    loginProbeConcurrency,
     env,
     homeDir,
     platform,
@@ -554,15 +1245,23 @@ export async function collectDoctorReport({
     systemUnitDir,
     skipHubProbe,
     locale,
+    remote: true,
   });
   const sanitized = sanitizeDoctorReport(
     {
       checked_at: now,
       platform,
       request_id: requestId,
-      checks: rawChecks.map((c) => ({ level: c.level, message: c.msg })),
+      checks: rawChecks.map((c) => ({
+        level: c.level,
+        ...(c.category ? { category: c.category } : {}),
+        ...(c.cli ? { cli: c.cli } : {}),
+        ...(c.code ? { code: c.code } : {}),
+        ...(c.slot ? { slot: c.slot } : {}),
+        message: c.msg,
+      })),
     },
-    { requestId, now }
+    { requestId, now, locale }
   );
   return {
     ok: sanitized.summary.fail === 0,
@@ -575,6 +1274,9 @@ export async function runDoctor({
   fetchFn = globalThis.fetch,
   whichFn = whichBinary,
   probeT3Fn = undefined,
+  probeLoginFn = undefined,
+  loginProbeTimeoutMs = LOGIN_PROBE_TIMEOUT_MS,
+  loginProbeConcurrency = LOGIN_PROBE_MAX_CONCURRENCY,
   io = console,
   env = process.env,
   homeDir = os.homedir(),
@@ -588,6 +1290,9 @@ export async function runDoctor({
     fetchFn,
     whichFn,
     probeT3Fn,
+    probeLoginFn,
+    loginProbeTimeoutMs,
+    loginProbeConcurrency,
     env,
     homeDir,
     platform,
