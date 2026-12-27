@@ -30,6 +30,7 @@ export const store = {
   threadExpandedNodes: {},
   threadExpandedChains: {},
   threadExpandedReply: {},
+  threadExpandedLinks: {},
   threadExpandedRequirement: {},
   pendingScrollTaskId: "",
   showAddModal: null, // null | 'agent' | 'device'

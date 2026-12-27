@@ -5,8 +5,9 @@
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { renderMarkdown } from "../markdown.js";
 import {
-  classifyProcessActivity,
+  buildNodeProcessDisplayModel,
   explainFailureVM,
+  getAttachmentDedupKey,
   getWorkflowDisplayName,
   redactSensitiveDisplayText,
   resolveTaskFailureInfo,
@@ -49,12 +50,13 @@ function formatNodeTimingLabel(node) {
   return node.durationMs !== null && node.durationMs !== undefined ? formatDuration(node.durationMs) : "";
 }
 
-function renderRedactedEvidenceFold(rawEvidence, { label = "" } = {}) {
+function renderRedactedEvidenceFold(rawEvidence, { label = "", foldKey = "" } = {}) {
   const safe = redactSensitiveDisplayText(rawEvidence || "").trim();
   if (!safe) return "";
   const effectiveLabel = label || tr("技术细节（已脱敏）", "Technical details (redacted)");
+  const keyAttr = foldKey ? ` data-fold-key="${escapeHtml(foldKey)}"` : "";
   return `
-    <details class="tr-subfold tr-evidence-fold">
+    <details class="tr-subfold tr-evidence-fold"${keyAttr}>
       <summary>${escapeHtml(effectiveLabel)}</summary>
       <pre class="code-box tr-raw-pre">${escapeHtml(safe)}</pre>
     </details>
@@ -76,7 +78,7 @@ function formatStructuredJsonPreview(value, { redact = false, maxChars = 4000 } 
   return text;
 }
 
-function renderStructuredResultBox(structuredResult, { open = false, label = "", redact = false } = {}) {
+function renderStructuredResultBox(structuredResult, { open = false, label = "", redact = false, foldKey = "" } = {}) {
   if (!structuredResult || typeof structuredResult !== "object") return "";
   const previewText = formatStructuredJsonPreview(
     structuredResult.data !== undefined && !structuredResult.transfer ? structuredResult.data : structuredResult,
@@ -92,8 +94,9 @@ function renderStructuredResultBox(structuredResult, { open = false, label = "",
       </div>
     `;
   }
+  const keyAttr = foldKey ? ` data-fold-key="${escapeHtml(foldKey)}"` : "";
   return `
-    <details class="tr-subfold tr-structured-fold">
+    <details class="tr-subfold tr-structured-fold"${keyAttr}>
       <summary>${escapeHtml(effectiveLabel)}</summary>
       <pre class="code-box tr-structured-pre">${escapeHtml(previewText)}</pre>
     </details>
@@ -108,24 +111,46 @@ function resolveDeliverableHref(raw) {
   return parseSafeHttpUrl(s)?.href || "";
 }
 
-function renderDeliverablesChips(deliverables = []) {
+function isHubFileDeliverable(d) {
+  const raw = String(d?.url || d?.uri || "").trim();
+  return /^hub:\/\/files\/[a-zA-Z0-9_-]+/i.test(raw);
+}
+
+function renderDeliverableLinkChip(d) {
+  const safeUrl = resolveDeliverableHref(d.url || d.uri);
+  const prTag = d.type === "pr" && d.number ? `PR #${d.number}` : "";
+  const label = prTag
+    ? (d.title ? `${d.title} · ${prTag}` : (d.repo ? `${d.repo} ${prTag}` : prTag))
+    : (d.title || (d.repo && d.number ? `${d.repo}#${d.number}` : (d.url || d.uri || tr("交付物", "Deliverable"))));
+  const icon = d.type === "pr" ? "🔀" : d.type === "doc" ? "📄" : d.type === "commit" ? "📌" : "🔗";
+  if (safeUrl) {
+    return `<a class="tr-deliv-chip" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop><span>${icon}</span><span class="truncate">${escapeHtml(label)}</span></a>`;
+  }
+  return `<span class="tr-deliv-chip"><span>${icon}</span><span class="truncate">${escapeHtml(label)}</span></span>`;
+}
+
+function renderDeliverablesChips(deliverables = [], { scopeKey = "", linksExpanded = false } = {}) {
   if (!Array.isArray(deliverables) || !deliverables.length) return "";
-  const linkItems = deliverables.filter((d) => d.kind === "link" || (!d.kind && (d.url || d.uri)));
+  const en = isEn();
   const attItems = deliverables.filter((d) => d.kind === "attachment");
-  const linksHtml = linkItems
-    .map((d) => {
-      const safeUrl = resolveDeliverableHref(d.url || d.uri);
-      const prTag = d.type === "pr" && d.number ? `PR #${d.number}` : "";
-      const label = prTag
-        ? (d.title ? `${d.title} · ${prTag}` : (d.repo ? `${d.repo} ${prTag}` : prTag))
-        : (d.title || (d.repo && d.number ? `${d.repo}#${d.number}` : (d.url || d.uri || tr("交付物", "Deliverable"))));
-      const icon = d.type === "pr" ? "🔀" : d.type === "doc" ? "📄" : d.type === "commit" ? "📌" : "🔗";
-      if (safeUrl) {
-        return `<a class="tr-deliv-chip" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer"><span>${icon}</span><span class="truncate">${escapeHtml(label)}</span></a>`;
-      }
-      return `<span class="tr-deliv-chip"><span>${icon}</span><span class="truncate">${escapeHtml(label)}</span></span>`;
-    })
-    .join("");
+  const linkItems = deliverables.filter((d) => d.kind === "link" || (!d.kind && (d.url || d.uri)));
+  // 真实文件交付（hub://files 与 attachment）始终直达，不折叠进 >3 外部链接折叠里
+  const hubFileItems = linkItems.filter((d) => isHubFileDeliverable(d));
+  const externalLinkItems = linkItems.filter((d) => !isHubFileDeliverable(d));
+  const shouldFoldLinks = externalLinkItems.length > 3;
+  const shownExternalLinks = shouldFoldLinks && !linksExpanded
+    ? externalLinkItems.slice(0, 2)
+    : externalLinkItems;
+  const hiddenLinkCount = shouldFoldLinks ? externalLinkItems.length - shownExternalLinks.length : 0;
+
+  const linksToggleHtml = shouldFoldLinks
+    ? `<button type="button" class="btn btn-ghost btn-sm tr-links-toggle" data-toggle-links="${escapeHtml(scopeKey || "default")}" aria-expanded="${linksExpanded ? "true" : "false"}" data-stop-prop>${
+        linksExpanded
+          ? tr("收起链接", "Collapse links")
+          : (en ? `Show ${hiddenLinkCount} more links` : `展开其余 ${hiddenLinkCount} 条链接`)
+      }</button>`
+    : "";
+  const linksHtml = [...hubFileItems, ...shownExternalLinks].map(renderDeliverableLinkChip).join("") + linksToggleHtml;
   const attsHtml = attItems.length ? renderAttachmentsBar(attItems) : "";
   if (!linksHtml && !attsHtml) return "";
   return `
@@ -134,6 +159,19 @@ function renderDeliverablesChips(deliverables = []) {
       ${attsHtml}
     </div>
   `;
+}
+
+function resolveReplyExpanded(ctx, replyKey, { allowLegacyMainFallback = false } = {}) {
+  if (typeof ctx?.isReplyExpandedFn === "function") return Boolean(ctx.isReplyExpandedFn(replyKey));
+  if (ctx?.expandedReplyKeys instanceof Set) return ctx.expandedReplyKeys.has(replyKey);
+  if (allowLegacyMainFallback) return Boolean(ctx?.replyExpanded);
+  return false;
+}
+
+function resolveLinksExpanded(ctx, scopeKey) {
+  if (typeof ctx?.isLinksExpandedFn === "function") return Boolean(ctx.isLinksExpandedFn(scopeKey));
+  if (ctx?.expandedLinkKeys instanceof Set) return ctx.expandedLinkKeys.has(scopeKey);
+  return false;
 }
 
 function renderHeader(vm, { rawLogMode = false, menuOpen = false } = {}) {
@@ -214,6 +252,11 @@ function renderHeader(vm, { rawLogMode = false, menuOpen = false } = {}) {
   `;
 }
 
+function renderReadingBody(text, collapsed, lines = 5) {
+  if (!collapsed) return renderMarkdown(text);
+  return `<div class="tr-text-preview" style="--preview-lines:${lines}">${escapeHtml(text)}</div>`;
+}
+
 function renderRequirement(vm, { expanded = false } = {}) {
   const { requirement } = vm;
   if (!requirement.text && !requirement.attachments.length) return "";
@@ -231,7 +274,7 @@ function renderRequirement(vm, { expanded = false } = {}) {
             : ""
         }
       </div>
-      ${displayText ? `<div class="tr-req-body md-content">${renderMarkdown(displayText)}</div>` : ""}
+      ${displayText ? `<div class="tr-req-body md-content">${renderReadingBody(displayText, !expanded && requirement.isLong, 3)}</div>` : ""}
       ${requirement.attachments.length ? renderAttachmentsBar(requirement.attachments) : ""}
     </section>
   `;
@@ -609,7 +652,7 @@ function renderRelayInlineBox(vm, { relaySourceTaskId = "", agents = [], agentMa
   `;
 }
 
-function renderResultSection(vm, { replyExpanded = false } = {}) {
+function renderResultSection(vm, ctx = {}) {
   const res = vm.resultSection;
   if (!res) return "";
   const en = isEn();
@@ -627,7 +670,11 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
   }
 
   if (res.mode === "orchestrated_final") {
-    const shownText = !replyExpanded && res.isLong ? res.previewText : res.fullText;
+    const replyKey = res.taskId ? `result:${res.taskId}` : `result:wf:${vm.header.workflowRun?.id || "final"}`;
+    const linkScopeKey = `links:${replyKey}`;
+    const isExpanded = resolveReplyExpanded(ctx, replyKey, { allowLegacyMainFallback: true });
+    const linksExpanded = resolveLinksExpanded(ctx, linkScopeKey);
+    const shownText = !isExpanded && res.isLong ? res.previewText : res.fullText;
     const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
     const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
     const hasStructured = Boolean(res.structuredResult);
@@ -637,22 +684,22 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
           <span class="tr-section-title">${en ? `Final Answer · ${escapeHtml(res.authorName)}` : `最终答复 · ${escapeHtml(res.authorName)}`}</span>
           ${
             res.isLong
-              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply>${replyExpanded ? tr("收起全文", "Collapse") : tr("查看完整答复", "View full reply")}</button>`
+              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply="${escapeHtml(replyKey)}" aria-expanded="${isExpanded ? "true" : "false"}">${isExpanded ? tr("收起全文", "Collapse") : tr("展开全文", "Expand")}</button>`
               : ""
           }
         </div>
         ${
           shownText
-            ? `<div class="tr-result-body md-content">${renderMarkdown(shownText)}</div>`
+            ? `<div class="tr-result-body md-content">${renderReadingBody(shownText, !isExpanded && res.isLong)}</div>`
             : `<div class="tr-result-hint muted">${
                 hasDelivs || hasExtraAttachments || hasStructured
                   ? tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")
                   : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
               }</div>`
         }
-        ${hasDelivs ? renderDeliverablesChips(res.deliverables) : ""}
+        ${hasDelivs ? renderDeliverablesChips(res.deliverables, { scopeKey: linkScopeKey, linksExpanded }) : ""}
         ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
-        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments }) : ""}
+        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments, foldKey: `structured:${replyKey}` }) : ""}
         ${res.limitationNotice ? `<div class="tr-limitation-notice">${escapeHtml(res.limitationNotice)}</div>` : ""}
       </section>
     `;
@@ -673,6 +720,11 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
           ${res.opinions
             .map((op) => {
               const isFailed = op.state === "failed" || op.state === "rejected";
+              const opReplyKey = `opinion:${op.taskId}`;
+              const opLinkKey = `links:${opReplyKey}`;
+              const opExpanded = resolveReplyExpanded(ctx, opReplyKey);
+              const opLinksExpanded = resolveLinksExpanded(ctx, opLinkKey);
+              const shownOpText = !opExpanded && op.isLong ? op.previewText : op.text;
               const hasDelivs = Array.isArray(op.deliverables) && op.deliverables.length > 0;
               const hasAtts = Array.isArray(op.resultAttachments) && op.resultAttachments.length > 0;
               const hasStructured = Boolean(op.structuredResult);
@@ -683,27 +735,32 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
                   <div class="tr-failure-box">
                     <div class="tr-failure-summary">${escapeHtml(fInfo.summary)}</div>
                     ${fInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(fInfo.suggestion)}</div>` : ""}
-                    ${renderRedactedEvidenceFold(fInfo.rawEvidence)}
+                    ${renderRedactedEvidenceFold(fInfo.rawEvidence, { foldKey: `evidence:op:${op.taskId}` })}
                   </div>
                 `;
-              } else if (op.text) {
-                bodyHtml = `<div class="tr-opinion-body md-content">${renderMarkdown(op.text)}</div>`;
+              } else if (shownOpText) {
+                bodyHtml = `<div class="tr-opinion-body md-content">${renderReadingBody(shownOpText, !opExpanded && op.isLong)}</div>`;
               } else if (hasDelivs || hasAtts || hasStructured) {
                 bodyHtml = `<div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div>`;
               } else {
                 bodyHtml = `<div class="tr-result-hint muted">${tr("未收到有效交付内容", "No deliverable received")}</div>`;
               }
               return `
-                <article class="tr-opinion-card">
+                <article class="tr-opinion-card" data-opinion-task="${escapeHtml(op.taskId)}">
                   <div class="tr-opinion-head">
                     <strong>${escapeHtml(op.agentName)}</strong>
                     <span class="pill ${stateTone(op.state)}">${escapeHtml(stateLabel(op.state))}</span>
                     ${op.state === "completed" && op.receiptQuality === "empty" ? `<span class="pill pill-warning">${tr("⚠ 空回执 · 未验证", "⚠ Empty receipt · Unverified")}</span>` : ""}
+                    ${
+                      !isFailed && op.isLong
+                        ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle tr-opinion-toggle" data-toggle-full-reply="${escapeHtml(opReplyKey)}" aria-expanded="${opExpanded ? "true" : "false"}">${opExpanded ? tr("收起全文", "Collapse") : tr("展开全文", "Expand")}</button>`
+                        : ""
+                    }
                   </div>
                   ${bodyHtml}
-                  ${hasDelivs ? renderDeliverablesChips(op.deliverables) : ""}
+                  ${hasDelivs ? renderDeliverablesChips(op.deliverables, { scopeKey: opLinkKey, linksExpanded: opLinksExpanded }) : ""}
                   ${hasAtts ? renderAttachmentsBar(op.resultAttachments) : ""}
-                  ${hasStructured ? renderStructuredResultBox(op.structuredResult, { open: !op.text && !hasDelivs && !hasAtts }) : ""}
+                  ${hasStructured ? renderStructuredResultBox(op.structuredResult, { open: !op.text && !hasDelivs && !hasAtts, foldKey: `structured:${opReplyKey}` }) : ""}
                 </article>
               `;
             })
@@ -714,7 +771,11 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
   }
 
   if (res.mode === "direct_reply") {
-    const shownText = !replyExpanded && res.isLong ? res.previewText : res.fullText;
+    const replyKey = res.taskId ? `result:${res.taskId}` : "result:direct";
+    const linkScopeKey = `links:${replyKey}`;
+    const isExpanded = resolveReplyExpanded(ctx, replyKey, { allowLegacyMainFallback: true });
+    const linksExpanded = resolveLinksExpanded(ctx, linkScopeKey);
+    const shownText = !isExpanded && res.isLong ? res.previewText : res.fullText;
     const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
     const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
     const hasStructured = Boolean(res.structuredResult);
@@ -724,35 +785,30 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
           <span class="tr-section-title">${en ? `Reply · ${escapeHtml(res.authorName)}` : `答复 · ${escapeHtml(res.authorName)}`}</span>
           ${
             res.isLong
-              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply>${replyExpanded ? tr("收起全文", "Collapse") : tr("查看完整答复", "View full reply")}</button>`
+              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply="${escapeHtml(replyKey)}" aria-expanded="${isExpanded ? "true" : "false"}">${isExpanded ? tr("收起全文", "Collapse") : tr("展开全文", "Expand")}</button>`
               : ""
           }
         </div>
         ${
           shownText
-            ? `<div class="tr-result-body md-content">${renderMarkdown(shownText)}</div>`
+            ? `<div class="tr-result-body md-content">${renderReadingBody(shownText, !isExpanded && res.isLong)}</div>`
             : `<div class="tr-result-hint muted">${
                 hasDelivs || hasExtraAttachments || hasStructured
                   ? tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")
                   : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
               }</div>`
         }
-        ${
-          res.isLong && !replyExpanded
-            ? `<div class="tr-reply-expand-bar">
-                <button type="button" class="btn btn-secondary btn-sm" data-toggle-full-reply>${tr("展开完整答复 ▾", "Expand full reply ▾")}</button>
-              </div>`
-            : ""
-        }
-        ${hasDelivs ? renderDeliverablesChips(res.deliverables) : ""}
+        ${hasDelivs ? renderDeliverablesChips(res.deliverables, { scopeKey: linkScopeKey, linksExpanded }) : ""}
         ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
-        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments }) : ""}
+        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments, foldKey: `structured:${replyKey}` }) : ""}
       </section>
     `;
   }
 
   if (res.mode === "incomplete") {
     const fItems = Array.isArray(res.failureItems) ? res.failureItems : [];
+    const partialLinkKey = `links:partial:${vm.header.contextId || "main"}`;
+    const partialLinksExpanded = resolveLinksExpanded(ctx, partialLinkKey);
     return `
       <section class="tr-section tr-result-section is-incomplete" data-result-section>
         <div class="tr-section-head">
@@ -765,11 +821,11 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
                 ${fItems
                   .slice(0, 5)
                   .map(
-                    (it) => `
+                    (it, idx) => `
                       <div class="tr-failure-box">
                         <div class="tr-failure-summary">${escapeHtml(it.summary)}</div>
                         ${it.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(it.suggestion)}</div>` : ""}
-                        ${renderRedactedEvidenceFold(it.rawEvidence)}
+                        ${renderRedactedEvidenceFold(it.rawEvidence, { foldKey: `evidence:incomplete:${it.taskId || idx}` })}
                       </div>
                     `
                   )
@@ -788,7 +844,7 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
               </div>`
             : ""
         }
-        ${renderDeliverablesChips(res.partialDeliverables)}
+        ${renderDeliverablesChips(res.partialDeliverables, { scopeKey: partialLinkKey, linksExpanded: partialLinksExpanded })}
         ${Array.isArray(res.partialAttachments) && res.partialAttachments.length ? renderAttachmentsBar(res.partialAttachments) : ""}
       </section>
     `;
@@ -838,68 +894,99 @@ function renderEngineeringChips(node) {
   return `${modelChipHtml}${thinkingChipHtml}${schemaChipHtml}${retryChipHtml}`;
 }
 
-// Depth 2：节点内联详情（剥离协议后的任务指令、该节点时间线、完整回执、业务附件，次级折叠运行信息、工程芯片与内部交接）
+// Depth 2：节点内联详情（剥离协议后的任务指令、该节点完整原始时间线、未在顶部展示的回执/链接/附件/结构化结果，次级折叠运行信息与内部交接）
 function renderNodeTimelineSection(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null, activityState = null } = {}) {
   const en = isEn();
   const st = activityState && typeof activityState === "object" ? activityState : null;
   const count = node.timeline.length;
   const isInitialLoading = Boolean(st?.loading && !st?.loaded && count === 0);
-  const isPartialLoad = Boolean(st?.partial || st?.hasMore);
+  const isPrefetchTruncated = Boolean(st?.prefetchTruncated && !st?.loaded && !st?.hasMore);
+  const isPartialLoad = Boolean(st?.partial || st?.hasMore || isPrefetchTruncated);
   const hasPartialRecord = node.timeline.some((ev) => ev?.raw?.transcript_meta?.partial === true);
   const hasError = Boolean(st?.error);
 
   let labelHtml = "";
-  let statusHintHtml = "";
+  const statusHints = [];
   if (isInitialLoading) {
     labelHtml = `<div class="tr-detail-label">${tr("执行过程（加载中…）", "Execution Log (loading…)")}</div>`;
-    statusHintHtml = `<div class="tr-proc-state muted">${tr("正在按页加载执行过程记录…", "Loading execution log pages…")}</div>`;
+    statusHints.push(`<div class="tr-proc-state muted">${tr("正在按页加载执行过程记录…", "Loading execution log pages…")}</div>`);
   } else if (hasError && count === 0) {
     labelHtml = `<div class="tr-detail-label">${tr("执行过程（加载失败）", "Execution Log (failed to load)")}</div>`;
-    statusHintHtml = `
+    statusHints.push(`
       <div class="tr-proc-state is-error">
         <span>${en ? `Failed to load execution log: ${escapeHtml(st.error)}` : `过程记录加载失败：${escapeHtml(st.error)}`}</span>
         <button type="button" class="btn btn-ghost btn-sm" data-retry-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>${tr("重试", "Retry")}</button>
       </div>
-    `;
-  } else if (isPartialLoad) {
+    `);
+  } else if (hasError && count > 0) {
+    const countLabel = st?.loaded ? String(count)
+      : st?.hasMore || st?.afterId > 0
+        ? (en ? `${count} loaded` : `已加载 ${count} 条`)
+        : (en ? `${count} prefetched` : `已预取 ${count} 条`);
     labelHtml = `<div class="tr-detail-label">${
       en
-        ? `Execution Log (${count} loaded · partial${hasPartialRecord ? " · includes partial records" : ""})`
-        : `执行过程（已加载 ${count} 条 · 部分加载${hasPartialRecord ? " · 含部分记录" : ""}）`
+        ? `Execution Log (${countLabel} · load failed${isPartialLoad ? " · load incomplete" : ""}${hasPartialRecord ? " · capture incomplete" : ""})`
+        : `执行过程（${countLabel} · 加载失败${isPartialLoad ? " · 加载不全" : ""}${hasPartialRecord ? " · 采集不全" : ""}）`
     }</div>`;
-    statusHintHtml = `
-      <div class="tr-proc-state${hasError ? " is-error" : " muted"}">
-        <span>${
-          hasError
-            ? (en ? `Failed to load next page: ${escapeHtml(st.error)}` : `后续分页加载失败：${escapeHtml(st.error)}`)
-            : tr("尚未读完全部记录，当前数量不是总数", "Not all records loaded yet; count is not total")
-        }</span>
-        <button type="button" class="btn btn-ghost btn-sm" data-more-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>${st?.loadingMore ? tr("加载中…", "Loading…") : (hasError ? tr("重试续读", "Retry loading more") : tr("继续加载", "Load more"))}</button>
-      </div>
-    `;
-  } else if (st?.loaded && count === 0) {
-    labelHtml = `<div class="tr-detail-label">${tr("执行过程", "Execution Log")}</div>`;
-    statusHintHtml = `<div class="tr-proc-state muted">${tr("未记录执行过程（没有摘录不表示任务未执行）", "No execution log recorded (absence of excerpts does not mean the task didn't run)")}</div>`;
-  } else if (count > 0) {
-    const countLabel = st?.loaded ? String(count) : (en ? `${count} prefetched` : `已预取 ${count} 条`);
-    const errSuffix = hasError ? tr(" · 加载失败", " · load failed") : "";
-    const partialSuffix = hasPartialRecord ? tr(" · 含部分记录", " · partial") : "";
-    const loadingSuffix = st?.loading ? tr(" · 刷新中…", " · refreshing…") : "";
-    labelHtml = `<div class="tr-detail-label">${
-      en
-        ? `Execution Log (${countLabel}${partialSuffix}${errSuffix}${loadingSuffix})`
-        : `执行过程（${countLabel}${partialSuffix}${errSuffix}${loadingSuffix}）`
-    }</div>`;
-    if (hasError) {
-      statusHintHtml = `
+    if (st?.hasMore) {
+      statusHints.push(`
+        <div class="tr-proc-state is-error">
+          <span>${en ? `Load incomplete (next page failed): ${escapeHtml(st.error)}` : `加载不全（后续分页失败）：${escapeHtml(st.error)}`}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-more-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>${st?.loadingMore ? tr("加载中…", "Loading…") : tr("重试续读", "Retry loading more")}</button>
+        </div>
+      `);
+    } else {
+      statusHints.push(`
         <div class="tr-proc-state is-error">
           <span>${en ? `Failed to load full log: ${escapeHtml(st.error)}` : `完整过程加载失败：${escapeHtml(st.error)}`}</span>
           <button type="button" class="btn btn-ghost btn-sm" data-retry-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>${tr("重试", "Retry")}</button>
         </div>
-      `;
-    } else if (hasPartialRecord) {
-      statusHintHtml = `<div class="tr-proc-state muted">${tr("部分过程记录（源数据已截断、超 10 条上限或顺序不完整，已排除不完整片段）", "Partial execution log (source data truncated, exceeded 10-item cap, or incomplete ordering; incomplete fragments excluded)")}</div>`;
+      `);
     }
+  } else if (isPartialLoad) {
+    const partialTags = [
+      tr("加载不全", "load incomplete"),
+      ...(hasPartialRecord ? [tr("采集不全", "capture incomplete")] : []),
+    ].join(" · ");
+    const shownLabel = isPrefetchTruncated
+      ? (en ? `${count}+ prefetched` : `已预取 ${count}+ 条`)
+      : (en ? `${count} loaded` : `已加载 ${count} 条`);
+    labelHtml = `<div class="tr-detail-label">${
+      en ? `Execution Log (${shownLabel} · ${partialTags})` : `执行过程（${shownLabel} · ${partialTags}）`
+    }</div>`;
+    statusHints.push(`
+      <div class="tr-proc-state muted">
+        <span>${
+          isPrefetchTruncated
+            ? tr("加载不全：链预取达到 100 条上限，当前数量不是精确总数。", "Load incomplete: chain prefetch hit the 100-item cap; current count is not an exact total.")
+            : tr("加载不全：尚未读完全部记录，当前数量不是总数。", "Load incomplete: not all records loaded yet; count is not total.")
+        }</span>
+        ${
+          st?.hasMore
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-more-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>${st?.loadingMore ? tr("加载中…", "Loading…") : tr("继续加载", "Load more")}</button>`
+            : ""
+        }
+      </div>
+    `);
+  } else if (st?.loaded && count === 0) {
+    labelHtml = `<div class="tr-detail-label">${tr("执行过程", "Execution Log")}</div>`;
+    statusHints.push(`<div class="tr-proc-state muted">${tr("未记录执行过程（没有摘录不表示任务未执行）", "No execution log recorded (absence of excerpts does not mean the task didn't run)")}</div>`);
+  } else if (count > 0) {
+    const countLabel = st?.loaded ? String(count) : (en ? `${count} prefetched` : `已预取 ${count} 条`);
+    const partialSuffix = hasPartialRecord ? tr(" · 采集不全", " · capture incomplete") : "";
+    const loadingSuffix = st?.loading ? tr(" · 刷新中…", " · refreshing…") : "";
+    labelHtml = `<div class="tr-detail-label">${
+      en
+        ? `Execution Log (${countLabel}${partialSuffix}${loadingSuffix})`
+        : `执行过程（${countLabel}${partialSuffix}${loadingSuffix}）`
+    }</div>`;
+  }
+
+  // 采集不全独立提示，绝不被加载不全分支掩盖，且不再写死错误的「10 条上限」
+  if (hasPartialRecord && !isInitialLoading && !(hasError && count === 0)) {
+    statusHints.push(
+      `<div class="tr-proc-state muted">${tr("采集不全：源过程记录曾被截断、触及采集上限或顺序不完整，已排除不完整片段。", "Capture incomplete: source records were truncated, hit the collection limit, or had incomplete ordering; incomplete fragments excluded.")}</div>`
+    );
   }
 
   if (!labelHtml) return "";
@@ -934,75 +1021,46 @@ function renderNodeTimelineSection(node, { agentMap = null, controllerMap = null
     <div class="tr-node-timeline" data-node-timeline="${escapeHtml(node.taskId)}">
       ${labelHtml}
       ${listHtml}
-      ${statusHintHtml}
+      ${statusHints.join("")}
     </div>
   `;
 }
 
-function renderCompactProcessEventLine(ev, { showRelativeTime = false } = {}) {
-  const isMsg = ev?.source === "message";
+function renderUnifiedDisplayEventLine(item, { showRelativeTime = false } = {}) {
   let tagCls = "is-progress";
   let tagText = tr("进展", "Update");
-  let bodyText = "";
+  const bodyText = String(item?.text || "");
 
-  if (isMsg) {
-    const safeKind = String(ev.kind || "msg").replace(/[^a-z0-9_-]/gi, "") || "msg";
-    tagCls = `is-msg-${safeKind}`;
-    tagText = messageKindLabel(ev.kind);
-    const rawBody = ev.kind === "error" ? redactSensitiveDisplayText(ev.body || "") : String(ev.body || "");
-    bodyText = ev.kind === "auth_request" || ev.kind === "auth_decision"
-      ? localizeHubSystemText(rawBody)
-      : rawBody;
-  } else {
-    const rawAct = ev?.raw && typeof ev.raw === "object" ? ev.raw : ev;
-    const info = classifyProcessActivity(rawAct);
-    if (info.category === "milestone") {
-      if (info.milestoneKind === "subagent") {
-        if (info.milestoneStatus === "completed") {
-          tagCls = "is-sub-done";
-          tagText = tr("✓ 子任务完成", "✓ Subagent");
-        } else if (info.milestoneStatus === "failed") {
-          tagCls = "is-sub-fail";
-          tagText = tr("✕ 子任务失败", "✕ Failed");
-        } else if (info.milestoneStatus === "interrupted") {
-          tagCls = "is-sub-fail";
-          tagText = tr("✕ 子任务中断", "✕ Interrupted");
-        } else {
-          tagCls = "is-sub-start";
-          tagText = tr("▶ 子任务启动", "▶ Subagent");
-        }
-        bodyText = info.subject || localizeHubSystemText(String(rawAct?.body || ""));
-      } else if (info.milestoneKind === "todo") {
-        tagCls = "is-todo";
-        tagText = tr("☑ 计划进度", "☑ Plan");
-        bodyText = localizeHubSystemText(String(rawAct?.body || ""));
-      } else {
-        tagCls = "is-todo";
-        tagText = tr("里程碑", "Milestone");
-        bodyText = localizeHubSystemText(String(rawAct?.body || ""));
-      }
-    } else if (info.category === "excerpt") {
-      tagCls = "is-excerpt";
-      tagText = tr("阶段进展", "Update");
-      bodyText = String(rawAct?.body || "");
-    } else if (info.category === "finding") {
-      tagCls = "is-finding";
-      tagText = tr("发现", "Finding");
-      bodyText = String(rawAct?.body || "");
-    } else if (info.category === "system") {
-      tagCls = "is-system";
-      tagText = tr("系统", "System");
-      bodyText = localizeHubSystemText(String(rawAct?.body || ""));
-    } else {
-      tagCls = "is-progress";
-      tagText = tr("进展", "Progress");
-      bodyText = String(rawAct?.body || "");
-    }
+  if (item?.rowKind === "subagent_group") {
+    tagCls = item.allDone ? "is-sub-group-done" : "is-sub-group";
+    tagText = item.allDone ? tr("✓ 子任务", "✓ Subagents") : tr("子任务", "Subagents");
+  } else if (item?.rowKind === "todo") {
+    tagCls = "is-todo";
+    tagText = tr("☑ 计划进度", "☑ Plan");
+  } else if (item?.rowKind === "subagent_fail") {
+    tagCls = "is-sub-fail";
+    tagText = tr("✕ 子任务失败", "✕ Failed");
+  } else if (item?.rowKind === "subagent_interrupt") {
+    tagCls = "is-sub-fail";
+    tagText = tr("✕ 子任务中断", "✕ Interrupted");
+  } else if (item?.rowKind === "finding") {
+    tagCls = "is-finding";
+    tagText = tr("发现", "Finding");
+  } else if (item?.rowKind === "message") {
+    const safeKind = String(item.kind || "msg").replace(/[^a-z0-9_-]/gi, "") || "msg";
+    tagCls = item.isException ? "is-sub-fail" : `is-msg-${safeKind}`;
+    tagText = messageKindLabel(item.kind);
+  } else if (item?.rowKind === "excerpt") {
+    tagCls = "is-excerpt";
+    tagText = tr("阶段进展", "Update");
+  } else if (item?.rowKind === "system") {
+    tagCls = "is-system";
+    tagText = tr("系统", "System");
   }
 
-  const tsVal = ev?.timeMs !== null && ev?.timeMs !== undefined ? ev.timeMs : ev?.created_at;
-  const exactTime = formatDateTime(tsVal);
-  const timeText = showRelativeTime ? formatRelativeTime(tsVal) : formatClockTime(tsVal);
+  const tsVal = item?.timeMs;
+  const exactTime = tsVal ? formatDateTime(tsVal) : "";
+  const timeText = tsVal ? (showRelativeTime ? formatRelativeTime(tsVal) : formatClockTime(tsVal)) : "";
   const timeTitle = exactTime && exactTime !== "-" ? exactTime : "";
   return `
     <div class="tr-proc-line ${tagCls}">
@@ -1014,75 +1072,63 @@ function renderCompactProcessEventLine(ev, { showRelativeTime = false } = {}) {
 }
 
 function renderInlineProcessPreview(node, { isSingleDirect = false, activityState = null } = {}) {
-  if (!node || node.isActive || !Array.isArray(node.timeline) || node.timeline.length === 0) return "";
+  if (!node || !Array.isArray(node.timeline) || node.timeline.length === 0) return "";
   const en = isEn();
-  const totalCount = node.timeline.length;
-  const hasMore = Boolean(activityState?.hasMore);
-  const countLabel = hasMore ? `${totalCount}+` : String(totalCount);
+  const isCompact = !isSingleDirect;
+  const disp = isCompact ? buildNodeProcessDisplayModel(node.timeline, { isActive: node.isActive, isCompact }) : node.processDisplay;
+  const isPrefetchTruncated = Boolean(activityState?.prefetchTruncated && !activityState?.loaded && !activityState?.hasMore);
+  const isLoadIncomplete = Boolean(activityState?.hasMore || activityState?.partial || isPrefetchTruncated);
 
-  if (isSingleDirect) {
-    // 单节点直派（典型如 Muse -> T3 Code 整包编排）：直接在「协作过程」展开清晰的过程时间线，避免用户面对空白折叠行找不到内部子代理与阶段进展。
-    const maxPreview = 12;
-    const shown = node.timeline.slice(0, maxPreview);
-    const hiddenCount = Math.max(0, totalCount - shown.length);
-    const summaryLine = (hiddenCount > 0 || hasMore)
-      ? `<div class="tr-proc-preview-head">
-          <span class="muted">${escapeHtml(node.processSummary?.summaryText || (en ? `${countLabel} events` : `共 ${countLabel} 条记录`))}</span>
-          <button type="button" class="btn btn-ghost btn-sm tr-proc-more-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${
-            en ? `View all (${countLabel}) →` : `查看全部记录（${countLabel}）→`
-          }</button>
-        </div>`
-      : "";
-    return `
-      <div class="tr-node-proc-preview is-direct" data-node-process-preview="${escapeHtml(node.taskId)}">
-        ${summaryLine}
-        <div class="tr-proc-preview-list">
-          ${shown.map((ev) => renderCompactProcessEventLine(ev, { showRelativeTime: false })).join("")}
-        </div>
-        ${
-          hiddenCount > 0 || hasMore
-            ? `<div class="tr-proc-preview-foot">
-                <button type="button" class="btn btn-ghost btn-sm tr-proc-more-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${
-                  hiddenCount > 0
-                    ? (en ? `Show ${hiddenCount} more step(s) →` : `展开其余 ${hiddenCount} 条过程记录 →`)
-                    : (en ? `Load full process (${countLabel}) →` : `加载完整执行过程（${countLabel}）→`)
-                }</button>
-              </div>`
-            : ""
-        }
-      </div>
-    `;
+  const notes = [];
+  if (disp.hiddenOrdinaryCount > 0) {
+    notes.push(
+      en
+        ? `${disp.hiddenOrdinaryCount} earlier update(s) folded; open full timeline for all raw events.`
+        : `另有 ${disp.hiddenOrdinaryCount} 条较早普通进展已折叠，展开完整时间线可查看全部原始事件。`
+    );
+  }
+  if (isLoadIncomplete) {
+    notes.push(
+      isPrefetchTruncated
+        ? tr("加载不全：预取已达 100 条上限（非总数），展开完整时间线按页读取。", "Load incomplete: prefetch hit 100-item cap (not total); open full timeline to load all pages.")
+        : tr("加载不全：尚未读完全部记录（非总数）。", "Load incomplete: not all records loaded yet (not total).")
+    );
+  }
+  if (disp.hasCapturePartial) {
+    notes.push(
+      tr("采集不全：部分源记录曾被截断或触及采集上限。", "Capture incomplete: some source records were truncated or hit the collection limit.")
+    );
   }
 
-  // 多节点协作线程：在折叠节点下方展示紧凑摘要与最近 2 条动态，既保持骨架清晰又绝不把 T3 内部过程藏成黑箱。
-  const previewSlice = node.timeline.slice(-2);
-  const summaryBadge = node.processSummary?.summaryText || (en ? `${countLabel} events` : `共 ${countLabel} 条过程`);
+  // 已在节点摘要显示的启停信息不再插入带时间戳的进展行。
+  const rows = disp.displayItems.filter(item => item.rowKind !== "subagent_group" ||
+    (!isCompact && node.state !== "completed" && node.shortResult !== item.text));
+  const headHtml = isCompact && disp.summaryText && disp.summaryText !== node.shortResult
+    ? `<div class="tr-proc-preview-head">
+        <span class="tr-proc-summary-chip">${escapeHtml(disp.summaryText)}</span>
+      </div>`
+    : "";
+
   return `
-    <div class="tr-node-proc-preview is-compact" data-node-process-preview="${escapeHtml(node.taskId)}">
-      <div class="tr-proc-preview-head">
-        <span class="tr-proc-summary-chip">${escapeHtml(summaryBadge)}</span>
-        <button type="button" class="btn btn-ghost btn-sm tr-proc-more-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${
-          en ? `View all (${countLabel}) →` : `展开全部（${countLabel}）→`
-        }</button>
-      </div>
+    <div class="tr-node-proc-preview ${isCompact ? "is-compact" : "is-direct"}" data-node-process-preview="${escapeHtml(node.taskId)}">
+      ${headHtml}
       <div class="tr-proc-preview-list">
-        ${previewSlice.map((ev) => renderCompactProcessEventLine(ev, { showRelativeTime: false })).join("")}
+        ${rows.map((item) => renderUnifiedDisplayEventLine(item, { showRelativeTime: node.isActive })).join("")}
       </div>
+      ${notes.length ? `<div class="tr-proc-preview-note muted">${notes.map((n) => escapeHtml(n)).join(" · ")}</div>` : ""}
     </div>
   `;
 }
 
-function renderNodeDetail(
-  node,
-  {
+function renderNodeDetail(node, ctx = {}) {
+  const {
     agentMap = null,
     controllerMap = null,
     renderActivityItemFn = null,
     threadIsActive = false,
     activityState = null,
-    duplicatePromptAndReply = false,
-  } = {}
-) {
+    topPresented = null,
+  } = ctx;
   const en = isEn();
   const runtimeParts = [
     node.runtimeInfo.model ? (en ? `Model: ${node.runtimeInfo.model}` : `模型：${node.runtimeInfo.model}`) : "",
@@ -1102,38 +1148,87 @@ function renderNodeDetail(
 
   const timelineHtml = renderNodeTimelineSection(node, { agentMap, controllerMap, renderActivityItemFn, activityState });
 
-  const receiptBody = node.receiptText || node.receiptSummary;
-  const hasNodeOutputs = Boolean(node.deliverables.length || node.businessAttachments.length || node.structuredResult);
+  const receiptBody = String(node.receiptText || node.receiptSummary || "").trim();
+  const top = topPresented && typeof topPresented === "object" ? topPresented : null;
+  // 按来源逐项去重：仅隐藏顶部已以相同来源/内容实际呈现的项，绝不生成重复折叠全文
+  const promptAlreadyShown = Boolean(
+    top &&
+    top.reqTaskId &&
+    top.reqTaskId === node.taskId &&
+    top.reqText &&
+    node.cleanInput === top.reqText
+  );
+  const replyAlreadyShown = Boolean(
+    top &&
+    receiptBody &&
+    top.replyByTaskId?.get?.(node.taskId) === receiptBody
+  );
+  const visibleDeliverables = (Array.isArray(node.deliverables) ? node.deliverables : []).filter((d) => {
+    if (!top) return true;
+    const url = String(d?.url || d?.uri || "");
+    if (!url) return true;
+    return !top.linkKeys?.has?.(`${node.taskId}|${url}`);
+  });
+  const visibleAttachments = (Array.isArray(node.businessAttachments) ? node.businessAttachments : []).filter((att) => {
+    if (!top) return true;
+    const k = getAttachmentDedupKey(att);
+    if (!k) return true;
+    const ref = `${node.taskId}|${k}`;
+    return !top.reqAttKeys?.has?.(ref) && !top.attKeys?.has?.(ref);
+  });
+  const showStructured = Boolean(node.structuredResult) && !(top?.structuredTaskIds?.has?.(node.taskId));
+  const hasAnyNodeOutputs = Boolean(
+    visibleDeliverables.length ||
+    visibleAttachments.length ||
+    showStructured ||
+    node.deliverables.length ||
+    node.businessAttachments.length ||
+    node.structuredResult
+  );
 
   const nodeEvidence = node.failureInfo ? (node.failureInfo.rawEvidence || node.failureInfo.error_text || "") : "";
   const showNodeEvidence = nodeEvidence && nodeEvidence !== node.failureInfo?.summary;
 
-  const inputBlockHtml = node.cleanInput
+  const nodeReqKey = `node-req:${node.taskId}`;
+  const nodeReqExpanded = resolveReplyExpanded(ctx, nodeReqKey);
+  const shownNodeInput = !nodeReqExpanded && node.isInputLong ? node.inputPreviewText : node.cleanInput;
+  const inputBlockHtml = !promptAlreadyShown && node.cleanInput
     ? `<div class="tr-detail-block">
-        <div class="tr-detail-label">${tr("收到的任务", "Received Prompt")}</div>
-        <div class="tr-detail-md md-content">${renderMarkdown(node.cleanInput)}</div>
+        <div class="tr-detail-label-row">
+          <span class="tr-detail-label">${tr("收到的任务", "Received Prompt")}</span>
+          ${
+            node.isInputLong
+              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply="${escapeHtml(nodeReqKey)}" aria-expanded="${nodeReqExpanded ? "true" : "false"}" data-stop-prop>${nodeReqExpanded ? tr("收起", "Collapse") : tr("展开", "Expand")}</button>`
+              : ""
+          }
+        </div>
+        <div class="tr-detail-md md-content">${renderReadingBody(shownNodeInput, !nodeReqExpanded && node.isInputLong, 3)}</div>
       </div>`
     : "";
-  const replyBlockHtml = receiptBody
+
+  const nodeReplyKey = `node-reply:${node.taskId}`;
+  const nodeReplyExpanded = resolveReplyExpanded(ctx, nodeReplyKey);
+  const shownNodeReply = !nodeReplyExpanded && node.isReceiptLong ? node.receiptPreviewText : receiptBody;
+  const replyBlockHtml = !replyAlreadyShown && receiptBody
     ? `<div class="tr-detail-block">
-        <div class="tr-detail-label">${tr("完整答复", "Full Reply")}</div>
-        <div class="tr-detail-md md-content">${renderMarkdown(receiptBody)}</div>
+        <div class="tr-detail-label-row">
+          <span class="tr-detail-label">${tr("答复内容", "Reply")}</span>
+          ${
+            node.isReceiptLong
+              ? `<button type="button" class="btn btn-ghost btn-sm tr-inline-toggle" data-toggle-full-reply="${escapeHtml(nodeReplyKey)}" aria-expanded="${nodeReplyExpanded ? "true" : "false"}" data-stop-prop>${nodeReplyExpanded ? tr("收起全文", "Collapse") : tr("展开全文", "Expand")}</button>`
+              : ""
+          }
+        </div>
+        <div class="tr-detail-md md-content">${renderReadingBody(shownNodeReply, !nodeReplyExpanded && node.isReceiptLong)}</div>
       </div>`
-    : (node.state === "completed" && hasNodeOutputs
-        ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div></div>`
-        : (node.state === "completed" && node.receiptQuality === "empty"
-            ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")}</div></div>`
+    : (!replyAlreadyShown && node.state === "completed" && !hasAnyNodeOutputs && node.receiptQuality === "empty"
+        ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")}</div></div>`
+        : (!replyAlreadyShown && node.state === "completed" && (visibleDeliverables.length || visibleAttachments.length || showStructured)
+            ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div></div>`
             : ""));
 
-  const foldedPromptReplyHtml = duplicatePromptAndReply && (inputBlockHtml || replyBlockHtml)
-    ? `<details class="tr-subfold">
-        <summary>${tr("原始任务与完整回执", "Prompt & Full Reply")}</summary>
-        <div class="stack-sm">
-          ${inputBlockHtml}
-          ${replyBlockHtml}
-        </div>
-      </details>`
-    : "";
+  const nodeLinkKey = `links:node:${node.taskId}`;
+  const nodeLinksExpanded = resolveLinksExpanded(ctx, nodeLinkKey);
 
   return `
     <div class="tr-node-detail" data-node-detail="${escapeHtml(node.taskId)}">
@@ -1144,22 +1239,21 @@ function renderNodeDetail(
               <div class="tr-failure-box${node.failureInfo.isCapacityBlocked ? " is-warn" : ""}">
                 <div class="tr-failure-summary">${escapeHtml(node.failureInfo.summary)}</div>
                 ${node.failureInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(node.failureInfo.suggestion)}</div>` : ""}
-                ${showNodeEvidence ? renderRedactedEvidenceFold(nodeEvidence) : ""}
+                ${showNodeEvidence ? renderRedactedEvidenceFold(nodeEvidence, { foldKey: `evidence:node:${node.taskId}` }) : ""}
               </div>
             </div>`
           : ""
       }
       ${timelineHtml}
-      ${duplicatePromptAndReply ? "" : inputBlockHtml}
-      ${duplicatePromptAndReply ? "" : replyBlockHtml}
-      ${node.deliverables.length ? renderDeliverablesChips(node.deliverables) : ""}
-      ${node.businessAttachments.length ? `<div class="tr-detail-block"><div class="tr-detail-label">${tr("业务附件", "Attachments")}</div>${renderAttachmentsBar(node.businessAttachments)}</div>` : ""}
-      ${node.structuredResult ? renderStructuredResultBox(node.structuredResult, { open: !receiptBody && !node.businessAttachments.length && !node.deliverables.length }) : ""}
+      ${inputBlockHtml}
+      ${replyBlockHtml}
+      ${visibleDeliverables.length ? renderDeliverablesChips(visibleDeliverables, { scopeKey: nodeLinkKey, linksExpanded: nodeLinksExpanded }) : ""}
+      ${visibleAttachments.length ? `<div class="tr-detail-block"><div class="tr-detail-label">${tr("业务附件", "Attachments")}</div>${renderAttachmentsBar(visibleAttachments)}</div>` : ""}
+      ${showStructured ? renderStructuredResultBox(node.structuredResult, { open: !receiptBody && !visibleAttachments.length && !visibleDeliverables.length, foldKey: `structured:node:${node.taskId}` }) : ""}
       <div class="tr-detail-subfolds">
-        ${foldedPromptReplyHtml}
         ${
           runtimeParts.length || engChipsHtml || deleteTaskBtnHtml
-            ? `<details class="tr-subfold">
+            ? `<details class="tr-subfold" data-fold-key="runtime:${escapeHtml(node.taskId)}">
                 <summary>${tr("运行信息", "Runtime Info")}</summary>
                 ${engChipsHtml ? `<div class="chip-row" style="margin-bottom:6px">${engChipsHtml}</div>` : ""}
                 ${runtimeParts.length ? `<div class="tr-runtime-grid muted">${runtimeParts.map((p) => `<span>${escapeHtml(p)}</span>`).join("")}</div>` : ""}
@@ -1169,7 +1263,7 @@ function renderNodeDetail(
         }
         ${
           node.internalHandoffs.length
-            ? `<details class="tr-subfold">
+            ? `<details class="tr-subfold" data-fold-key="handoffs:${escapeHtml(node.taskId)}">
                 <summary>${en ? `Internal handoff files (${node.internalHandoffs.length})` : `内部交接材料（${node.internalHandoffs.length}）`}</summary>
                 ${renderAttachmentsBar(node.internalHandoffs)}
               </details>`
@@ -1209,9 +1303,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     threadTitle = "",
     threadMode = "",
     totalNodesInThread = 0,
-    requirementTaskId = "",
-    resultTaskId = "",
-    resultHasText = false,
+    topPresented = null,
   } = ctx;
   const isExpanded = expandedNodeIds.has(node.taskId);
   const isSingleDirect = threadMode === "direct" && totalNodesInThread === 1;
@@ -1222,15 +1314,10 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     : "";
   const terminalT3Html = node.isTerminal ? renderTerminalT3Link(node, { pageHostname, localDeviceId, agentMap }) : "";
 
-  const inlineActivitiesHtml = node.isActive && node.recentActivities.length
-    ? `<div class="tr-node-live-acts">
-        ${node.recentActivities
-          .map((act) => renderCompactProcessEventLine({ source: "activity", raw: act, created_at: act.created_at }, { showRelativeTime: true }))
-          .join("")}
-      </div>`
-    : (!node.isActive && !isExpanded && node.timeline.length > 0
-        ? renderInlineProcessPreview(node, { isSingleDirect, activityState })
-        : "");
+  // 展开完整时间线时不再同步渲染预览，避免预览与完整时间线重复出现
+  const inlineActivitiesHtml = !isExpanded && node.timeline.length > 0
+    ? renderInlineProcessPreview(node, { isSingleDirect, activityState })
+    : "";
 
   const triggerHint = node.triggerActivity
     ? `<div class="tr-trigger-hint muted">${
@@ -1281,16 +1368,11 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     ? `<span class="tl-origin-chip${origin.isEvent ? " is-event" : ""}">${escapeHtml(origin.label)}</span>`
     : "";
   const timelineCount = node.timeline.length;
-  const countTag = timelineCount > 0 ? (activityState?.hasMore ? `${timelineCount}+` : String(timelineCount)) : "";
+  const isUncertainTotal = Boolean(activityState?.hasMore || activityState?.partial || activityState?.prefetchTruncated);
+  const countTag = timelineCount > 0 ? (isUncertainTotal ? `${timelineCount}+` : String(timelineCount)) : "";
   const procBtnLabel = isExpanded
-    ? (countTag ? (en ? `Hide log (${countTag})` : `收起过程 (${countTag})`) : tr("收起过程", "Hide log"))
-    : (countTag ? (en ? `View log (${countTag})` : `查看过程 (${countTag})`) : tr("查看过程", "View log"));
-  const duplicatePromptAndReply = Boolean(
-    isSingleDirect &&
-    node.taskId === requirementTaskId &&
-    node.taskId === resultTaskId &&
-    resultHasText
-  );
+    ? (countTag ? (en ? `Hide timeline (${countTag})` : `收起完整时间线 (${countTag})`) : tr("收起完整时间线", "Hide timeline"))
+    : (countTag ? (en ? `Full timeline (${countTag})` : `查看完整时间线 (${countTag})`) : tr("查看完整时间线", "Full timeline"));
   return `
     <div
       class="tr-node${isExpanded ? " is-expanded" : ""}${isSearchHit ? " is-search-hit" : ""}${depth > 0 ? " is-nested" : ""}"
@@ -1307,13 +1389,13 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
         ${showNodeTitle ? `<span class="tr-node-title truncate" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` : ""}
         <span class="tr-node-summary truncate">${escapeHtml(rowSummaryText)}</span>
         ${terminalT3Html}
-        <button type="button" class="btn btn-ghost btn-sm tr-view-proc-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${escapeHtml(procBtnLabel)}</button>
+        <button type="button" class="btn btn-ghost btn-sm tr-view-proc-btn" data-open-process="${escapeHtml(node.taskId)}" aria-expanded="${isExpanded ? "true" : "false"}" data-stop-prop>${escapeHtml(procBtnLabel)}</button>
         ${skipSubtaskBtnHtml}
         ${nodeTimingLabel ? `<span class="tr-node-dur muted">${escapeHtml(nodeTimingLabel)}</span>` : ""}
       </div>
       ${inlineActivitiesHtml}
       ${activeT3Html ? `<div class="tr-node-t3">${activeT3Html}</div>` : ""}
-      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn, threadIsActive, activityState, duplicatePromptAndReply }) : ""}
+      ${isExpanded ? renderNodeDetail(node, { ...ctx, agentMap, controllerMap, renderActivityItemFn, threadIsActive, activityState, topPresented }) : ""}
       ${followUpsHtml}
     </div>
   `;
@@ -1330,9 +1412,7 @@ function renderProcessSkeleton(vm, ctx) {
     threadTitle: vm.header.title,
     threadMode: vm.header.threadMode,
     totalNodesInThread: Array.isArray(vm.rawTasks) ? vm.rawTasks.length : 0,
-    requirementTaskId: vm.requirement?.taskId || "",
-    resultTaskId: vm.resultSection?.taskId || "",
-    resultHasText: Boolean(vm.resultSection?.fullText),
+    topPresented: vm.topPresented || null,
   };
 
   const loadOlderBtn = pagination?.has_more
@@ -1583,7 +1663,6 @@ export function renderThreadDetailView(vm, ctx = {}) {
     rawLogMode = false,
     menuOpen = false,
     reqExpanded = false,
-    replyExpanded = false,
     continueOpen = false,
     continueDraft = "",
     steerDraft = "",
@@ -1606,7 +1685,7 @@ export function renderThreadDetailView(vm, ctx = {}) {
           : `
               ${renderRequirement(vm, { expanded: reqExpanded })}
               ${renderLiveProgressBar(vm, { steerDraft })}
-              ${renderResultSection(vm, { replyExpanded })}
+              ${renderResultSection(vm, ctx)}
               ${renderProcessSkeleton(vm, ctx)}
             `
       }

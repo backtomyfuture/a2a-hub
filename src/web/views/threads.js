@@ -40,6 +40,7 @@ const LATEST_SCROLL_THRESHOLD_PX = 48;
 const MAX_SEARCH_AUTO_PAGES = 5;
 const NODE_ACTIVITY_PAGE_LIMIT = 100;
 const NODE_ACTIVITY_MAX_PAGES = 50;
+const CHAIN_ACTIVITY_PREFETCH_LIMIT = 100;
 
 function createAllListState() {
   return {
@@ -114,7 +115,9 @@ const replyDrafts = new Map(); // taskId -> reply input draft
 const steerDrafts = new Map(); // rootTaskId -> steer input draft
 const continueDrafts = new Map(); // rootTaskId -> continue textarea draft
 const openCoordContinueRoots = new Set();
-const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error }
+const relayDrafts = new Map(); // contextId -> { instruction, toIds: string[] }
+const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error, truncated }
+const visibleTimelineIds = new Set();
 const nodeActivitiesCache = new Map(); // taskId -> { items, afterId, hasMore, loading, loadingMore, loaded, partial, error, stale, contextId, reqSeq }
 let nodeActReqSeq = 0;
 const searchPageExhausted = new Set(); // `${contextId}:${taskId}`
@@ -255,9 +258,11 @@ export function resetThreadsViewState() {
   steerDrafts.clear();
   continueDrafts.clear();
   openCoordContinueRoots.clear();
+  relayDrafts.clear();
   threadActivitiesCache.clear();
   nodeActReqSeq += 1;
   nodeActivitiesCache.clear();
+  visibleTimelineIds.clear();
   searchPageExhausted.clear();
   searchPageAttempts.clear();
 }
@@ -1217,6 +1222,7 @@ export function invalidateTaskActivitiesCache({ taskId = "", contextId = "" } = 
   if (!tid && !cid) return;
   let isActiveTask = false;
   let isSingleNodeMatch = false;
+  let targetRootId = "";
   if (tid) {
     const prev = nodeActivitiesCache.get(tid);
     if (prev) {
@@ -1241,20 +1247,23 @@ export function invalidateTaskActivitiesCache({ taskId = "", contextId = "" } = 
       detailTasks.length === 1 &&
       targetTask
     );
-    const rootId = String(targetTask?.root_task_id || targetTask?.params?._coord_subtask?.root_task_id || tid).trim();
-    if (rootId && threadActivitiesCache.has(rootId)) {
-      const cachedChain = threadActivitiesCache.get(rootId);
+    targetRootId = String(targetTask?.root_task_id || targetTask?.params?._coord_subtask?.root_task_id || tid).trim();
+    if (targetRootId && threadActivitiesCache.has(targetRootId)) {
+      const cachedChain = threadActivitiesCache.get(targetRootId);
       if (cachedChain) {
         // 仅置 loadedAt=0 标为待重取，保留已有 items 避免界面闪白
-        threadActivitiesCache.set(rootId, { ...cachedChain, loadedAt: 0 });
+        cachedChain.loadedAt = 0;
       }
     }
   }
   if (tid && cid && store.activeTab === "threads" && store.selectedThreadId === cid) {
     if (getExpandedSet(store.threadExpandedNodes, cid).has(tid)) {
       void loadNodeActivities(tid, { contextId: cid, force: true });
-    } else if ((isActiveTask || isSingleNodeMatch) && store.selectedThreadDetail?.context_id === cid) {
-      void ensureDetailActivities(store.selectedThreadDetail, { force: true });
+    } else if ((isActiveTask || isSingleNodeMatch || visibleTimelineIds.has(tid)) && store.selectedThreadDetail?.context_id === cid) {
+      void ensureDetailActivities(store.selectedThreadDetail, {
+        force: true,
+        onlyRootIds: targetRootId ? [targetRootId] : null,
+      });
     }
   }
 }
@@ -1346,7 +1355,8 @@ async function loadNodeActivities(taskId, { contextId = "", force = false, resum
       items = mergeUniqueActivities(items, batch);
       const nextAfterId = Number(res?.next_after_id ?? cursor);
       const advanced = Number.isFinite(nextAfterId) && nextAfterId > cursor;
-      if (batch.length < NODE_ACTIVITY_PAGE_LIMIT) {
+      const serverSaysMore = typeof res?.has_more === "boolean" ? res.has_more : null;
+      if (serverSaysMore === false || (serverSaysMore === null && batch.length < NODE_ACTIVITY_PAGE_LIMIT)) {
         hasMore = false;
         cursor = advanced ? nextAfterId : cursor;
         break;
@@ -1427,8 +1437,12 @@ function collectCachedActivitiesForDetail(detail) {
   return merged;
 }
 
-async function ensureDetailActivities(detail, { force = false } = {}) {
-  const rootIds = collectDetailRootTaskIds(detail);
+async function ensureDetailActivities(detail, { force = false, onlyRootIds = null } = {}) {
+  let rootIds = collectDetailRootTaskIds(detail);
+  if (Array.isArray(onlyRootIds) && onlyRootIds.length > 0) {
+    const allow = new Set(onlyRootIds.map(String).filter(Boolean));
+    rootIds = rootIds.filter((id) => allow.has(id));
+  }
   if (rootIds.length === 0) return;
   const now = Date.now();
   const hasWorking = (detail?.tasks || []).some((t) => t.state === "working" || t.state === "submitted");
@@ -1438,31 +1452,48 @@ async function ensureDetailActivities(detail, { force = false } = {}) {
   await Promise.all(
     rootIds.map(async (rootId) => {
       const prev = threadActivitiesCache.get(rootId);
-      if (prev?.loading) return;
+      if (prev?.loading) {
+        // 多次晚到事件合并为一次补读，防止旧响应覆盖在途通知。
+        if (force) prev.dirtyAfterLoad = true;
+        return;
+      }
       if (!force && prev && now - (prev.loadedAt || 0) < ttlMs) return;
-      threadActivitiesCache.set(rootId, {
+      const pending = {
         items: prev?.items || [],
         loading: true,
         loadedAt: prev?.loadedAt || 0,
         error: "",
-      });
+        truncated: Boolean(prev?.truncated),
+      };
+      threadActivitiesCache.set(rootId, pending);
       try {
-        const res = await api.getTaskActivities(rootId, { scope: "chain", limit: 100 });
+        const res = await api.getTaskActivities(rootId, { scope: "chain", limit: CHAIN_ACTIVITY_PREFETCH_LIMIT });
+        if (threadActivitiesCache.get(rootId) !== pending) return;
+        const fetchedItems = Array.isArray(res?.activities) ? res.activities : [];
+        const truncated = typeof res?.has_more === "boolean"
+          ? res.has_more
+          : fetchedItems.length >= CHAIN_ACTIVITY_PREFETCH_LIMIT;
         threadActivitiesCache.set(rootId, {
-          items: Array.isArray(res?.activities) ? res.activities : [],
+          items: fetchedItems,
           loading: false,
           loadedAt: Date.now(),
           error: "",
+          truncated,
         });
         changed = true;
       } catch (err) {
+        if (threadActivitiesCache.get(rootId) !== pending) return;
         threadActivitiesCache.set(rootId, {
           items: prev?.items || [],
           loading: false,
           loadedAt: Date.now(),
           error: err?.message || tr("加载失败", "Failed to load"),
+          truncated: Boolean(prev?.truncated),
         });
         changed = true;
+      }
+      if (pending.dirtyAfterLoad && store.selectedThreadId === detail.context_id) {
+        void ensureDetailActivities(detail, { force: true, onlyRootIds: [rootId] });
       }
     })
   );
@@ -1524,8 +1555,12 @@ function captureInteractionSnapshot(container) {
   const sidebarScroll = sidebarScrollByView[curFilter] || 0;
   const detailScroll = container.querySelector("[data-thread-detail-scroll]")?.scrollTop ?? null;
 
+  let openFoldKeys = [];
+  let relayDraft = null;
+  let detailCtxId = "";
   // 仅当容器仍处于任务记录页（存在 .thread-layout）时才采集输入框草稿，防止从首页返回时读到首页同任务的空回复框覆盖未发草稿。
   if (container.querySelector?.(".thread-layout")) {
+    detailCtxId = container.querySelector("[data-thread-detail]")?.getAttribute?.("data-thread-detail") || "";
     container.querySelectorAll("[data-reply-form]").forEach((form) => {
       const tid = form.getAttribute("data-reply-form");
       const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
@@ -1541,6 +1576,19 @@ function captureInteractionSnapshot(container) {
       const ta = form.querySelector?.('textarea[name="instruction"]');
       if (rootId && ta) continueDrafts.set(rootId, ta.value);
     });
+    const relayForm = container.querySelector?.("[data-thread-relay-form]");
+    if (relayForm && detailCtxId && openRelayTaskId && relayForm.getAttribute("data-thread-relay-form") === openRelayTaskId) {
+      const ta = relayForm.querySelector?.('textarea[name="instruction"]');
+      const checkedIds = Array.from(relayForm.querySelectorAll?.('input[name="relay_to"]:checked') || [])
+        .map((el) => el.value)
+        .filter(Boolean);
+      relayDraft = { taskId: openRelayTaskId, contextId: detailCtxId, instruction: ta?.value || "", toIds: checkedIds };
+      relayDrafts.set(detailCtxId, relayDraft);
+    }
+    container.querySelectorAll?.("details[data-fold-key]").forEach((el) => {
+      const k = el.getAttribute?.("data-fold-key");
+      if (k && el.open) openFoldKeys.push(k);
+    });
   }
 
   let focusSpec = captureSidebarFocusSpec(container);
@@ -1548,7 +1596,13 @@ function captureInteractionSnapshot(container) {
   if (!focusSpec && ae && container.contains?.(ae)) {
     const selStart = typeof ae.selectionStart === "number" ? ae.selectionStart : null;
     const selEnd = typeof ae.selectionEnd === "number" ? ae.selectionEnd : null;
-    if (ae.closest?.("[data-reply-form]")) {
+    const toggleAttr = ["data-toggle-full-reply", "data-toggle-links", "data-open-process", "data-toggle-requirement"]
+      .find(attr => ae.hasAttribute?.(attr));
+    if (toggleAttr) {
+      focusSpec = { selector: `[${toggleAttr}="${CSS.escape(ae.getAttribute(toggleAttr))}"]`, selStart: null };
+    } else if (ae.closest?.("[data-thread-relay-form]") && ae.name === "instruction") {
+      focusSpec = { selector: '[data-thread-relay-form] textarea[name="instruction"]', selStart, selEnd };
+    } else if (ae.closest?.("[data-reply-form]")) {
       const tid = ae.closest("[data-reply-form]").getAttribute("data-reply-form");
       if (tid) focusSpec = { selector: `[data-reply-form="${CSS.escape(tid)}"] input[name="reply"], [data-reply-form="${CSS.escape(tid)}"] textarea[name="body"]`, selStart, selEnd };
     } else if (ae.closest?.("[data-coord-steer-form]")) {
@@ -1559,7 +1613,7 @@ function captureInteractionSnapshot(container) {
       if (rootId) focusSpec = { selector: `[data-coord-continue-form="${CSS.escape(rootId)}"] textarea[name="instruction"]`, selStart, selEnd };
     }
   }
-  return { sidebarScroll, detailScroll, focusSpec };
+  return { sidebarScroll, detailScroll, focusSpec, openFoldKeys, detailCtxId };
 }
 
 function restoreFocusSpec(container, focusSpec) {
@@ -1593,6 +1647,24 @@ function restoreInteractionSnapshot(container, snap) {
   const detailEl = container.querySelector("[data-thread-detail-scroll]");
   if (detailEl && snap.detailScroll !== null && snap.detailScroll !== undefined) {
     detailEl.scrollTop = snap.detailScroll;
+  }
+  const renderedCtxId = container.querySelector?.("[data-thread-detail]")?.getAttribute?.("data-thread-detail") || "";
+  if (renderedCtxId && snap.detailCtxId === renderedCtxId && Array.isArray(snap.openFoldKeys) && snap.openFoldKeys.length > 0) {
+    const foldSet = new Set(snap.openFoldKeys);
+    container.querySelectorAll?.("details[data-fold-key]").forEach((el) => {
+      const k = el.getAttribute?.("data-fold-key");
+      if (k && foldSet.has(k)) el.open = true;
+    });
+  }
+  const relayForm = renderedCtxId ? container.querySelector?.("[data-thread-relay-form]") : null;
+  const savedRelay = renderedCtxId ? relayDrafts.get(renderedCtxId) : null;
+  if (relayForm && savedRelay && savedRelay.taskId === openRelayTaskId) {
+    const ta = relayForm.querySelector?.('textarea[name="instruction"]');
+    if (ta && !ta.value && savedRelay.instruction) ta.value = savedRelay.instruction;
+    const picked = new Set(savedRelay.toIds || []);
+    relayForm.querySelectorAll?.('input[name="relay_to"]').forEach((el) => {
+      if (picked.has(el.value)) el.checked = true;
+    });
   }
   restoreFocusSpec(container, snap.focusSpec);
 }
@@ -1763,7 +1835,8 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   const detail = activeContextId && store.selectedThreadDetail?.context_id === activeContextId ? store.selectedThreadDetail : null;
   const rawLogMode = Boolean(activeContextId && store.threadRawLogMode?.[activeContextId]);
   const reqExpanded = Boolean(activeContextId && store.threadExpandedRequirement?.[activeContextId]);
-  const replyExpanded = Boolean(activeContextId && store.threadExpandedReply?.[activeContextId]);
+  const expandedReplyKeys = getExpandedSet(store.threadExpandedReply, activeContextId);
+  const expandedLinkKeys = getExpandedSet(store.threadExpandedLinks, activeContextId);
   const expandedNodeIds = getExpandedSet(store.threadExpandedNodes, activeContextId);
   const expandedChainIds = getExpandedSet(store.threadExpandedChains, activeContextId);
   const localDeviceId = String(
@@ -1799,15 +1872,20 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
     const activeCoordRootId = vm.header.activeCoordinator?.root_task_id || "";
     const latestCoordRootId = vm.header.latestCoordinator?.root_task_id || "";
     const taskTitleMap = new Map();
+    const taskRootMap = new Map();
     for (const t of detail.tasks || []) {
       if (t?.id && t?.title) taskTitleMap.set(t.id, String(t.title).trim());
+      if (t?.id) taskRootMap.set(t.id, String(t.root_task_id || t.params?._coord_subtask?.root_task_id || t.id).trim());
     }
 
     detailHtml = renderThreadDetailView(vm, {
       rawLogMode,
       menuOpen: openMenuContextId === activeContextId,
       reqExpanded,
-      replyExpanded,
+      expandedReplyKeys,
+      expandedLinkKeys,
+      isReplyExpandedFn: (key) => expandedReplyKeys.has(key),
+      isLinksExpandedFn: (key) => expandedLinkKeys.has(key),
       continueOpen: Boolean(latestCoordRootId && openCoordContinueRoots.has(latestCoordRootId)),
       continueDraft: latestCoordRootId ? (continueDrafts.get(latestCoordRootId) || "") : "",
       steerDraft: activeCoordRootId ? (steerDrafts.get(activeCoordRootId) || "") : "",
@@ -1825,7 +1903,18 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
       localDeviceId,
       renderTaskT3PulseFn: renderTaskT3Pulse,
       renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, taskTitleMap, { compactInNode: true }),
-      getNodeActivityStateFn: (tid) => nodeActivitiesCache.get(tid) || null,
+      getNodeActivityStateFn: (tid) => {
+        const nodeEntry = nodeActivitiesCache.get(tid) || null;
+        const rootId = taskRootMap.get(tid) || tid;
+        const chainEntry = threadActivitiesCache.get(rootId) || null;
+        const prefetchTruncated = Boolean(chainEntry?.truncated && !nodeEntry?.loaded);
+        if (nodeEntry) {
+          return prefetchTruncated ? { ...nodeEntry, prefetchTruncated: true } : nodeEntry;
+        }
+        return prefetchTruncated
+          ? { loaded: false, loading: false, hasMore: false, partial: false, error: "", prefetchTruncated: true }
+          : null;
+      },
     });
   }
 
@@ -1862,6 +1951,12 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
     </div>
   `;
 
+  // 终态摘录可能晚于任务完成，只更新已挂载的节点，历史折叠链保持按需加载。
+  visibleTimelineIds.clear();
+  container.querySelectorAll("[data-open-process]").forEach(btn => {
+    const id = btn.getAttribute("data-open-process");
+    if (id) visibleTimelineIds.add(id);
+  });
   restoreInteractionSnapshot(container, snap);
   updateWorkflowActionDisabledState(container, { prefix: "wf", pollConnected: store.pollConnected });
   bindSidebarEvents(container, refreshFn);
@@ -2344,6 +2439,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
   container.querySelector("[data-thread-relay-cancel]")?.addEventListener("click", () => {
     openRelayContextId = "";
     openRelayTaskId = "";
+    relayDrafts.delete(cid);
     setState({});
   });
 
@@ -2362,6 +2458,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       await api.relayTask(sourceTaskId, { to, instruction });
       openRelayContextId = "";
       openRelayTaskId = "";
+      relayDrafts.delete(cid);
       showToast(tr("已接力给下一位成员", "Relayed to next agent"));
       await reloadThreadAndState();
     } catch (err) {
@@ -2408,9 +2505,19 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
   });
 
   container.querySelectorAll("[data-toggle-full-reply]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const cur = Boolean(store.threadExpandedReply?.[cid]);
-      store.threadExpandedReply = { ...(store.threadExpandedReply || {}), [cid]: !cur };
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.getAttribute("data-toggle-full-reply") || "result:main";
+      toggleInMapSet("threadExpandedReply", cid, key);
+      setState({});
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-links]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.getAttribute("data-toggle-links") || "links:default";
+      toggleInMapSet("threadExpandedLinks", cid, key);
       setState({});
     });
   });
