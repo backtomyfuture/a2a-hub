@@ -1,11 +1,14 @@
 // 本机 CLI Agent 清单（28 种主流编码/终端 CLI）与自动发现/模型探测。
 // 从 config.mjs 独立抽离，方便增改单个 CLI 参数而不污染核心配置读写逻辑。
 
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildProcEnv, findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
+import { mutateWorkersJson } from "./node-config.mjs";
+import { writeJsonAtomic } from "./config.mjs";
 import { isT3Worker } from "./workspace.mjs";
 import {
   capabilityCardFromFiles,
@@ -35,6 +38,29 @@ function readJsonIfExists(filePath, fallback = null) {
   }
 }
 
+// 旧版内置模板指纹与回退源（PR 1 单一真相源，同时供按助手安全升级核对与 AH_LEGACY_CLI_TEMPLATES=1 回退使用）。
+export const LEGACY_CLI_TEMPLATES = Object.freeze({
+  claude: Object.freeze({
+    outputMode: "json",
+    schemaFlag: Object.freeze({ flag: "--json-schema", mode: "inline" }),
+    command: "{bin} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} --resume {session} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
+    allowedOutputModes: Object.freeze(["", "json"]),
+  }),
+  codex: Object.freeze({
+    outputMode: "jsonl",
+    schemaFlag: null,
+    command: "{bin} exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {session} {prompt}",
+    allowedOutputModes: Object.freeze(["", "jsonl"]),
+  }),
+});
+
+export function isLegacyCliTemplatesEnabled(env = process.env) {
+  const raw = String(env?.AH_LEGACY_CLI_TEMPLATES ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 export const KNOWN_CLIS = [
   {
     key: "claude",
@@ -44,10 +70,11 @@ export const KNOWN_CLIS = [
     summary: "本机 Anthropic Claude Code 编程与仓库操作 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
-    outputMode: "json",
+    outputMode: "jsonl",
     schemaFlag: { flag: "--json-schema", mode: "inline" },
-    command: "{bin} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
-    resumeCommand: "{bin} --resume {session} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
+    // 使用 stdin 单次传入并开启 --output-format stream-json --verbose，规避长 prompt 与引号转义限制；保留本地授权策略不扩权。
+    command: "{bin} -p --output-format stream-json --verbose --dangerously-skip-permissions {model_args} {thinking_args} {schema_args}",
+    resumeCommand: "{bin} --resume {session} -p --output-format stream-json --verbose --dangerously-skip-permissions {model_args} {thinking_args} {schema_args}",
     timeoutSec: 900,
     approvalPolicy: "never",
     // 有意对齐 Claude Code 官方稳定别名体系（自动指向最新代模型），避免硬编码旧版本号失效。
@@ -57,6 +84,8 @@ export const KNOWN_CLIS = [
       flag: "--effort",
       levels: ["low", "medium", "high", "max"],
     },
+    promptHint:
+      "你是受 a2a-hub 调度的本机 Claude Code 执行节点；请直接在本机完成任务并输出最终结果，切勿通过 a2a-hub / ah CLI / MCP 反向派单给中台或其他节点（尤其不得派给自己），以免形成调度循环。",
   },
   {
     key: "codex",
@@ -67,8 +96,10 @@ export const KNOWN_CLIS = [
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
     outputMode: "jsonl",
-    command: "{bin} exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {prompt}",
-    resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {session} {prompt}",
+    schemaFlag: { flag: "--output-schema", mode: "file", verifiedMinVersion: "0.180.0" },
+    // 使用末尾单个 - 从 stdin 读取任务正文，续聊显式将 {schema_args} 放在 {session} 之前。
+    command: "{bin} exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {schema_args} -",
+    resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {schema_args} {session} -",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
@@ -77,6 +108,8 @@ export const KNOWN_CLIS = [
       template: "-c model_reasoning_effort={level}",
       levels: ["low", "medium", "high", "xhigh"],
     },
+    promptHint:
+      "你是受 a2a-hub 调度的本机 Codex 执行节点；请直接在本机完成任务并输出最终结果，切勿通过 a2a-hub / ah CLI / MCP 反向派单给中台或其他节点（尤其不得派给自己），以免形成调度循环。",
   },
   {
     key: "opencode",
@@ -1959,6 +1992,496 @@ export async function probeCliModels(
   return res.models;
 }
 
+export const VALID_CLI_OUTPUT_MODES = Object.freeze(new Set(["auto", "text", "json", "jsonl"]));
+
+// 按本次实际模板解析输出格式：
+// - 显式 output_mode 始终优先；
+// - 未设置 output_mode 的历史 Claude 模板仍按旧格式（json）解析，禁止仅因目录默认改为 jsonl 就改变旧模板行为。
+export function resolveWorkerOutputMode(worker, { commandTemplate = "", cliSpec = null } = {}) {
+  const rawExplicit = String(worker?.output_mode || "").trim().toLowerCase();
+  if (VALID_CLI_OUTPUT_MODES.has(rawExplicit)) return rawExplicit;
+  const spec = cliSpec || resolveWorkerCliSpec(worker);
+  const tpl = String(commandTemplate || worker?.command || "").trim();
+  if (spec?.key === "claude") {
+    if (/(?:^|\s)--output-format(?:=|\s+)stream-json(?:\s|$)/.test(tpl)) return "jsonl";
+    return "json";
+  }
+  if (spec?.key === "codex") {
+    if (/(?:^|\s)--(?:experimental-)?json(?:\s|$)/.test(tpl)) return "jsonl";
+    return "auto";
+  }
+  return spec?.outputMode || "auto";
+}
+
+// 轻量只读 CLI 版本探测（用于 Codex 原生 --output-schema 兼容子集校验），失败或超时静默返回空串。
+export async function probeCliVersion(
+  binPath,
+  { timeoutMs = 3000, execFileFn = null, env = process.env, signal = null } = {}
+) {
+  try {
+    if (signal?.aborted) return "";
+    let resolvedBin = String(binPath || "").trim();
+    if (!resolvedBin) return "";
+    if ((resolvedBin.startsWith('"') && resolvedBin.endsWith('"')) || (resolvedBin.startsWith("'") && resolvedBin.endsWith("'"))) {
+      resolvedBin = resolvedBin.slice(1, -1);
+    }
+    const procEnv = buildProcEnv(env, process.platform);
+    const useCustomRunner = typeof execFileFn === "function";
+    const runner = useCustomRunner ? execFileFn : execFile;
+    const isWinBatch = !useCustomRunner && process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
+    const nodeShim = isWinBatch ? resolveNodeCmdShim(resolvedBin) : null;
+    const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (procEnv.ComSpec || "cmd.exe") : resolvedBin;
+    const execArgs = nodeShim ? [...nodeShim.args, "--version"] : isWinBatch ? ["/d", "/c", resolvedBin, "--version"] : ["--version"];
+    const timeout = Math.min(Math.max(Number(timeoutMs) || 3000, 300), 10000);
+    return await new Promise((resolve) => {
+      runner(
+        execTarget,
+        execArgs,
+        {
+          timeout,
+          maxBuffer: 64 * 1024,
+          windowsHide: true,
+          env: procEnv,
+          ...(signal ? { signal } : {}),
+        },
+        (err, stdout, stderr) => {
+          if (err) return resolve("");
+          const out = `${String(stdout || "")}\n${String(stderr || "")}`.trim();
+          resolve(out.slice(0, 200));
+        }
+      );
+    });
+  } catch {
+    return "";
+  }
+}
+
+export function extractLeadingCommandToken(rawCmd) {
+  const s = String(rawCmd || "").trim();
+  if (!s) return null;
+  const first = s[0];
+  if (first === '"' || first === "'") {
+    let i = 1;
+    let unescaped = "";
+    while (i < s.length) {
+      const ch = s[i];
+      // 双引号内仅对 \" 与 \\ 做转义，避免吞掉 Windows 路径中的 \Program Files\...\codex.exe 等反斜杠。
+      if (first === '"' && ch === "\\" && i + 1 < s.length && (s[i + 1] === '"' || s[i + 1] === "\\")) {
+        unescaped += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === first) {
+        return {
+          rawToken: s.slice(0, i + 1),
+          value: unescaped,
+          rest: s.slice(i + 1),
+        };
+      }
+      unescaped += ch;
+      i += 1;
+    }
+    return null;
+  }
+  const wsIdx = s.search(/\s/);
+  if (wsIdx < 0) return { rawToken: s, value: s, rest: "" };
+  return { rawToken: s.slice(0, wsIdx), value: s.slice(0, wsIdx), rest: s.slice(wsIdx) };
+}
+
+function normalizeRestTemplate(rest) {
+  return String(rest || "").replace(/\s+/g, " ").trim();
+}
+
+function matchesSpecBinaryToken(tokenValue, spec) {
+  const v = String(tokenValue || "").trim();
+  if (!v || !spec) return false;
+  if (v === "{bin}") return true;
+  const normalized = v.replace(/\\/g, "/");
+  const base = path.posix.basename(normalized).replace(/\.(?:exe|cmd|bat|com)$/i, "").toLowerCase();
+  const candidates = Array.isArray(spec.bins) && spec.bins.length ? spec.bins : [spec.bin];
+  return candidates.some((b) => String(b || "").trim().toLowerCase() === base);
+}
+
+function isWindowsStylePath(val) {
+  const s = String(val || "");
+  return /^[A-Za-z]:[\\/]/.test(s) || s.includes("\\");
+}
+
+function normalizeBinaryEquality(a, b, { platform = process.platform } = {}) {
+  const sa = String(a || "").trim();
+  const sb = String(b || "").trim();
+  if (platform === "win32" || isWindowsStylePath(sa) || isWindowsStylePath(sb)) {
+    return sa.replace(/\\/g, "/").toLowerCase() === sb.replace(/\\/g, "/").toLowerCase();
+  }
+  return sa === sb;
+}
+
+// 严格判定 Worker 是否使用真实内置二进制与标准内置模板（新或旧版）：
+// 防止对自定义包装脚本、bash/sh 解释器或手改模板误执行 --version 或误注入原生 Schema 参数。
+export function isStandardBuiltinWorkerTemplate(
+  worker,
+  { commandTemplate = "", cliSpec = null, platform = process.platform } = {}
+) {
+  if (!worker || typeof worker !== "object") return { matched: false, reason: "invalid_worker" };
+  if (isScriptWorker(worker) || String(worker.type || "").trim().toLowerCase() === "script") {
+    return { matched: false, reason: "not_builtin" };
+  }
+  const spec = cliSpec || resolveWorkerCliSpec(worker);
+  const legacy = spec ? LEGACY_CLI_TEMPLATES[spec.key] : null;
+  if (!spec || !legacy) return { matched: false, reason: "not_builtin" };
+
+  const cmdParts = extractLeadingCommandToken(worker.command);
+  if (!cmdParts || !matchesSpecBinaryToken(cmdParts.value, spec)) {
+    return { matched: false, reason: "binary_mismatch" };
+  }
+  const hasResume = Boolean(String(worker.resume_command || "").trim());
+  const resumeParts = hasResume ? extractLeadingCommandToken(worker.resume_command) : null;
+  if (hasResume) {
+    if (!resumeParts || !matchesSpecBinaryToken(resumeParts.value, spec)) {
+      return { matched: false, reason: "binary_mismatch" };
+    }
+    if (!normalizeBinaryEquality(cmdParts.value, resumeParts.value, { platform })) {
+      return { matched: false, reason: "binary_mismatch" };
+    }
+  }
+
+  const targetRaw = String(commandTemplate || worker.command || "").trim();
+  const isResumeTarget = hasResume && normalizeRestTemplate(targetRaw) === normalizeRestTemplate(worker.resume_command);
+  const targetParts = isResumeTarget ? resumeParts : cmdParts;
+  if (!targetParts) return { matched: false, reason: "binary_mismatch" };
+  const targetRest = normalizeRestTemplate(targetParts.rest);
+  const newRest = normalizeRestTemplate((isResumeTarget ? spec.resumeCommand : spec.command).replace(/^\{bin\}/, ""));
+  const legacyRest = normalizeRestTemplate((isResumeTarget ? legacy.resumeCommand : legacy.command).replace(/^\{bin\}/, ""));
+
+  const matchesNew = targetRest === newRest;
+  const matchesLegacy = targetRest === legacyRest;
+  if (!matchesNew && !matchesLegacy) {
+    return { matched: false, reason: "nonstandard_template" };
+  }
+
+  const rawOutputMode = Object.prototype.hasOwnProperty.call(worker, "output_mode") &&
+    worker.output_mode !== undefined && worker.output_mode !== null
+    ? String(worker.output_mode).trim().toLowerCase()
+    : "";
+  if (matchesNew && rawOutputMode && rawOutputMode !== spec.outputMode) {
+    return { matched: false, reason: "output_mode_conflict" };
+  }
+  if (matchesLegacy && rawOutputMode && !legacy.allowedOutputModes.includes(rawOutputMode)) {
+    return { matched: false, reason: "output_mode_conflict" };
+  }
+
+  return {
+    matched: true,
+    cliKey: spec.key,
+    isLegacy: !matchesNew,
+    binToken: targetParts.value,
+    rawBinToken: targetParts.rawToken,
+  };
+}
+
+function formatTemplateWithBinary(template, rawBinToken) {
+  const tpl = String(template || "");
+  if (!tpl) return "";
+  return tpl.replace(/\{bin\}/g, () => rawBinToken);
+}
+
+export function computeWorkerTemplateFingerprint(worker) {
+  const hasOutputMode = Boolean(
+    worker && typeof worker === "object" && Object.prototype.hasOwnProperty.call(worker, "output_mode")
+  );
+  const payload = JSON.stringify({
+    key: String(worker?.key || ""),
+    command: String(worker?.command || ""),
+    resume_command: String(worker?.resume_command || ""),
+    has_output_mode: hasOutputMode,
+    output_mode: hasOutputMode ? worker.output_mode : null,
+  });
+  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+// 预览单个 Worker 是否可安全从旧版内置模板升级到新版模板；任何手改、二进制不一致或 output_mode 冲突一律跳过。
+export function planWorkerTemplateUpgrade(worker, { env = process.env, platform = process.platform } = {}) {
+  if (!worker || typeof worker !== "object" || !worker.key) {
+    return { status: "skipped", reason: "invalid_worker", changed: false };
+  }
+  const key = String(worker.key);
+  const expectedFingerprint = computeWorkerTemplateFingerprint(worker);
+  if (isScriptWorker(worker) || String(worker.type || "").trim().toLowerCase() === "script") {
+    return { key, status: "skipped", reason: "not_upgradable_builtin", expected_fingerprint: expectedFingerprint, changed: false };
+  }
+  const spec = resolveWorkerCliSpec(worker);
+  const legacy = spec ? LEGACY_CLI_TEMPLATES[spec.key] : null;
+  if (!spec || !legacy) {
+    return { key, status: "skipped", reason: "not_upgradable_builtin", expected_fingerprint: expectedFingerprint, changed: false };
+  }
+  if (isLegacyCliTemplatesEnabled(env)) {
+    return { key, status: "skipped", reason: "new_templates_disabled", expected_fingerprint: expectedFingerprint, changed: false };
+  }
+
+  const hasOutputMode = Object.prototype.hasOwnProperty.call(worker, "output_mode");
+  const rawOutputMode = hasOutputMode && worker.output_mode !== undefined && worker.output_mode !== null
+    ? String(worker.output_mode).trim().toLowerCase()
+    : "";
+  const cmdParts = extractLeadingCommandToken(worker.command);
+  const resumeParts = extractLeadingCommandToken(worker.resume_command);
+  const cmdRest = cmdParts ? normalizeRestTemplate(cmdParts.rest) : "";
+  const resumeRest = resumeParts ? normalizeRestTemplate(resumeParts.rest) : "";
+  const legacyCmdRest = normalizeRestTemplate(legacy.command.replace(/^\{bin\}/, ""));
+  const legacyResumeRest = normalizeRestTemplate(legacy.resumeCommand.replace(/^\{bin\}/, ""));
+  const newCmdRest = normalizeRestTemplate(spec.command.replace(/^\{bin\}/, ""));
+  const newResumeRest = normalizeRestTemplate(spec.resumeCommand.replace(/^\{bin\}/, ""));
+
+  const currentSnapshot = {
+    command: String(worker.command || ""),
+    resume_command: String(worker.resume_command || ""),
+    output_mode: hasOutputMode ? (worker.output_mode ?? "") : null,
+  };
+
+  if (!cmdParts || !matchesSpecBinaryToken(cmdParts.value, spec)) {
+    return {
+      key,
+      cli_key: spec.key,
+      status: "skipped",
+      reason: "binary_mismatch",
+      expected_fingerprint: expectedFingerprint,
+      current: currentSnapshot,
+      changed: false,
+    };
+  }
+  if (!resumeParts || !matchesSpecBinaryToken(resumeParts.value, spec)) {
+    return {
+      key,
+      cli_key: spec.key,
+      status: "skipped",
+      reason: "binary_mismatch",
+      expected_fingerprint: expectedFingerprint,
+      current: currentSnapshot,
+      changed: false,
+    };
+  }
+  if (!normalizeBinaryEquality(cmdParts.value, resumeParts.value, { platform })) {
+    return {
+      key,
+      cli_key: spec.key,
+      status: "skipped",
+      reason: "binary_mismatch",
+      expected_fingerprint: expectedFingerprint,
+      current: currentSnapshot,
+      changed: false,
+    };
+  }
+
+  const matchesNewCmd = cmdRest === newCmdRest && resumeRest === newResumeRest;
+  if (matchesNewCmd) {
+    if (rawOutputMode && rawOutputMode !== spec.outputMode) {
+      return {
+        key,
+        cli_key: spec.key,
+        status: "skipped",
+        reason: "output_mode_conflict",
+        expected_fingerprint: expectedFingerprint,
+        current: currentSnapshot,
+        changed: false,
+      };
+    }
+    if (rawOutputMode === spec.outputMode) {
+      return {
+        key,
+        cli_key: spec.key,
+        status: "already_upgraded",
+        reason: "already_upgraded",
+        expected_fingerprint: expectedFingerprint,
+        current: currentSnapshot,
+        binary: cmdParts.value,
+        changed: false,
+      };
+    }
+    return {
+      key,
+      cli_key: spec.key,
+      status: "upgrade_available",
+      reason: "missing_output_mode",
+      expected_fingerprint: expectedFingerprint,
+      binary: cmdParts.value,
+      current: currentSnapshot,
+      next: {
+        command: String(worker.command || ""),
+        resume_command: String(worker.resume_command || ""),
+        output_mode: spec.outputMode,
+      },
+      changed_fields: ["output_mode"],
+      changed: true,
+    };
+  }
+
+  const matchesLegacyCmd = cmdRest === legacyCmdRest && resumeRest === legacyResumeRest;
+  if (!matchesLegacyCmd) {
+    return {
+      key,
+      cli_key: spec.key,
+      status: "skipped",
+      reason: "hand_edited",
+      expected_fingerprint: expectedFingerprint,
+      current: currentSnapshot,
+      changed: false,
+    };
+  }
+
+  if (rawOutputMode && !legacy.allowedOutputModes.includes(rawOutputMode)) {
+    return {
+      key,
+      cli_key: spec.key,
+      status: "skipped",
+      reason: "output_mode_conflict",
+      expected_fingerprint: expectedFingerprint,
+      current: currentSnapshot,
+      changed: false,
+    };
+  }
+
+  const nextCommand = formatTemplateWithBinary(spec.command, cmdParts.rawToken);
+  const nextResumeCommand = formatTemplateWithBinary(spec.resumeCommand, resumeParts.rawToken);
+  const nextOutputMode = spec.outputMode;
+  const changedFields = [];
+  if (nextCommand !== currentSnapshot.command) changedFields.push("command");
+  if (nextResumeCommand !== currentSnapshot.resume_command) changedFields.push("resume_command");
+  if (!hasOutputMode || rawOutputMode !== nextOutputMode) changedFields.push("output_mode");
+
+  return {
+    key,
+    cli_key: spec.key,
+    status: "upgrade_available",
+    reason: "legacy_template_matched",
+    expected_fingerprint: expectedFingerprint,
+    binary: cmdParts.value,
+    current: currentSnapshot,
+    next: {
+      command: nextCommand,
+      resume_command: nextResumeCommand,
+      output_mode: nextOutputMode,
+    },
+    changed_fields: changedFields,
+    changed: changedFields.length > 0,
+  };
+}
+
+const MAX_TEMPLATE_MIGRATION_RECORDS = 50;
+
+function recordTemplateMigration(configDir, record, { fsImpl = fs } = {}) {
+  try {
+    const migPath = path.resolve(configDir, "template-migrations.json");
+    let prev = [];
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(migPath, "utf8"));
+      if (Array.isArray(parsed)) prev = parsed;
+    } catch {}
+    const next = [...prev, record].slice(-MAX_TEMPLATE_MIGRATION_RECORDS);
+    writeJsonAtomic(migPath, next, 0o600, { fsImpl });
+  } catch {
+    // 迁移记录落盘失败不影响已原子提交的 workers.json。
+  }
+}
+
+// 写前重读、核对指纹并原子升级单个 Worker 的内置模板字段；保留开关、工作区、审批、模型、环境、热池与原二进制路径。
+export function applyWorkerTemplateUpgrade(
+  configDir,
+  workerKey,
+  { expectedFingerprint = "", dryRun = false, env = process.env, platform = process.platform, fsImpl = fs, now = Date.now() } = {}
+) {
+  const targetKey = String(workerKey || "").trim();
+  if (!targetKey) {
+    return { ok: false, status: "skipped", reason: "missing_worker_key", changed: false };
+  }
+  const expectedFp = String(expectedFingerprint || "").trim();
+
+  if (dryRun) {
+    let workers = [];
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(path.resolve(configDir, "workers.json"), "utf8"));
+      workers = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.workers) ? parsed.workers : [];
+    } catch {
+      return { ok: false, status: "skipped", reason: "worker_not_found", changed: false };
+    }
+    const existing = workers.find((w) => w && w.key === targetKey);
+    if (!existing) {
+      return { ok: false, status: "skipped", reason: "worker_not_found", changed: false };
+    }
+    const plan = planWorkerTemplateUpgrade(existing, { env, platform });
+    if (expectedFp && plan.expected_fingerprint !== expectedFp) {
+      return { ok: true, dry_run: true, ...plan, status: "skipped", reason: "concurrent_modification", changed: false };
+    }
+    return { ok: true, dry_run: true, ...plan };
+  }
+
+  let finalPlan = null;
+  let migrationRecord = null;
+  const mutated = mutateWorkersJson(
+    configDir,
+    (workers) => {
+      const idx = workers.findIndex((w) => w && w.key === targetKey);
+      if (idx < 0) {
+        finalPlan = { key: targetKey, status: "skipped", reason: "worker_not_found", changed: false };
+        return { abort: true, ...finalPlan };
+      }
+      const existing = workers[idx];
+      const currentFp = computeWorkerTemplateFingerprint(existing);
+      if (expectedFp && currentFp !== expectedFp) {
+        finalPlan = {
+          key: targetKey,
+          status: "skipped",
+          reason: "concurrent_modification",
+          expected_fingerprint: currentFp,
+          changed: false,
+        };
+        return { abort: true, ...finalPlan };
+      }
+      const plan = planWorkerTemplateUpgrade(existing, { env, platform });
+      if (plan.status !== "upgrade_available" || !plan.next) {
+        finalPlan = { ...plan, changed: false };
+        return { abort: true, ...finalPlan };
+      }
+      const hasPrevOutputMode = Object.prototype.hasOwnProperty.call(existing, "output_mode");
+      migrationRecord = {
+        key: targetKey,
+        cli_key: plan.cli_key,
+        upgraded_at: now,
+        from: {
+          command: existing.command,
+          resume_command: existing.resume_command,
+          has_output_mode: hasPrevOutputMode,
+          ...(hasPrevOutputMode ? { output_mode: existing.output_mode } : {}),
+        },
+        to: { ...plan.next },
+      };
+      // 仅替换匹配模板字段，其余个性化配置原样保留。
+      workers[idx] = {
+        ...existing,
+        command: plan.next.command,
+        resume_command: plan.next.resume_command,
+        output_mode: plan.next.output_mode,
+      };
+      finalPlan = {
+        ...plan,
+        status: "upgraded",
+        changed: true,
+        new_fingerprint: computeWorkerTemplateFingerprint(workers[idx]),
+      };
+      return workers;
+    },
+    { fsImpl }
+  );
+
+  if (mutated.changed && migrationRecord) {
+    recordTemplateMigration(configDir, migrationRecord, { fsImpl });
+  }
+  return {
+    ok: finalPlan?.reason !== "worker_not_found",
+    dry_run: false,
+    ...(finalPlan || { key: targetKey, status: "skipped", reason: "unknown", changed: false }),
+    ...(migrationRecord ? { migration_record: migrationRecord } : {}),
+  };
+}
+
 export function discoverLocalWorkers({
   whichFn = whichBinary,
   homeDir = os.homedir(),
@@ -1971,10 +2494,15 @@ export function discoverLocalWorkers({
     whichFn === whichBinary
       ? (bin) => whichBinary(bin, { env, homeDir, platform })
       : whichFn;
+  const useLegacyTemplates = isLegacyCliTemplatesEnabled(env);
   const found = [];
   for (const spec of KNOWN_CLIS) {
     const binPath = resolveSpecBinary(spec, effectiveWhich, fsImpl);
     if (!binPath || !binaryAccepted(spec, binPath, fsImpl)) continue;
+    const legacyTpl = useLegacyTemplates ? LEGACY_CLI_TEMPLATES[spec.key] : null;
+    const effectiveCommand = legacyTpl ? legacyTpl.command : spec.command;
+    const effectiveResume = legacyTpl ? legacyTpl.resumeCommand : spec.resumeCommand;
+    const effectiveOutputMode = legacyTpl ? legacyTpl.outputMode : spec.outputMode;
     const detectedModel = detectDefaultModel(spec.key, homeDir, env);
     const detectedThinking = detectDefaultThinking(spec.key, homeDir, env);
     const configuredModels = detectConfiguredModels(spec.key, homeDir, env);
@@ -2010,15 +2538,16 @@ export function discoverLocalWorkers({
       thinking_levels: [...thinking.levels],
       thinking,
       model_flag: spec.modelFlag,
-      command: expandCliCommandTemplate(spec.command, {
+      ...(spec.key === "claude" || spec.key === "codex" ? { output_mode: effectiveOutputMode } : {}),
+      command: expandCliCommandTemplate(effectiveCommand, {
         bin: binPath,
         homeDir,
         platform,
         env,
         specKey: spec.key,
       }),
-      resume_command: spec.resumeCommand
-        ? expandCliCommandTemplate(spec.resumeCommand, {
+      resume_command: effectiveResume
+        ? expandCliCommandTemplate(effectiveResume, {
             bin: binPath,
             homeDir,
             platform,

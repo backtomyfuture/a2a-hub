@@ -94,7 +94,7 @@ test("2. KNOWN_CLIS outputMode 覆盖全量 28 CLI，纯文本 CLI 免疫 JSON �
     );
   }
   assert.equal(findCliSpec("gemini")?.outputMode, "text");
-  assert.equal(findCliSpec("claude")?.outputMode, "json");
+  assert.equal(findCliSpec("claude")?.outputMode, "jsonl");
   assert.equal(findCliSpec("codex")?.outputMode, "jsonl");
 
   // 2a) outputMode="text" 下即使输出全是 JSONL 或报错 JSON，也原样当作纯文本结论返回

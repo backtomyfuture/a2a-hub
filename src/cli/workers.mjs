@@ -5,12 +5,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  applyWorkerTemplateUpgrade,
   detectDefaultModel,
   detectDefaultThinking,
   expandWorkerCwdPath,
   isT3Worker,
   loadWorkersJson,
   mergeDiscoveredWorkers,
+  planWorkerTemplateUpgrade,
   resolveWorkerCliSpec,
   sanitizeSlug,
 } from "../core/config.mjs";
@@ -646,4 +648,89 @@ export async function runT3WorkersAuth({
   io.log(`✓ T3 MCP 授权成功（${modeDesc}），到期时间 ${formatExpiry(result.expires_at)}`);
   io.log("  运行中的守护进程将在数秒内自动同步 steer_mode=native，无需重启。");
   return 0;
+}
+
+const UPGRADE_REASON_ZH = {
+  legacy_template_matched: "匹配旧版内置模板，可安全升级（保留开关、工作区、审批、模型、环境、热池与原二进制路径）",
+  missing_output_mode: "命令已为新模板，建议补齐 output_mode=jsonl",
+  already_upgraded: "已是新版内置模板，无需升级",
+  hand_edited: "检测到命令或续聊模板已被手工修改，已跳过",
+  binary_mismatch: "命令与续聊模板二进制路径不一致或不匹配内置 CLI，已跳过",
+  output_mode_conflict: "显式设置的 output_mode 与新模板冲突，已跳过",
+  concurrent_modification: "写前检测到 workers.json 已被并发修改，已跳过（请重新预览）",
+  new_templates_disabled: "当前已启用 AH_LEGACY_CLI_TEMPLATES=1 回退开关，已暂停模板升级",
+  not_upgradable_builtin: "非可升级内置模板（仅支持 claude / codex），已跳过",
+  worker_not_found: "未在 workers.json 中找到该 Worker",
+};
+
+const UPGRADE_REASON_EN = {
+  legacy_template_matched: "Matches legacy built-in template; safe to upgrade (preserves enabled, workspace, approval, model, env, warm pool, and binary path)",
+  missing_output_mode: "Command already uses the new template; output_mode=jsonl can be added",
+  already_upgraded: "Already on the new built-in template",
+  hand_edited: "Manual edit detected in command or resume_command; skipped",
+  binary_mismatch: "Binary path mismatch or unrecognized CLI binary; skipped",
+  output_mode_conflict: "Explicit output_mode conflicts with the new template; skipped",
+  concurrent_modification: "workers.json changed concurrently before write; skipped (preview again)",
+  new_templates_disabled: "AH_LEGACY_CLI_TEMPLATES=1 rollback switch is active; template upgrade disabled",
+  not_upgradable_builtin: "Not an upgradable built-in template (only claude / codex); skipped",
+  worker_not_found: "Worker not found in workers.json",
+};
+
+export function describeTemplateUpgradeReason(reason, { locale = "zh-CN" } = {}) {
+  const map = String(locale || "").toLowerCase().startsWith("en") ? UPGRADE_REASON_EN : UPGRADE_REASON_ZH;
+  return map[reason] || String(reason || "");
+}
+
+export function formatWorkerUpgradePlanLines(plan, { locale = "zh-CN" } = {}) {
+  const en = String(locale || "").toLowerCase().startsWith("en");
+  const lines = [];
+  const statusLabel = {
+    upgrade_available: en ? "UPGRADEABLE" : "可升级",
+    upgraded: en ? "UPGRADED" : "已升级",
+    already_upgraded: en ? "UP_TO_DATE" : "已最新",
+    skipped: en ? "SKIPPED" : "已跳过",
+  }[plan?.status] || String(plan?.status || "UNKNOWN");
+  lines.push(`${String(plan?.key || "-")}  [${statusLabel}]  ${describeTemplateUpgradeReason(plan?.reason, { locale })}`);
+  if (plan?.current && Array.isArray(plan?.changed_fields) && plan.changed_fields.length > 0 && plan.next) {
+    lines.push(en ? `  Changed fields: ${plan.changed_fields.join(", ")}` : `  将更新字段: ${plan.changed_fields.join(", ")}`);
+    for (const field of plan.changed_fields) {
+      const before = plan.current[field] === null || plan.current[field] === undefined ? "(unset)" : String(plan.current[field]);
+      const after = plan.next[field] === null || plan.next[field] === undefined ? "(unset)" : String(plan.next[field]);
+      lines.push(`    ${field}: ${before}  ->  ${after}`);
+    }
+    if (plan.expected_fingerprint) {
+      lines.push(en ? `  fingerprint: ${plan.expected_fingerprint}` : `  指纹: ${plan.expected_fingerprint}`);
+    }
+  }
+  return lines;
+}
+
+export function runWorkerTemplateUpgrade({
+  configDir,
+  workerKey = "",
+  dryRun = false,
+  expectedFingerprint = "",
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+} = {}) {
+  const key = String(workerKey || "").trim();
+  if (!key) {
+    if (!dryRun) {
+      throw new Error("请指定要升级的单个助手 key（例如: ah workers upgrade claude --dry-run）");
+    }
+    let workers = [];
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(path.resolve(configDir, "workers.json"), "utf8"));
+      workers = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.workers) ? parsed.workers : [];
+    } catch {
+      workers = [];
+    }
+    const plans = workers
+      .filter((w) => w && w.key)
+      .map((w) => planWorkerTemplateUpgrade(w, { env, platform }))
+      .filter((p) => p.reason !== "not_upgradable_builtin");
+    return { ok: true, dry_run: true, plans };
+  }
+  return applyWorkerTemplateUpgrade(configDir, key, { expectedFingerprint, dryRun, env, platform, fsImpl });
 }

@@ -225,23 +225,45 @@ export function renderWorkerCommand({
     platform,
     onSkip: onSchemaSkip,
   });
-  if (schemaArgs && !rawTpl.includes("{schema_args}")) {
-    const doubleDashPromptRe = /((?:^|\s)--\s+\{prompt(?:_file)?\})/;
-    const promptFlagRe = /((?:^|\s)(?:-[A-Za-z]|--[A-Za-z0-9-]+)\s+\{prompt(?:_file)?\})/;
-    if (doubleDashPromptRe.test(rawTpl)) {
-      rawTpl = rawTpl.replace(doubleDashPromptRe, " {schema_args}$1");
-    } else if (promptFlagRe.test(rawTpl)) {
-      rawTpl = rawTpl.replace(promptFlagRe, " {schema_args}$1");
-    } else if (rawTpl.includes("{prompt}")) {
-      rawTpl = rawTpl.replace("{prompt}", "{schema_args} {prompt}");
-    } else if (rawTpl.includes("{prompt_file}")) {
-      rawTpl = rawTpl.replace("{prompt_file}", "{schema_args} {prompt_file}");
-    } else if (/(?:^|\s)\{cwd\}\s+-\s*$/.test(rawTpl)) {
-      rawTpl = rawTpl.replace(/((?:^|\s)\{cwd\}\s+-\s*)$/, " {schema_args}$1");
-    } else if (/(?:^|\s)-\s*$/.test(rawTpl)) {
-      rawTpl = rawTpl.replace(/((?:^|\s)-\s*)$/, " {schema_args}$1");
-    } else {
-      rawTpl = `${rawTpl} {schema_args}`;
+  if (schemaArgs) {
+    const schemaTokenCount = (rawTpl.match(/\{schema_args\}/g) || []).length;
+    if (schemaTokenCount === 0) {
+      const doubleDashPromptRe = /((?:^|\s)--\s+\{prompt(?:_file)?\})/;
+      const promptFlagRe = /((?:^|\s)(?:-[A-Za-z]|--[A-Za-z0-9-]+)\s+\{prompt(?:_file)?\})/;
+      const sessionPromptRe = /((?:^|\s)\{session\}\s+\{prompt(?:_file)?\}(?=\s|$))/;
+      const sessionStdinRe = /((?:^|\s)\{session\}\s+-\s*)$/;
+      const isCodexWorker = String(worker.platform || "").trim().toLowerCase() === "codex" || resolveWorkerCliSpec(worker)?.key === "codex";
+      if (doubleDashPromptRe.test(rawTpl)) {
+        rawTpl = rawTpl.replace(doubleDashPromptRe, " {schema_args}$1");
+      } else if (promptFlagRe.test(rawTpl)) {
+        rawTpl = rawTpl.replace(promptFlagRe, " {schema_args}$1");
+      } else if (useResume && isCodexWorker && sessionPromptRe.test(rawTpl)) {
+        // 未升级旧版 Codex 续聊模板结尾为 {session} {prompt}，注入 --output-schema 必须位于 {session} 之前。
+        rawTpl = rawTpl.replace(sessionPromptRe, " {schema_args}$1");
+      } else if (rawTpl.includes("{prompt}")) {
+        rawTpl = rawTpl.replace("{prompt}", "{schema_args} {prompt}");
+      } else if (rawTpl.includes("{prompt_file}")) {
+        rawTpl = rawTpl.replace("{prompt_file}", "{schema_args} {prompt_file}");
+      } else if (sessionStdinRe.test(rawTpl)) {
+        // Codex resume 等模板需将 {schema_args} 显式放在 {session} 之前，避免参数落到 session 后面。
+        rawTpl = rawTpl.replace(sessionStdinRe, " {schema_args}$1");
+      } else if (/(?:^|\s)\{cwd\}\s+-\s*$/.test(rawTpl)) {
+        rawTpl = rawTpl.replace(/((?:^|\s)\{cwd\}\s+-\s*)$/, " {schema_args}$1");
+      } else if (/(?:^|\s)-\s*$/.test(rawTpl)) {
+        rawTpl = rawTpl.replace(/((?:^|\s)-\s*)$/, " {schema_args}$1");
+      } else {
+        rawTpl = `${rawTpl} {schema_args}`;
+      }
+    } else if (schemaTokenCount > 1) {
+      // 同一模板重复出现 {schema_args} 时仅保留首个占位符，保证只注入一次。
+      let seenSchemaSlot = false;
+      rawTpl = rawTpl.replace(/\{schema_args\}/g, () => {
+        if (!seenSchemaSlot) {
+          seenSchemaSlot = true;
+          return "{schema_args}";
+        }
+        return "";
+      });
     }
   }
 
@@ -471,202 +493,1547 @@ export function mergeUsageRecord(prevUsage, nextUsageObj, totalCostUsd, { sumCos
   return out;
 }
 
-function parseEventList(events, raw) {
+const MAX_STREAM_TOOL_TRACES = 64;
+const MAX_ERROR_LIST_ITEMS = 8;
+const STREAM_CONTROL_TYPES = new Set([
+  "step_start",
+  "step_finish",
+  "system",
+  "control_request",
+  "control_response",
+  "stats",
+  "rate_limit_event",
+  "rate_limit",
+  "ping",
+  "pong",
+  "heartbeat",
+  "keepalive",
+  "metadata",
+  "debug",
+  "log",
+  "warning",
+  "info",
+  "thinking",
+  "reasoning",
+  "progress",
+  "thread.started",
+  "turn.started",
+  "turn.completed",
+  "turn_start",
+  "turn_end",
+  "agent_start",
+  "agent_end",
+  "message_start",
+  "content_block_start",
+  "content_block_stop",
+]);
+const CODEX_ITEM_TOOL_TYPES = new Set([
+  "command_execution",
+  "mcp_tool_call",
+  "file_change",
+  "collab_tool_call",
+  "web_search",
+]);
+
+function safeTraceId(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") return "";
+  return String(raw).trim().slice(0, 128);
+}
+
+function isNestedStreamEvent(ev) {
+  if (!ev || typeof ev !== "object") return false;
+  const p = ev.parent_tool_use_id;
+  if (p === undefined || p === null || p === false) return false;
+  if (typeof p === "string") return p.trim().length > 0;
+  return true;
+}
+
+function extractErrorArray(rawErrors) {
+  if (!Array.isArray(rawErrors)) return [];
+  const out = [];
+  for (const item of rawErrors) {
+    const txt = extractErrorDetail(item);
+    if (!txt) continue;
+    out.push(txt.slice(0, 600));
+    if (out.length >= MAX_ERROR_LIST_ITEMS) break;
+  }
+  return out;
+}
+
+function normalizeBoundedResetsAt(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : undefined;
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s || s.length > 128) return undefined;
+    return s;
+  }
+  return undefined;
+}
+
+function extractCodexErrorInfoAndReset(ev) {
+  if (!ev || typeof ev !== "object") return { codexErrorInfo: "", resetsAt: undefined };
+  const sources = [ev.error, ev.response?.error, ev.item?.error, ev];
+  let codexErrorInfo = "";
+  let resetsAt;
+  for (const src of sources) {
+    if (!src || typeof src !== "object") continue;
+    if (!codexErrorInfo) {
+      const rawInfo = src.codexErrorInfo ?? src.codex_error_info;
+      if (typeof rawInfo === "string" && rawInfo.trim()) {
+        codexErrorInfo = rawInfo.trim().slice(0, 80);
+      } else if (isPlainJsonObject(rawInfo)) {
+        const keys = Object.keys(rawInfo);
+        if (keys.length === 1) {
+          codexErrorInfo = String(keys[0] || "").trim().slice(0, 80);
+          const inner = rawInfo[keys[0]];
+          if (resetsAt === undefined && isPlainJsonObject(inner)) {
+            resetsAt = normalizeBoundedResetsAt(inner.resets_at ?? inner.resetsAt ?? inner.reset_at ?? inner.resetAt);
+          }
+        }
+      }
+    }
+    if (resetsAt === undefined) {
+      resetsAt = normalizeBoundedResetsAt(src.resets_at ?? src.resetsAt ?? src.reset_at ?? src.resetAt);
+    }
+  }
+  return { codexErrorInfo, resetsAt };
+}
+
+function buildErrorMetaFromEvent(ev) {
+  const { codexErrorInfo, resetsAt } = extractCodexErrorInfoAndReset(ev);
+  const subtype = typeof ev?.subtype === "string" ? ev.subtype.trim().slice(0, 80) : "";
+  const assistantError = ev?.type === "assistant" && typeof ev?.error === "string" ? ev.error.trim().slice(0, 80) : "";
+  const errors = extractErrorArray(ev?.errors);
+  const meta = {};
+  if (codexErrorInfo) meta.codex_error_info = codexErrorInfo;
+  if (resetsAt !== undefined && resetsAt !== null && resetsAt !== "") meta.resets_at = resetsAt;
+  if (subtype) meta.subtype = subtype;
+  if (assistantError) meta.assistant_error = assistantError;
+  if (errors.length > 0) meta.errors = errors;
+  return Object.keys(meta).length > 0 ? meta : null;
+}
+
+function formatStructuredOutputValue(val) {
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return "";
+  }
+}
+
+function extractContentHintAndTools(content) {
+  const toolTraces = [];
+  if (typeof content === "string") {
+    return {
+      progress: content.trim() ? { stage: "responding", detail: "responding" } : null,
+      sawTool: false,
+      toolTraces,
+    };
+  }
+  if (!Array.isArray(content)) {
+    return { progress: null, sawTool: false, toolTraces };
+  }
+  let sawThinking = false;
+  let sawText = false;
+  let sawTool = false;
+  let firstToolProgress = null;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "tool_use") {
+      sawTool = true;
+      toolTraces.push({ kind: "tool_use", id: safeTraceId(part.id || part.tool_use_id) });
+      if (!firstToolProgress) {
+        const name = String(part.name || "tool").trim().slice(0, 60);
+        firstToolProgress = { stage: "tool_use", detail: `tool: ${name}` };
+      }
+    } else if (part.type === "tool_result") {
+      sawTool = true;
+      toolTraces.push({ kind: "tool_result", id: safeTraceId(part.tool_use_id || part.id) });
+      if (!firstToolProgress) {
+        firstToolProgress = { stage: "tool_result", detail: "tool done" };
+      }
+    } else if (part.type === "thinking") {
+      sawThinking = true;
+    } else if (part.type === "text" && String(part.text || "").trim()) {
+      sawText = true;
+    }
+  }
+  const progress =
+    firstToolProgress ||
+    (sawThinking ? { stage: "thinking", detail: "thinking" } : (sawText ? { stage: "responding", detail: "responding" } : null));
+  return { progress, sawTool, toolTraces };
+}
+
+function extractEventErrorText(ev) {
+  const errorsArr = extractErrorArray(ev?.errors);
+  const errCandidates = [
+    ev?.error,
+    ev?.response?.error,
+    ev?.item?.error,
+    errorsArr.length ? errorsArr : undefined,
+    ev?.item?.message,
+    ev?.item?.text,
+    ev?.message,
+    ev?.detail,
+    ev?.reason,
+    ev?.text,
+  ];
+  for (const cand of errCandidates) {
+    if (cand === undefined || cand === null) continue;
+    const extracted = extractErrorDetail(cand) || extractContentText(cand);
+    if (extracted) return extracted;
+  }
+  return "";
+}
+
+function isClaudeEventSignature(ev) {
+  if (!ev || typeof ev !== "object") return false;
+  if (ev.parent_tool_use_id !== undefined) return true;
+  if (ev.type === "system" && ev.subtype === "init" && (ev.claude_code_version !== undefined || Array.isArray(ev.tools))) {
+    return true;
+  }
+  if (ev.type === "assistant" && isPlainJsonObject(ev.message)) return true;
+  if (
+    ev.type === "result" &&
+    (ev.num_turns !== undefined ||
+      ev.structured_output !== undefined ||
+      ev.modelUsage !== undefined ||
+      ev.duration_api_ms !== undefined ||
+      Array.isArray(ev.errors) ||
+      (typeof ev.subtype === "string" && /^error_/i.test(ev.subtype.trim())))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// 共享流式事件判定（供 receipt.mjs、worker-transport.mjs 与 device-daemon.mjs 统一消费）：
+// 将会话/进度展示与工具迹象（仅保留类型和关联 ID）、阶段隔离、主轮归属与错误字段严格分离。
+export function classifyStreamEvent(evOrLine) {
+  let ev = evOrLine;
+  if (typeof evOrLine === "string") {
+    const s = evOrLine.trim();
+    if (!s || s[0] !== "{") return null;
+    ev = tryParseJson(s);
+  }
+  if (!isPlainJsonObject(ev)) return null;
+
+  const rawType = typeof ev.type === "string" ? ev.type.trim() : "";
+  const isNested = isNestedStreamEvent(ev);
+  const subtype = typeof ev.subtype === "string" ? ev.subtype.trim() : "";
+  const subtypeLower = subtype.toLowerCase();
+  const isErrorSubtype = /^(?:error(?:_|$)|failure$)/.test(subtypeLower);
+  const hasNonSuccessSubtype = Boolean(subtypeLower && subtypeLower !== "success");
+  const statusLower = typeof ev.status === "string" ? ev.status.trim().toLowerCase() : "";
+  const isErrorStatus = [
+    "failed",
+    "error",
+    "cancelled",
+    "canceled",
+    "interrupted",
+    "aborted",
+    "timeout",
+    "timed_out",
+    "stopped",
+  ].includes(statusLower);
+  const errorsList = extractErrorArray(ev.errors);
+  const hasErrorsWithoutSuccess = errorsList.length > 0 && subtypeLower !== "success";
+
+  const sessionId = isNested
+    ? ""
+    : (pickSessionId(ev) || (rawType === "session" && ev.id ? String(ev.id).trim() : ""));
+  const runId = isNested ? "" : pickRunId(ev);
+  const model = isNested ? "" : pickModel(ev);
+  const threadLink = isNested ? "" : pickThreadLink(ev);
+  const isClaudeSig = isClaudeEventSignature(ev);
+
+  let progress = null;
+  let sawTool = false;
+  const toolTraces = [];
+  let phase = "";
+  let isError = false;
+  let isFatalError = false;
+  let isRecoverableError = false;
+  let isReconnectWarning = false;
+  let isCleanTerminalSuccess = false;
+  let errorText = "";
+  let errorMeta = null;
+  let resultKind = "none";
+  let text = "";
+  let hasStructuredOutput = false;
+  let structuredOutput;
+  let itemErrorFallback = "";
+
+  if (rawType === "progress") {
+    const stage = String(ev.stage || "running").trim().slice(0, 40) || "running";
+    const detail = String(ev.detail || ev.message || stage).trim().slice(0, 120);
+    progress = { stage, detail };
+    if (stage === "tool_use" || stage === "tool_result") sawTool = true;
+  } else if ((rawType === "system" && subtypeLower === "init") || rawType === "session") {
+    progress = { stage: "init", detail: "session initialized" };
+  } else if (rawType === "thread.started") {
+    progress = { stage: "init", detail: "thread started" };
+  } else if (rawType === "agent_start" || rawType === "turn_start") {
+    progress = { stage: "running", detail: "turn started" };
+  } else if (rawType === "content_block_start" && isPlainJsonObject(ev.content_block)) {
+    const cb = ev.content_block;
+    if (cb.type === "tool_use") {
+      sawTool = true;
+      toolTraces.push({ kind: "tool_use", id: safeTraceId(cb.id) });
+      progress = { stage: "tool_use", detail: `tool: ${String(cb.name || "tool").trim().slice(0, 60)}` };
+    } else if (cb.type === "thinking") {
+      progress = { stage: "thinking", detail: "thinking" };
+    } else if (cb.type === "text") {
+      progress = { stage: "responding", detail: "responding" };
+    }
+  } else if (rawType === "content_block_delta" && isPlainJsonObject(ev.delta)) {
+    if (ev.delta.type === "thinking_delta") {
+      progress = { stage: "thinking", detail: "thinking" };
+    } else if (ev.delta.type === "input_json_delta") {
+      sawTool = true;
+      progress = { stage: "tool_use", detail: "tool input" };
+    } else if (ev.delta.type === "text_delta" || typeof ev.delta.text === "string") {
+      progress = { stage: "responding", detail: "responding" };
+      if (!isNested && typeof ev.delta.text === "string") {
+        resultKind = "delta";
+        text = ev.delta.text;
+      }
+    }
+  } else if (rawType === "response_delta" || rawType === "delta") {
+    const val = ev.text ?? ev.delta;
+    if (typeof val === "string") {
+      if (val.trim()) progress = { stage: "responding", detail: "responding" };
+      if (!isNested) {
+        resultKind = "delta";
+        text = val;
+      }
+    }
+  } else if (rawType === "message_update" && isPlainJsonObject(ev.assistantMessageEvent)) {
+    const ame = ev.assistantMessageEvent;
+    if (ame.type === "toolcall_start" || ame.type === "toolcall_end") {
+      sawTool = true;
+      toolTraces.push({ kind: ame.type, id: safeTraceId(ame.toolCall?.id) });
+      const tName = String(ame.toolCall?.name || "tool").trim().slice(0, 60);
+      progress = { stage: "tool_use", detail: `tool: ${tName}` };
+    } else if (ame.type === "thinking_delta" || ame.type === "thinking_start") {
+      progress = { stage: "thinking", detail: "thinking" };
+    } else if (ame.type === "text_delta" || ame.type === "text_start") {
+      progress = { stage: "responding", detail: "responding" };
+      if (!isNested && ame.type === "text_delta" && typeof ame.delta === "string") {
+        resultKind = "delta";
+        text = ame.delta;
+      }
+    }
+  } else if (rawType === "tool_use" || rawType === "tool_call" || rawType === "tool_execution_start") {
+    sawTool = true;
+    toolTraces.push({ kind: rawType, id: safeTraceId(ev.tool_use_id || ev.call_id || ev.id) });
+    const name = String(ev.toolName || ev.name || ev.tool || ev.tool_name || ev.function?.name || "tool").trim().slice(0, 60);
+    progress = { stage: "tool_use", detail: `tool: ${name}` };
+  } else if (rawType === "tool_result" || rawType === "tool_execution_end") {
+    sawTool = true;
+    toolTraces.push({ kind: rawType, id: safeTraceId(ev.tool_use_id || ev.call_id || ev.id) });
+    const name = String(ev.toolName || ev.name || ev.tool || ev.tool_name || "").trim().slice(0, 60);
+    progress = { stage: "tool_result", detail: name ? `tool done: ${name}` : "tool done" };
+  } else if (rawType === "user") {
+    // Claude stream-json 将工具执行结果包在 user.message.content[] 中；仅提取类型与 tool_use_id，严禁泄露工具正文。
+    const userContent = ev.message?.content ?? ev.content;
+    if (Array.isArray(userContent)) {
+      for (const part of userContent) {
+        if (part && typeof part === "object" && part.type === "tool_result") {
+          sawTool = true;
+          toolTraces.push({ kind: "tool_result", id: safeTraceId(part.tool_use_id || part.id) });
+        }
+      }
+      if (sawTool) {
+        progress = { stage: "tool_result", detail: "tool done" };
+      }
+    }
+  } else if (rawType === "thinking") {
+    progress = { stage: "thinking", detail: "thinking" };
+  } else if (
+    rawType === "assistant" ||
+    rawType === "message" ||
+    rawType === "message_start" ||
+    rawType === "message_end"
+  ) {
+    const role = String(ev.role || ev.message?.role || "").trim().toLowerCase();
+    if (role !== "user" && role !== "tool" && role !== "system") {
+      if (ev.message?.stopReason === "error" || (rawType === "assistant" && typeof ev.error === "string" && ev.error.trim())) {
+        const errMsg = String(ev.message?.errorMessage || ev.error || "error").trim().slice(0, 120);
+        progress = { stage: "error", detail: errMsg || "error" };
+        if (rawType === "message_end" && role === "assistant" && ev.message?.stopReason === "error") {
+          if (!isNested) {
+            isError = true;
+            isFatalError = true;
+            if (ev.message?.errorMessage) errorText = String(ev.message.errorMessage);
+            errorMeta = buildErrorMetaFromEvent(ev);
+          }
+        } else if (rawType === "assistant" && typeof ev.error === "string" && ev.error.trim() && !isNested) {
+          isRecoverableError = true;
+          isError = true;
+          errorText = String(ev.error).trim();
+          errorMeta = buildErrorMetaFromEvent(ev);
+        }
+      } else {
+        const extracted = extractContentHintAndTools(ev.message?.content ?? ev.content);
+        if (extracted.sawTool) {
+          sawTool = true;
+          toolTraces.push(...extracted.toolTraces);
+        }
+        progress =
+          extracted.progress ||
+          (typeof ev.text === "string" && ev.text.trim() ? { stage: "responding", detail: "responding" } : null);
+      }
+
+      if (!isNested && rawType === "message" && role === "assistant" && (ev.content !== undefined || typeof ev.text === "string")) {
+        const chunk = ev.content !== undefined ? extractContentText(ev.content) : String(ev.text || "");
+        if (chunk) {
+          resultKind = "assistant_message";
+          text = chunk;
+        }
+      } else if (!isNested && rawType === "assistant" && ev.message?.content !== undefined) {
+        const chunk = extractContentText(ev.message.content);
+        if (chunk) {
+          resultKind = "assistant_message";
+          text = chunk;
+        }
+      } else if (!isNested && rawType === "message_end" && role === "assistant" && ev.message?.content !== undefined) {
+        const chunk = extractContentText(ev.message.content);
+        if (chunk) {
+          resultKind = "assistant_message";
+          text = chunk;
+        }
+      } else if (
+        !isNested &&
+        !isError &&
+        rawType === "assistant" &&
+        ev.message?.stopReason !== "error" &&
+        (typeof ev.content === "string" || typeof ev.text === "string")
+      ) {
+        // 兼容非 Claude/Codex CLI 顶层 text/content 字符串形态的 assistant 帧（严格模式不消费 messageChunks）。
+        const chunk = typeof ev.content === "string" ? ev.content : ev.text;
+        if (chunk) {
+          resultKind = "assistant_message";
+          text = chunk;
+        }
+      }
+    }
+  } else if (
+    (rawType === "item.started" || rawType === "item.updated" || rawType === "item.completed") &&
+    isPlainJsonObject(ev.item)
+  ) {
+    const it = ev.item;
+    const itType = String(it.type || "").trim();
+    const isCompleted = rawType === "item.completed";
+    if (CODEX_ITEM_TOOL_TYPES.has(itType)) {
+      sawTool = true;
+      toolTraces.push({ kind: itType, id: safeTraceId(it.id) });
+      if (itType === "command_execution") {
+        if (rawType !== "item.updated") progress = { stage: "tool_use", detail: "tool: command" };
+      } else if (itType === "mcp_tool_call") {
+        if (rawType !== "item.updated") {
+          progress = { stage: "tool_use", detail: `tool: ${String(it.tool || it.server || "mcp").trim().slice(0, 60)}` };
+        }
+      } else {
+        progress = {
+          stage: isCompleted ? "tool_result" : "tool_use",
+          detail: isCompleted ? `tool done: ${itType}` : `tool: ${itType}`,
+        };
+      }
+    } else if (itType === "reasoning") {
+      if (rawType !== "item.updated") progress = { stage: "thinking", detail: "thinking" };
+    } else if (itType === "agent_message") {
+      if (rawType !== "item.updated") progress = { stage: "responding", detail: "responding" };
+      if (!isNested) {
+        const rawPhase = typeof it.phase === "string" ? it.phase.trim().toLowerCase() : "";
+        if (rawPhase === "commentary") {
+          phase = "commentary";
+          if (isCompleted && typeof it.text === "string" && it.text) text = it.text;
+        } else if (rawPhase && rawPhase !== "final_answer") {
+          phase = "unknown";
+        } else if (isCompleted && typeof it.text === "string" && it.text) {
+          if (rawPhase === "final_answer") {
+            phase = "final_answer";
+            resultKind = "codex_final_answer";
+            text = it.text;
+          } else {
+            phase = "";
+            resultKind = "codex_agent_message";
+            text = it.text;
+          }
+        }
+      }
+    } else if (itType === "error" && isCompleted && !isNested) {
+      // Codex item.completed(type="error") 仍保持非致命告警语义，仅作无正文兜底。
+      resultKind = "item_error_warning";
+      itemErrorFallback = extractEventErrorText(ev);
+    }
+  } else if (rawType === "say") {
+    // 恢复 Cline CLI 的 say/text 与 completion_result 正文提取，严禁回显 reasoning/command/tool 等子类型。
+    const sayKind = typeof ev.say === "string" ? ev.say.trim().toLowerCase() : "";
+    if ((sayKind === "text" || sayKind === "completion_result") && typeof ev.text === "string") {
+      if (ev.text.trim()) progress = { stage: "responding", detail: "responding" };
+      if (!isNested && ev.text) {
+        resultKind = "assistant_message";
+        text = ev.text;
+      }
+    }
+  } else if (rawType === "text" && !isNested) {
+    const chunk =
+      typeof ev.part?.text === "string"
+        ? ev.part.text
+        : (typeof ev.content === "string" ? ev.content : (typeof ev.text === "string" ? ev.text : ""));
+    if (chunk) {
+      resultKind = "assistant_message";
+      text = chunk;
+    }
+  } else if (rawType === "result") {
+    const frameIsError = ev.is_error === true || isErrorSubtype || hasNonSuccessSubtype || isErrorStatus || hasErrorsWithoutSuccess;
+    progress = { stage: frameIsError ? "error" : "completed", detail: frameIsError ? "error" : "done" };
+    if (!isNested) {
+      resultKind = "claude_result";
+      if (frameIsError) {
+        isError = true;
+        isFatalError = true;
+        const resultPayload = ev.result !== undefined ? ev.result : (ev.response !== undefined ? ev.response : ev.output);
+        errorText =
+          extractEventErrorText(ev) ||
+          (resultPayload !== undefined ? extractErrorDetail(resultPayload) || extractContentText(resultPayload) : "");
+        errorMeta = buildErrorMetaFromEvent(ev);
+      } else if (ev.is_error === false || subtypeLower === "success") {
+        isCleanTerminalSuccess = true;
+      }
+      if (!frameIsError && ev.structured_output !== undefined && ev.structured_output !== null) {
+        hasStructuredOutput = true;
+        structuredOutput = ev.structured_output;
+      }
+      const resultPayload = ev.result !== undefined ? ev.result : (ev.response !== undefined ? ev.response : ev.output);
+      if (resultPayload !== undefined) {
+        const extracted = extractContentText(resultPayload);
+        text = extracted || (typeof resultPayload === "string" ? resultPayload : JSON.stringify(resultPayload));
+      }
+    }
+  } else if (rawType === "completion") {
+    const frameIsError = ev.is_error === true || isErrorSubtype || hasNonSuccessSubtype || isErrorStatus || hasErrorsWithoutSuccess;
+    progress = { stage: frameIsError ? "error" : "completed", detail: frameIsError ? "error" : "done" };
+    if (!isNested) {
+      resultKind = "completion";
+      if (frameIsError) {
+        isError = true;
+        isFatalError = true;
+        errorText =
+          extractEventErrorText(ev) ||
+          (typeof ev.finalText === "string" || typeof ev.result === "string" || typeof ev.text === "string"
+            ? String(ev.finalText ?? ev.result ?? ev.text ?? "").trim()
+            : "");
+        errorMeta = buildErrorMetaFromEvent(ev);
+      } else if (ev.is_error === false) {
+        isCleanTerminalSuccess = true;
+      }
+      if (typeof ev.finalText === "string" || typeof ev.result === "string" || typeof ev.text === "string") {
+        text = String(ev.finalText ?? ev.result ?? ev.text ?? "");
+      }
+    }
+  } else if (rawType === "run_result") {
+    const frameIsError = ev.is_error === true || isErrorSubtype || hasNonSuccessSubtype || isErrorStatus || hasErrorsWithoutSuccess;
+    progress = { stage: frameIsError ? "error" : "completed", detail: frameIsError ? "error" : "done" };
+    if (!isNested) {
+      if (frameIsError) {
+        resultKind = "run_result";
+        isError = true;
+        isFatalError = true;
+        errorText =
+          extractEventErrorText(ev) ||
+          (typeof ev.text === "string" ? ev.text.trim() : "");
+        errorMeta = buildErrorMetaFromEvent(ev);
+      }
+      if (typeof ev.text === "string") {
+        resultKind = "run_result";
+        text = ev.text;
+      }
+    }
+  } else if (rawType === "error" || rawType === "turn.failed" || rawType === "response.failed") {
+    const extracted = extractEventErrorText(ev);
+    progress = { stage: "error", detail: String(extracted || "error").trim().slice(0, 120) };
+    if (!isNested) {
+      isError = true;
+      errorText = extracted;
+      errorMeta = buildErrorMetaFromEvent(ev);
+      if (rawType === "turn.failed" || rawType === "response.failed") {
+        isFatalError = true;
+      } else {
+        isRecoverableError = true;
+        // 仅明确的重连提示且不带非瞬态致命 codexErrorInfo 时才允许被后续 turn.completed 清除。
+        const rawCodexInfo = String(errorMeta?.codex_error_info || "").trim().toLowerCase();
+        const isTransientCodexInfo =
+          !rawCodexInfo ||
+          rawCodexInfo === "httpconnectionfailed" ||
+          rawCodexInfo === "http_connection_failed" ||
+          rawCodexInfo === "responsestreamdisconnected" ||
+          rawCodexInfo === "response_stream_disconnected" ||
+          rawCodexInfo === "responsestreamconnectionfailed" ||
+          rawCodexInfo === "response_stream_connection_failed";
+        isReconnectWarning = isTransientCodexInfo && /^\s*reconnecting(?:\.\.\.|…|\s|$)/i.test(extracted);
+      }
+    }
+  }
+
+  const evUsage = ev.usage || (rawType === "message_end" ? ev.message?.usage : null);
+  const totalCostUsd = ev.total_cost_usd;
+  const usageScope =
+    rawType === "result" && (isPlainJsonObject(evUsage) || totalCostUsd !== undefined)
+      ? "authoritative"
+      : (evUsage || totalCostUsd !== undefined ? "intermediate" : "none");
+
+  // 嵌套子代理帧禁止上报主轮进度（如 completed/error/init/running），仅保留工具迹象。
+  if (isNested && progress && progress.stage !== "tool_use" && progress.stage !== "tool_result") {
+    progress = null;
+  }
+
+  return {
+    rawType,
+    sessionId,
+    runId,
+    model,
+    threadLink,
+    progress,
+    sawTool,
+    toolTraces,
+    phase,
+    isNested,
+    isClaudeSig,
+    isControlOrStats: STREAM_CONTROL_TYPES.has(rawType),
+    isError,
+    isFatalError,
+    isRecoverableError,
+    isReconnectWarning,
+    isCleanTerminalSuccess,
+    errorText,
+    errorMeta,
+    resultKind,
+    hasStructuredOutput,
+    structuredOutput,
+    text,
+    itemErrorFallback,
+    usage: isPlainJsonObject(evUsage) ? evUsage : null,
+    totalCostUsd,
+    usageScope,
+  };
+}
+
+function appendToolTraces(target, incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return;
+  for (const t of incoming) {
+    if (target.length >= MAX_STREAM_TOOL_TRACES) break;
+    target.push({ kind: t.kind, id: t.id || "" });
+  }
+}
+
+function mergeErrorMeta(prev, next) {
+  if (!prev) return next ? { ...next } : null;
+  if (!next) return { ...prev };
+  const merged = { ...prev };
+  if (!merged.codex_error_info && next.codex_error_info) merged.codex_error_info = next.codex_error_info;
+  if (merged.resets_at === undefined && next.resets_at !== undefined) merged.resets_at = next.resets_at;
+  if (!merged.assistant_error && next.assistant_error) merged.assistant_error = next.assistant_error;
+  if (next.subtype) merged.subtype = next.subtype;
+  if (Array.isArray(next.errors) && next.errors.length > 0) {
+    const uniq = [];
+    const seen = new Set();
+    for (const item of [...(Array.isArray(prev.errors) ? prev.errors : []), ...next.errors]) {
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      uniq.push(item);
+      if (uniq.length >= MAX_ERROR_LIST_ITEMS) break;
+    }
+    if (uniq.length > 0) merged.errors = uniq;
+  }
+  return merged;
+}
+
+const DEFAULT_STREAM_MAX_LINE_BYTES = 256 * 1024;
+const DEFAULT_STREAM_MAX_FINAL_BYTES = 1024 * 1024;
+const STREAM_ERROR_TEXT_MAX_CHARS = 512;
+const STREAM_STAGE_TEXT_MAX_CHARS = 4000;
+const STREAM_USAGE_MAX_KEYS = 64;
+
+function isTrustedStrictPrimaryEvent(workerPlatform, rawType, ev) {
+  const normPlatform = workerPlatform === "claude" ? "claude-code" : workerPlatform;
+  if (normPlatform === "claude-code") {
+    if (rawType === "system") {
+      return String(ev?.subtype || "").trim().toLowerCase() === "init";
+    }
+    return rawType === "assistant" || rawType === "result";
+  }
+  if (normPlatform === "codex") {
+    return (
+      rawType === "thread.started" ||
+      rawType === "turn.started" ||
+      rawType === "turn.completed" ||
+      rawType === "turn.failed" ||
+      rawType === "item.started" ||
+      rawType === "item.updated" ||
+      rawType === "item.completed"
+    );
+  }
+  return true;
+}
+
+function pickStrictSessionId(workerPlatform, ev) {
+  if (!isPlainJsonObject(ev)) return "";
+  const normPlatform = workerPlatform === "claude" ? "claude-code" : workerPlatform;
+  if (normPlatform === "claude-code") {
+    const raw = ev.session_id || ev.sessionID || ev.sessionId || "";
+    return typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
+  }
+  if (normPlatform === "codex") {
+    const raw = ev.thread_id || ev.threadId || "";
+    return typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
+  }
+  return "";
+}
+
+function sanitizeUsageForStream(usageObj, depth = 0) {
+  if (!isPlainJsonObject(usageObj) || depth > 1) return null;
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(usageObj)) {
+    if (count >= STREAM_USAGE_MAX_KEYS) break;
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (typeof v === "number" && Number.isFinite(v)) {
+      out[k] = v;
+      count += 1;
+    } else if (typeof v === "string" && v.length <= 128) {
+      out[k] = v;
+      count += 1;
+    } else if (depth === 0 && isPlainJsonObject(v)) {
+      const sub = sanitizeUsageForStream(v, depth + 1);
+      if (sub && Object.keys(sub).length > 0) {
+        out[k] = sub;
+        count += 1;
+      }
+    }
+  }
+  return count > 0 ? out : null;
+}
+
+function appendBoundedStageText(prev, next, maxChars = STREAM_STAGE_TEXT_MAX_CHARS) {
+  const chunk = String(next || "");
+  if (!chunk) return prev;
+  const combined = prev ? `${prev}\n${chunk}` : chunk;
+  return combined.length <= maxChars ? combined : combined.slice(-maxChars);
+}
+
+function resolveStreamPlatform(opts = {}) {
+  const rawPlatform = String(opts?.workerPlatform || "").trim().toLowerCase();
+  const rawCliKey = String(opts?.cliKey || "").trim().toLowerCase();
+  const workerPlatform =
+    rawPlatform === "claude"
+      ? "claude-code"
+      : (rawPlatform || (rawCliKey === "claude" ? "claude-code" : (rawCliKey === "codex" ? "codex" : "")));
+  const isStrictPlatform = workerPlatform === "claude-code" || workerPlatform === "codex";
+  const explicitNonClaude = Boolean(
+    (rawPlatform && rawPlatform !== "claude-code" && rawPlatform !== "claude") ||
+    (!rawPlatform && rawCliKey && rawCliKey !== "claude")
+  );
+  return { workerPlatform, isStrictPlatform, explicitNonClaude };
+}
+
+export function isForeignStrictFrame(workerPlatform, c) {
+  const normPlatform = workerPlatform === "claude" ? "claude-code" : workerPlatform;
+  const isForeignGenericFrame =
+    c.rawType === "completion" ||
+    c.rawType === "run_result" ||
+    c.rawType === "say" ||
+    c.rawType === "message_end" ||
+    c.rawType === "message_update" ||
+    c.rawType === "tool_execution_start" ||
+    c.rawType === "tool_execution_end" ||
+    c.rawType === "message" ||
+    c.rawType === "text" ||
+    c.rawType === "delta" ||
+    c.rawType === "response_delta";
+  if (normPlatform === "codex") {
+    return c.rawType === "result" || c.isClaudeSig || isForeignGenericFrame || c.rawType === "assistant";
+  }
+  if (normPlatform === "claude-code") {
+    return (
+      isForeignGenericFrame ||
+      c.rawType === "thread.started" ||
+      c.rawType === "turn.started" ||
+      c.rawType === "turn.completed" ||
+      c.rawType === "turn.failed" ||
+      c.rawType === "item.started" ||
+      c.rawType === "item.updated" ||
+      c.rawType === "item.completed" ||
+      c.resultKind === "codex_final_answer" ||
+      c.resultKind === "codex_agent_message"
+    );
+  }
+  return false;
+}
+
+function boundErrorMetaForStream(meta) {
+  if (!meta) return null;
+  const out = {};
+  if (meta.codex_error_info) out.codex_error_info = meta.codex_error_info;
+  const boundedReset = normalizeBoundedResetsAt(meta.resets_at);
+  if (boundedReset !== undefined) out.resets_at = boundedReset;
+  if (meta.subtype) out.subtype = meta.subtype;
+  if (meta.assistant_error) out.assistant_error = meta.assistant_error;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+// 统一流式状态机：retainDetails=true 供 parseEventList 完整解析；
+// retainDetails=false 供 DeviceDaemon / AgentDaemon / WarmWorkerPool 直接作为每轮唯一权威判定：
+// 不保存原始帧与工具明细，仅保留有界正式终稿（默认 <=1MiB）、usage、会话归属、错误与安全进度。
+export function createEventStreamState(opts = {}) {
+  const retainDetails = opts?.retainDetails !== false;
+  const hasReceiptSchema = Boolean(opts?.hasReceiptSchema);
+  const outputMode = String(opts?.outputMode || "jsonl").trim().toLowerCase() || "jsonl";
+  const strictStream = isStrictCliStream({
+    outputMode,
+    workerPlatform: opts?.workerPlatform,
+    cliKey: opts?.cliKey,
+  });
+  const { workerPlatform, isStrictPlatform, explicitNonClaude } = resolveStreamPlatform(opts);
+  const strictFinalOnly = Boolean(opts?.strictFinalOnly);
+  const maxLineBytes = Math.max(1024, Math.trunc(Number(opts?.maxLineBytes) || DEFAULT_STREAM_MAX_LINE_BYTES));
+  const enforceFinalLimit = strictStream && !retainDetails;
+  const maxFinalBytes = enforceFinalLimit
+    ? Math.max(1024, Math.trunc(Number(opts?.maxFinalBytes) || DEFAULT_STREAM_MAX_FINAL_BYTES))
+    : Infinity;
+  const expectedSessionId = String(opts?.expectedSessionId || "").trim();
+  const expectedSessionLower = expectedSessionId.toLowerCase();
+  const exactLegacyStaleNotice = expectedSessionLower
+    ? `no conversation found with session id: ${expectedSessionLower}`
+    : "";
+
   let sessionId = "";
   let runId = "";
   let actualModel = "";
   let threadLink = "";
   let finalResultText = "";
+  let hasExplicitResultFrame = false;
+  let hasCleanExplicitResult = false;
+  let structuredOutputValue;
+  let hasStructuredOutputValue = false;
   let itemErrorFallback = "";
-  const messageChunks = [];
-  const deltaChunks = [];
-  let lastUsage = null;
+  let fatalErrorText = "";
+  let errorMeta = null;
+  let sawFatalError = false;
+  let sawNonReconnectError = false;
+  let sawRecoverableReconnectError = false;
   let isError = false;
+  let sawTool = false;
+  let sawStageOutput = false;
+  let sawValidEvent = false;
+  let sawAnyLine = false;
+  let sawNonEmptyLine = false;
+  let corruptJsonl = false;
+  let sawLineOverflow = false;
+  let sawSoftLineOverflow = false;
+  let sawFinalOverflow = false;
+  let sawFinalEvicted = false;
+  let bytesFromFinal = -1;
+  let resetBytesFromFinalThisEvent = false;
+  let sawExactStaleNotice = false;
+  let sawStaleErrorResult = false;
+  let sawDisqualifyingStaleEvent = false;
+  const toolTraces = retainDetails ? [] : null;
+  const events = retainDetails ? [] : null;
+  let sawClaudeStream = workerPlatform === "claude-code";
+  let sawCodexStreamSig = workerPlatform === "codex";
+  let sawPhasedCodexMessage = false;
+  let hasCodexFinalAnswer = false;
+  let codexFinalAnswerText = "";
+  let sawTurnStarted = false;
+  let sawTurnCompleted = false;
+  let sawAnyTurnCompleted = false;
+  let sawPostCompleteActivity = false;
+  let sawStaleTurn = false;
+  let lateFinalAnswer = false;
+  let mixedProtocol = false;
+  let hasLegacyCodexTurnText = false;
+  let hasLegacyCodexCompletedTurn = false;
+  let legacyCodexTurnLast = "";
+  let legacyCodexCompletedText = "";
+  let legacyCodexCompletedBytes = 0;
+  let boundedStageText = "";
+  const stageChunks = retainDetails ? [] : null;
+  const messageChunks = retainDetails ? [] : null;
+  const deltaChunks = retainDetails ? [] : null;
 
-  const NON_TEXT_EVENT_TYPES = new Set([
-    "step_start",
-    "system",
-    "thinking",
-    "user",
-    "tool_call",
-    "tool_use",
-    "tool_result",
-    "tool_execution_start",
-    "tool_execution_end",
-    "progress",
-  ]);
+  // 区分同轮中间 usage 与 Claude 权威 result.usage：避免 Claude 同轮顶层分片与终帧重复叠加，同时完整保留 OpenCode/Codex/Pi/Droid 计费逻辑。
+  let committedUsage = null;
+  let turnIntermediateUsage = null;
 
-  for (const ev of events) {
-    if (!ev || typeof ev !== "object") continue;
-    const evSession = pickSessionId(ev);
-    if (evSession) {
-      sessionId = evSession;
-    } else if (ev.type === "session" && ev.id) {
-      sessionId = String(ev.id);
-    }
-    const evRunId = pickRunId(ev);
-    if (evRunId) runId = evRunId;
-    const evModel = pickModel(ev);
-    if (evModel) {
-      actualModel = evModel;
-    }
-    const evLink = pickThreadLink(ev);
-    if (evLink) {
-      threadLink = evLink;
-    }
-
-    // 终态 result/completion 明确声明 is_error: false 时，清除流中间曾出现的可恢复错误标记
-    if ((ev.type === "result" || ev.type === "completion") && ev.is_error === false) {
-      isError = false;
-    } else if (
-      ev.is_error === true ||
-      ev.subtype === "failure" ||
-      ev.subtype === "error" ||
-      ev.type === "error" ||
-      ev.type === "turn.failed" ||
-      ev.type === "response.failed" ||
-      (ev.type === "message_end" && ev.message?.role === "assistant" && ev.message?.stopReason === "error")
-    ) {
-      isError = true;
-    }
-
-    const resultPayload =
-      ev.type === "result"
-        ? (ev.result !== undefined ? ev.result : (ev.response !== undefined ? ev.response : ev.output))
-        : undefined;
-    const resultExtracted =
-      ev.type === "result" && resultPayload !== undefined
-        ? (extractContentText(resultPayload) || (typeof resultPayload === "string" ? resultPayload : JSON.stringify(resultPayload)))
-        : "";
-    if (ev.type === "result" && resultPayload !== undefined && !(ev.is_error === true && !String(resultExtracted).trim())) {
-      // 终态 result 字段已汇总最终答复，避免与前序 assistant 分片重复拼接
-      finalResultText = resultExtracted;
-    } else if (ev.type === "completion" && (typeof ev.finalText === "string" || typeof ev.result === "string" || typeof ev.text === "string")) {
-      finalResultText = String(ev.finalText ?? ev.result ?? ev.text ?? "");
-    } else if (ev.type === "run_result" && typeof ev.text === "string") {
-      finalResultText = ev.text;
-    } else if (
-      ev.type === "error" ||
-      ev.type === "turn.failed" ||
-      ev.type === "response.failed" ||
-      (ev.type === "result" && ev.is_error === true)
-    ) {
-      // Amp/Claude/Codex/Responses 失败事件常把原因藏在 nested error/response.error 里；提取人话避免泄露裸 JSONL。
-      const errCandidates = [
-        ev.error,
-        ev.response?.error,
-        ev.item?.error,
-        ev.item?.message,
-        ev.item?.text,
-        ev.message,
-        ev.detail,
-        ev.reason,
-        ev.text,
-      ];
-      let errTxt = "";
-      for (const cand of errCandidates) {
-        if (cand === undefined || cand === null) continue;
-        const extracted = extractErrorDetail(cand) || extractContentText(cand);
-        if (extracted) {
-          errTxt = extracted;
-          break;
-        }
-      }
-      if (errTxt) finalResultText = errTxt;
-    } else if (ev.type === "item.completed" && ev.item?.type === "error") {
-      // Codex 的 item.completed(type="error") 属于非致命告警，不置 isError、不覆盖助手正文，仅在无任何正文时作兜底。
-      const errCandidates = [
-        ev.item?.error,
-        ev.item?.message,
-        ev.item?.text,
-        ev.error,
-        ev.message,
-        ev.detail,
-        ev.reason,
-        ev.text,
-      ];
-      for (const cand of errCandidates) {
-        if (cand === undefined || cand === null) continue;
-        const extracted = extractErrorDetail(cand) || extractContentText(cand);
-        if (extracted) {
-          itemErrorFallback = extracted;
-          break;
-        }
-      }
-    } else if (ev.type === "message" && ev.role === "assistant" && (ev.content !== undefined || typeof ev.text === "string")) {
-      const chunk = ev.content !== undefined ? extractContentText(ev.content) : String(ev.text || "");
-      if (chunk) messageChunks.push(chunk);
-    } else if (ev.type === "item.completed" && ev.item?.type === "agent_message" && ev.item?.text) {
-      messageChunks.push(String(ev.item.text));
-    } else if (ev.type === "text" && (ev.part?.text || typeof ev.content === "string" || typeof ev.text === "string")) {
-      const chunk = ev.part?.text || ev.content || ev.text;
-      if (chunk) messageChunks.push(String(chunk));
-    } else if (ev.type === "assistant" && ev.message?.content !== undefined) {
-      const chunk = extractContentText(ev.message.content);
-      if (chunk) messageChunks.push(chunk);
-    } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
-      if (ev.message?.content !== undefined) {
-        const chunk = extractContentText(ev.message.content);
-        if (chunk) messageChunks.push(chunk);
-      }
-      if (ev.message?.stopReason === "error" && ev.message?.errorMessage && !finalResultText) {
-        finalResultText = String(ev.message.errorMessage);
-      }
-    } else if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta" && typeof ev.delta?.text === "string") {
-      deltaChunks.push(ev.delta.text);
-    } else if (
-      ev.type === "message_update" &&
-      ev.assistantMessageEvent?.type === "text_delta" &&
-      typeof ev.assistantMessageEvent?.delta === "string"
-    ) {
-      deltaChunks.push(ev.assistantMessageEvent.delta);
-    } else if ((ev.type === "response_delta" || ev.type === "delta") && typeof (ev.text ?? ev.delta) === "string") {
-      deltaChunks.push(String(ev.text ?? ev.delta));
-    } else if (
-      typeof ev.result === "string" &&
-      !NON_TEXT_EVENT_TYPES.has(ev.type) &&
-      ev.role !== "user" &&
-      ev.role !== "tool" &&
-      ev.message?.role !== "user" &&
-      ev.message?.role !== "tool"
-    ) {
-      messageChunks.push(ev.result);
-    } else if (
-      typeof ev.text === "string" &&
-      !NON_TEXT_EVENT_TYPES.has(ev.type) &&
-      ev.role !== "user" &&
-      ev.role !== "tool" &&
-      ev.message?.role !== "user" &&
-      ev.message?.role !== "tool"
-    ) {
-      messageChunks.push(ev.text);
-    }
-
-    const evUsage = ev.usage || (ev.type === "message_end" ? ev.message?.usage : null);
-    if (evUsage || ev.total_cost_usd !== undefined) {
-      lastUsage = mergeUsageRecord(lastUsage, evUsage, ev.total_cost_usd);
-    }
-  }
-
-  const extractedText =
-    finalResultText.trim() ||
-    messageChunks.join("\n").trim() ||
-    deltaChunks.join("").trim() ||
-    itemErrorFallback.trim();
-  const hasExtractedText = Boolean(extractedText);
-  return {
-    text: extractedText || raw,
-    sessionId,
-    ...(runId ? { runId } : {}),
-    actualModel,
-    threadLink,
-    usage: lastUsage,
-    structured: events,
-    isError,
-    status: "",
-    needsInput: false,
-    hasExtractedText,
+  const fitsFinalLimit = (text) => {
+    if (!enforceFinalLimit) return true;
+    return Buffer.byteLength(String(text || ""), "utf8") <= maxFinalBytes;
   };
+  const markFinalCandidateStart = () => {
+    if (enforceFinalLimit) {
+      bytesFromFinal = 0;
+      resetBytesFromFinalThisEvent = true;
+    }
+  };
+  const recordStageText = (text) => {
+    if (!text) return;
+    if (retainDetails) {
+      stageChunks.push(text);
+    } else {
+      boundedStageText = appendBoundedStageText(boundedStageText, text, STREAM_STAGE_TEXT_MAX_CHARS);
+    }
+  };
+
+  const pushEvent = (ev) => {
+    resetBytesFromFinalThisEvent = false;
+    const c = classifyStreamEvent(ev);
+    if (!c) return null;
+    sawValidEvent = true;
+    if (retainDetails) events.push(ev);
+    if (c.isClaudeSig && !explicitNonClaude) sawClaudeStream = true;
+    if (c.sawTool) {
+      sawTool = true;
+      sawDisqualifyingStaleEvent = true;
+      if (retainDetails) appendToolTraces(toolTraces, c.toolTraces);
+    }
+    // 嵌套子代理帧不得覆盖主会话归属、状态或终态；严格模式下同样过滤进度文案。
+    if (c.isNested) {
+      if (strictStream && c.progress) {
+        return { ...c, progress: sanitizeStrictProgress(c.rawType, c.progress) };
+      }
+      return c;
+    }
+
+    // 严格单平台模式下禁止混用其他平台的协议帧或通用终帧（completion/run_result 等），避免劫持终态、覆盖结果、更新归属或泄露原文。
+    if (isForeignStrictFrame(workerPlatform, c)) {
+      mixedProtocol = true;
+      sawDisqualifyingStaleEvent = true;
+      return {
+        ...c,
+        sessionId: "",
+        runId: "",
+        model: "",
+        threadLink: "",
+        progress: null,
+        sawTool: false,
+        toolTraces: [],
+        phase: "",
+        isError: false,
+        isFatalError: false,
+        isRecoverableError: false,
+        isReconnectWarning: false,
+        isCleanTerminalSuccess: false,
+        errorText: "",
+        errorMeta: null,
+        resultKind: "none",
+        hasStructuredOutput: false,
+        structuredOutput: undefined,
+        text: "",
+        itemErrorFallback: "",
+        usage: null,
+        totalCostUsd: undefined,
+        usageScope: "none",
+        mixedProtocol: true,
+      };
+    }
+
+    // 严格模式下仅允许受信任的原生主事件更新 session/run/model/threadLink，阻断 stats/progress/session/未知帧劫持归属。
+    const trustedOwnership = !strictStream || isTrustedStrictPrimaryEvent(workerPlatform, c.rawType, ev);
+    const effSessionId = trustedOwnership
+      ? (strictStream ? pickStrictSessionId(workerPlatform, ev) : c.sessionId)
+      : "";
+    const effRunId = trustedOwnership ? c.runId : "";
+    const effModel = trustedOwnership ? c.model : "";
+    const effThreadLink = trustedOwnership ? c.threadLink : "";
+    const effProgress = strictStream
+      ? (c.rawType === "session" ? null : sanitizeStrictProgress(c.rawType, c.progress))
+      : c.progress;
+    const safeEvent =
+      strictStream
+        ? {
+            ...c,
+            sessionId: effSessionId,
+            runId: effRunId,
+            model: effModel,
+            threadLink: effThreadLink,
+            progress: effProgress,
+          }
+        : c;
+
+    if (workerPlatform === "claude-code" && exactLegacyStaleNotice) {
+      if (effSessionId && effSessionId !== expectedSessionId) {
+        sawDisqualifyingStaleEvent = true;
+      }
+      if (c.resultKind === "claude_result") {
+        const subLower = String(ev?.subtype || "").trim().toLowerCase();
+        const isExplicitErrorResult = ev?.is_error === true || subLower === "error" || subLower.startsWith("error_");
+        if (!c.isError || !isExplicitErrorResult) {
+          sawDisqualifyingStaleEvent = true;
+        } else {
+          sawStaleErrorResult = true;
+          const resultStr = String(c.text || "").trim();
+          const rawErrors = extractErrorArray(ev?.errors);
+          if (
+            (resultStr && resultStr.toLowerCase() !== exactLegacyStaleNotice) ||
+            rawErrors.some((item) => item.trim().toLowerCase() !== exactLegacyStaleNotice) ||
+            (ev?.structured_output !== undefined && ev?.structured_output !== null)
+          ) {
+            sawDisqualifyingStaleEvent = true;
+          }
+        }
+      } else if (c.resultKind === "assistant_message") {
+        const txt = String(c.text || "").trim();
+        if (txt) {
+          if (txt.toLowerCase() !== exactLegacyStaleNotice) sawDisqualifyingStaleEvent = true;
+          else sawExactStaleNotice = true;
+        }
+      } else if (
+        (c.resultKind === "delta" ||
+          c.resultKind === "codex_final_answer" ||
+          c.resultKind === "codex_agent_message" ||
+          c.resultKind === "completion" ||
+          c.resultKind === "run_result") &&
+        String(c.text || "").trim()
+      ) {
+        sawDisqualifyingStaleEvent = true;
+      }
+    }
+
+    const isStageCandidate =
+      c.phase === "commentary" ||
+      c.phase === "unknown" ||
+      (!c.isError &&
+        (c.resultKind === "assistant_message" ||
+          c.resultKind === "codex_final_answer" ||
+          c.resultKind === "codex_agent_message" ||
+          c.resultKind === "delta" ||
+          c.resultKind === "claude_result") &&
+        String(c.text || "").trim());
+    if (isStageCandidate) {
+      // 旧版 Claude 过期会话的首帧缺失提示不计为业务阶段输出，避免误拦截无副作用 stale_session 恢复。
+      const isExactStaleNotice =
+        workerPlatform === "claude-code" &&
+        Boolean(exactLegacyStaleNotice) &&
+        c.resultKind === "assistant_message" &&
+        String(c.text || "").trim().toLowerCase() === exactLegacyStaleNotice;
+      if (!isExactStaleNotice) sawStageOutput = true;
+    }
+
+    if (effSessionId) sessionId = retainDetails ? effSessionId : effSessionId.slice(0, 256);
+    if (effRunId) runId = retainDetails ? effRunId : effRunId.slice(0, 256);
+    if (effModel) actualModel = retainDetails ? effModel : effModel.slice(0, 160);
+    if (effThreadLink) threadLink = retainDetails ? effThreadLink : effThreadLink.slice(0, 512);
+
+    if (
+      c.rawType === "thread.started" ||
+      c.rawType === "turn.started" ||
+      c.rawType === "turn.completed" ||
+      c.rawType === "turn.failed" ||
+      c.rawType === "item.started" ||
+      c.rawType === "item.updated" ||
+      c.rawType === "item.completed"
+    ) {
+      sawCodexStreamSig = true;
+    }
+
+    if (c.rawType === "turn.started") {
+      // 新一轮开始清空上一轮终态候选，但不清除已锁存的 lateFinalAnswer 协议违规（真独立执行使用新状态实例）。
+      sawTurnStarted = true;
+      sawTurnCompleted = false;
+      sawAnyTurnCompleted = false;
+      sawPostCompleteActivity = false;
+      sawStaleTurn = true;
+      sawPhasedCodexMessage = false;
+      hasCodexFinalAnswer = false;
+      codexFinalAnswerText = "";
+      hasLegacyCodexTurnText = false;
+      hasLegacyCodexCompletedTurn = false;
+      legacyCodexTurnLast = "";
+      legacyCodexCompletedText = "";
+      legacyCodexCompletedBytes = 0;
+      hasExplicitResultFrame = false;
+      hasCleanExplicitResult = false;
+      finalResultText = "";
+      hasStructuredOutputValue = false;
+      structuredOutputValue = undefined;
+      bytesFromFinal = -1;
+      sawFinalEvicted = false;
+      if (sawRecoverableReconnectError && !sawFatalError && !sawNonReconnectError) {
+        sawRecoverableReconnectError = false;
+        isError = false;
+        fatalErrorText = "";
+        errorMeta = null;
+      }
+      return safeEvent;
+    }
+
+    if (c.rawType === "turn.completed") {
+      sawAnyTurnCompleted = true;
+      if (hasLegacyCodexTurnText) {
+        hasLegacyCodexCompletedTurn = true;
+        hasLegacyCodexTurnText = false;
+        if (legacyCodexTurnLast) {
+          const piece = legacyCodexCompletedText ? `\n${legacyCodexTurnLast}` : legacyCodexTurnLast;
+          const pieceBytes = enforceFinalLimit ? Buffer.byteLength(piece, "utf8") : 0;
+          if (enforceFinalLimit && legacyCodexCompletedBytes + pieceBytes > maxFinalBytes) {
+            sawFinalOverflow = true;
+            legacyCodexCompletedText = "";
+            legacyCodexCompletedBytes = 0;
+          } else {
+            legacyCodexCompletedText += piece;
+            legacyCodexCompletedBytes += pieceBytes;
+          }
+          legacyCodexTurnLast = "";
+        }
+        sawPostCompleteActivity = false;
+        sawTurnCompleted = true;
+        sawStaleTurn = false;
+        markFinalCandidateStart();
+      } else if (!sawPostCompleteActivity) {
+        sawTurnCompleted = true;
+        sawStaleTurn = false;
+        if (hasCodexFinalAnswer) markFinalCandidateStart();
+      }
+      // 仅当未出现 turn.failed 或非重连真错误，且本次 turn.completed 未被无效后续活动污染时，才清除中途可恢复重连提示。
+      if (!sawPostCompleteActivity && sawRecoverableReconnectError && !sawFatalError && !sawNonReconnectError) {
+        sawRecoverableReconnectError = false;
+        isError = false;
+        fatalErrorText = "";
+        errorMeta = null;
+      }
+    }
+
+    // turn.completed 后若又收到非嵌套 Codex 工具 item 且没有新的合法完成，撤销旧轮完成态防止交付旧轮结果。
+    if (
+      (sawTurnCompleted || sawAnyTurnCompleted) &&
+      c.sawTool &&
+      (c.rawType === "item.started" || c.rawType === "item.updated" || c.rawType === "item.completed")
+    ) {
+      sawTurnCompleted = false;
+      sawStaleTurn = true;
+      sawPostCompleteActivity = true;
+      hasCodexFinalAnswer = false;
+      codexFinalAnswerText = "";
+      bytesFromFinal = -1;
+    }
+
+    if (c.isFatalError) {
+      isError = true;
+      sawFatalError = true;
+      sawRecoverableReconnectError = false;
+      if (c.errorText) {
+        fatalErrorText = retainDetails ? c.errorText : c.errorText.slice(0, STREAM_ERROR_TEXT_MAX_CHARS);
+      }
+      if (c.errorMeta) {
+        const nextMeta = retainDetails ? c.errorMeta : boundErrorMetaForStream(c.errorMeta);
+        if (nextMeta) errorMeta = mergeErrorMeta(errorMeta, nextMeta);
+      }
+    } else if (c.isRecoverableError) {
+      isError = true;
+      if (c.isReconnectWarning) {
+        if (!sawFatalError && !sawNonReconnectError) sawRecoverableReconnectError = true;
+      } else {
+        sawNonReconnectError = true;
+        sawRecoverableReconnectError = false;
+      }
+      if (c.errorText && !sawFatalError) {
+        fatalErrorText = retainDetails ? c.errorText : c.errorText.slice(0, STREAM_ERROR_TEXT_MAX_CHARS);
+      }
+      if (c.errorMeta && !sawFatalError) {
+        const nextMeta = retainDetails ? c.errorMeta : boundErrorMetaForStream(c.errorMeta);
+        if (nextMeta) errorMeta = mergeErrorMeta(errorMeta, nextMeta);
+      }
+    } else if (c.isCleanTerminalSuccess && !sawFatalError) {
+      // 保留原有语义：终态 result/completion 明确无错时，清除中途可恢复的瞬态 error 警告。
+      isError = false;
+      sawRecoverableReconnectError = false;
+      sawNonReconnectError = false;
+      fatalErrorText = "";
+      errorMeta = null;
+    }
+
+    if (c.resultKind === "claude_result") {
+      hasExplicitResultFrame = true;
+      if (!c.isError && !sawFatalError) {
+        if (!sawClaudeStream || c.isCleanTerminalSuccess) {
+          hasCleanExplicitResult = true;
+        }
+        const rawResultText = c.text;
+        const hasNonEmptyResult = Boolean(String(rawResultText || "").trim());
+        const needStructured = c.hasStructuredOutput && (retainDetails || hasReceiptSchema || !hasNonEmptyResult);
+        const structuredText = needStructured ? formatStructuredOutputValue(c.structuredOutput) : "";
+        if (c.hasStructuredOutput && needStructured) {
+          if (!fitsFinalLimit(structuredText)) {
+            sawFinalOverflow = true;
+            hasStructuredOutputValue = false;
+            structuredOutputValue = undefined;
+            finalResultText = "";
+          } else {
+            hasStructuredOutputValue = true;
+            structuredOutputValue = c.structuredOutput;
+          }
+        }
+        if (!sawFinalOverflow) {
+          if (hasReceiptSchema && structuredText) {
+            finalResultText = structuredText;
+            markFinalCandidateStart();
+          } else if (hasNonEmptyResult) {
+            if (!fitsFinalLimit(rawResultText)) {
+              sawFinalOverflow = true;
+              finalResultText = "";
+            } else {
+              finalResultText = rawResultText;
+              markFinalCandidateStart();
+            }
+          } else if (structuredText) {
+            finalResultText = structuredText;
+            markFinalCandidateStart();
+          } else if (c.rawType === "result" && ev.result !== undefined) {
+            finalResultText = "";
+            markFinalCandidateStart();
+          }
+        }
+      }
+    } else if (!isStrictPlatform && (c.resultKind === "completion" || c.resultKind === "run_result")) {
+      hasExplicitResultFrame = true;
+      if (!c.isError && !sawFatalError) {
+        hasCleanExplicitResult = true;
+        if (retainDetails) finalResultText = c.text;
+      }
+    } else if (c.resultKind === "codex_final_answer") {
+      if ((sawTurnCompleted || sawAnyTurnCompleted) && (workerPlatform === "codex" || strictFinalOnly)) {
+        // turn.completed 之后才到达的 final_answer 视为异常乱序终态，不得交付。
+        lateFinalAnswer = true;
+        return safeEvent;
+      }
+      sawPhasedCodexMessage = true;
+      const nonEmptyFinal = Boolean(String(c.text || "").trim());
+      hasCodexFinalAnswer = nonEmptyFinal;
+      if (nonEmptyFinal) {
+        if (!fitsFinalLimit(c.text)) {
+          sawFinalOverflow = true;
+          codexFinalAnswerText = "";
+        } else {
+          codexFinalAnswerText = c.text;
+          markFinalCandidateStart();
+        }
+      } else {
+        codexFinalAnswerText = "";
+      }
+    } else if (c.phase === "commentary") {
+      // commentary 永不进入正式回执，仅留作异常退出的局部检查点阶段摘录（非保留模式限尾 4000 字符）。
+      sawPhasedCodexMessage = true;
+      if (c.text) recordStageText(c.text);
+      if (sawTurnCompleted || sawAnyTurnCompleted) {
+        sawTurnCompleted = false;
+        sawStaleTurn = true;
+        sawPostCompleteActivity = true;
+        hasCodexFinalAnswer = false;
+        codexFinalAnswerText = "";
+        bytesFromFinal = -1;
+      }
+    } else if (c.phase === "unknown") {
+      sawPhasedCodexMessage = true;
+      if (sawTurnCompleted || sawAnyTurnCompleted) {
+        sawTurnCompleted = false;
+        sawStaleTurn = true;
+        sawPostCompleteActivity = true;
+        hasCodexFinalAnswer = false;
+        codexFinalAnswerText = "";
+        bytesFromFinal = -1;
+      }
+    } else if (c.resultKind === "codex_agent_message") {
+      if ((sawTurnCompleted || sawAnyTurnCompleted) && workerPlatform === "codex" && (sawTurnStarted || sawPhasedCodexMessage)) {
+        lateFinalAnswer = true;
+        return safeEvent;
+      }
+      // 无 turn.started 且无 phase 的老版 Codex 多轮流：新消息到达后清除已完成标记，防止末轮缺 turn.completed 时放行旧轮结果。
+      sawTurnCompleted = false;
+      bytesFromFinal = -1;
+      hasLegacyCodexTurnText = Boolean(c.text);
+      if (c.text) {
+        if (!fitsFinalLimit(c.text)) {
+          sawFinalOverflow = true;
+          legacyCodexTurnLast = "";
+        } else {
+          legacyCodexTurnLast = c.text;
+        }
+        recordStageText(c.text);
+      } else {
+        legacyCodexTurnLast = "";
+      }
+    } else if (c.resultKind === "item_error_warning") {
+      if (c.itemErrorFallback) {
+        itemErrorFallback = retainDetails
+          ? c.itemErrorFallback
+          : c.itemErrorFallback.slice(0, STREAM_ERROR_TEXT_MAX_CHARS);
+      }
+    } else if (c.resultKind === "assistant_message") {
+      if (retainDetails) {
+        messageChunks.push(c.text);
+      }
+      recordStageText(c.text);
+    } else if (c.resultKind === "delta") {
+      if (retainDetails) deltaChunks.push(c.text);
+    }
+
+    if (c.usage || c.totalCostUsd !== undefined) {
+      const nextUsage = retainDetails ? c.usage : sanitizeUsageForStream(c.usage);
+      const nextCost =
+        typeof c.totalCostUsd === "number" && Number.isFinite(c.totalCostUsd)
+          ? c.totalCostUsd
+          : (retainDetails ? c.totalCostUsd : undefined);
+      if (nextUsage || nextCost !== undefined) {
+        if (c.usageScope === "authoritative" && sawClaudeStream) {
+          if (nextUsage) {
+            // Claude 权威 result.usage 覆盖同轮中间顶层分片，避免 20/8 翻倍成 40/16；跨 result 轮次正常累加。
+            committedUsage = mergeUsageRecord(committedUsage, nextUsage, nextCost, { sumCost: true });
+          } else {
+            committedUsage = mergeUsageRecord(committedUsage, turnIntermediateUsage, nextCost, { sumCost: true });
+          }
+          turnIntermediateUsage = null;
+        } else {
+          // 非 Claude CLI（如 OpenCode step_finish + result）严格保留原有累加计费语义。
+          turnIntermediateUsage = mergeUsageRecord(turnIntermediateUsage, nextUsage, nextCost);
+        }
+      }
+    }
+    return safeEvent;
+  };
+
+  const computeHasFinalResult = () => {
+    const hasProtocolCorruption = mixedProtocol || lateFinalAnswer || sawLineOverflow || sawFinalOverflow;
+    const requireCodexTurnCompleted = workerPlatform === "codex" || strictFinalOnly;
+    const hasIncompleteLegacyTurn = hasLegacyCodexTurnText && requireCodexTurnCompleted;
+    const hasCodexLegacyResult =
+      !hasProtocolCorruption &&
+      !sawFinalEvicted &&
+      !sawPhasedCodexMessage &&
+      !sawPostCompleteActivity &&
+      !isError &&
+      !sawFatalError &&
+      !hasIncompleteLegacyTurn &&
+      (hasLegacyCodexCompletedTurn || (!requireCodexTurnCompleted && hasLegacyCodexTurnText));
+    return {
+      hasProtocolCorruption,
+      requireCodexTurnCompleted,
+      hasCodexLegacyResult,
+      hasFinalResult: Boolean(
+        !hasProtocolCorruption &&
+          !sawFinalEvicted &&
+          !sawPostCompleteActivity &&
+          !isError &&
+          !sawFatalError &&
+          (hasCleanExplicitResult ||
+            (hasCodexFinalAnswer && (!sawCodexStreamSig || sawTurnCompleted)) ||
+            hasCodexLegacyResult)
+      ),
+    };
+  };
+
+  const hasStrictCorruptJsonl = () => Boolean(corruptJsonl && (sawValidEvent || !strictStream));
+  const isLegacyClaudeStale = () =>
+    Boolean(
+      workerPlatform === "claude-code" &&
+      exactLegacyStaleNotice &&
+      sawExactStaleNotice &&
+      sawStaleErrorResult &&
+      !sawDisqualifyingStaleEvent &&
+      !sawTool &&
+      !mixedProtocol &&
+      !lateFinalAnswer &&
+      !sawLineOverflow &&
+      !sawFinalOverflow &&
+      !corruptJsonl
+    );
+
+  return {
+    isStrict: strictStream,
+    pushEvent,
+    pushLine(line, meta = null) {
+      const rawLine = String(line ?? "");
+      sawAnyLine = true;
+      const s = rawLine.trim();
+      if (!s) return null;
+      sawNonEmptyLine = true;
+      if (strictStream && rawLine.length > DEFAULT_STREAM_MAX_LINE_BYTES) {
+        sawSoftLineOverflow = true;
+      }
+      if (meta?.truncated === true) {
+        if (strictStream) sawLineOverflow = true;
+        return null;
+      }
+      const ev = s[0] === "{" ? tryParseJson(s) : null;
+      if (isPlainJsonObject(ev)) {
+        const res = pushEvent(ev);
+        if (enforceFinalLimit && bytesFromFinal >= 0 && !resetBytesFromFinalThisEvent) {
+          bytesFromFinal += Buffer.byteLength(rawLine, "utf8") + 1;
+          if (bytesFromFinal > maxFinalBytes) sawFinalEvicted = true;
+        }
+        return res;
+      }
+      // 包装器只透传 line 而丢弃 meta 时，达到硬上限且无法解析的半截行按硬溢出处理，
+      // 避免把超硬上限损坏帧放过并误交付后续正常终帧。
+      if (strictStream && meta?.truncated !== false && rawLine.length >= maxLineBytes) {
+        sawLineOverflow = true;
+        return null;
+      }
+      if (strictStream && isLikelyCorruptJsonLine(s)) {
+        corruptJsonl = true;
+      }
+      return null;
+    },
+    markOverflow() {
+      if (strictStream) sawLineOverflow = true;
+    },
+    snapshot() {
+      const { hasProtocolCorruption, hasFinalResult } = computeHasFinalResult();
+      const effectiveCorrupt = hasStrictCorruptJsonl();
+      const hasCorruptOrProto = hasProtocolCorruption || effectiveCorrupt;
+      return {
+        isStrict: strictStream,
+        sawAnyLine,
+        sawNonEmptyLine,
+        sawValidEvent,
+        sawTool,
+        sawStageOutput,
+        sawLineOverflow,
+        sawSoftLineOverflow,
+        sawFinalOverflow,
+        sawFinalEvicted,
+        corruptJsonl: effectiveCorrupt,
+        rawCorruptJsonl: corruptJsonl,
+        mixedProtocol,
+        lateFinalAnswer,
+        isError: Boolean(isError || hasCorruptOrProto),
+        sawFatalError,
+        sawNonReconnectError,
+        sawRecoverableReconnectError,
+        sawPostCompleteActivity,
+        sawStaleTurn: Boolean(sawStaleTurn && !sawTurnCompleted),
+        hasFinalResult: hasCorruptOrProto ? false : hasFinalResult,
+        sessionId,
+        runId,
+        actualModel,
+        threadLink,
+        errorText: fatalErrorText.trim(),
+        errorMeta: errorMeta ? { ...errorMeta } : null,
+      };
+    },
+    finalize() {
+      const finalUsage =
+        committedUsage || turnIntermediateUsage
+          ? mergeUsageRecord(committedUsage, turnIntermediateUsage, undefined, { sumCost: true })
+          : null;
+      const { hasProtocolCorruption, hasCodexLegacyResult, hasFinalResult } = computeHasFinalResult();
+      const effectiveCorrupt = hasStrictCorruptJsonl();
+      const invalidJsonl = Boolean(strictStream && !retainDetails && sawNonEmptyLine && !sawValidEvent && !sawLineOverflow && !sawFinalOverflow && !effectiveCorrupt);
+      const anyCorruption = Boolean(hasProtocolCorruption || effectiveCorrupt || invalidJsonl);
+      const effectiveIsError = Boolean(isError || anyCorruption);
+      const finalHasResult = anyCorruption ? false : hasFinalResult;
+      let codexText = "";
+      if (
+        !anyCorruption &&
+        !sawFinalEvicted &&
+        !sawPostCompleteActivity &&
+        codexFinalAnswerText.trim() &&
+        (!strictFinalOnly || sawTurnCompleted || !sawCodexStreamSig)
+      ) {
+        codexText = codexFinalAnswerText.trim();
+      } else if (!anyCorruption && hasCodexLegacyResult) {
+        codexText = legacyCodexCompletedText
+          ? legacyCodexCompletedText.trim()
+          : legacyCodexTurnLast.trim();
+      }
+
+      let extractedText = "";
+      if (anyCorruption || sawFinalEvicted) {
+        extractedText = "";
+      } else if (effectiveIsError) {
+        // 错误帧绝对优先：无文案时返回空串，绝不回退旧草稿、已完成正文或原始 JSONL。
+        extractedText = fatalErrorText.trim();
+      } else if (finalResultText.trim()) {
+        extractedText = finalResultText.trim();
+      } else if (codexText) {
+        extractedText = codexText;
+      } else if (hasExplicitResultFrame) {
+        // 已收到主会话 result/completion 终帧但无正文时，仅允许使用 structured_output，严禁回退旧 assistant 草稿。
+        extractedText = hasStructuredOutputValue ? formatStructuredOutputValue(structuredOutputValue).trim() : "";
+      } else if (sawPhasedCodexMessage || sawCodexStreamSig || (sawStaleTurn && !sawTurnCompleted)) {
+        // Codex 流未收到合法 final_answer 或旧版未收到 turn.completed 时，绝不把阶段/半截消息抬成交付正文。
+        extractedText = itemErrorFallback.trim();
+      } else if (sawClaudeStream) {
+        // Claude stream-json 未收到主会话 result 终帧（如中途崩溃或截断）时，不将 assistant 草稿作为正式交付。
+        extractedText = itemErrorFallback.trim();
+      } else {
+        extractedText =
+          (messageChunks ? messageChunks.join("\n").trim() : "") ||
+          (deltaChunks ? deltaChunks.join("").trim() : "") ||
+          itemErrorFallback.trim();
+      }
+
+      const stageText = retainDetails ? stageChunks.join("\n").trim() : boundedStageText.trim();
+      const hasExtractedText = Boolean(extractedText);
+      const legacyStale = isLegacyClaudeStale();
+
+      return {
+        text: extractedText,
+        sessionId,
+        ...(runId ? { runId } : {}),
+        actualModel,
+        threadLink,
+        usage: finalUsage,
+        structured: retainDetails ? events : (sawValidEvent ? [] : null),
+        isError: effectiveIsError,
+        status: "",
+        needsInput: false,
+        hasExtractedText,
+        sawTool,
+        toolTraces: retainDetails ? toolTraces : [],
+        hasFinalResult: finalHasResult,
+        ...(sawLineOverflow || sawFinalOverflow ? { lineOverflow: true } : {}),
+        ...(effectiveCorrupt ? { corruptJsonl: true } : {}),
+        ...(invalidJsonl ? { invalidJsonl: true } : {}),
+        ...(mixedProtocol ? { mixedProtocol: true } : {}),
+        ...(lateFinalAnswer ? { lateFinalAnswer: true } : {}),
+        ...(sawStaleTurn && !sawTurnCompleted ? { staleTurn: true } : {}),
+        ...(hasStructuredOutputValue ? { structuredOutput: structuredOutputValue } : {}),
+        ...(stageText ? { stageText } : {}),
+        ...(errorMeta ? { errorMeta } : {}),
+        ...(legacyStale ? { legacyClaudeStaleSession: true } : {}),
+      };
+    },
+  };
+}
+
+// 严格 Claude/Codex 流单一权威终态裁决：
+// 真实逐行事件流直接由 streamState.finalize() 给出唯一结果，原始 stdout 仅保留诊断（绝不再拿截断尾窗重解析拼接）。
+// 无逐行事件的注入 runner 或完整的单对象美化 JSON/历史 JSON/其他 CLI 保持现有 parseCliOutput 路径。
+export function resolveStrictStreamResult(streamState, res, parseOpts = {}) {
+  if (!streamState || !streamState.isStrict) {
+    return parseCliOutput(res?.stdout, res?.stderr, parseOpts);
+  }
+  if (res?.stdoutLineOverflow) {
+    streamState.markOverflow();
+  }
+  const snap = streamState.snapshot();
+  if (snap.sawValidEvent || snap.sawLineOverflow || snap.sawFinalOverflow || snap.sawSoftLineOverflow || Boolean(res?.stdoutTruncation)) {
+    return streamState.finalize();
+  }
+  // 未看到任何有效 JSONL 事件、无溢出且无截断：交回 parseCliOutput 处理无流注入 runner、空输出或完整多行美化 JSON。
+  return parseCliOutput(res?.stdout, res?.stderr, parseOpts);
+}
+
+function parseEventList(events, raw, opts = {}) {
+  const state = createEventStreamState({ ...opts, retainDetails: true });
+  for (const ev of events) state.pushEvent(ev);
+  return state.finalize(raw);
 }
 
 const T3_WAITING_STDERR_RE = /\bThread\s+([A-Za-z0-9:._-]+)\s+is waiting for an answer/i;
@@ -1302,11 +2669,18 @@ function extractLastJsonObjectBlock(
   return null;
 }
 
-function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
+function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting, opts = {}) {
+  const hasReceiptSchema = Boolean(opts?.hasReceiptSchema);
   const statusStr = String(parsedJson.status || parsedJson.thread?.status || "").trim().toLowerCase();
+  const subtypeStr = typeof parsedJson.subtype === "string" ? parsedJson.subtype.trim() : "";
+  const subtypeLower = subtypeStr.toLowerCase();
+  const isErrorSubtype = /^(?:error(?:_|$)|failure$)/.test(subtypeLower);
+  const hasNonSuccessSubtype = Boolean(subtypeLower && subtypeLower !== "success");
+  const errorsList = extractErrorArray(parsedJson.errors);
+  const hasErrorsWithoutSuccess = errorsList.length > 0 && subtypeLower !== "success";
   // 实测 T3 Code v0.1.15 等待输入时 JSON 输出 status: "waiting"（同时兼容未来可能的 "needs_input"）。
   const needsInput = statusStr === "waiting" || statusStr === "needs_input";
-  const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted";
+  const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted" || statusStr === "aborted";
   const nestedErr = parsedJson.resultRun?.error ?? parsedJson.thread?.error;
   const hasErrField = Boolean(
     (typeof parsedJson.error === "string" ? parsedJson.error.trim().length > 0 : parsedJson.error) ||
@@ -1314,13 +2688,21 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
   );
   const isError = Boolean(
     parsedJson.is_error ||
-      parsedJson.subtype === "failure" ||
-      parsedJson.subtype === "error" ||
+      isErrorSubtype ||
+      hasNonSuccessSubtype ||
+      hasErrorsWithoutSuccess ||
       statusStr === "failed" ||
       statusStr === "error" ||
+      statusStr === "timeout" ||
+      statusStr === "timed_out" ||
+      statusStr === "stopped" ||
       isCancelled ||
       hasErrField
   );
+  const hasStructuredOut =
+    !isError && parsedJson.structured_output !== undefined && parsedJson.structured_output !== null;
+  const structuredOutText = hasStructuredOut ? formatStructuredOutputValue(parsedJson.structured_output) : "";
+  const errorMeta = isError ? buildErrorMetaFromEvent(parsedJson) : null;
   const candidateKeys = [
     "result",
     "response",
@@ -1350,7 +2732,10 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
     break;
   }
   let textStr = "";
-  if (hasCandidate) {
+  if (hasStructuredOut && structuredOutText && (hasReceiptSchema || !hasCandidate)) {
+    textStr = structuredOutText;
+    hasCandidate = true;
+  } else if (hasCandidate) {
     if (candidateKey === "error") {
       textStr = extractErrorDetail(candidate);
     } else {
@@ -1362,6 +2747,7 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
   if (isError && !textStr.trim()) {
     for (const errCand of [
       parsedJson.error,
+      errorsList.length ? errorsList : undefined,
       parsedJson.resultRun?.error,
       parsedJson.thread?.error,
       parsedJson.detail,
@@ -1398,7 +2784,40 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
     status: statusStr,
     needsInput,
     hasExtractedText,
+    ...(hasStructuredOut ? { structuredOutput: parsedJson.structured_output } : {}),
+    ...(errorMeta ? { errorMeta } : {}),
   };
+}
+
+const CORRUPT_JSON_OBJ_LINE_RE = /^\{\s*(?:"|$)/;
+const CORRUPT_JSON_ARR_LINE_RE = /^\[\s*(?:\{|\[|"|-?\d|true\b|false\b|null\b|\])/;
+const CLAUDE_JSON_HINT_KEY_RE = /"(?:type|subtype|session_id|result|structured_output|is_error|errors)"\s*:/;
+
+function isLikelyCorruptJsonLine(line) {
+  const s = String(line || "").trim();
+  if (!s) return false;
+  // 区分破损 JSON 帧与 [WARN] / [info] / [2026-...] 等普通日志横幅。
+  return CORRUPT_JSON_OBJ_LINE_RE.test(s) || CORRUPT_JSON_ARR_LINE_RE.test(s);
+}
+
+function isLikelyTruncatedClaudeJson(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  if (s.startsWith("{") || CORRUPT_JSON_ARR_LINE_RE.test(s)) return true;
+  for (const line of s.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("{") && CLAUDE_JSON_HINT_KEY_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isStrictCliStream({ outputMode = "", workerPlatform = "", cliKey = "" } = {}) {
+  const mode = String(outputMode || "").trim().toLowerCase();
+  const platform = String(workerPlatform || "").trim().toLowerCase();
+  const key = String(cliKey || "").trim().toLowerCase();
+  return mode === "jsonl" && (key === "claude" || key === "codex" || platform === "claude-code" || platform === "claude" || platform === "codex");
 }
 
 export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
@@ -1411,10 +2830,48 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
     opts = isPlainJsonObject(maybeOpts) ? maybeOpts : {};
   }
   const outputMode = String(opts.outputMode || "auto").trim().toLowerCase() || "auto";
-  const raw = String(stdout || "").trim();
+  const fullStdout = String(stdout || "");
+  const trunc = isPlainJsonObject(opts?.stdoutTruncation) ? opts.stdoutTruncation : null;
+  // 仅信任 proc.mjs 生成的真实截断元数据；绝不凭 stdout 文本内含省略标记而跳过损坏行。
+  const hasTrustedTruncation = Boolean(
+    outputMode === "jsonl" &&
+    trunc &&
+    Number.isInteger(trunc.omittedBytes) &&
+    trunc.omittedBytes > 0 &&
+    Number.isInteger(trunc.tailStartOffset) &&
+    trunc.tailStartOffset >= 0 &&
+    trunc.tailStartOffset <= fullStdout.length
+  );
+  const raw = hasTrustedTruncation
+    ? fullStdout.slice(trunc.tailStartOffset).trim()
+    : fullStdout.trim();
   const stderrText = String(stderr || "").trim();
   const stderrWaiting = T3_WAITING_STDERR_RE.test(stderrText);
   const stderrThreadId = stderrWaiting ? extractWaitingThreadIdFromStderr(stderrText) : "";
+  const strictStreamForTrunc = hasTrustedTruncation && isStrictCliStream({
+    outputMode,
+    workerPlatform: opts?.workerPlatform,
+    cliKey: opts?.cliKey,
+  });
+  if (strictStreamForTrunc && (trunc.tailNoNewline || !raw)) {
+    return {
+      text: "",
+      sessionId: stderrThreadId,
+      actualModel: "",
+      threadLink: "",
+      usage: null,
+      structured: [],
+      isError: true,
+      invalidJsonl: true,
+      corruptJsonl: true,
+      status: stderrWaiting ? "waiting" : "",
+      needsInput: stderrWaiting,
+      hasExtractedText: false,
+      sawTool: false,
+      toolTraces: [],
+      hasFinalResult: false,
+    };
+  }
   if (!raw) {
     return {
       text: stderrText,
@@ -1450,12 +2907,12 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
 
   // 1) 顶层 JSON 事件数组（如 CodeBuddy -p --output-format json）
   if (Array.isArray(parsedJson) && parsedJson.some((it) => it && typeof it === "object")) {
-    return parseEventList(parsedJson, raw);
+    return parseEventList(parsedJson, raw, opts);
   }
 
   // 2) 单对象 JSON（如 Claude Code / Droid / Agy / Cursor / Grok / Qwen / T3 -p --output-format json）
   if (isPlainJsonObject(parsedJson)) {
-    return parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting);
+    return parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting, opts);
   }
 
   // 3) JSONL 事件流（如 Amp / Claude / Codex / OpenCode / Kimi / Cline / Pi / Kilo）
@@ -1464,15 +2921,55 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
     const parsedLines = lines.map(tryParseJson);
     const events = parsedLines.filter(isPlainJsonObject);
     if (outputMode === "jsonl") {
+      const strictStream = isStrictCliStream({
+        outputMode,
+        workerPlatform: opts?.workerPlatform,
+        cliKey: opts?.cliKey,
+      });
+      const hasCorruptJsonLine = strictStream && lines.some((line, idx) => parsedLines[idx] === null && isLikelyCorruptJsonLine(line));
       if (events.length > 0) {
-        return parseEventList(events, raw);
+        const res = parseEventList(events, raw, opts);
+        if (hasCorruptJsonLine) {
+          // 严格 Claude/Codex 流中出现破损 JSON 帧（如正常终态后截断的 turn.failed），
+          // 不得静默丢弃并交付前序正文，同时绝不泄露破损行原文。
+          return {
+            ...res,
+            text: "",
+            isError: true,
+            corruptJsonl: true,
+            hasExtractedText: false,
+            hasFinalResult: false,
+          };
+        }
+        return res;
       }
       const singleFallback = tryParseJson(raw);
       if (Array.isArray(singleFallback) && singleFallback.some((it) => it && typeof it === "object")) {
-        return parseEventList(singleFallback, raw);
+        return parseEventList(singleFallback, raw, opts);
       }
       if (isPlainJsonObject(singleFallback)) {
-        return parseSingleJsonObject(singleFallback, raw, stderrThreadId, stderrWaiting);
+        return strictStream
+          ? parseEventList([singleFallback], raw, opts)
+          : parseSingleJsonObject(singleFallback, raw, stderrThreadId, stderrWaiting, opts);
+      }
+      if (strictStream) {
+        // Claude/Codex 显式 JSONL 模式下，非空损坏输出绝不回退纯文本泄露原始工具/阶段内容。
+        return {
+          text: "",
+          sessionId: stderrThreadId,
+          actualModel: "",
+          threadLink: "",
+          usage: null,
+          structured: [],
+          isError: true,
+          invalidJsonl: true,
+          status: stderrWaiting ? "waiting" : "",
+          needsInput: stderrWaiting,
+          hasExtractedText: false,
+          sawTool: false,
+          toolTraces: [],
+          hasFinalResult: false,
+        };
       }
     } else if (events.length >= 2) {
       // auto 模式下仅当至少存在 2 条 JSON 事件且严格过半为 JSON 对象（且首/末行为 JSON 对象）时才按 JSONL 解析，
@@ -1480,7 +2977,7 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
       const firstIsObj = isPlainJsonObject(parsedLines[0]);
       const lastIsObj = isPlainJsonObject(parsedLines[parsedLines.length - 1]);
       if (events.length * 2 > lines.length && (firstIsObj || lastIsObj)) {
-        return parseEventList(events, raw);
+        return parseEventList(events, raw, opts);
       }
     }
   }
@@ -1495,8 +2992,32 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
       allowSingleLineMiddle: outputMode === "json",
     });
     if (extractedObj) {
-      return parseSingleJsonObject(extractedObj, raw, stderrThreadId, stderrWaiting);
+      return parseSingleJsonObject(extractedObj, raw, stderrThreadId, stderrWaiting, opts);
     }
+  }
+
+  // 4b) 历史 Claude json 模式下遇到截断/损坏 JSON（非合法多行横幅+完整对象、亦非普通自定义文本），绝不按纯文本交付。
+  const jsonWorkerPlatform = String(opts?.workerPlatform || "").trim().toLowerCase();
+  const jsonCliKey = String(opts?.cliKey || "").trim().toLowerCase();
+  if (
+    outputMode === "json" &&
+    (jsonWorkerPlatform === "claude-code" || jsonCliKey === "claude") &&
+    isLikelyTruncatedClaudeJson(raw)
+  ) {
+    return {
+      text: "",
+      sessionId: stderrThreadId,
+      actualModel: "",
+      threadLink: "",
+      usage: null,
+      structured: null,
+      isError: true,
+      invalidJson: true,
+      status: stderrWaiting ? "waiting" : "",
+      needsInput: stderrWaiting,
+      hasExtractedText: false,
+      hasFinalResult: false,
+    };
   }
 
   // 5) 纯文本回退
@@ -1677,6 +3198,223 @@ export function normalizeSteerResultEntry(raw) {
     ...(via ? { via } : {}),
     ...(reason ? { reason } : {}),
   };
+}
+
+// 仅本机精确识别旧版 Claude stale_session 流：assistant 文本必须精确等于当前续接 session ID 的缺失句式、
+// 同轮无工具、无任何其他业务输出，且存在明确错误 result 终帧；绝不把草稿文本抬成正式结果或错误原文。
+export function isLegacyClaudeStaleSessionStream(
+  parsed,
+  { expectedSessionId = "", cliKey = "", workerPlatform = "" } = {}
+) {
+  const key = String(cliKey || "").trim().toLowerCase();
+  const platform = String(workerPlatform || "").trim().toLowerCase();
+  if (key !== "claude" && platform !== "claude-code") return false;
+  const expected = String(expectedSessionId || "").trim();
+  if (!expected) return false;
+  if (!parsed || parsed.sawTool || !parsed.isError || parsed.hasFinalResult) return false;
+  if (parsed.legacyClaudeStaleSession === true) return true;
+  const events = Array.isArray(parsed.structured) ? parsed.structured : null;
+  if (!events || events.length === 0) return false;
+
+  const targetLine = `no conversation found with session id: ${expected}`.toLowerCase();
+  let sawExactAssistantNotice = false;
+  let sawErrorResultFrame = false;
+
+  for (const ev of events) {
+    if (!isPlainJsonObject(ev)) continue;
+    const c = classifyStreamEvent(ev);
+    if (!c) continue;
+    if (c.sawTool) return false;
+    if (c.isNested) continue;
+
+    if (c.sessionId && c.sessionId !== expected) return false;
+
+    if (c.resultKind === "claude_result") {
+      const subLower = String(ev.subtype || "").trim().toLowerCase();
+      const isExplicitErrorResult =
+        ev.is_error === true || subLower === "error" || subLower.startsWith("error_");
+      if (!c.isError || !isExplicitErrorResult) return false;
+      sawErrorResultFrame = true;
+      const resultStr = String(c.text || "").trim();
+      if (resultStr && resultStr.toLowerCase() !== targetLine) return false;
+      const rawErrors = extractErrorArray(ev.errors);
+      if (rawErrors.some((item) => item.trim().toLowerCase() !== targetLine)) return false;
+      if (ev.structured_output !== undefined && ev.structured_output !== null) return false;
+      continue;
+    }
+
+    if (c.resultKind === "assistant_message") {
+      const txt = String(c.text || "").trim();
+      if (!txt) continue;
+      if (txt.toLowerCase() !== targetLine) return false;
+      sawExactAssistantNotice = true;
+      continue;
+    }
+
+    if (
+      c.resultKind === "delta" ||
+      c.resultKind === "codex_final_answer" ||
+      c.resultKind === "codex_agent_message" ||
+      c.resultKind === "completion" ||
+      c.resultKind === "run_result"
+    ) {
+      if (String(c.text || "").trim()) return false;
+    }
+  }
+
+  return sawExactAssistantNotice && sawErrorResultFrame;
+}
+
+const SAFE_PROGRESS_STAGES = new Set([
+  "init",
+  "running",
+  "thinking",
+  "responding",
+  "tool_use",
+  "tool_result",
+  "error",
+]);
+const SAFE_CHECKPOINT_STAGES = new Set([
+  ...SAFE_PROGRESS_STAGES,
+  "completed",
+]);
+const SAFE_CHECKPOINT_DETAILS = new Set([
+  "session initialized",
+  "thread started",
+  "turn started",
+  "thinking",
+  "responding",
+  "tool input",
+  "tool: command",
+  "tool: mcp",
+  "tool: tool",
+  "tool: Read",
+  "tool done",
+  "done",
+  "error",
+]);
+const SAFE_CHECKPOINT_TOOL_DETAIL_RE = /^tool(?: done)?: (?:command_execution|mcp_tool_call|file_change|collab_tool_call|web_search)$/;
+
+export function sanitizeStrictProgress(rawType, progress) {
+  if (!progress || typeof progress !== "object") return null;
+  const rawStage = String(progress.stage || "").trim();
+  if (rawType === "progress") {
+    // 进度帧严禁伪造 completed 终态，且仅保留安全阶段名与固定 detail。
+    const stage = SAFE_PROGRESS_STAGES.has(rawStage) ? rawStage : "running";
+    return { stage, detail: stage };
+  }
+  const stage = SAFE_CHECKPOINT_STAGES.has(rawStage) ? rawStage : "running";
+  if (stage === "error") return { stage: "error", detail: "error" };
+  return { stage, detail: sanitizeCheckpointStageDetail(stage, progress.detail) };
+}
+
+export function sanitizeCheckpointStageDetail(stage, detail) {
+  const safeStage = SAFE_CHECKPOINT_STAGES.has(String(stage || "")) ? String(stage) : "running";
+  const d = String(detail || "").trim();
+  if (!d) return "";
+  if (SAFE_CHECKPOINT_DETAILS.has(d) || SAFE_CHECKPOINT_TOOL_DETAIL_RE.test(d)) return d;
+  return safeStage;
+}
+
+// 严格 Claude/Codex 失败上报给 Hub 的固定安全文案与空 error_text：严禁透传任意 stderr、阶段文本、命令或工具原文。
+export function buildSafeStrictStreamFailure({
+  classified = null,
+  streamCompletion = null,
+  parsed = null,
+  code = null,
+  signal = null,
+  timedOut = false,
+  stdinError = null,
+} = {}) {
+  const errorClass = String(classified?.error_class || "unknown").trim().toLowerCase() || "unknown";
+  const safeProvider = String(classified?.error_provider || "").trim().replace(/[^a-z0-9._-]/gi, "").slice(0, 64);
+  const safeSignal = typeof signal === "string" && /^SIG[A-Z0-9]+$/.test(signal.trim()) ? signal.trim() : "";
+
+  if (stdinError) {
+    const rawCode = String(stdinError.code || "STDIN_ERROR").trim().toUpperCase();
+    const safeStdinCode = /^[A-Z0-9_]{1,40}$/.test(rawCode) ? rawCode : "STDIN_ERROR";
+    return {
+      error: `stdin 写入中断（${safeStdinCode}）`,
+      error_text: "",
+    };
+  }
+  if (parsed?.lineOverflow || streamCompletion?.reason === "line_overflow") {
+    return { error: "CLI 输出包含超长帧，流已不可信，未交付任何内容。", error_text: "" };
+  }
+  if (parsed?.mixedProtocol || streamCompletion?.reason === "mixed_protocol_frames") {
+    return { error: "CLI 输出混杂了不兼容的协议终帧，未交付任何内容。", error_text: "" };
+  }
+  if (parsed?.lateFinalAnswer || streamCompletion?.reason === "late_final_answer") {
+    return { error: "CLI 在轮次结束后才返回终稿，未交付任何内容。", error_text: "" };
+  }
+  if (errorClass === "quota_exhausted" || errorClass === "rate_limited" || errorClass === "auth_expired") {
+    return { error: String(classified?.error_message || "执行失败（未返回具体错误详情）"), error_text: "" };
+  }
+  if (errorClass === "provider_error") {
+    const providerPart = safeProvider ? `（${safeProvider}）` : "";
+    return { error: `上游 AI 服务暂时不可用${providerPart}`, error_text: "" };
+  }
+  if (parsed?.invalidJson || streamCompletion?.reason === "invalid_json") {
+    return { error: "CLI 输出不是合法的 JSON 对象，未交付任何内容。", error_text: "" };
+  }
+  if (parsed?.invalidJsonl || streamCompletion?.reason === "invalid_jsonl") {
+    return { error: "CLI 输出不是合法的 JSONL 事件流，未交付任何内容。", error_text: "" };
+  }
+  if (parsed?.corruptJsonl || streamCompletion?.reason === "corrupt_terminal") {
+    return { error: "CLI 输出包含损坏的终态事件，未交付任何内容。", error_text: "" };
+  }
+  if (timedOut) {
+    return { error: safeSignal ? `CLI 执行超时（${safeSignal}）` : "CLI 执行超时", error_text: "" };
+  }
+  if (safeSignal) {
+    return { error: `CLI 执行被信号中断（${safeSignal}）`, error_text: "" };
+  }
+  if (code === 0 && streamCompletion && !streamCompletion.ok && streamCompletion.message) {
+    return { error: streamCompletion.message, error_text: "" };
+  }
+  if (typeof code === "number" && Number.isInteger(code) && code !== 0) {
+    return { error: `CLI 执行失败（exit_code=${code}）`, error_text: "" };
+  }
+  return {
+    error: String(streamCompletion?.message || "执行失败（未返回具体错误详情）"),
+    error_text: "",
+  };
+}
+
+// 严格校验 Claude/Codex JSONL 模式（及历史 Claude json 损坏态）是否拿到主会话明确成功终态与非空正文，供 DeviceDaemon 与 AgentDaemon 共用。
+export function validateCliStreamCompletion(parsed, { outputMode = "", workerPlatform = "", cliKey = "" } = {}) {
+  if (parsed?.invalidJson) {
+    return { ok: false, reason: "invalid_json", message: "CLI 输出不是合法的 JSON 对象，未交付任何内容。" };
+  }
+  if (!isStrictCliStream({ outputMode, workerPlatform, cliKey })) return { ok: true };
+  if (parsed?.lineOverflow) {
+    return { ok: false, reason: "line_overflow", message: "CLI 输出包含超长帧，流已不可信，未交付任何内容。" };
+  }
+  if (parsed?.mixedProtocol) {
+    return { ok: false, reason: "mixed_protocol_frames", message: "CLI 输出混杂了不兼容的协议终帧，未交付任何内容。" };
+  }
+  if (parsed?.lateFinalAnswer) {
+    return { ok: false, reason: "late_final_answer", message: "CLI 在轮次结束后才返回终稿，未交付任何内容。" };
+  }
+  if (parsed?.invalidJsonl) {
+    return { ok: false, reason: "invalid_jsonl", message: "CLI 输出不是合法的 JSONL 事件流，未交付任何内容。" };
+  }
+  if (parsed?.corruptJsonl) {
+    return { ok: false, reason: "corrupt_terminal", message: "CLI 输出包含损坏的终态事件，未交付任何内容。" };
+  }
+  if (parsed?.isError) {
+    return { ok: false, reason: "stream_error", message: parsed?.hasExtractedText ? "" : "执行失败（未返回具体错误详情）" };
+  }
+  if (parsed?.staleTurn && !parsed?.hasFinalResult) {
+    return { ok: false, reason: "stale_turn_result", message: "CLI 开启了新轮次但未正常结束，未交付任何内容。" };
+  }
+  if (!parsed?.hasFinalResult) {
+    return { ok: false, reason: "missing_terminal_frame", message: "CLI 未返回主会话成功终帧，未交付任何内容。" };
+  }
+  if (!parsed?.hasExtractedText || !String(parsed?.text || "").trim()) {
+    return { ok: false, reason: "empty_final_result", message: "CLI 未返回有效的最终结果正文，未交付任何内容。" };
+  }
+  return { ok: true };
 }
 
 export function formatSteerResultActivityBody(status, { via = "", reason = "" } = {}) {

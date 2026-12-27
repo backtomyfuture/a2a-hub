@@ -14,7 +14,7 @@ Default configuration directory: `~/.a2a-hub` (override with `--config <dir>` or
 | | `ah join <url> [--device <id>] [--service]` | Attach this computer to an existing Hub and auto-discover local CLIs |
 | | `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | Expose a local Hub via Tailscale Funnel 443 or run a Cloudflare WAF probe |
 | | `ah service [--ensure \| --remove]` | Install, self-heal, or remove the user-level background service (LaunchAgent / systemd / Windows Scheduled Task) |
-| **Workers & Diagnostics** | `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 28+ local CLIs (`--probe-models`), add (`--kind script [--timeout 10..3600] [--test]` dry-run capped at `min(timeout, 30)s` for deterministic shortcuts), or remove local workers |
+| **Workers & Diagnostics** | `ah workers <list \| scan \| upgrade [<key>] [--dry-run] \| add \| remove>` | List, incrementally scan 28+ local CLIs (`--probe-models`), preview/safely upgrade built-in `claude`/`codex` templates per assistant while preserving custom settings, add (`--kind script [--timeout 10..3600] [--test]` dry-run capped at `min(timeout, 30)s` for deterministic shortcuts), or remove local workers |
 | | `ah doctor` | Read-only health check of config, `0600` permissions, keys, SQLite WAL, and reachability |
 | | `ah ui [--port <port>] [--no-open]` | Open the local-only node panel (reuses live loopback Hub at `/#local-node` on Hub hosts; falls back to a `127.0.0.1`-only control server on pure device nodes or when Hub is offline; rejects `--host`) |
 | | `ah agents [list \| pause <id> \| resume <id>]` | Inspect the online agent catalog or pause/resume an agent |

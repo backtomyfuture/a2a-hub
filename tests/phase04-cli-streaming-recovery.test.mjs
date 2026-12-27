@@ -185,7 +185,7 @@ test("Phase 4.2: 原生 --json-schema / --output-schema 参数注入（含位置
   const schemaJson = JSON.stringify(schema);
   const schemaFile = "/tmp/ah-run/receipt-schema.json";
 
-  // 1) claude inline --json-schema
+  // 1) claude inline --json-schema（新版走 stdin 无 {prompt}，历史模板仍置于 {prompt} 之前）
   const claudeSpec = findCliSpec("claude");
   const claudeCmd = renderWorkerCommand({
     worker: { key: "claude", platform: claudeSpec.platform, model_flag: claudeSpec.modelFlag, command: claudeSpec.command },
@@ -194,7 +194,19 @@ test("Phase 4.2: 原生 --json-schema / --output-schema 参数注入（含位置
     schemaFile,
   });
   assert.ok(claudeCmd.includes(`--json-schema ${shellQuote(schemaJson)}`));
-  assert.ok(claudeCmd.indexOf("--json-schema") < claudeCmd.indexOf(shellQuote("inspect")));
+  assert.equal(claudeCmd.includes(shellQuote("inspect")), false, "新版 Claude 模板应走 stdin 而非 argv prompt");
+  const claudeLegacyCmd = renderWorkerCommand({
+    worker: {
+      key: "claude",
+      platform: claudeSpec.platform,
+      model_flag: claudeSpec.modelFlag,
+      command: "{bin} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
+    },
+    prompt: "inspect",
+    schemaJson,
+    schemaFile,
+  });
+  assert.ok(claudeLegacyCmd.indexOf("--json-schema") < claudeLegacyCmd.indexOf(shellQuote("inspect")));
 
   // 2) agy file --json-schema 位于 -p {prompt} 之前
   const agySpec = findCliSpec("agy");

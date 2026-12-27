@@ -46,6 +46,7 @@ export function mountLocalNodePanel(container, {
     busy: false,
     flash: null,
     t3Fallback: null,
+    upgradePreview: null,
   };
 
   async function reqJson(subPath, { method = "GET", body = null } = {}) {
@@ -202,8 +203,34 @@ export function mountLocalNodePanel(container, {
     `;
   }
 
+  function upgradeReasonText(reason) {
+    const map = isEn()
+      ? {
+          legacy_template_matched: "Matches legacy built-in template; safe to upgrade while keeping custom settings and binary path.",
+          missing_output_mode: "Command already uses the new template; output_mode=jsonl can be added.",
+          already_upgraded: "Already on the new built-in template.",
+          hand_edited: "Skipped because command or resume_command was manually edited.",
+          binary_mismatch: "Skipped because binary path does not match the built-in CLI or differs between command and resume_command.",
+          output_mode_conflict: "Skipped because explicit output_mode conflicts with the new template.",
+          concurrent_modification: "Skipped because workers.json changed before write; preview again.",
+          new_templates_disabled: "Skipped because AH_LEGACY_CLI_TEMPLATES=1 rollback switch is active.",
+        }
+      : {
+          legacy_template_matched: "匹配旧版内置模板，可安全升级（保留开关、工作区、审批、模型、环境、热池与原二进制路径）。",
+          missing_output_mode: "命令已为新模板，可补齐 output_mode=jsonl。",
+          already_upgraded: "已是新版内置模板，无需升级。",
+          hand_edited: "检测到命令或续聊模板已被手工修改，已跳过。",
+          binary_mismatch: "二进制路径不匹配内置 CLI 或与续聊路径不一致，已跳过。",
+          output_mode_conflict: "显式手填的 output_mode 与新模板冲突，已跳过。",
+          concurrent_modification: "写前检测到 workers.json 已被并发修改，已跳过，请重新预览。",
+          new_templates_disabled: "当前启用了 AH_LEGACY_CLI_TEMPLATES=1 回退开关，已暂停升级。",
+        };
+    return map[reason] || String(reason || "");
+  }
+
   function renderWorkersTab() {
     const dis = effectiveReadOnly ? "disabled" : "";
+    const preview = state.upgradePreview;
     return `
       <div class="ln-card">
         <div class="ln-head-row">
@@ -215,27 +242,61 @@ export function mountLocalNodePanel(container, {
             ${state.workers.map((w) => {
               const showTranscriptToggle = typeof w.save_transcript_excerpts === "boolean";
               const saveTranscriptOn = w.save_transcript_excerpts === true;
+              const up = w.template_upgrade || null;
+              const showUpgradeBadge = Boolean(up && up.status === "upgrade_available");
+              const showUpToDate = Boolean(up && up.status === "already_upgraded");
+              const showSkippedHint = Boolean(
+                up &&
+                  up.status === "skipped" &&
+                  ["output_mode_conflict", "hand_edited", "binary_mismatch", "new_templates_disabled"].includes(up.reason)
+              );
+              const isPreviewOpen = preview && preview.key === w.key;
               return `
-              <div class="ln-worker-item">
-                <div>
-                  <strong>${esc(w.key)}</strong>
-                  <span class="ln-badge">${esc(w.kind)}</span>
-                  ${w.preset ? `<span class="ln-badge">${esc(w.preset)}</span>` : ""}
-                  <div class="ln-code">${esc(w.command)}</div>
-                  ${showTranscriptToggle ? `
-                    <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
-                      <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
-                      <span>
-                        <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认开启）", " (on by default)")}<br>
-                        <span class="ln-muted">${tr(
-                          "保存执行过程摘要（默认开启）：仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程、工具原文或子任务正文），脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；可随时关闭。",
-                          "Save execution summary excerpts (on by default): stores only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted and uploaded to Hub for roles with task read access (including Leaders); can be turned off anytime."
-                        )}</span>
-                      </span>
-                    </label>
-                  ` : ""}
+              <div class="ln-worker-item" style="flex-direction:column;align-items:stretch">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+                  <div>
+                    <strong>${esc(w.key)}</strong>
+                    <span class="ln-badge">${esc(w.kind)}</span>
+                    ${w.preset ? `<span class="ln-badge">${esc(w.preset)}</span>` : ""}
+                    ${showUpgradeBadge ? `<span class="ln-badge" style="background:rgba(245,158,11,0.22);color:#f59e0b">${tr("可升级模板", "Template upgrade available")}</span>` : ""}
+                    ${showUpToDate ? `<span class="ln-badge" style="background:rgba(34,197,94,0.18);color:#22c55e">${tr("新模板", "Up to date")}</span>` : ""}
+                    <div class="ln-code">${esc(w.command)}</div>
+                    ${showSkippedHint ? `<div class="ln-muted" style="margin-top:4px" data-upgrade-skip="${esc(w.key)}">${esc(upgradeReasonText(up.reason))}</div>` : ""}
+                    ${showTranscriptToggle ? `
+                      <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
+                        <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
+                        <span>
+                          <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认开启）", " (on by default)")}<br>
+                          <span class="ln-muted">${tr(
+                            "保存执行过程摘要（默认开启）：仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程、工具原文或子任务正文），脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；可随时关闭。",
+                            "Save execution summary excerpts (on by default): stores only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted and uploaded to Hub for roles with task read access (including Leaders); can be turned off anytime."
+                          )}</span>
+                        </span>
+                      </label>
+                    ` : ""}
+                  </div>
+                  <div class="ln-actions" style="flex-shrink:0">
+                    ${showUpgradeBadge ? `<button type="button" class="btn ln-preview-upgrade" data-key="${esc(w.key)}" ${dis}>${tr("预览升级", "Preview Upgrade")}</button>` : ""}
+                    <button type="button" class="btn danger ln-del-worker" data-key="${esc(w.key)}" ${dis}>${tr("删除", "Delete")}</button>
+                  </div>
                 </div>
-                <button type="button" class="btn danger ln-del-worker" data-key="${esc(w.key)}" ${dis}>${tr("删除", "Delete")}</button>
+                ${isPreviewOpen ? `
+                  <div class="ln-callout warn" data-upgrade-preview="${esc(w.key)}">
+                    <div><strong>${tr("模板升级预览", "Template Upgrade Preview")} (${esc(w.key)})</strong></div>
+                    <div class="ln-muted">${esc(upgradeReasonText(preview.reason))}</div>
+                    ${(preview.changed_fields || []).map((field) => `
+                      <div style="font-size:12px">
+                        <strong>${esc(field)}</strong>
+                        <div class="ln-code">${tr("旧", "Old")}: ${esc(preview.current?.[field] === null || preview.current?.[field] === undefined ? "(unset)" : preview.current[field])}</div>
+                        <div class="ln-code">${tr("新", "New")}: ${esc(preview.next?.[field] === null || preview.next?.[field] === undefined ? "(unset)" : preview.next[field])}</div>
+                      </div>
+                    `).join("")}
+                    <div class="ln-actions">
+                      <button type="button" class="btn primary ln-confirm-upgrade" data-key="${esc(w.key)}" data-fp="${esc(preview.expected_fingerprint || "")}" ${dis}>${tr("确认升级此助手", "Confirm Upgrade")}</button>
+                      <button type="button" class="btn ln-cancel-upgrade">${tr("取消", "Cancel")}</button>
+                    </div>
+                  </div>
+                ` : ""}
               </div>
             `;
             }).join("")}
@@ -565,6 +626,63 @@ export function mountLocalNodePanel(container, {
         } catch (err) {
           chk.checked = !nextVal;
           setFlash("err", err.message || tr("更新过程摘要设置失败", "Failed to update summary excerpt setting"));
+        }
+      });
+    });
+
+    container.querySelectorAll(".ln-preview-upgrade").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const key = btn.dataset.key;
+        try {
+          const res = await reqJson(`/workers/${encodeURIComponent(key)}/upgrade`, {
+            method: "POST",
+            body: { dry_run: true },
+          });
+          state.workers = res.workers || state.workers;
+          if (res.result?.status === "upgrade_available") {
+            state.upgradePreview = res.result;
+            state.flash = null;
+          } else {
+            state.upgradePreview = null;
+            state.flash = { kind: "warn", text: upgradeReasonText(res.result?.reason) };
+          }
+          render();
+        } catch (err) {
+          setFlash("err", err.message || tr("预览升级失败", "Failed to preview upgrade"));
+        }
+      });
+    });
+
+    container.querySelectorAll(".ln-cancel-upgrade").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.upgradePreview = null;
+        render();
+      });
+    });
+
+    container.querySelectorAll(".ln-confirm-upgrade").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const key = btn.dataset.key;
+        const fp = btn.dataset.fp || "";
+        try {
+          const res = await reqJson(`/workers/${encodeURIComponent(key)}/upgrade`, {
+            method: "POST",
+            body: { dry_run: false, expected_fingerprint: fp },
+          });
+          state.workers = res.workers || state.workers;
+          state.upgradePreview = null;
+          if (res.result?.status === "upgraded") {
+            setFlash("ok", isEn()
+              ? `Upgraded "${key}" template safely (custom settings preserved).`
+              : `已安全升级「${key}」内置模板（已保留所有个性化设置）。`);
+            if (typeof onChanged === "function") onChanged("workers");
+          } else {
+            setFlash("warn", upgradeReasonText(res.result?.reason));
+          }
+        } catch (err) {
+          setFlash("err", err.message || tr("升级失败", "Failed to upgrade template"));
         }
       });
     });

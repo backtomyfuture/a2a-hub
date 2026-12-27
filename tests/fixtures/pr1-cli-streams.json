@@ -1,0 +1,148 @@
+{
+  "description": "PR 1 synthetic and redacted CLI stream fixtures (no credentials, real paths, accounts, session IDs, raw thoughts, or tool outputs).",
+  "samples": [
+    {
+      "id": "codex_commentary_and_final_answer",
+      "source_version": "codex-cli 0.180.0 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "codex",
+      "events": [
+        { "type": "thread.started", "thread_id": "thr_syn_001" },
+        { "type": "item.completed", "item": { "id": "item_c1", "type": "agent_message", "phase": "commentary", "text": "正在检查项目结构（草稿阶段）" } },
+        { "type": "item.completed", "item": { "id": "item_f1", "type": "agent_message", "phase": "final_answer", "text": "最终结论：已核对完成。" } },
+        { "type": "turn.completed", "usage": { "input_tokens": 30, "output_tokens": 12 } }
+      ],
+      "expected": {
+        "isError": false,
+        "text": "最终结论：已核对完成。",
+        "sessionId": "thr_syn_001",
+        "hasExtractedText": true,
+        "hasFinalResult": true
+      }
+    },
+    {
+      "id": "codex_commentary_only_with_fake_json",
+      "source_version": "codex-cli 0.180.0 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "codex",
+      "events": [
+        { "type": "thread.started", "thread_id": "thr_syn_002" },
+        { "type": "item.completed", "item": { "id": "item_c2", "type": "agent_message", "phase": "commentary", "text": "草案输出 {\"verdict\":\"fake_pass\"}" } },
+        { "type": "turn.completed", "usage": { "input_tokens": 10, "output_tokens": 5 } }
+      ],
+      "expected": {
+        "isError": false,
+        "text": "",
+        "hasExtractedText": false,
+        "stageContains": "fake_pass"
+      }
+    },
+    {
+      "id": "codex_tools_file_collab_websearch",
+      "source_version": "codex-cli 0.180.0 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "codex",
+      "events": [
+        { "type": "thread.started", "thread_id": "thr_syn_003" },
+        { "type": "item.completed", "item": { "id": "fc_1", "type": "file_change", "changes": [{ "path": "REDACTED_PATH", "kind": "update" }] } },
+        { "type": "item.completed", "item": { "id": "ct_1", "type": "collab_tool_call", "tool": "spawn_agent", "prompt": "REDACTED_PROMPT" } },
+        { "type": "item.completed", "item": { "id": "ws_1", "type": "web_search", "query": "REDACTED_QUERY" } },
+        { "type": "item.completed", "item": { "id": "item_f3", "type": "agent_message", "phase": "final_answer", "text": "工具执行完毕" } },
+        { "type": "turn.completed", "usage": { "input_tokens": 20, "output_tokens": 8 } }
+      ],
+      "expected": {
+        "isError": false,
+        "sawTool": true,
+        "toolTraces": [
+          { "kind": "file_change", "id": "fc_1" },
+          { "kind": "collab_tool_call", "id": "ct_1" },
+          { "kind": "web_search", "id": "ws_1" }
+        ],
+        "text": "工具执行完毕"
+      }
+    },
+    {
+      "id": "claude_empty_result_with_structured_output",
+      "source_version": "claude-code 2.1.358 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "claude-code",
+      "has_receipt_schema": true,
+      "events": [
+        { "type": "system", "subtype": "init", "session_id": "sess_syn_001", "claude_code_version": "2.1.358" },
+        { "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": "旧草稿不应返回" }] } },
+        { "type": "result", "subtype": "success", "is_error": false, "session_id": "sess_syn_001", "result": "", "structured_output": { "status": "ok", "count": 3 }, "usage": { "input_tokens": 20, "output_tokens": 8 } }
+      ],
+      "expected": {
+        "isError": false,
+        "text": "{\"status\":\"ok\",\"count\":3}",
+        "structuredOutput": { "status": "ok", "count": 3 },
+        "usage": { "input_tokens": 20, "output_tokens": 8 }
+      }
+    },
+    {
+      "id": "claude_error_subtype_without_is_error",
+      "source_version": "claude-code 2.1.358 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "claude-code",
+      "events": [
+        { "type": "system", "subtype": "init", "session_id": "sess_syn_002", "claude_code_version": "2.1.358" },
+        { "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": "残留正文不应冒充成功" }] } },
+        { "type": "result", "subtype": "error_during_execution", "session_id": "sess_syn_002", "errors": ["Execution interrupted by provider"] }
+      ],
+      "expected": {
+        "isError": true,
+        "text": "Execution interrupted by provider",
+        "errorSubtype": "error_during_execution"
+      }
+    },
+    {
+      "id": "claude_usage_top_level_intermediate_dedup",
+      "source_version": "claude-code 2.1.358 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "claude-code",
+      "events": [
+        { "type": "system", "subtype": "init", "session_id": "sess_syn_003", "claude_code_version": "2.1.358" },
+        { "type": "assistant", "usage": { "input_tokens": 20, "output_tokens": 8 }, "message": { "role": "assistant", "content": [{ "type": "text", "text": "思考中" }] } },
+        { "type": "result", "subtype": "success", "is_error": false, "session_id": "sess_syn_003", "result": "已完成", "usage": { "input_tokens": 20, "output_tokens": 8 } }
+      ],
+      "expected": {
+        "isError": false,
+        "text": "已完成",
+        "usage": { "input_tokens": 20, "output_tokens": 8 }
+      }
+    },
+    {
+      "id": "claude_usage_nested_message_usage_dedup",
+      "source_version": "claude-code 2.1.358 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "claude-code",
+      "events": [
+        { "type": "system", "subtype": "init", "session_id": "sess_syn_004", "claude_code_version": "2.1.358" },
+        { "type": "assistant", "message": { "role": "assistant", "usage": { "input_tokens": 20, "output_tokens": 8 }, "content": [{ "type": "text", "text": "思考中" }] } },
+        { "type": "result", "subtype": "success", "is_error": false, "session_id": "sess_syn_004", "result": "已完成", "usage": { "input_tokens": 20, "output_tokens": 8 } }
+      ],
+      "expected": {
+        "isError": false,
+        "text": "已完成",
+        "usage": { "input_tokens": 20, "output_tokens": 8 }
+      }
+    },
+    {
+      "id": "claude_user_tool_result_only_type_and_id",
+      "source_version": "claude-code 2.1.358 (synthetic)",
+      "output_mode": "jsonl",
+      "worker_platform": "claude-code",
+      "events": [
+        { "type": "system", "subtype": "init", "session_id": "sess_syn_005", "claude_code_version": "2.1.358" },
+        { "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu_syn_99", "content": "REDACTED_TOOL_OUTPUT_SECRET" }] } },
+        { "type": "result", "subtype": "success", "is_error": false, "session_id": "sess_syn_005", "result": "分析完成" }
+      ],
+      "expected": {
+        "isError": false,
+        "sawTool": true,
+        "toolTraces": [{ "kind": "tool_result", "id": "tu_syn_99" }],
+        "text": "分析完成"
+      }
+    }
+  ]
+}

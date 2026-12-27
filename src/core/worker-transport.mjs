@@ -7,11 +7,12 @@ import os from "node:os";
 import { execFile, spawn } from "node:child_process";
 import { expandCommandHomeTokens, resolveSpecBinary, resolveWorkerCliSpec } from "./cli-catalog.mjs";
 import { buildProcEnv, buildSpawnSpec, createLineStreamer, formatSpawnError, splitCommandLine } from "./proc.mjs";
-import { buildWorkerThinkingCommand } from "./receipt.mjs";
+import { buildWorkerThinkingCommand, classifyStreamEvent, createEventStreamState } from "./receipt.mjs";
 import { shellQuote } from "./thinking.mjs";
 
 const REAPER_CAP_MS = 30_000;
 const ENTRY_KILL_GRACE_MS = 800;
+export const WARM_STDOUT_MAX_LINE_BYTES = 4 * 1024 * 1024;
 
 function tryParseJsonObj(line) {
   const s = String(line || "").trim();
@@ -24,143 +25,11 @@ function tryParseJsonObj(line) {
   }
 }
 
-function pickStreamSessionId(obj) {
-  if (!obj || typeof obj !== "object") return "";
-  const raw =
-    obj.session_id ||
-    obj.sessionID ||
-    obj.sessionId ||
-    obj.thread_id ||
-    obj.threadId ||
-    obj.conversation_id ||
-    obj.conversationId ||
-    obj.chat_id ||
-    obj.chatId ||
-    (obj.type === "session" && obj.id ? String(obj.id) : "") ||
-    "";
-  return String(raw || "").trim();
-}
-
-function extractContentHint(content) {
-  if (typeof content === "string") {
-    return content.trim() ? { stage: "responding", detail: "responding" } : null;
-  }
-  if (!Array.isArray(content)) return null;
-  let sawThinking = false;
-  let sawText = false;
-  for (const part of content) {
-    if (!part || typeof part !== "object") continue;
-    if (part.type === "tool_use") {
-      const name = String(part.name || "tool").trim().slice(0, 60);
-      return { stage: "tool_use", detail: `tool: ${name}` };
-    }
-    if (part.type === "thinking") sawThinking = true;
-    else if (part.type === "text" && String(part.text || "").trim()) sawText = true;
-  }
-  if (sawThinking) return { stage: "thinking", detail: "thinking" };
-  if (sawText) return { stage: "responding", detail: "responding" };
-  return null;
-}
-
-function pickStreamRunId(obj) {
-  if (!obj || typeof obj !== "object") return "";
-  const raw = obj.runId || obj.run_id || obj.resultRun?.runId || "";
-  return typeof raw === "string" ? raw.trim() : "";
-}
-
-// 增量解析单行 JSONL/NDJSON，提前提取 sessionId / runId 与紧凑的实时活动状态（避免整包缓存才发现进度）。
+// 增量解析单行 JSONL/NDJSON：复用 receipt.mjs 的共享事件判定，保持既有返回结构兼容（避免额外键影响测试）。
 export function extractStreamProgressHint(line) {
-  const obj = tryParseJsonObj(line);
-  if (!obj) return null;
-
-  const sessionId = pickStreamSessionId(obj);
-  const runId = pickStreamRunId(obj);
-  let progress = null;
-
-  if (obj.type === "progress") {
-    const stage = String(obj.stage || "running").trim().slice(0, 40) || "running";
-    const detail = String(obj.detail || obj.message || stage).trim().slice(0, 120);
-    progress = { stage, detail };
-  } else if ((obj.type === "system" && obj.subtype === "init") || obj.type === "session") {
-    progress = { stage: "init", detail: "session initialized" };
-  } else if (obj.type === "thread.started") {
-    progress = { stage: "init", detail: "thread started" };
-  } else if (obj.type === "agent_start" || obj.type === "turn_start") {
-    progress = { stage: "running", detail: "turn started" };
-  } else if (obj.type === "content_block_start" && obj.content_block && typeof obj.content_block === "object") {
-    const cb = obj.content_block;
-    if (cb.type === "tool_use") {
-      progress = { stage: "tool_use", detail: `tool: ${String(cb.name || "tool").trim().slice(0, 60)}` };
-    } else if (cb.type === "thinking") {
-      progress = { stage: "thinking", detail: "thinking" };
-    } else if (cb.type === "text") {
-      progress = { stage: "responding", detail: "responding" };
-    }
-  } else if (obj.type === "content_block_delta" && obj.delta && typeof obj.delta === "object") {
-    if (obj.delta.type === "thinking_delta") {
-      progress = { stage: "thinking", detail: "thinking" };
-    } else if (obj.delta.type === "input_json_delta") {
-      progress = { stage: "tool_use", detail: "tool input" };
-    } else if (obj.delta.type === "text_delta" || typeof obj.delta.text === "string") {
-      progress = { stage: "responding", detail: "responding" };
-    }
-  } else if (obj.type === "response_delta" || obj.type === "delta") {
-    if (typeof (obj.text ?? obj.delta) === "string" && String(obj.text ?? obj.delta).trim()) {
-      progress = { stage: "responding", detail: "responding" };
-    }
-  } else if (obj.type === "message_update" && obj.assistantMessageEvent && typeof obj.assistantMessageEvent === "object") {
-    const ame = obj.assistantMessageEvent;
-    if (ame.type === "toolcall_start" || ame.type === "toolcall_end") {
-      const tName = String(ame.toolCall?.name || "tool").trim().slice(0, 60);
-      progress = { stage: "tool_use", detail: `tool: ${tName}` };
-    } else if (ame.type === "thinking_delta" || ame.type === "thinking_start") {
-      progress = { stage: "thinking", detail: "thinking" };
-    } else if (ame.type === "text_delta" || ame.type === "text_start") {
-      progress = { stage: "responding", detail: "responding" };
-    }
-  } else if (obj.type === "tool_use" || obj.type === "tool_call" || obj.type === "tool_execution_start") {
-    const name = String(obj.toolName || obj.name || obj.tool || obj.tool_name || obj.function?.name || "tool").trim().slice(0, 60);
-    progress = { stage: "tool_use", detail: `tool: ${name}` };
-  } else if (obj.type === "tool_result" || obj.type === "tool_execution_end") {
-    const name = String(obj.toolName || obj.name || obj.tool || obj.tool_name || "").trim().slice(0, 60);
-    progress = { stage: "tool_result", detail: name ? `tool done: ${name}` : "tool done" };
-  } else if (obj.type === "thinking") {
-    progress = { stage: "thinking", detail: "thinking" };
-  } else if (
-    obj.type === "assistant" ||
-    obj.type === "message" ||
-    obj.type === "message_start" ||
-    obj.type === "message_end"
-  ) {
-    const role = String(obj.role || obj.message?.role || "").trim().toLowerCase();
-    if (role !== "user") {
-      if (obj.message?.stopReason === "error") {
-        const errMsg = String(obj.message?.errorMessage || "error").trim().slice(0, 120);
-        progress = { stage: "error", detail: errMsg || "error" };
-      } else {
-        progress =
-          extractContentHint(obj.message?.content ?? obj.content) ||
-          (typeof obj.text === "string" && obj.text.trim() ? { stage: "responding", detail: "responding" } : null);
-      }
-    }
-  } else if ((obj.type === "item.started" || obj.type === "item.completed") && obj.item && typeof obj.item === "object") {
-    const it = obj.item;
-    if (it.type === "command_execution") {
-      progress = { stage: "tool_use", detail: "tool: command" };
-    } else if (it.type === "mcp_tool_call") {
-      progress = { stage: "tool_use", detail: `tool: ${String(it.tool || it.server || "mcp").trim().slice(0, 60)}` };
-    } else if (it.type === "reasoning") {
-      progress = { stage: "thinking", detail: "thinking" };
-    } else if (it.type === "agent_message") {
-      progress = { stage: "responding", detail: "responding" };
-    }
-  } else if (obj.type === "result" || obj.type === "completion" || obj.type === "run_result") {
-    progress = { stage: obj.is_error ? "error" : "completed", detail: obj.is_error ? "error" : "done" };
-  } else if (obj.type === "error") {
-    const errRaw = typeof obj.error === "string" ? obj.error : (obj.error?.message || obj.message || "error");
-    progress = { stage: "error", detail: String(errRaw || "error").trim().slice(0, 120) };
-  }
-
+  const classified = classifyStreamEvent(line);
+  if (!classified) return null;
+  const { sessionId, runId, progress } = classified;
   if (!sessionId && !runId && !progress) return null;
   return { sessionId, ...(runId ? { runId } : {}), progress };
 }
@@ -227,7 +96,7 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
   if (protocol === "ndjson-stdio") {
     // 剥离一次性运行占位符；保留 {model}/{cwd}（如模板显式使用了它们）。
     return expandedTpl
-      .replace(/\{prompt_file\}|\{prompt\}|\{session\}|\{model_args\}|\{thinking_args\}/g, "")
+      .replace(/\{prompt_file\}|\{prompt\}|\{session\}|\{model_args\}|\{thinking_args\}|\{schema_args\}/g, "")
       .replace(/\{model\}/g, () => (model ? shellQuote(model) : ""))
       .replace(/\{cwd\}/g, () => (cwd ? shellQuote(cwd) : ""))
       .replace(/\s{2,}/g, " ")
@@ -246,7 +115,7 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
     const safeArgs = [];
     for (let i = startIdx; i < tokens.length; i++) {
       const tok = tokens[i];
-      if (!tok || /^\{(?:prompt|prompt_file|session|model_args|thinking_args|model|cwd)\}$/.test(tok)) {
+      if (!tok || /^\{(?:prompt|prompt_file|session|model_args|thinking_args|schema_args|model|cwd)\}$/.test(tok)) {
         continue;
       }
       if (tok === "-p" || tok === "--print" || tok === "--verbose") continue;
@@ -364,6 +233,10 @@ export class WarmWorkerPool {
   _terminateEntryChild(entry, reason = "dispose") {
     if (!entry || entry.terminated) return;
     entry.terminated = true;
+    if (entry.drainTimer) {
+      clearTimeout(entry.drainTimer);
+      entry.drainTimer = null;
+    }
     const child = entry.child;
     if (!child) return;
 
@@ -436,6 +309,9 @@ export class WarmWorkerPool {
       disposed: false,
       terminated: false,
       exited: false,
+      closed: false,
+      downSettled: false,
+      hadPreviousBusiness: false,
       exitCode: null,
       exitSignal: null,
       lastUsedAt: Date.now(),
@@ -443,15 +319,23 @@ export class WarmWorkerPool {
       currentTurn: null,
       stderrTail: [],
       forceTimer: null,
+      drainTimer: null,
     };
 
     const outStreamer = createLineStreamer(
-      (line) => {
+      (line, meta) => {
         if (entry.currentTurn) {
-          entry.currentTurn.handleStdoutLine(line);
+          entry.currentTurn.handleStdoutLine(line, meta);
         }
       },
-      { maxLineBytes: 4 * 1024 * 1024 }
+      {
+        maxLineBytes: WARM_STDOUT_MAX_LINE_BYTES,
+        onOverflow: () => {
+          if (entry.currentTurn) {
+            entry.currentTurn.markStdoutOverflow();
+          }
+        },
+      }
     );
     const errStreamer = createLineStreamer(
       (line) => {
@@ -466,26 +350,17 @@ export class WarmWorkerPool {
       { maxLineBytes: 64 * 1024 }
     );
 
-    child.stdout?.on("data", (d) => outStreamer.push(d));
-    child.stderr?.on("data", (d) => errStreamer.push(d));
-    child.stdin?.on("error", (err) => {
-      if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
-        if (entry.currentTurn && !entry.currentTurn.settled) {
-          entry.currentTurn.onTransportFailure("stdin_epipe");
-        }
-        return;
-      }
-      if (entry.currentTurn && !entry.currentTurn.settled) {
-        entry.currentTurn.onTransportFailure(err?.message || "stdin_error");
-      }
-    });
-
-    const handleChildDown = (reason) => {
-      if (entry.exited) return;
+    const settleChildDown = (reason) => {
+      if (entry.downSettled) return;
+      entry.downSettled = true;
       entry.exited = true;
       if (entry.forceTimer) {
         clearTimeout(entry.forceTimer);
         entry.forceTimer = null;
+      }
+      if (entry.drainTimer) {
+        clearTimeout(entry.drainTimer);
+        entry.drainTimer = null;
       }
       outStreamer.flush();
       errStreamer.flush();
@@ -497,18 +372,76 @@ export class WarmWorkerPool {
       }
     };
 
+    // 子进程 exit 可能早于 stdout/stderr 末尾管道 chunk 到达：先移出热池防复用，
+    // 等待 close（或 500ms 排空上限）确保最后业务进展/溢出帧已完整消费后再决定是否回退冷执行。
+    const scheduleChildDrain = (reason, { killIfAlive = false } = {}) => {
+      if (entry.downSettled || entry.drainTimer) return;
+      entry.drainTimer = setTimeout(() => {
+        entry.drainTimer = null;
+        if (killIfAlive && !entry.exited) {
+          killEntryProcess(child, "SIGTERM", { exited: entry.exited });
+        }
+        for (const s of [child.stdin, child.stdout, child.stderr]) {
+          try { s?.destroy(); } catch {}
+        }
+        settleChildDown(reason);
+      }, 500);
+    };
+
+    child.stdout?.on("data", (d) => outStreamer.push(d));
+    child.stderr?.on("data", (d) => errStreamer.push(d));
+    child.stdin?.on("error", (err) => {
+      if (this._entries.get(poolKey) === entry) {
+        this._entries.delete(poolKey);
+      }
+      entry.disposed = true;
+      const reason =
+        err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED"
+          ? "stdin_epipe"
+          : (err?.message || "stdin_error");
+      if (entry.closed) {
+        settleChildDown(reason);
+      } else {
+        scheduleChildDrain(reason, { killIfAlive: true });
+      }
+    });
+
     child.on("error", (err) => {
-      handleChildDown(`spawn_error: ${err?.message || err}`);
+      entry.exited = true;
+      if (this._entries.get(poolKey) === entry) {
+        this._entries.delete(poolKey);
+      }
+      const reason = `spawn_error: ${err?.message || err}`;
+      if (!child.pid || entry.closed) {
+        settleChildDown(reason);
+      } else {
+        scheduleChildDrain(reason);
+      }
     });
     child.on("exit", (code, sig) => {
       entry.exitCode = code;
       entry.exitSignal = sig;
-      handleChildDown(`worker_exited (code=${code}, signal=${sig || "none"})`);
+      entry.exited = true;
+      if (entry.forceTimer) {
+        clearTimeout(entry.forceTimer);
+        entry.forceTimer = null;
+      }
+      if (this._entries.get(poolKey) === entry) {
+        this._entries.delete(poolKey);
+      }
+      const reason = `worker_exited (code=${code}, signal=${sig || "none"})`;
+      if (entry.closed) {
+        settleChildDown(reason);
+      } else {
+        scheduleChildDrain(reason);
+      }
     });
     child.on("close", (code, sig) => {
       if (entry.exitCode === null) entry.exitCode = code;
       if (entry.exitSignal === null) entry.exitSignal = sig;
-      handleChildDown(`worker_closed (code=${code}, signal=${sig || "none"})`);
+      entry.exited = true;
+      entry.closed = true;
+      settleChildDown(`worker_closed (code=${code}, signal=${sig || "none"})`);
     });
 
     this._entries.set(poolKey, entry);
@@ -530,6 +463,7 @@ export class WarmWorkerPool {
     onProgress,
     onSpawn,
     onStdoutLine,
+    onStdoutLineOverflow,
     onStderrLine,
   }) {
     if (signal?.aborted) {
@@ -552,8 +486,22 @@ export class WarmWorkerPool {
       let timedOut = false;
       let aborted = false;
       let hadToolUse = false;
+      let sawBusinessProgress = false;
+      let writeAttempted = false;
+      let sawLineOverflow = false;
       let hadAnyProtocolFrame = false;
       let capturedSessionId = String(sessionId || "");
+      const claudeStreamState =
+        protocol === "claude-stream-json"
+          ? createEventStreamState({
+              outputMode: "jsonl",
+              workerPlatform: "claude-code",
+              cliKey: "claude",
+              expectedSessionId: sessionId,
+              retainDetails: false,
+              maxLineBytes: WARM_STDOUT_MAX_LINE_BYTES,
+            })
+          : null;
       const MAX_TURN_STDOUT_BYTES = 1024 * 1024;
       const turnStdoutLines = [];
       let turnStdoutBytes = 0;
@@ -571,6 +519,13 @@ export class WarmWorkerPool {
       const finish = (payload) => {
         if (settled) return;
         settled = true;
+        if (
+          protocol === "claude-stream-json" &&
+          !payload?.fallbackToCold &&
+          (writeAttempted || hadAnyProtocolFrame || sawBusinessProgress || hadToolUse || payload?.code === 0)
+        ) {
+          entry.hadPreviousBusiness = true;
+        }
         if (timer) {
           clearTimeout(timer);
           timer = null;
@@ -582,9 +537,29 @@ export class WarmWorkerPool {
         resolve(payload);
       };
 
+      const buildWarmFailurePayload = (reason) => ({
+        fallbackToCold: false,
+        code: entry.exitCode ?? 1,
+        signal: entry.exitSignal || null,
+        timedOut: false,
+        pid: entry.pid,
+        stdout: turnStdoutLines.join("\n"),
+        stderr: entry.stderrTail.join("\n") || reason || "warm_worker_failed",
+        ...(sawLineOverflow ? { stdoutLineOverflow: true } : {}),
+        ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
+        ...(protocol === "claude-stream-json" && writeAttempted ? { writeAttempted: true } : {}),
+        ...(reason ? { reason } : {}),
+        warm: true,
+        protocol,
+      });
+
+      const evictCurrentEntry = (reason) => {
+        this._evictEntry(entry.poolKey, reason);
+      };
+
       const killAndFinish = (payload) => {
         if (settled) return;
-        this._evictEntry(entry.poolKey, payload.reason || "turn_abort");
+        evictCurrentEntry(payload.reason || "turn_abort");
         finish(payload);
       };
 
@@ -598,6 +573,9 @@ export class WarmWorkerPool {
           pid: entry.pid,
           stdout: turnStdoutLines.join("\n"),
           stderr: entry.stderrTail.join("\n"),
+          ...(sawLineOverflow ? { stdoutLineOverflow: true } : {}),
+          ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
+          ...(protocol === "claude-stream-json" && writeAttempted ? { writeAttempted: true } : {}),
           reason: "aborted",
           warm: true,
           protocol,
@@ -637,23 +615,59 @@ export class WarmWorkerPool {
         handleStderrLine(line) {
           try { onStderrLine?.(line); } catch {}
         },
-        handleStdoutLine(line) {
+        markStdoutOverflow() {
           if (settled) return;
+          sawLineOverflow = true;
+          sawBusinessProgress = true;
+          hadAnyProtocolFrame = true;
+          claudeStreamState?.markOverflow();
+          try { onStdoutLineOverflow?.(); } catch {}
+        },
+        handleStdoutLine(line, meta = null) {
+          if (settled) return;
+          if (meta?.truncated) {
+            sawLineOverflow = true;
+            sawBusinessProgress = true;
+            hadAnyProtocolFrame = true;
+          }
           const trimmed = String(line || "").trim();
           if (!trimmed) return;
-          try { onStdoutLine?.(trimmed); } catch {}
+          try { onStdoutLine?.(trimmed, meta); } catch {}
+          if (meta?.truncated) {
+            claudeStreamState?.pushLine(trimmed, meta);
+            return;
+          }
 
           const obj = tryParseJsonObj(trimmed);
           if (!obj) {
-            // 尚未收到任何合法协议帧前就收到非 JSON 垃圾输出，视为不兼容协议，干净回退冷执行
+            // 尚未收到任何合法协议帧前就收到非 JSON 输出：
+            // - claude-stream-json 一旦尝试写入业务或已有前轮业务，一律禁止透明回退冷执行；
+            // - ndjson-stdio 若本轮已有业务进展/工具/溢出，同样禁止回退；仅零进展冷启动保留兼容回退。
             if (!hadAnyProtocolFrame) {
-              killAndFinish({ fallbackToCold: true, reason: `invalid_protocol_line: ${trimmed.slice(0, 120)}` });
+              if (protocol === "claude-stream-json" && (writeAttempted || entry.hadPreviousBusiness)) {
+                killAndFinish(buildWarmFailurePayload("invalid_protocol_line"));
+              } else if (protocol === "ndjson-stdio" && (hadToolUse || sawBusinessProgress || sawLineOverflow)) {
+                killAndFinish(buildWarmFailurePayload("invalid_protocol_line"));
+              } else {
+                killAndFinish({ fallbackToCold: true, reason: `invalid_protocol_line: ${trimmed.slice(0, 120)}` });
+              }
+            } else {
+              // 已有合法帧后的损坏行交由同一流式状态机锁存 corruptJsonl，禁止后续成功 result 放行。
+              claudeStreamState?.pushLine(trimmed, meta);
             }
             return;
           }
           hadAnyProtocolFrame = true;
 
           if (protocol === "ndjson-stdio") {
+            const nestedMeta = classifyStreamEvent(obj);
+            if (nestedMeta?.isNested) {
+              if (nestedMeta.sawTool) {
+                hadToolUse = true;
+                sawBusinessProgress = true;
+              }
+              return;
+            }
             if (obj.id !== undefined && String(obj.id) !== turnId) {
               return;
             }
@@ -663,7 +677,12 @@ export class WarmWorkerPool {
             if (obj.type === "progress") {
               const stage = String(obj.stage || "running").trim();
               const detail = String(obj.detail || obj.message || stage).trim().slice(0, 120);
-              if (stage === "tool_use") hadToolUse = true;
+              if (stage === "tool_use" || stage === "tool_result") {
+                hadToolUse = true;
+                sawBusinessProgress = true;
+              } else if (stage && stage !== "init") {
+                sawBusinessProgress = true;
+              }
               try { onProgress?.({ stage, detail, sessionId: capturedSessionId }); } catch {}
               return;
             }
@@ -685,7 +704,7 @@ export class WarmWorkerPool {
               is_error: isError,
               ...(errStr ? { error: errStr } : {}),
             };
-            finish({
+            const ndRes = {
               fallbackToCold: false,
               code: isError ? 1 : 0,
               signal: null,
@@ -693,22 +712,61 @@ export class WarmWorkerPool {
               pid: entry.pid,
               stdout: JSON.stringify(normalizedOut),
               stderr: isError ? errStr : entry.stderrTail.join("\n"),
+              ...(sawLineOverflow ? { stdoutLineOverflow: true } : {}),
+              ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
               warm: true,
               protocol,
-            });
+            };
+            finish(ndRes);
+            if (sawLineOverflow) {
+              evictCurrentEntry("line_overflow");
+            }
             return;
           }
 
           if (protocol === "claude-stream-json") {
-            pushTurnStdoutLine(trimmed);
-            const hint = extractStreamProgressHint(trimmed);
-            if (hint?.sessionId) capturedSessionId = hint.sessionId;
-            if (hint?.progress) {
-              if (hint.progress.stage === "tool_use") hadToolUse = true;
-              try { onProgress?.({ ...hint.progress, sessionId: capturedSessionId }); } catch {}
+            const ev = claudeStreamState.pushLine(trimmed, meta);
+            if (!ev || ev.mixedProtocol) {
+              if (ev?.mixedProtocol) sawBusinessProgress = true;
+              return;
             }
-            if (obj.type === "result") {
-              const isError = Boolean(obj.is_error);
+            pushTurnStdoutLine(trimmed);
+            if (ev.sawTool) {
+              hadToolUse = true;
+              sawBusinessProgress = true;
+            }
+            // 子代理嵌套帧不得覆盖主轮 session_id、提前结束当前轮或误报主任务终态进度，仅透传已净化的工具进度。
+            if (ev.isNested) {
+              if (ev.progress && (ev.progress.stage === "tool_use" || ev.progress.stage === "tool_result")) {
+                hadToolUse = true;
+                sawBusinessProgress = true;
+                try { onProgress?.({ ...ev.progress, sessionId: capturedSessionId }); } catch {}
+              }
+              return;
+            }
+            if (ev.sessionId) capturedSessionId = ev.sessionId;
+            const snap = claudeStreamState.snapshot();
+            if (
+              ev.isError ||
+              ev.resultKind === "claude_result" ||
+              snap.sawStageOutput
+            ) {
+              sawBusinessProgress = true;
+            }
+            if (ev.resultKind === "claude_result") {
+              const taintedStream = Boolean(
+                snap.sawLineOverflow ||
+                snap.sawFinalOverflow ||
+                snap.corruptJsonl ||
+                snap.mixedProtocol ||
+                snap.lateFinalAnswer ||
+                (snap.sawFatalError && !ev.isError)
+              );
+              const isError = Boolean(taintedStream || ev.isError || snap.isError || !snap.hasFinalResult);
+              const resultProgress = isError ? { stage: "error", detail: "error" } : ev.progress;
+              if (resultProgress) {
+                try { onProgress?.({ ...resultProgress, sessionId: capturedSessionId }); } catch {}
+              }
               finish({
                 fallbackToCold: false,
                 code: isError ? 1 : 0,
@@ -717,9 +775,28 @@ export class WarmWorkerPool {
                 pid: entry.pid,
                 stdout: turnStdoutLines.join("\n"),
                 stderr: entry.stderrTail.join("\n"),
+                ...(sawLineOverflow || snap.sawLineOverflow || snap.sawFinalOverflow ? { stdoutLineOverflow: true } : {}),
+                ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
+                ...(writeAttempted ? { writeAttempted: true } : {}),
                 warm: true,
                 protocol,
               });
+              if (taintedStream) {
+                const evictReason = snap.sawLineOverflow || snap.sawFinalOverflow
+                  ? "line_overflow"
+                  : (snap.mixedProtocol
+                      ? "mixed_protocol"
+                      : (snap.corruptJsonl ? "corrupt_jsonl" : (snap.lateFinalAnswer ? "late_final_answer" : "fatal_protocol_desync")));
+                evictCurrentEntry(evictReason);
+              }
+              return;
+            }
+            if (ev.progress) {
+              if (ev.progress.stage === "tool_use" || ev.progress.stage === "tool_result") {
+                hadToolUse = true;
+                sawBusinessProgress = true;
+              }
+              try { onProgress?.({ ...ev.progress, sessionId: capturedSessionId }); } catch {}
             }
           }
         },
@@ -734,6 +811,9 @@ export class WarmWorkerPool {
               pid: entry.pid,
               stdout: turnStdoutLines.join("\n"),
               stderr: entry.stderrTail.join("\n"),
+              ...(sawLineOverflow ? { stdoutLineOverflow: true } : {}),
+              ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
+              ...(protocol === "claude-stream-json" && writeAttempted ? { writeAttempted: true } : {}),
               warm: true,
               protocol,
             });
@@ -748,13 +828,22 @@ export class WarmWorkerPool {
               pid: entry.pid,
               stdout: turnStdoutLines.join("\n"),
               stderr: entry.stderrTail.join("\n") || "timed out",
+              ...(sawLineOverflow ? { stdoutLineOverflow: true } : {}),
+              ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
+              ...(protocol === "claude-stream-json" && writeAttempted ? { writeAttempted: true } : {}),
               warm: true,
               protocol,
             });
             return;
           }
-          // 尚未发生工具副作用时允许透明降级冷启动（或下轮重建热进程）
-          if (!hadToolUse) {
+          // claude-stream-json 一旦尝试写入业务（或已有前轮业务/进展/工具/溢出），禁止透明冷重放；
+          // ndjson-stdio 保留原有零帧崩溃冷回退兼容，但本轮出现任何业务进展/工具/溢出时禁止冷重放。
+          const blockFallback =
+            (protocol === "claude-stream-json" && (writeAttempted || entry.hadPreviousBusiness)) ||
+            hadToolUse ||
+            sawBusinessProgress ||
+            sawLineOverflow;
+          if (!blockFallback) {
             finish({
               fallbackToCold: true,
               reason: reason || "warm_worker_crashed",
@@ -762,17 +851,7 @@ export class WarmWorkerPool {
             });
             return;
           }
-          finish({
-            fallbackToCold: false,
-            code: entry.exitCode ?? 1,
-            signal: entry.exitSignal || null,
-            timedOut: false,
-            pid: entry.pid,
-            stdout: turnStdoutLines.join("\n"),
-            stderr: entry.stderrTail.join("\n") || reason || "warm_worker_failed",
-            warm: true,
-            protocol,
-          });
+          finish(buildWarmFailurePayload(reason));
         },
       };
 
@@ -789,6 +868,9 @@ export class WarmWorkerPool {
           pid: entry.pid,
           stdout: turnStdoutLines.join("\n"),
           stderr: entry.stderrTail.join("\n") || "timed out",
+          ...(sawLineOverflow ? { stdoutLineOverflow: true } : {}),
+          ...(sawBusinessProgress || hadToolUse ? { sawBusinessProgress: true } : {}),
+          ...(protocol === "claude-stream-json" && writeAttempted ? { writeAttempted: true } : {}),
           reason: "timeout",
           warm: true,
           protocol,
@@ -819,8 +901,13 @@ export class WarmWorkerPool {
           killAndFinish({ fallbackToCold: true, reason: "stdin_not_writable" });
           return;
         }
+        writeAttempted = true;
         entry.child.stdin.write(requestLine, "utf8");
       } catch (err) {
+        if (protocol === "claude-stream-json") {
+          killAndFinish(buildWarmFailurePayload(`stdin_write_error: ${err?.message || err}`));
+          return;
+        }
         killAndFinish({ fallbackToCold: true, reason: `stdin_write_error: ${err?.message || err}` });
       }
     });
@@ -844,6 +931,7 @@ export class WarmWorkerPool {
     onProgress = null,
     onSpawn = null,
     onStdoutLine = null,
+    onStdoutLineOverflow = null,
     onStderrLine = null,
   } = {}) {
     if (!this.enabled || this._stopped) {
@@ -952,6 +1040,7 @@ export class WarmWorkerPool {
         onProgress,
         onSpawn,
         onStdoutLine,
+        onStdoutLineOverflow,
         onStderrLine,
       });
 

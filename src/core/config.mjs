@@ -5,6 +5,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isStandardBuiltinWorkerTemplate, resolveWorkerCliSpec } from "./cli-catalog.mjs";
+
+const FULL_PERMISSION_RESUME_FLAG_RE =
+  /(?:^|\s)(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox)(?:=|\s|$)/;
 
 export const DAEMON_VERSION = "2.0.0";
 export const STALE_MIN = 20;
@@ -500,6 +504,17 @@ export function resolveWorkerSchemaRepairConfig(worker, { resumeTemplate = "" } 
   const explicitOptIn = allowRaw === true && approvalPolicy !== "always";
   const resumeCmd = String(resumeTemplate || worker.resume_command || "").trim();
   if (explicitOptIn && resumeCmd) {
+    // 内置 Claude/Codex 全权限续聊（含新旧模板及仍带全权限跳过标志的模板）即使 allow_schema_repair:true 也禁止二次启动。
+    const cliSpec = resolveWorkerCliSpec(worker);
+    const isBuiltinClaudeOrCodex = cliSpec?.key === "claude" || cliSpec?.key === "codex";
+    const isBuiltinStandard =
+      isBuiltinClaudeOrCodex &&
+      isStandardBuiltinWorkerTemplate(worker, { commandTemplate: resumeCmd, cliSpec }).matched;
+    const isFullPermBuiltinResume =
+      isBuiltinClaudeOrCodex && FULL_PERMISSION_RESUME_FLAG_RE.test(resumeCmd);
+    if (isBuiltinStandard || isFullPermBuiltinResume) {
+      return { mode: "off", template: "", requiresSession: false };
+    }
     return {
       mode: "resume_opt_in",
       template: resumeCmd,
@@ -610,7 +625,11 @@ export function readLiveHubUrl(configDir) {
 // ---- 本地 CLI 自动发现与模型探测（已独立抽离至 ./cli-catalog.mjs） ----
 export {
   KNOWN_CLIS,
+  LEGACY_CLI_TEMPLATES,
+  VALID_CLI_OUTPUT_MODES,
+  applyWorkerTemplateUpgrade,
   buildValidatedWorkerSyncEntry,
+  computeWorkerTemplateFingerprint,
   detectConfiguredModels,
   detectDefaultModel,
   detectDefaultThinking,
@@ -619,15 +638,21 @@ export {
   expandCliCommandTemplate,
   expandCommandHomeTokens,
   expandWorkerCwdPath,
+  extractLeadingCommandToken,
   findCliSpec,
   getCliConfigPathsForWorker,
+  isLegacyCliTemplatesEnabled,
+  isStandardBuiltinWorkerTemplate,
   mergeDiscoveredWorkers,
   parseCliModelCatalogStdout,
+  planWorkerTemplateUpgrade,
   probeCliModelCatalog,
   probeCliModels,
+  probeCliVersion,
   resolveSpecBinary,
   resolveT3TranscriptExcerptsEnabled,
   resolveWorkerCliSpec,
+  resolveWorkerOutputMode,
   resolveT3SettingsPath,
   resolveWorkerSteerMode,
   sanitizeCommandError,

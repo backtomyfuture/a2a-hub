@@ -97,6 +97,37 @@ function isT3DeviceWorker(w, cap) {
   return key === "t3" || platform === "t3" || preset === "t3";
 }
 
+function isTemplateUpgradeLocalOnlyWorker(w) {
+  if (!w || typeof w !== "object") return false;
+  if (w.metadata?.worker_kind === "script") return false;
+  const key = String(w.worker_key || "").trim().toLowerCase();
+  const platform = String(w.platform || "").trim().toLowerCase();
+  const preset = String(w.preset || "").trim().toLowerCase();
+  return (
+    key === "claude" ||
+    key === "codex" ||
+    platform === "claude-code" ||
+    platform === "codex" ||
+    preset === "claude" ||
+    preset === "codex"
+  );
+}
+
+function renderLocalTemplateUpgradeNotice(w) {
+  return `
+    <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)" data-local-template-upgrade-notice="${escapeHtml(w.worker_key || "")}">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <span style="font-size:12px;font-weight:500">${tr("模板升级", "Template Upgrade")}</span>
+        <span class="pill">${tr("仅限本机操作", "Local only")}</span>
+      </div>
+      <div class="muted" style="font-size:11px;margin-top:4px">${tr(
+        "如需检查或升级 Claude Code / Codex CLI 模板，请在该电脑本地打开「本机节点管理」操作。",
+        "To check or upgrade the Claude Code or Codex CLI template, open Local Node Management on that computer."
+      )}</div>
+    </div>
+  `;
+}
+
 function renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) {
   const rawVal = w.metadata?.save_transcript_excerpts;
   const hasKnownBool = typeof rawVal === "boolean";
@@ -359,6 +390,7 @@ export function renderDeviceDrawer(root, refreshFn) {
                         </button>
                       </div>
                       ${isT3DeviceWorker(w, cap) ? renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
+                      ${isTemplateUpgradeLocalOnlyWorker(w) ? renderLocalTemplateUpgradeNotice(w) : ""}
                     </div>
                   `
                     )

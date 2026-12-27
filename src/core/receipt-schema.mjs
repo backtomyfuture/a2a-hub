@@ -5,6 +5,253 @@ import { validateJsonSchema } from "./mcp/json-schema.mjs";
 
 export const MAX_RECEIPT_SCHEMA_BYTES = 16 * 1024;
 export const MAX_RECEIPT_SCHEMA_DEPTH = 8;
+export const CODEX_VERIFIED_MIN_VERSION = "0.180.0";
+export const CLAUDE_VERIFIED_MIN_VERSION = "2.1.358";
+
+const STRICT_COMMON_KEYWORDS = new Set(["type", "title", "description"]);
+const STRICT_KEYWORDS_BY_KIND = {
+  object: new Set([...STRICT_COMMON_KEYWORDS, "properties", "required", "additionalProperties"]),
+  array: new Set([...STRICT_COMMON_KEYWORDS, "items"]),
+  scalar: new Set([...STRICT_COMMON_KEYWORDS, "enum"]),
+};
+const CODEX_VERIFIED_SCHEMA_KEYWORDS = new Set([
+  "type",
+  "properties",
+  "required",
+  "additionalProperties",
+  "items",
+  "enum",
+  "title",
+  "description",
+]);
+const CODEX_SCALAR_TYPES = new Set(["string", "number", "integer", "boolean", "null"]);
+
+function parseSemverParts(raw) {
+  const m = /\b(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?(?=$|[\s)])/.exec(String(raw || ""));
+  if (!m) return null;
+  return {
+    core: [Number(m[1]), Number(m[2]), Number(m[3])],
+    prerelease: m[4] || "",
+  };
+}
+
+function comparePrerelease(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  const pa = a.split(".");
+  const pb = b.split(".");
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= pa.length) return -1;
+    if (i >= pb.length) return 1;
+    const xa = pa[i];
+    const xb = pb[i];
+    if (xa === xb) continue;
+    const na = /^\d+$/.test(xa);
+    const nb = /^\d+$/.test(xb);
+    if (na && nb) return Number(xa) < Number(xb) ? -1 : 1;
+    if (na) return -1;
+    if (nb) return 1;
+    return xa < xb ? -1 : 1;
+  }
+  return 0;
+}
+
+export function parseCliSemver(raw) {
+  const parts = parseSemverParts(raw);
+  return parts ? parts.core : null;
+}
+
+export function compareSemver(a, b) {
+  const pa = Array.isArray(a) ? { core: a, prerelease: "" } : parseSemverParts(a);
+  const pb = Array.isArray(b) ? { core: b, prerelease: "" } : parseSemverParts(b);
+  if (!pa || !pb) return NaN;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1;
+  }
+  return comparePrerelease(pa.prerelease, pb.prerelease);
+}
+
+const CODEX_BRANDED_VER_RE = /(?:^|\r?\n)\s*codex(?:-cli)?\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*(?:$|\r?\n)/i;
+const CLAUDE_BRANDED_VER_RE = /(?:^|\r?\n)\s*(?:(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*\(Claude Code\)|claude(?:-code)?\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?))\s*(?:$|\r?\n)/i;
+const BARE_SEMVER_ONLY_RE = /^\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$/;
+
+function checkVerifiedCliVersion(cliKey, rawVersion, minVersion) {
+  const text = String(rawVersion || "").trim();
+  if (!text) return { ok: false, reason: "cli_version_unknown" };
+  const brandedRe = cliKey === "codex" ? CODEX_BRANDED_VER_RE : CLAUDE_BRANDED_VER_RE;
+  const brandedMatch = brandedRe.exec(text);
+  if (brandedMatch) {
+    const verToken = brandedMatch[1] || brandedMatch[2] || "";
+    const parsed = parseSemverParts(verToken);
+    if (!parsed) return { ok: false, reason: "cli_version_unknown" };
+    // 预发布版本未经正式版实测，即使核心版本号 >= minVersion 也一律视为未验证并回退。
+    if (parsed.prerelease || compareSemver(verToken, minVersion) < 0) {
+      return {
+        ok: false,
+        reason: "cli_version_unverified",
+        cliVersion: `${parsed.core.join(".")}${parsed.prerelease ? `-${parsed.prerelease}` : ""}`,
+      };
+    }
+    return { ok: true, cliVersion: parsed.core.join(".") };
+  }
+  // 仅当输出为纯裸版本号且明确低于门槛或带预发布标记时返回 cli_version_unverified；绝不凭裸 >= 版本放行。
+  const bareMatch = BARE_SEMVER_ONLY_RE.exec(text);
+  if (bareMatch) {
+    const parsed = parseSemverParts(bareMatch[1]);
+    if (parsed && (parsed.prerelease || compareSemver(bareMatch[1], minVersion) < 0)) {
+      return {
+        ok: false,
+        reason: "cli_version_unverified",
+        cliVersion: `${parsed.core.join(".")}${parsed.prerelease ? `-${parsed.prerelease}` : ""}`,
+      };
+    }
+  }
+  return { ok: false, reason: "cli_version_unknown" };
+}
+
+export function isNativeSchemaDisabled(cliKey = "", env = process.env) {
+  const raw = String(env?.AH_DISABLE_NATIVE_SCHEMA ?? "").trim().toLowerCase();
+  if (!raw || raw === "0" || raw === "false" || raw === "off" || raw === "none") return false;
+  if (raw === "1" || raw === "true" || raw === "on" || raw === "all" || raw === "*") return true;
+  const target = String(cliKey || "").trim().toLowerCase();
+  if (!target) return false;
+  const disabledSet = new Set(
+    raw
+      .split(/[,\s;]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  );
+  return disabledSet.has(target) || disabledSet.has("all");
+}
+
+function matchesCodexScalarType(expectedType, value) {
+  if (expectedType === "null") return value === null;
+  if (expectedType === "boolean") return typeof value === "boolean";
+  if (expectedType === "string") return typeof value === "string";
+  if (expectedType === "integer") return typeof value === "number" && Number.isInteger(value);
+  if (expectedType === "number") return typeof value === "number" && Number.isFinite(value);
+  return false;
+}
+
+function checkCodexStrictNode(node, depth = 0, path = "$") {
+  if (depth > MAX_RECEIPT_SCHEMA_DEPTH) {
+    return { compatible: false, reason: "schema_too_deep", path };
+  }
+  if (!isPlainObject(node)) {
+    return { compatible: false, reason: "invalid_schema_node", path };
+  }
+  for (const key of Object.keys(node)) {
+    if (!CODEX_VERIFIED_SCHEMA_KEYWORDS.has(key)) {
+      return { compatible: false, reason: `unverified_keyword:${key}`, path };
+    }
+  }
+  // 首版只下发单一明确 type，避免 union/nullable 等未实测分支导致 turn.failed。
+  if (typeof node.type !== "string") {
+    return { compatible: false, reason: "unsupported_or_missing_type", path };
+  }
+  if (depth === 0 && node.type !== "object") {
+    return { compatible: false, reason: "root_must_be_object", path };
+  }
+  const typeKind = node.type === "object"
+    ? "object"
+    : node.type === "array"
+      ? "array"
+      : (CODEX_SCALAR_TYPES.has(node.type) ? "scalar" : "");
+  if (!typeKind) {
+    return { compatible: false, reason: "unsupported_or_missing_type", path };
+  }
+  const allowedForKind = STRICT_KEYWORDS_BY_KIND[typeKind];
+  for (const key of Object.keys(node)) {
+    if (!allowedForKind.has(key)) {
+      return { compatible: false, reason: `keyword_type_mismatch:${key}`, path };
+    }
+  }
+  if (node.type === "object") {
+    if (node.additionalProperties !== false) {
+      return { compatible: false, reason: "additional_properties_must_be_false", path };
+    }
+    if (!isPlainObject(node.properties)) {
+      return { compatible: false, reason: "missing_properties", path };
+    }
+    const propKeys = Object.keys(node.properties);
+    if (!Array.isArray(node.required) || node.required.some((r) => typeof r !== "string" || !r)) {
+      return { compatible: false, reason: "required_must_cover_all_properties", path };
+    }
+    const reqSet = new Set(node.required);
+    if (reqSet.size !== node.required.length) {
+      return { compatible: false, reason: "duplicate_required_key", path };
+    }
+    for (const pk of propKeys) {
+      if (!reqSet.has(pk)) {
+        return { compatible: false, reason: "optional_property_unsupported", path: `${path}.${pk}` };
+      }
+    }
+    for (const rk of reqSet) {
+      if (!Object.prototype.hasOwnProperty.call(node.properties, rk)) {
+        return { compatible: false, reason: "unknown_required_property", path: `${path}.${rk}` };
+      }
+    }
+    for (const [pk, sub] of Object.entries(node.properties)) {
+      const subRes = checkCodexStrictNode(sub, depth + 1, `${path}.${pk}`);
+      if (!subRes.compatible) return subRes;
+    }
+    return { compatible: true, reason: "ok", path };
+  }
+  if (node.type === "array") {
+    if (!isPlainObject(node.items)) {
+      return { compatible: false, reason: "array_items_must_be_schema_object", path };
+    }
+    return checkCodexStrictNode(node.items, depth + 1, `${path}.items`);
+  }
+  if (node.enum !== undefined) {
+    if (!Array.isArray(node.enum) || node.enum.length === 0) {
+      return { compatible: false, reason: "invalid_enum", path };
+    }
+    if (node.enum.some((val) => !matchesCodexScalarType(node.type, val))) {
+      return { compatible: false, reason: "enum_type_mismatch", path };
+    }
+  }
+  return { compatible: true, reason: "ok", path };
+}
+
+// 判定 receipt_schema 是否落在目标 CLI 已验证可原生下发的兼容子集内；只读校验，绝不改写原对象。
+export function checkNativeReceiptSchemaCompatibility(
+  schema,
+  { cliKey = "", cliVersion = "", platform = process.platform, env = process.env } = {}
+) {
+  const key = String(cliKey || "").trim().toLowerCase();
+  if (isNativeSchemaDisabled(key, env)) {
+    return { compatible: false, reason: "native_schema_disabled" };
+  }
+  if (!isPlainObject(schema) || Object.keys(schema).length === 0) {
+    return { compatible: false, reason: "invalid_schema" };
+  }
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(schema);
+  } catch {
+    return { compatible: false, reason: "unserializable_schema" };
+  }
+  const byteLen = Buffer.byteLength(serialized, "utf8");
+  if (byteLen > MAX_RECEIPT_SCHEMA_BYTES) {
+    return { compatible: false, reason: "schema_too_large", byteLen, maxBytes: MAX_RECEIPT_SCHEMA_BYTES };
+  }
+  if (key === "claude" && platform === "win32" && byteLen > 2048) {
+    return { compatible: false, reason: "schema_too_large", byteLen, maxBytes: 2048 };
+  }
+  if (key === "codex" || key === "claude") {
+    const minVer = key === "codex" ? CODEX_VERIFIED_MIN_VERSION : CLAUDE_VERIFIED_MIN_VERSION;
+    const verCheck = checkVerifiedCliVersion(key, cliVersion, minVer);
+    if (!verCheck.ok) {
+      return { compatible: false, reason: verCheck.reason, ...(verCheck.cliVersion ? { cliVersion: verCheck.cliVersion } : {}) };
+    }
+    const subsetRes = checkCodexStrictNode(schema, 0, "$");
+    if (!subsetRes.compatible) return subsetRes;
+  }
+  return { compatible: true, reason: "ok" };
+}
 
 const VALID_JSON_SCHEMA_TYPES = new Set([
   "object",

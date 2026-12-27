@@ -22,32 +22,82 @@ export function createBoundedCapture(headLimit = OUTPUT_HEAD_BYTES, tailLimit = 
   const tail = [];
   let tailLen = 0;
   let omitted = 0;
+  let headLastByte = -1;
+  let tailLastByte = -1;
+  let tailStartsAtLineBoundary = true;
 
   // 拷贝而不是 subarray：单块很大时，视图会把整块缓冲留在内存里。
   function pushTail(buf) {
     if (buf.length === 0) return;
+    if (tailLimit <= 0) {
+      omitted += buf.length;
+      return;
+    }
     if (buf.length >= tailLimit) {
-      omitted += tailLen + (buf.length - tailLimit);
+      if (buf.length > tailLimit) {
+        tailStartsAtLineBoundary = buf[buf.length - tailLimit - 1] === 0x0a;
+        omitted += tailLen + (buf.length - tailLimit);
+      } else if (tailLen > 0) {
+        tailStartsAtLineBoundary = tailLastByte === 0x0a;
+        omitted += tailLen;
+      }
       tail.length = 0;
       tail.push(Buffer.from(buf.subarray(buf.length - tailLimit)));
       tailLen = tailLimit;
+      tailLastByte = buf[buf.length - 1];
       return;
     }
     tail.push(Buffer.from(buf));
     tailLen += buf.length;
+    tailLastByte = buf[buf.length - 1];
     while (tailLen > tailLimit && tail.length) {
       const extra = tailLen - tailLimit;
       const first = tail[0];
       if (first.length <= extra) {
+        tailStartsAtLineBoundary = first[first.length - 1] === 0x0a;
         tail.shift();
         tailLen -= first.length;
         omitted += first.length;
       } else {
+        tailStartsAtLineBoundary = first[extra - 1] === 0x0a;
         tail[0] = Buffer.from(first.subarray(extra));
         tailLen -= extra;
         omitted += extra;
       }
     }
+  }
+
+  function snapshot() {
+    // 没丢字节时按整段解码，避免在 64KiB 边界把一个多字节字符拆成两段。
+    if (omitted <= 0) {
+      return { text: Buffer.concat([...head, ...tail]).toString("utf8"), truncation: null };
+    }
+    const h = Buffer.concat(head, headLen).toString("utf8");
+    const t = Buffer.concat(tail, tailLen).toString("utf8");
+    // 省略标记不含反引号。内核只把该行之后当作回执，头里的半截围栏不能吞掉尾部。
+    const marker = `\n…[中间省略 ${omitted} 字节]…\n`;
+    const text = `${h}${marker}${t}`;
+    let alignedStartInTail = 0;
+    let tailNoNewline = false;
+    if (!tailStartsAtLineBoundary) {
+      // UTF-8 中 0x0a (\n) 不会出现在多字节序列或 U+FFFD 替换符内，字符串定位与字节行边界严格一致。
+      const nlIdx = t.indexOf("\n");
+      if (nlIdx < 0) {
+        alignedStartInTail = t.length;
+        tailNoNewline = true;
+      } else {
+        alignedStartInTail = nlIdx + 1;
+      }
+    }
+    return {
+      text,
+      truncation: {
+        omittedBytes: omitted,
+        tailStartOffset: h.length + marker.length + alignedStartInTail,
+        tailStartsAtLineBoundary,
+        tailNoNewline,
+      },
+    };
   }
 
   return {
@@ -57,19 +107,23 @@ export function createBoundedCapture(headLimit = OUTPUT_HEAD_BYTES, tailLimit = 
       let offset = 0;
       if (headLen < headLimit) {
         const take = Math.min(buf.length, headLimit - headLen);
-        head.push(Buffer.from(buf.subarray(0, take)));
-        headLen += take;
+        if (take > 0) {
+          head.push(Buffer.from(buf.subarray(0, take)));
+          headLen += take;
+          headLastByte = buf[take - 1];
+        }
         offset = take;
       }
-      if (offset < buf.length) pushTail(buf.subarray(offset));
+      if (offset < buf.length) {
+        if (tailLen === 0 && omitted === 0) {
+          tailStartsAtLineBoundary = headLen === 0 || headLastByte === 0x0a;
+        }
+        pushTail(buf.subarray(offset));
+      }
     },
+    snapshot,
     text() {
-      // 没丢字节时按整段解码，避免在 64KiB 边界把一个多字节字符拆成两段。
-      if (omitted <= 0) return Buffer.concat([...head, ...tail]).toString("utf8");
-      const h = Buffer.concat(head, headLen).toString("utf8");
-      const t = Buffer.concat(tail, tailLen).toString("utf8");
-      // 省略标记不含反引号。内核只把该行之后当作回执，头里的半截围栏不能吞掉尾部。
-      return `${h}\n…[中间省略 ${omitted} 字节]…\n${t}`;
+      return snapshot().text;
     },
   };
 }
@@ -403,18 +457,32 @@ export function formatSpawnError(
   return wrapped;
 }
 
-const DEFAULT_MAX_LINE_BYTES = 256 * 1024;
+export const DEFAULT_MAX_LINE_BYTES = 256 * 1024;
 
 // 将二进制数据流安全切分为按换行分隔的文本行（使用 StringDecoder 避免多字节 UTF-8 跨 chunk 撕裂）；
-// 对超过 maxLineBytes 的单行执行截断与丢弃溢出，避免无换行巨型流导致进程 OOM。
-export function createLineStreamer(onLine, { maxLineBytes = DEFAULT_MAX_LINE_BYTES } = {}) {
+// 对超过 maxLineBytes 的单行执行截断与丢弃溢出，并向调用方发出可信溢出信号，避免无换行巨型流导致进程 OOM。
+export function createLineStreamer(onLine, { maxLineBytes = DEFAULT_MAX_LINE_BYTES, onOverflow = null } = {}) {
   if (typeof onLine !== "function") return null;
   const maxLen = Math.max(1024, Math.trunc(Number(maxLineBytes) || DEFAULT_MAX_LINE_BYTES));
   const decoder = new StringDecoder("utf8");
   let buf = "";
   let overflowing = false;
-  const emit = (line) => {
-    try { onLine(line); } catch { /* 回调异常不打断子进程执行 */ }
+  let pendingCr = false;
+  let sawOverflow = false;
+  const notifyOverflow = () => {
+    sawOverflow = true;
+    if (typeof onOverflow === "function") {
+      try { onOverflow(); } catch { /* 回调异常不打断子进程执行 */ }
+    }
+  };
+  const emit = (line, truncated = false) => {
+    try {
+      if (truncated) {
+        onLine(line, { truncated: true });
+      } else {
+        onLine(line);
+      }
+    } catch { /* 回调异常不打断子进程执行 */ }
   };
   const consumeChunkText = (text) => {
     if (!text) return;
@@ -423,10 +491,25 @@ export function createLineStreamer(onLine, { maxLineBytes = DEFAULT_MAX_LINE_BYT
       const nl = text.indexOf("\n", pos);
       if (nl < 0) {
         if (!overflowing) {
+          if (pendingCr) {
+            // 前一块在 maxLen 处挂起了末尾 \r，但本块未紧跟 \n 即出现其他字符，确认溢出。
+            pendingCr = false;
+            overflowing = true;
+            notifyOverflow();
+            break;
+          }
           const remain = maxLen - buf.length;
           if (text.length - pos > remain) {
-            if (remain > 0) buf += text.slice(pos, pos + remain);
-            overflowing = true;
+            if (remain > 0) {
+              buf += text.slice(pos, pos + remain);
+              pos += remain;
+            }
+            if (text.length - pos === 1 && text[pos] === "\r") {
+              pendingCr = true;
+            } else {
+              overflowing = true;
+              notifyOverflow();
+            }
           } else {
             buf += text.slice(pos);
           }
@@ -434,19 +517,33 @@ export function createLineStreamer(onLine, { maxLineBytes = DEFAULT_MAX_LINE_BYT
         break;
       }
       if (!overflowing) {
-        const piece = text.slice(pos, nl);
-        const remain = maxLen - buf.length;
-        if (piece.length > remain) {
-          if (remain > 0) buf += piece.slice(0, remain);
-          emit(buf.replace(/\r$/, ""));
+        let piece = text.slice(pos, nl);
+        if (pendingCr) {
+          pendingCr = false;
+          if (piece.length > 0) {
+            overflowing = true;
+            notifyOverflow();
+          }
         } else {
-          emit((buf + piece).replace(/\r$/, ""));
+          // 同一块内行尾 \r\n 的 \r 不计入行长，避免恰好 maxLen 的 CRLF 行误报溢出。
+          if (piece.endsWith("\r")) piece = piece.slice(0, -1);
+          const remain = maxLen - buf.length;
+          if (piece.length > remain) {
+            if (remain > 0) buf += piece.slice(0, remain);
+            overflowing = true;
+            notifyOverflow();
+          } else {
+            buf += piece;
+          }
         }
+        // 溢出时保留完整 maxLen 前缀（不剥离末尾 \r），确保包装器丢弃 meta 时仍可稳定识别截断长度。
+        emit(overflowing ? buf : buf.replace(/\r$/, ""), overflowing);
       } else {
-        emit(buf.replace(/\r$/, ""));
+        emit(buf, true);
       }
       buf = "";
       overflowing = false;
+      pendingCr = false;
       pos = nl + 1;
     }
   };
@@ -459,11 +556,17 @@ export function createLineStreamer(onLine, { maxLineBytes = DEFAULT_MAX_LINE_BYT
     flush() {
       const rest = decoder.end();
       consumeChunkText(rest);
+      pendingCr = false;
       if (buf.length > 0) {
-        emit(buf.replace(/\r$/, ""));
+        emit(overflowing ? buf : buf.replace(/\r$/, ""), overflowing);
         buf = "";
+      } else if (overflowing) {
+        emit("", true);
       }
       overflowing = false;
+    },
+    hasOverflow() {
+      return sawOverflow;
     },
   };
 }
@@ -671,8 +774,25 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
     try { opts?.onSpawn?.(p); } catch { /* 记下 pid 失败不能挡住任务 */ }
     const outCap = createBoundedCapture();
     const errCap = createBoundedCapture();
-    const outStreamer = createLineStreamer(opts?.onStdoutLine);
+    let stdoutLineOverflow = false;
+    const stdoutMaxLineBytes = opts?.stdoutMaxLineBytes !== undefined
+      ? Math.max(1024, Math.trunc(Number(opts.stdoutMaxLineBytes) || DEFAULT_MAX_LINE_BYTES))
+      : DEFAULT_MAX_LINE_BYTES;
+    const outStreamer = createLineStreamer(opts?.onStdoutLine, {
+      maxLineBytes: stdoutMaxLineBytes,
+      onOverflow: () => {
+        stdoutLineOverflow = true;
+        try { opts?.onStdoutLineOverflow?.(); } catch { /* 回调异常不打断子进程执行 */ }
+      },
+    });
     const errStreamer = createLineStreamer(opts?.onStderrLine);
+    let streamersFlushed = false;
+    const flushStreamers = () => {
+      if (streamersFlushed) return;
+      streamersFlushed = true;
+      outStreamer?.flush();
+      errStreamer?.flush();
+    };
     let settled = false;
     let terminating = false;
     let timedOut = false;
@@ -683,6 +803,44 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
     let killTimer = null;
     let exitDrainTimer = null;
     let exitKillTimer = null;
+    const stdinBuf = stdinText == null
+      ? null
+      : (Buffer.isBuffer(stdinText) ? stdinText : Buffer.from(String(stdinText), "utf8"));
+    let stdinWriteOffset = 0;
+    let stdinError = null;
+    let stdinDrainListener = null;
+    let stdinFinished = stdinBuf === null;
+    const detachStdinDrain = () => {
+      if (stdinDrainListener && p.stdin) {
+        try { p.stdin.removeListener("drain", stdinDrainListener); } catch { /* 已关闭 */ }
+      }
+      stdinDrainListener = null;
+    };
+    const recordStdinError = (err, fallbackCode = "STDIN_ERROR") => {
+      detachStdinDrain();
+      if (!stdinError) {
+        stdinError = {
+          code: String(err?.code || fallbackCode),
+          message: String(err?.message || err || fallbackCode).slice(0, 240),
+        };
+      }
+    };
+    const buildResult = (base) => (stdinError ? { ...base, stdinError } : base);
+    const buildCaptureResult = (code, sig, timedOutVal) => {
+      // 先 flush 流切分器，确保 EOF 处解码补齐触发的溢出信号与回调先于结果对象生成。
+      flushStreamers();
+      const outSnap = outCap.snapshot();
+      const lineOverflow = Boolean(stdoutLineOverflow || outStreamer?.hasOverflow());
+      return buildResult({
+        code,
+        signal: sig,
+        timedOut: timedOutVal,
+        stdout: outSnap.text,
+        stderr: errCap.text(),
+        ...(outSnap.truncation ? { stdoutTruncation: outSnap.truncation } : {}),
+        ...(lineOverflow ? { stdoutLineOverflow: true } : {}),
+      });
+    };
     const clearTimers = () => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
@@ -694,6 +852,7 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
       exitKillTimer = null;
     };
     const dropStdio = () => {
+      detachStdinDrain();
       for (const s of [p.stdin, p.stdout, p.stderr]) {
         try { s?.destroy(); } catch { /* 已关 */ }
       }
@@ -701,6 +860,7 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
     const terminateProcess = () => {
       if (settled || terminating) return;
       terminating = true;
+      detachStdinDrain();
       if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
       if (exitKillTimer) { clearTimeout(exitKillTimer); exitKillTimer = null; }
       killProcessGroup(p, "SIGTERM", { exited });
@@ -711,13 +871,11 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
         dropStdio();
         if (settled) return;
         killTimer = setTimeout(() => {
-          finish(resolve, {
-            code: exited ? exitCode : null,
-            signal: exited ? exitSignal : "SIGKILL",
-            timedOut,
-            stdout: outCap.text(),
-            stderr: errCap.text(),
-          });
+          finish(resolve, buildCaptureResult(
+            exited ? exitCode : null,
+            exited ? exitSignal : "SIGKILL",
+            timedOut
+          ));
         }, 500);
       }, KILL_GRACE_MS);
     };
@@ -726,9 +884,9 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
       if (settled) return;
       settled = true;
       clearTimers();
+      detachStdinDrain();
       if (signal) signal.removeEventListener("abort", onAbort);
-      outStreamer?.flush();
-      errStreamer?.flush();
+      flushStreamers();
       fn(value);
     };
     if (signal) {
@@ -743,10 +901,13 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
       errStreamer?.push(d);
     });
     p.on("error", (e) => finish(reject, formatSpawnError(e, spec, { platform: process.platform, env })));
-    // EPIPE 表示对端已经退出，交给 exit / close 收口，不能把守护进程打崩。
+    // EPIPE/提前关闭等 stdin 错误一律归入本轮结果，由 exit/close 收口，绝不打崩守护进程。
     p.stdin?.on("error", (e) => {
-      if (e?.code === "EPIPE" || e?.code === "ERR_STREAM_DESTROYED") return;
-      finish(reject, e);
+      if (stdinBuf !== null && !stdinFinished) {
+        recordStdinError(e, "EPIPE");
+      }
+      detachStdinDrain();
+      try { p.stdin?.destroy(); } catch { /* 已关闭 */ }
     });
     // 主进程已退出：先停掉总超时，给 stdio 短暂排空；若孙进程仍占着管道导致 close 不来，
     // POSIX 清理同组残留并销毁 stdio，Windows 直接销毁 stdio，按主进程真实退出码收口。
@@ -755,6 +916,13 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
       exited = true;
       exitCode = code;
       exitSignal = sig;
+      if (stdinBuf !== null && stdinWriteOffset < stdinBuf.length) {
+        recordStdinError(
+          { code: "STDIN_EARLY_EXIT", message: `子进程提前退出，仅写入 ${stdinWriteOffset}/${stdinBuf.length} 字节` },
+          "STDIN_EARLY_EXIT"
+        );
+      }
+      detachStdinDrain();
       if (timer) {
         clearTimeout(timer);
         timer = null;
@@ -763,7 +931,7 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
         if (settled || terminating) return;
         if (process.platform === "win32") {
           dropStdio();
-          finish(resolve, { code: exitCode, signal: exitSignal, timedOut, stdout: outCap.text(), stderr: errCap.text() });
+          finish(resolve, buildCaptureResult(exitCode, exitSignal, timedOut));
           return;
         }
         killProcessGroup(p, "SIGTERM", { exited: true });
@@ -772,27 +940,63 @@ function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
           if (settled) return;
           killProcessGroup(p, "SIGKILL", { exited: true });
           dropStdio();
-          finish(resolve, { code: exitCode, signal: exitSignal, timedOut, stdout: outCap.text(), stderr: errCap.text() });
+          finish(resolve, buildCaptureResult(exitCode, exitSignal, timedOut));
         }, cleanupKillMs);
       }, drainGraceMs);
     });
-    p.on("close", (code, sig) => finish(resolve, {
-      code: exited ? exitCode : code,
-      signal: exited ? exitSignal : sig,
-      timedOut,
-      stdout: outCap.text(),
-      stderr: errCap.text(),
-    }));
+    p.on("close", (code, sig) => finish(resolve, buildCaptureResult(
+      exited ? exitCode : code,
+      exited ? exitSignal : sig,
+      timedOut
+    )));
     timer = setTimeout(() => {
       timedOut = true;
       terminateProcess();
     }, ms);
-    try {
-      if (stdinText != null) p.stdin.write(stdinText);
-      p.stdin.end();
-    } catch (e) {
-      if (e?.code !== "EPIPE") finish(reject, e);
-    }
+    const STDIN_CHUNK_BYTES = 16 * 1024;
+    const writeNextStdinChunk = () => {
+      stdinDrainListener = null;
+      if (settled || terminating || exited || !p.stdin || p.stdin.destroyed) return;
+      if (stdinBuf === null) {
+        try {
+          if (p.stdin.writable) p.stdin.end();
+        } catch (e) {
+          if (e?.code !== "EPIPE" && e?.code !== "ERR_STREAM_DESTROYED") {
+            recordStdinError(e);
+          }
+        }
+        return;
+      }
+      if (!p.stdin.writable) {
+        if (stdinWriteOffset < stdinBuf.length) {
+          recordStdinError({ code: "STDIN_NOT_WRITABLE", message: "stdin 管道不可写，无法完整传入任务输入" }, "STDIN_NOT_WRITABLE");
+        }
+        return;
+      }
+      try {
+        while (stdinWriteOffset < stdinBuf.length) {
+          const end = Math.min(stdinBuf.length, stdinWriteOffset + STDIN_CHUNK_BYTES);
+          const chunk = stdinBuf.subarray(stdinWriteOffset, end);
+          stdinWriteOffset = end;
+          const ok = p.stdin.write(chunk);
+          if (!ok) {
+            if (stdinWriteOffset < stdinBuf.length) {
+              stdinDrainListener = writeNextStdinChunk;
+              p.stdin.once("drain", stdinDrainListener);
+              return;
+            }
+            break;
+          }
+        }
+        p.stdin.end(() => {
+          stdinFinished = true;
+        });
+      } catch (e) {
+        recordStdinError(e);
+        try { p.stdin?.destroy(); } catch { /* 已关闭 */ }
+      }
+    };
+    writeNextStdinChunk();
   });
 }
 
