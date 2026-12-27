@@ -31,6 +31,17 @@ export function validateWebhookUrl(rawUrl) {
   return { ok: true, url: u.toString() };
 }
 
+export function normalizeAuthorizationHeader(rawSecret) {
+  // 兼容手填 Bearer 后又粘贴整行。先识别前缀分隔符，再拼回意外折行的密钥。
+  const token = String(rawSecret ?? "")
+    .trim()
+    .replace(/^(?:authorization\s*:\s*|bearer\s+)+/i, "")
+    .replace(/[\r\n]+/g, "")
+    .trim();
+  if (!token || /^bearer$/i.test(token)) return "";
+  return `Bearer ${token}`;
+}
+
 export function signWebhookPayload(secret, bodyText) {
   const hex = crypto.createHmac("sha256", String(secret)).update(bodyText, "utf8").digest("hex");
   return `sha256=${hex}`;
@@ -77,10 +88,12 @@ export class WebhookDispatcher {
       "X-A2A-Event": String(payload.event || "task.event"),
     };
     if (cfg.secret) {
-      const headerName = cfg.header || "X-A2A-Signature";
+      const headerName = String(cfg.header || "X-A2A-Signature").trim() || "X-A2A-Signature";
       if (headerName.toLowerCase() === "authorization") {
-        const rawSec = String(cfg.secret).trim();
-        headers[headerName] = /^Bearer\s+/i.test(rawSec) ? rawSec : `Bearer ${rawSec}`;
+        const authValue = normalizeAuthorizationHeader(cfg.secret);
+        // 已配置鉴权却只粘贴了前缀时，不发送未认证的任务通知。
+        if (!authValue) return { ok: false, error: "Webhook Authorization 缺少访问密钥" };
+        headers[headerName] = authValue;
         headers["X-A2A-Signature"] = signWebhookPayload(cfg.secret, bodyText);
       } else {
         headers[headerName] = signWebhookPayload(cfg.secret, bodyText);

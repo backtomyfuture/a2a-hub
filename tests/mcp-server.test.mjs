@@ -554,9 +554,9 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
   }
 });
 
-test("Templates Single-Track Connect: 8 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15);
-  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "chatgpt-dot"]) {
+test("Templates Single-Track Connect: 9 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 16);
+  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
     assert.equal(tpl.connect_mode, "mcp", `${mcpId} 应声明 connect_mode=mcp`);
@@ -665,6 +665,20 @@ test("Templates Single-Track Connect: 8 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
   assert.ok(grokBundle.mcp_prompt.includes("a2a_claim_task"));
   assert.ok(grokBundle.mcp_prompt.includes("a2a_poll_inbox"));
   assert.ok(grokBundle.mcp_prompt.includes("每 30 分钟"));
+
+  // grok-build Webhook + MCP 默认直接下发专属 mcp_url
+  const grokBuildBundle = buildAgentMcpOnboarding({
+    hubUrl: "http://127.0.0.1:8787",
+    agent: { id: "gb-win", name: "Grok Build Win", role: "worker", platform: "grok-build", transport: "webhook", poll_interval_min: 60 },
+    token: "",
+  });
+  assert.equal(grokBuildBundle.connect_mode, "mcp");
+  assert.equal(grokBuildBundle.mcp_url, "http://127.0.0.1:8787/api/v1/mcp/agents/gb-win");
+  assert.equal(grokBuildBundle.agent_mcp_url, "http://127.0.0.1:8787/api/v1/mcp/agents/gb-win");
+  assert.ok(!grokBuildBundle.mcp_prompt.includes("curl "));
+  assert.ok(grokBuildBundle.mcp_prompt.includes("/automate"));
+  assert.ok(grokBuildBundle.mcp_prompt.includes("a2a_claim_task"));
+  assert.ok(grokBuildBundle.mcp_prompt.includes("每 60 分钟"));
 
   // 未声明 connect_mode 的自定义模板与未知/历史老平台 ID（如 unknown-cloud / generic-poll）均安全回落到 http，不把老 HTTP 节点翻成 MCP
   const customBundle = buildAgentMcpOnboarding({

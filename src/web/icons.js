@@ -43,6 +43,7 @@ const CLI_BRANDS = {
 const CLOUD_BRANDS = {
   gemini: "gemini",
   "grok-bot": "grok",
+  "grok-build": "grok",
   doubao: "doubao",
   xiaodou: "doubao",
   qwen: "qwen",

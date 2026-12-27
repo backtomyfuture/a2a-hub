@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { ExternalNotifier, sanitizeAlertDetail } from "../src/core/notifier.mjs";
-import { signWebhookPayload, validateWebhookUrl, WebhookDispatcher } from "../src/core/webhooks.mjs";
+import {
+  normalizeAuthorizationHeader,
+  signWebhookPayload,
+  validateWebhookUrl,
+  WebhookDispatcher,
+} from "../src/core/webhooks.mjs";
 import { HubStore } from "../src/store/db.mjs";
 
 test("Webhooks: URL SSRF 拦截、HMAC-SHA256 签名与禁止跟随重定向", async () => {
@@ -96,6 +101,75 @@ test("Webhooks: URL SSRF 拦截、HMAC-SHA256 签名与禁止跟随重定向", a
       grokCalls[0].opts.headers["X-A2A-Signature"],
       signWebhookPayload("grok_routine_key", grokCalls[0].opts.body)
     );
+
+    // Grok Build / Copy auth header 整行粘贴防呆归一化（含大小写、重复前缀、意外换行与空值保护）
+    const authCases = [
+      ["crsr_xxx", "Bearer crsr_xxx"],
+      ["  crsr_xxx  ", "Bearer crsr_xxx"],
+      ["Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization: Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["authorization:  Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization: crsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization: Authorization: Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["Bearer   Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["\r\n  Authorization: Bearer crsr_xxx  \r\n", "Bearer crsr_xxx"],
+      ["Authorization: Bearer crsr_\r\nxxx", "Bearer crsr_xxx"],
+      ["Authorization: Bearer\ncrsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization:\nBearer crsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization: ", ""],
+      ["Authorization: Bearer   \r\n", ""],
+    ];
+    for (const [raw, expected] of authCases) {
+      assert.equal(normalizeAuthorizationHeader(raw), expected, `normalizeAuthorizationHeader(${JSON.stringify(raw)})`);
+    }
+
+    const injectedNorm = normalizeAuthorizationHeader("Authorization: Bearer crsr_xxx\r\nX-Injected: evil");
+    assert.equal(/[\r\n]/.test(injectedNorm), false, "归一化结果绝不得含 CR/LF");
+    assert.equal(injectedNorm.startsWith("Bearer "), true);
+
+    for (const [idx, [secret, expectedHeader, headerName = "Authorization"]] of [
+      ["crsr_xxx", "Bearer crsr_xxx"],
+      ["Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization: Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["authorization:  Bearer crsr_xxx", "Bearer crsr_xxx"],
+      ["Authorization: Bearer crsr_\r\nxxx\r\n", "Bearer crsr_xxx"],
+      ["Authorization: Bearer crsr_xxx", "Bearer crsr_xxx", "authorization"],
+      ["Authorization: Bearer   \r\n", undefined],
+    ].entries()) {
+      const aid = `gb-auth-${idx}`;
+      store.createAgent({
+        id: aid,
+        name: `GB Auth ${idx}`,
+        transport: "webhook",
+        webhook_url: "https://cursor.example.com/automations/hook",
+        webhook_secret: secret,
+        webhook_header: headerName,
+      });
+      const captured = [];
+      const disp = new WebhookDispatcher(store, {
+        fetchFn: async (_url, opts) => {
+          captured.push({ headers: opts.headers, body: opts.body });
+          return { ok: true, status: 200 };
+        },
+        hubUrlResolver: () => "https://hub.example.com",
+      });
+      const res = await disp.testAgentWebhook(aid);
+      if (expectedHeader === undefined) {
+        assert.equal(res.ok, false);
+        assert.equal(captured.length, 0, "仅粘贴前缀时不得发送未鉴权请求");
+        continue;
+      }
+      assert.equal(res.ok, true);
+      assert.equal(captured.length, 1);
+      const authKeys = Object.keys(captured[0].headers).filter((k) => k.toLowerCase() === "authorization");
+      assert.deepEqual(authKeys, [headerName], `应仅发出单一 Authorization 头 (${JSON.stringify(secret)})`);
+      assert.equal(captured[0].headers[headerName], expectedHeader, `secret=${JSON.stringify(secret)}`);
+      assert.equal(
+        captured[0].headers["X-A2A-Signature"],
+        signWebhookPayload(secret, captured[0].body),
+        `应保留 X-A2A-Signature (${JSON.stringify(secret)})`
+      );
+    }
 
     store.close();
   } finally {
