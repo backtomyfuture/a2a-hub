@@ -3,6 +3,17 @@
 import crypto from "node:crypto";
 import { makeHttpError } from "./errors.mjs";
 
+export const RESERVED_AGENT_IDS = new Set(["__hub__", "owner"]);
+export const AGENT_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+// 严格校验 Agent ID：仅允许 [A-Za-z0-9._-]+，排除单独 . / .. 与系统保留字。
+export function isValidAgentId(raw) {
+  if (typeof raw !== "string" || !raw) return false;
+  if (raw === "." || raw === "..") return false;
+  if (RESERVED_AGENT_IDS.has(raw)) return false;
+  return AGENT_ID_RE.test(raw);
+}
+
 export function timingSafeEqualStr(a, b) {
   const ha = crypto.createHash("sha256").update(String(a ?? ""), "utf8").digest();
   const hb = crypto.createHash("sha256").update(String(b ?? ""), "utf8").digest();

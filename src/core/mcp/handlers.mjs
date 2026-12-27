@@ -1396,16 +1396,16 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const taskId = String(args.task_id || "").trim();
     const targetId = ctx.agentId;
     const callerGrantId = ctx.rawActor?.oauthGrantId || "";
-    if (targetId) {
-      store.touchAgentSeen(targetId);
-      ctx.wakeChannels?.onAgentSeen?.(targetId);
-    }
 
     if (taskId) {
       const existing = store.getTask(taskId);
       if (!existing) throw makeToolError("任务不存在", "not_found", 404);
       if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
         throw makeToolError("无权以执行方认领此任务", "forbidden", 403);
+      }
+      if (targetId) {
+        store.touchAgentSeen(targetId);
+        ctx.wakeChannels?.onAgentSeen?.(targetId);
       }
       const task = taskService.claimTaskById(taskId, {
         claimant: targetId,
@@ -1419,6 +1419,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       return { ok: true, task };
     }
 
+    if (targetId) {
+      store.touchAgentSeen(targetId);
+      ctx.wakeChannels?.onAgentSeen?.(targetId);
+    }
     const task = taskService.claimNext({
       agentIds: [targetId],
       claimant: targetId,

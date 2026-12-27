@@ -137,7 +137,7 @@ function actorFromDbMatch(dbMatch) {
 
 export function resolveRequestActor(
   req,
-  { ownerToken = "", store, serverSecret = "", now = Date.now() } = {}
+  { ownerToken = "", store, serverSecret = "", now = Date.now(), recordOAuthUsage = true } = {}
 ) {
   const headerBearer = extractHeaderBearer(req);
   if (headerBearer) {
@@ -146,7 +146,7 @@ export function resolveRequestActor(
     }
     if (headerBearer.startsWith("ah_oa_")) {
       const oaMatch = typeof store?.authenticateOAuthAccessToken === "function"
-        ? store.authenticateOAuthAccessToken(headerBearer, now)
+        ? store.authenticateOAuthAccessToken(headerBearer, now, { recordUsage: recordOAuthUsage })
         : null;
       if (oaMatch?.ok) {
         const actor = actorFromDbMatch(oaMatch);
