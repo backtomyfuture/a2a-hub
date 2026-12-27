@@ -3162,12 +3162,12 @@ a.activity-evidence-chip:hover {
 }
 
 .tr-requirement {
-  padding: 12px 14px;
+  padding: 9px 12px;
   border-radius: 9px;
   background: var(--bg);
   border: 1px solid var(--border);
 }
-.tr-req-body { font-size: 13px; }
+.tr-req-body { font-size: 12.5px; line-height: 1.45; }
 
 /* 顶部唯一「待你处理」区 */
 .tr-action-zone {
@@ -3347,6 +3347,15 @@ a.activity-evidence-chip:hover {
   text-decoration: none;
 }
 .tr-deliv-chip:hover { border-color: var(--primary); }
+.tr-links-toggle {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  height: auto;
+  border-radius: 999px;
+  border: 1px dashed var(--border-strong);
+  color: var(--primary);
+}
+.tr-links-toggle:hover { border-color: var(--primary); }
 .tr-limitation-notice {
   font-size: 12px;
   color: var(--warning);
@@ -3372,7 +3381,11 @@ a.activity-evidence-chip:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+}
+.tr-opinion-toggle {
+  margin-left: auto;
 }
 .tr-opinion-body { font-size: 13px; }
 .tr-cause-line { font-size: 13px; color: var(--danger); font-weight: 500; }
@@ -3601,12 +3614,14 @@ a.activity-evidence-chip:hover {
   border: 1px solid var(--border);
 }
 .tr-proc-tag.is-sub-start,
+.tr-proc-tag.is-sub-group,
 .tr-proc-tag.is-todo {
   background: var(--primary-soft);
   color: var(--primary);
   border-color: color-mix(in srgb, var(--primary) 26%, transparent);
 }
-.tr-proc-tag.is-sub-done {
+.tr-proc-tag.is-sub-done,
+.tr-proc-tag.is-sub-group-done {
   background: var(--success-soft);
   color: var(--success);
   border-color: color-mix(in srgb, var(--success) 26%, transparent);
@@ -3654,10 +3669,18 @@ a.activity-evidence-chip:hover {
   font-size: 11.5px;
   height: auto;
 }
-.tr-reply-expand-bar {
+.tr-proc-preview-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  padding-top: 2px;
+}
+.tr-detail-label-row {
   display: flex;
-  justify-content: flex-start;
-  padding-top: 4px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 .tr-live-act-line {
   display: flex;
@@ -5349,4 +5372,14 @@ a.activity-evidence-chip:hover {
     flex: 1 1 100%;
     min-width: 0;
   }
+}
+
+/* 限制纯文本预览的实际行数，展开后使用原有 Markdown 排版。 */
+.tr-text-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--preview-lines);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
 }

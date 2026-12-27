@@ -1,9 +1,9 @@
-// T3 Code 中间协作过程显示优化回归测试：
-// 1. ISO 时间戳格式化、实时进度条最新活动排序与 bare stage 占位词过滤（消灭 NaN天前与进度卡死）；
-// 2. 单节点直派（如 Muse -> T3 Code 整包编排）默认直接在「协作过程」呈现子任务与阶段进展时间线、长答复折叠与过程条数徽章；
-// 3. 多节点协作折叠态摘要、Depth 2 过程置顶与重复需求/答复折叠、里程碑标签区分与跨批顺序号去重；
-// 4. SSE task.activities_updated 对运行中节点与单节点终态晚到摘录实时刷新，同时保持多节点未展开旧节点零多余请求；
-// 5. 英文（en）界面下 T3 过程预览、里程碑与时间线零中文泄漏。
+// T3 Code 中间协作过程与长回复展示优化回归测试：
+// 1. ISO 时间戳格式化、实时进度条最新活动排序、bare stage 占位词过滤与默认隐藏技术路径；
+// 2. 单节点直派（Muse -> T3 Code #75 场景）：长 Markdown 安全预览 + 单一展开入口 + >3 链接折叠 + 附件直达 + 正常子任务启停汇为一行 + 完整时间线保留原名与时间；
+// 3. 统一纯展示分类：无标题/同名不猜比例、计划进度只保留最新、失败中断/发现/审批/追问/纠偏不受普通条数裁切、异常不露技术路径、运行最近 3 / 完成最近 6；
+// 4. 按来源逐项去重（零重复折叠全文）、独立 workflow.final_summary / 不同任务 / 空回执 / 部分失败 / 活跃态不可吞、同助手多轮不误标多人并行；
+// 5. SSE 重绘保展开/草稿/滚动、链预取 100 不作精确总数、区分加载不全与采集不全且无写死 10 条提示、单根晚到精准刷新与英文零中文泄漏。
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -11,7 +11,13 @@ import { api } from "../src/web/api.js";
 import { renderThreadDetailView } from "../src/web/components/thread-process.js";
 import { initLocale, setLocale } from "../src/web/i18n.js";
 import { store } from "../src/web/state.js";
-import { buildThreadViewModel, classifyProcessActivity } from "../src/web/thread-view-model.js";
+import {
+  buildMarkdownPreview,
+  buildNodeProcessDisplayModel,
+  buildThreadViewModel,
+  classifyProcessActivity,
+  hideTechnicalPaths,
+} from "../src/web/thread-view-model.js";
 import { formatClockTime, formatDateTime, formatRelativeTime } from "../src/web/utils.js";
 import {
   invalidateTaskActivitiesCache,
@@ -53,13 +59,22 @@ function makeIssue75Fixture() {
     ["mac-mini--t3", { id: "mac-mini--t3", name: "T3 Code", kind: "device-worker", device_id: "mac-mini", device_name: "mac-mini", platform: "t3", worker_key: "t3", online: true }],
     ["muse", { id: "muse", name: "Muse", role: "leader", online: true }],
   ]);
-  const longReport = [
+  const longLines = [
     "# Issue #75 多租户托管云服务实施方案",
     "",
     "**结论：建议推进托管云服务，保留现有个人版架构，通过同仓独立托管层实现多租户。**",
     "",
-    ...Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 段详细架构设计与压测分析内容，说明每个模块的边界与验收指标。`),
-  ].join("\n");
+  ];
+  for (let i = 1; i <= 287; i += 1) {
+    longLines.push(`- 第 ${i} 行设计细节与验收指标核对。`);
+  }
+  const longReport = longLines.join("\n");
+  const githubLinks = Array.from({ length: 5 }, (_, i) => ({
+    title: `Ref PR #${240 + i}`,
+    url: `https://github.com/example/a2a-hub/pull/${240 + i}`,
+    type: "pr",
+    number: 240 + i,
+  }));
   const task = {
     id: "tsk_issue75",
     root_task_id: "tsk_issue75",
@@ -74,9 +89,16 @@ function makeIssue75Fixture() {
     claimed_at: Date.parse("2026-12-26T12:29:44.474Z"),
     completed_at: Date.parse("2026-12-26T12:43:00.631Z"),
     progress: { stage: "running" },
+    deliverables: [
+      ...githubLinks,
+      { title: "架构图.md", uri: "hub://files/0123456789abcdef" },
+    ],
     receipt: {
       summary: longReport.slice(0, 240),
       text: longReport,
+      attachments: [
+        { id: "abcdef0123456789", uri: "hub://files/abcdef0123456789", name: "rollout-plan.pdf", mime: "application/pdf", attachment_role: "deliverable" },
+      ],
       data: {
         worker_key: "t3",
         thread_link: "https://app.t3.codes/threads/env-1/thr-1",
@@ -149,6 +171,27 @@ function makeIssue75Fixture() {
       body: "Muse 使用持续长轮询，用户即使关掉控制台也可能一直占用热池。",
       created_at: "2026-12-26T12:34:38.731Z",
     },
+    {
+      id: 10, task_id: task.id, actor_id: "mac-mini--t3", kind: "system",
+      source_type: "runtime_transcript",
+      transcript_meta: { seq: 3, time_source: "message" },
+      body: "已核对 src/web/views/threads.js:42 与边界文档，确认零构建约束。",
+      created_at: "2026-12-26T12:36:12.000Z",
+    },
+    {
+      id: 11, task_id: task.id, actor_id: "mac-mini--t3", kind: "system",
+      source_type: "runtime_transcript",
+      transcript_meta: { seq: 4, time_source: "message" },
+      body: "测试矩阵已覆盖租户隔离、登录流转和回滚路径。",
+      created_at: "2026-12-26T12:39:05.000Z",
+    },
+    {
+      id: 12, task_id: task.id, actor_id: "mac-mini--t3", kind: "system",
+      source_type: "runtime_transcript",
+      transcript_meta: { seq: 5, time_source: "message" },
+      body: "完成最终方案与风险清单整理。",
+      created_at: "2026-12-26T12:41:10.000Z",
+    },
   ];
   return {
     agentMap,
@@ -163,7 +206,7 @@ function makeIssue75Fixture() {
   };
 }
 
-test("ISO 时间戳安全格式化与运行中 liveProgress 排序/占位 stage 过滤（消灭 NaN天前与进度卡死）", () => {
+test("ISO 时间戳安全格式化、运行中 liveProgress 隐藏路径与 bare stage 占位词过滤", () => {
   const isoRecent = new Date(Date.now() - 45_000).toISOString();
   const rel = formatRelativeTime(isoRecent);
   assert.ok(!rel.includes("NaN"), `formatRelativeTime 不得返回 NaN: ${rel}`);
@@ -204,48 +247,81 @@ test("ISO 时间戳安全格式化与运行中 liveProgress 排序/占位 stage 
     { context_id: "ctx_run", title: "调研中", tasks: [workingTask] },
     { agentMap, activitiesByTask: new Map([["tsk_run", acts]]), now: Date.parse("2026-12-26T12:34:00.000Z") }
   );
-  assert.equal(vm.liveProgress.detailLine, "子任务完成：/root/isolation", "顶部实时进度条必须按真实 ISO 时间取最新一条");
+  assert.equal(vm.liveProgress.detailLine, "1 个内部子任务已完成", "顶部实时进度条应汇合子任务启停且隐藏技术路径");
   assert.equal(vm.liveProgress.latestActivityAt, Date.parse("2026-12-26T12:33:10.550Z"));
   const node = vm.processModel.chains[0].stages[0].workerNodes[0];
   assert.equal(node.progressText, "", "裸 stage=running 占位词应过滤");
-  assert.equal(node.shortResult, "子任务完成：/root/isolation", "运行中节点摘要应优先显示最新真实活动而非 running");
+  assert.equal(node.shortResult, "1 个内部子任务已完成", "运行中节点摘要应避免路径刷屏");
 
-  const html = renderThreadDetailView(vm, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
-  assert.ok(!html.includes("NaN天前") && !html.includes("NaNd"), "渲染结果绝不得出现 NaN 相对时间");
-  assert.ok(html.includes("✓ 子任务完成") && html.includes("/root/isolation"));
+  const collapsedHtml = renderThreadDetailView(vm, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(!collapsedHtml.includes("NaN天前") && !collapsedHtml.includes("NaNd"), "渲染结果绝不得出现 NaN 相对时间");
+  assert.ok(!collapsedHtml.includes("/root/isolation"), "默认运行视图不得暴露 /root/isolation 路径");
+  assert.ok(collapsedHtml.includes("1 个内部子任务已完成"));
+
+  // 运行态展开完整时间线：不得同时渲染预览和完整时间线
+  const expandedRunningHtml = renderThreadDetailView(vm, {
+    agentMap,
+    expandedNodeIds: new Set(["tsk_run"]),
+    expandedChainIds: new Set(),
+    renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, new Map(), { compactInNode: true }),
+    getNodeActivityStateFn: () => ({ loaded: true, items: acts, hasMore: false }),
+  });
+  assert.ok(!expandedRunningHtml.includes('data-node-process-preview="tsk_run"'), "展开完整时间线后不得保留预览");
+  assert.ok(expandedRunningHtml.includes('data-node-timeline="tsk_run"') && expandedRunningHtml.includes("/root/isolation"));
 });
 
-test("单节点直派 T3（Issue #75 场景）默认直接展示中间协作时间线、长答复折叠与 Depth 2 去重", () => {
+test("Issue #75 单节点直派：长文安全折叠+单一入口、>3 链接折叠+附件直达、路径隐藏、完整时间线原名保留与零重复折叠全文", () => {
   const { agentMap, detail, activities } = makeIssue75Fixture();
   const vm = buildThreadViewModel(detail, {
     agentMap,
     activitiesByTask: new Map([["tsk_issue75", activities]]),
   });
 
-  // 1) 长答复默认折叠，确保「协作过程」同屏可见
+  // 1) 原始 timeline 绝不被修改
+  const node = vm.processModel.chains[0].stages[0].workerNodes[0];
+  assert.equal(node.timeline.length, 12);
+  assert.ok(node.timeline.some((ev) => ev.body === "子任务启动：/root/isolation"));
+
+  // 2) 长答复默认折叠，且汇总无路径
   assert.equal(vm.resultSection.mode, "direct_reply");
   assert.equal(vm.resultSection.isLong, true);
-  const node = vm.processModel.chains[0].stages[0].workerNodes[0];
   assert.equal(node.processSummary.subagentCount, 3);
-  assert.equal(node.processSummary.excerptCount, 3);
-  assert.equal(node.processSummary.summaryText, "3 个子任务 · 3 条阶段进展");
+  assert.equal(node.processSummary.excerptCount, 6);
+  assert.equal(node.processSummary.summaryText, "3 个内部子任务已完成 · 6 条阶段进展");
 
-  // 2) 默认折叠态（无需点击查看过程）即直接呈现完整时间线与过程条数徽章，且保持 Depth 1 无删除按钮不变量
+  // 3) 默认折叠态
   const defaultHtml = renderThreadDetailView(vm, {
     agentMap,
     expandedNodeIds: new Set(),
     expandedChainIds: new Set(),
     renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, new Map(), { compactInNode: true }),
   });
-  assert.ok(defaultHtml.includes("查看完整答复") && defaultHtml.includes("展开完整答复"), "长直派答复应提供展开全文入口");
-  assert.ok(defaultHtml.includes("查看过程 (9)"), "节点按钮应明确标注过程记录条数");
-  assert.ok(defaultHtml.includes('data-node-process-preview="tsk_issue75"'), "单节点直派应默认直接渲染过程时间线预览");
-  assert.ok(defaultHtml.includes("▶ 子任务启动") && defaultHtml.includes("✓ 子任务完成"), "子任务里程碑应具备清晰状态标识");
-  assert.ok(defaultHtml.includes("/root/isolation") && defaultHtml.includes("/root/onboarding") && defaultHtml.includes("/root/storage"));
-  assert.ok(defaultHtml.includes("我会先核对 #75") && defaultHtml.includes("Muse 使用持续长轮询"));
-  assert.ok(!defaultHtml.includes('data-delete-task="tsk_issue75"'), "未展开 Depth 1 仍不得暴露单任务删除按钮");
+  assert.equal((defaultHtml.match(/data-toggle-full-reply=/g) || []).length, 1, "长直派答复必须只有单一展开入口");
+  assert.equal((defaultHtml.match(/data-open-process="tsk_issue75"/g) || []).length, 1, "单节点只能有一个完整时间线开关");
+  assert.ok(defaultHtml.includes("查看完整时间线 (12)"));
+  assert.equal(defaultHtml.split("3 个内部子任务已完成").length - 1, 1, "3 组正常 /root/* 子任务启停应汇为 1 行");
+  assert.ok(!defaultHtml.includes("/root/isolation") && !defaultHtml.includes("/root/onboarding") && !defaultHtml.includes("/root/storage"), "默认视图必须隐藏 /root/* 路径");
+  assert.ok(!defaultHtml.includes("src/web/views/threads.js:42"), "阶段进展中的技术路径应默认隐藏");
+  assert.ok(defaultHtml.includes("同仓 cloud/") && defaultHtml.includes("确认零构建约束"), "隐藏路径时必须保留有效进展");
+  assert.ok(defaultHtml.includes("Muse 使用持续长轮询") && defaultHtml.includes("完成最终方案与风险清单整理"));
 
-  // 3) 展开 Depth 2：执行过程置顶、重复需求与 5600 字全文收进折叠区、无跨批撞号「顺序 #1/#2」
+  // >3 链接展示 2 条 + 展开其余 3 条链接；真实附件（hub://files 与 deliverable attachment）始终直达
+  assert.ok(defaultHtml.includes("Ref PR #240") && defaultHtml.includes("Ref PR #241"));
+  assert.ok(!defaultHtml.includes("Ref PR #242") && !defaultHtml.includes("Ref PR #244"));
+  assert.ok(defaultHtml.includes("展开其余 3 条链接"));
+  assert.ok(defaultHtml.includes("/api/v1/files/0123456789abcdef") && defaultHtml.includes("rollout-plan.pdf"), "真实附件必须直达");
+  assert.ok(!defaultHtml.includes('data-delete-task="tsk_issue75"'), "未展开 Depth 1 不得暴露单任务删除按钮");
+
+  // 展开 >3 链接后 5 条全部可见
+  const linksOpenHtml = renderThreadDetailView(vm, {
+    agentMap,
+    expandedNodeIds: new Set(),
+    expandedChainIds: new Set(),
+    isLinksExpandedFn: (k) => k === "links:result:tsk_issue75",
+  });
+  assert.ok(linksOpenHtml.includes("Ref PR #244") && linksOpenHtml.includes("收起链接"));
+
+  // 4) 展开 Depth 2：不保留预览、不重复生成「原始任务与完整回执」、不重复链接/附件/结构化结果、保留运行信息与原始事件/原名/时间
   const expandedHtml = renderThreadDetailView(vm, {
     agentMap,
     expandedNodeIds: new Set(["tsk_issue75"]),
@@ -253,14 +329,18 @@ test("单节点直派 T3（Issue #75 场景）默认直接展示中间协作时�
     renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, new Map(), { compactInNode: true }),
     getNodeActivityStateFn: () => ({ loaded: true, items: activities, hasMore: false }),
   });
-  assert.ok(expandedHtml.includes("收起过程 (9)"));
-  const timelineIdx = expandedHtml.indexOf('data-node-timeline="tsk_issue75"');
-  const foldedReplyIdx = expandedHtml.indexOf("原始任务与完整回执");
-  assert.ok(timelineIdx > 0 && foldedReplyIdx > timelineIdx, "Depth 2 应先呈现执行过程，再将重复的原任务/完整回执收进次级折叠");
-  assert.ok(expandedHtml.includes("pill-milestone") && expandedHtml.includes("pill-milestone-done"), "Depth 2 应区分里程碑与普通摘录标签");
+  assert.ok(!expandedHtml.includes('data-node-process-preview="tsk_issue75"'), "展开后不应同时渲染预览和完整时间线");
+  assert.ok(expandedHtml.includes("收起完整时间线 (12)"));
+  assert.ok(expandedHtml.includes('data-node-timeline="tsk_issue75"'));
+  assert.ok(!expandedHtml.includes("原始任务与完整回执"), "不得生成重复折叠全文");
+  assert.equal((expandedHtml.match(/data-attachment-chip/g) || []).length, 1, "顶部附件芯片只渲染 1 次，不在节点详情重复渲染");
+  assert.equal((expandedHtml.match(/href="\/api\/v1\/files\/0123456789abcdef"/g) || []).length, 1, "hub://files 链接只渲染 1 次，不在节点详情重复渲染");
+  assert.ok(expandedHtml.includes("运行信息"), "必须保留运行信息折叠区");
+  assert.ok(expandedHtml.includes("/root/isolation") && expandedHtml.includes("/root/onboarding") && expandedHtml.includes("/root/storage"), "完整时间线仍须保留原名");
+  assert.ok(expandedHtml.includes("pill-milestone") && expandedHtml.includes("pill-milestone-done"));
   assert.ok(!expandedHtml.includes("顺序 #1"), "有准确消息时间戳时不应展示跨批撞号的顺序号");
 
-  // 4) captured（无原时间戳）仍严格保留「顺序 #N · 采集于」契约
+  // 5) captured（无原时间戳）仍严格保留「顺序 #N · 采集于」契约
   const capturedHtml = renderActivityItem({
     id: 99,
     task_id: "tsk_cap",
@@ -275,7 +355,171 @@ test("单节点直派 T3（Issue #75 场景）默认直接展示中间协作时�
   assert.ok(capturedHtml.includes("助手执行过程摘录"));
 });
 
-test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼顾单节点/运行中与多节点零浪费", async () => {
+test("统一纯展示分类：无标题/同名不猜比例、计划只留最新、关键事件不裁切、异常不露路径、运行3完成6", () => {
+  // 1) Markdown 安全预览不硬切代码块/链接/粗体
+  const mdCode = [
+    "结论说明",
+    "```js",
+    "const a = 1;",
+    "const b = 2;",
+    "const c = 3;",
+    "const d = 4;",
+    "const e = 5;",
+    "```",
+  ].join("\n");
+  const codePrev = buildMarkdownPreview(mdCode, { maxLines: 4, maxChars: 120 });
+  assert.equal(codePrev.isLong, true);
+  assert.equal((codePrev.preview.match(/```/g) || []).length % 2, 0, "代码块围栏必须成对闭合");
+
+  const mdLink = "首段文字说明 " + "非常长的正文".repeat(30) + " [秘密后置链接](https://example.com/hidden)";
+  const linkPrev = buildMarkdownPreview(mdLink, { maxLines: 4, maxChars: 160 });
+  assert.equal(linkPrev.isLong, true);
+  assert.ok(!linkPrev.preview.includes("https://example.com/hidden"), "超出折叠行数的链接不得留在折叠 DOM 中成为隐藏可聚焦元素");
+
+  // 2) hideTechnicalPaths 保留日期、分数、缩写和 URL
+  assert.equal(hideTechnicalPaths("比对 A/B/C，核对 CI/CD/QA 门禁"), "比对 A/B/C，核对 CI/CD/QA 门禁");
+  assert.equal(hideTechnicalPaths("2026/12/27 完成 2/4 项，详见 https://github.com/a/b/issues/75"), "2026/12/27 完成 2/4 项，详见 https://github.com/a/b/issues/75");
+
+  // 3) 无标题 / 同名重复子任务绝不猜比例
+  const unnamedModel = buildNodeProcessDisplayModel([
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务启动" }, timeMs: 1 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务启动" }, timeMs: 2 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务完成" }, timeMs: 3 },
+  ]);
+  assert.equal(unnamedModel.subagentSummary.unambiguous, false);
+  assert.ok(!unnamedModel.subagentSummary.text.includes("/"), "无标题子任务不得猜测 X/Y 比例");
+  assert.equal(unnamedModel.subagentSummary.text, "子任务动态：2 次启动 · 1 次完成");
+
+  const dupModel = buildNodeProcessDisplayModel([
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务启动：worker" }, timeMs: 1 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务启动：worker" }, timeMs: 2 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务完成：worker" }, timeMs: 3 },
+  ]);
+  assert.equal(dupModel.subagentSummary.unambiguous, false);
+  assert.ok(!dupModel.subagentSummary.text.includes("/"), "同名重复子任务不得猜测 X/Y 比例");
+
+  // 4) 合并计划只保留最新；失败中断/发现/审批/追问/纠偏不受普通条数裁切；异常不露技术路径；运行最近 3 / 完成最近 6
+  const mixedTimeline = [
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "计划进度（1/4）：进行中「第一步」" }, timeMs: 10 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "计划进度（3/4）：进行中「第三步」" }, timeMs: 20 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务失败：/root/secret-worker" }, timeMs: 25 },
+    { source: "activity", raw: { source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务中断：/Users/alice/app/job.mjs" }, timeMs: 26 },
+    { source: "activity", raw: { kind: "finding", body: "早先关键发现：并发竞争" }, timeMs: 27 },
+    { source: "message", kind: "auth_request", body: "需要审批执行清理", timeMs: 28 },
+    { source: "message", kind: "question", body: "请确认目标分支", timeMs: 29 },
+    { source: "message", kind: "steer", body: "请先跑边界测试", timeMs: 30 },
+    ...Array.from({ length: 8 }, (_, i) => ({
+      source: "activity",
+      raw: { source_type: "runtime_transcript", body: `普通进展 ${i + 1}` },
+      timeMs: 100 + i,
+    })),
+  ];
+  const activeDisp = buildNodeProcessDisplayModel(mixedTimeline, { isActive: true });
+  assert.equal(activeDisp.latestTodo.text, "计划进度（3/4）：进行中「第三步」", "计划进度只保留最新");
+  assert.equal(activeDisp.ordinaryEvents.length, 3, "运行态普通进展保留最近 3 条");
+  assert.equal(activeDisp.hiddenOrdinaryCount, 5);
+  assert.deepEqual(activeDisp.ordinaryEvents.map((e) => e.text), ["普通进展 6", "普通进展 7", "普通进展 8"]);
+  const activeJoined = activeDisp.displayItems.map((e) => e.text).join("\n");
+  assert.ok(!activeJoined.includes("第一步"), "旧计划进度应被合并隐藏");
+  assert.ok(!activeJoined.includes("/root/secret-worker") && !activeJoined.includes("/Users/alice/app/job.mjs"), "异常不得露出技术路径");
+  for (const mustKeep of ["子任务执行失败", "子任务执行中断", "早先关键发现：并发竞争", "需要审批执行清理", "请确认目标分支", "请先跑边界测试"]) {
+    assert.ok(activeJoined.includes(mustKeep), `关键事件不得被普通条数裁切: ${mustKeep}`);
+  }
+
+  const doneDisp = buildNodeProcessDisplayModel(mixedTimeline, { isActive: false });
+  assert.equal(doneDisp.ordinaryEvents.length, 6, "完成态单节点普通进展保留最近 6 条");
+  assert.equal(doneDisp.hiddenOrdinaryCount, 2);
+});
+
+test("按来源去重边界：独立 workflow.final_summary、空回执、不同任务、同助手多轮不误标并行、意见独立展开与 100+ 预取提示", () => {
+  const agentMap = new Map([
+    ["w-1", { id: "w-1", name: "助手甲", online: true }],
+    ["w-2", { id: "w-2", name: "助手乙", online: true }],
+  ]);
+
+  // 1) 同助手多轮不得误标多人并行
+  const sameAgentMulti = buildThreadViewModel({
+    context_id: "ctx_same_agent",
+    title: "同助手两轮",
+    tasks: [
+      { id: "r1", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { text: "第一轮独立交付" } },
+      { id: "r2", to_agent_id: "w-1", state: "completed", created_at: 3000, completed_at: 4000, receipt: { text: "第二轮最终交付" } },
+    ],
+  }, { agentMap });
+  assert.equal(sameAgentMulti.header.threadMode, "direct", "同助手多轮不得误判为 fanout 并行");
+  const sameHtml = renderThreadDetailView(sameAgentMulti, { agentMap, expandedNodeIds: new Set(["r1", "r2"]), expandedChainIds: new Set() });
+  assert.ok(!sameHtml.includes("独立意见") && !sameHtml.includes("并行成员执行"));
+  assert.ok(sameHtml.includes("第一轮独立交付"), "不同任务（旧轮次）内容不可被吞");
+
+  // 2) 独立 workflow.final_summary 不可吞掉原任务回执
+  const wfIndependent = buildThreadViewModel({
+    context_id: "ctx_wf_ind",
+    title: "独立总结流程",
+    workflow_run: {
+      id: "wf_ind",
+      playbook_name: "评审",
+      status: "completed",
+      final_summary: "独立总览结论：建议合入",
+      steps: [{ name: "执行" }],
+      step_states: [{ status: "completed", task_ids: ["tw_1"] }],
+    },
+    tasks: [
+      { id: "tw_1", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { text: "执行节点详细报告" } },
+    ],
+  }, { agentMap });
+  const wfHtml = renderThreadDetailView(wfIndependent, { agentMap, expandedNodeIds: new Set(["tw_1"]), expandedChainIds: new Set() });
+  assert.ok(wfHtml.includes("独立总览结论：建议合入") && wfHtml.includes("执行节点详细报告"), "独立 workflow.final_summary 不可吞原任务回执");
+
+  // 3) 多人独立意见各自独立折叠/展开，互不影响
+  const longA = Array.from({ length: 10 }, (_, i) => `甲意见第 ${i + 1} 行`).join("\n");
+  const longB = Array.from({ length: 10 }, (_, i) => `乙意见第 ${i + 1} 行`).join("\n");
+  const fanoutVm = buildThreadViewModel({
+    context_id: "ctx_fanout_ind",
+    title: "双人意见",
+    tasks: [
+      { id: "op_a", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { text: longA } },
+      { id: "op_b", to_agent_id: "w-2", state: "completed", created_at: 1100, completed_at: 2100, receipt: { text: longB } },
+    ],
+  }, { agentMap });
+  const fanoutHtml = renderThreadDetailView(fanoutVm, {
+    agentMap,
+    expandedNodeIds: new Set(),
+    expandedChainIds: new Set(),
+    isReplyExpandedFn: (key) => key === "opinion:op_a",
+  });
+  assert.ok(fanoutHtml.includes("甲意见第 10 行"), "展开甲意见应显示甲全文");
+  assert.ok(!fanoutHtml.includes("乙意见第 10 行"), "乙意见必须保持独立折叠");
+
+  // 4) 区分加载不全（100+ 预取）与采集不全，且不得出现写死的「10 条上限」
+  const partialVm = buildThreadViewModel({
+    context_id: "ctx_partial_dist",
+    title: "部分加载与采集",
+    tasks: [{ id: "tp_1", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { text: "完成" } }],
+  }, {
+    agentMap,
+    activitiesByTask: new Map([[
+      "tp_1",
+      [{
+        id: 1, task_id: "tp_1", actor_id: "w-1", kind: "system",
+        source_type: "runtime_transcript",
+        transcript_meta: { seq: 0, time_source: "message", partial: true },
+        body: "阶段一",
+        created_at: "2026-12-26T12:00:00.000Z",
+      }],
+    ]]),
+  });
+  const partialHtml = renderThreadDetailView(partialVm, {
+    agentMap,
+    expandedNodeIds: new Set(["tp_1"]),
+    expandedChainIds: new Set(),
+    renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, new Map(), { compactInNode: true }),
+    getNodeActivityStateFn: () => ({ loaded: false, loading: false, hasMore: false, partial: false, error: "", prefetchTruncated: true }),
+  });
+  assert.ok(partialHtml.includes("加载不全") && partialHtml.includes("采集不全"), "必须同时明确区分加载不全与采集不全");
+  assert.ok(!partialHtml.includes("10 条上限") && !partialHtml.includes("10-item cap"), "不得再出现写死 10 条上限的错误提示");
+});
+
+test("多节点紧凑预览、链预取 100+ 标记、单根晚到精准刷新（不批量重取旧根）与 SSE 重绘保态", async () => {
   const { agentMap, activities } = makeIssue75Fixture();
   const multiDetail = {
     context_id: "ctx_multi",
@@ -294,12 +538,15 @@ test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼
     agentMap,
     expandedNodeIds: new Set(),
     expandedChainIds: new Set(),
+    getNodeActivityStateFn: (tid) => (tid === "t_a" ? { loaded: false, prefetchTruncated: true } : null),
   });
   assert.ok(htmlMulti.includes("tr-node-proc-preview is-compact"), "多节点折叠态应使用紧凑预览模式");
-  assert.ok(htmlMulti.includes("3 个子任务 · 3 条阶段进展") && htmlMulti.includes("查看过程 (9)"));
-  assert.ok(htmlMulti.includes("展开全部（9）→"));
+  assert.ok(htmlMulti.includes("3 个内部子任务已完成 · 6 条阶段进展"));
+  assert.ok(htmlMulti.includes("查看完整时间线 (12+)"), "链预取达 100 条上限时不得把数量当成精确总数");
+  assert.ok(!htmlMulti.includes("/root/isolation"), "多节点紧凑预览同样不得暴露路径");
+  assert.equal((htmlMulti.match(/data-open-process="t_a"/g) || []).length, 1, "单节点只应有 1 个完整时间线开关");
 
-  // SSE invalidateTaskActivitiesCache 实时刷新回归：
+  // SSE invalidateTaskActivitiesCache 实时刷新回归 + 100 条链预取不作精确总数：
   const origGetTaskActivities = api.getTaskActivities;
   const origListThreads = api.listThreads;
   const origGetThread = api.getThread;
@@ -309,9 +556,11 @@ test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼
     selectedThreadId: store.selectedThreadId,
     selectedThreadDetail: store.selectedThreadDetail,
     threadExpandedNodes: store.threadExpandedNodes,
+    threadExpandedReply: store.threadExpandedReply,
+    threadExpandedLinks: store.threadExpandedLinks,
   };
   const fetched = [];
-  let serverActs = activities.slice(0, 3);
+  let serverActs = activities.slice(0, 6);
   try {
     resetThreadsViewState();
     const singleTask = {
@@ -332,6 +581,8 @@ test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼
       selectedThreadId: "ctx_single_sse",
       selectedThreadDetail: { context_id: "ctx_single_sse", title: singleTask.title, tasks: [singleTask] },
       threadExpandedNodes: {},
+      threadExpandedReply: { ctx_single_sse: ["result:tsk_single_sse"] },
+      threadExpandedLinks: { ctx_single_sse: ["links:result:tsk_single_sse"] },
     });
     api.listThreads = async () => ({ threads: [], next_cursor: null, has_more: false });
     api.getThread = async () => ({ thread: store.selectedThreadDetail });
@@ -344,9 +595,9 @@ test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼
     renderThreadsView(el);
     await waitFor(() => fetched.length >= 1, { label: "initial prefetch" });
     renderThreadsView(el);
-    assert.ok(el.innerHTML.includes("查看过程 (3)"));
+    assert.ok(el.innerHTML.includes("查看完整时间线 (6)"));
 
-    // 模拟任务刚完成 1 秒后终态摘录异步落库，推送 task.activities_updated（此时节点未展开）
+    // 晚到摘录 SSE 自动刷新并保留独立展开状态
     serverActs = activities;
     fetched.length = 0;
     invalidateTaskActivitiesCache({ taskId: "tsk_single_sse", contextId: "ctx_single_sse" });
@@ -354,8 +605,66 @@ test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼
       label: "single-node late transcript auto refresh",
     });
     renderThreadsView(el);
-    assert.ok(el.innerHTML.includes("查看过程 (9)"), "单节点未展开时收到晚到摘录 SSE 应自动刷新可见时间线");
+    assert.ok(el.innerHTML.includes("查看完整时间线 (12)"), "单节点未展开时收到晚到摘录 SSE 应自动刷新可见时间线");
     assert.ok(el.innerHTML.includes("Muse 使用持续长轮询"));
+    assert.deepEqual(store.threadExpandedReply.ctx_single_sse, ["result:tsk_single_sse"]);
+    assert.deepEqual(store.threadExpandedLinks.ctx_single_sse, ["links:result:tsk_single_sse"]);
+
+    // 第一次刷新已取旧快照且仍在途，两次通知应只补读一次。
+    const normalRead = api.getTaskActivities;
+    const blocked = Promise.withResolvers();
+    let reads = 0;
+    api.getTaskActivities = async (...args) => {
+      const snapshot = await normalRead(...args);
+      if (++reads === 1) await blocked.promise;
+      return snapshot;
+    };
+    serverActs = activities.slice(0, 6);
+    const update = { taskId: singleTask.id, contextId: singleTask.context_id };
+    invalidateTaskActivitiesCache(update);
+    await waitFor(() => reads === 1);
+    serverActs = activities;
+    invalidateTaskActivitiesCache(update);
+    invalidateTaskActivitiesCache(update);
+    blocked.resolve();
+    await waitFor(() => reads === 2);
+    renderThreadsView(el);
+    assert.ok(el.innerHTML.includes("查看完整时间线 (12)"));
+    assert.equal(reads, 2);
+    api.getTaskActivities = normalRead;
+
+    // 链预取返回正好 100 条时必须标 100+ 而非精确总数 100
+    resetThreadsViewState();
+    serverActs = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      task_id: "tsk_single_sse",
+      actor_id: "mac-mini--t3",
+      kind: "progress",
+      body: `步骤 ${i + 1}`,
+      created_at: new Date(1700000000000 + i * 1000).toISOString(),
+    }));
+    fetched.length = 0;
+    renderThreadsView(el);
+    await waitFor(() => fetched.length >= 1, { label: "100-item chain prefetch" });
+    renderThreadsView(el);
+    assert.ok(el.innerHTML.includes("查看完整时间线 (100+)"), "链预取 100 条不得视为精确总数");
+
+    // 多根线程：运行中节点收到晚到更新时仅刷新该节点所属 root，绝不批量重取隐藏旧根
+    resetThreadsViewState();
+    const oldRoot = { id: "tsk_old_done", root_task_id: "tsk_old_done", context_id: "ctx_two_roots", title: "旧完成", to_agent_id: "mac-mini--t3", state: "completed", created_at: 1700000000000, completed_at: 1700000001000, receipt: { text: "ok" }, messages: [] };
+    const runRoot = { id: "tsk_live_root", root_task_id: "tsk_live_root", context_id: "ctx_two_roots", title: "运行中", to_agent_id: "mac-mini--t3", state: "working", created_at: 1700000002000, messages: [] };
+    store.selectedThreadId = "ctx_two_roots";
+    store.selectedThreadDetail = { context_id: "ctx_two_roots", title: "双根", tasks: [oldRoot, runRoot] };
+    store.threadExpandedNodes = {};
+    serverActs = activities.slice(0, 2);
+    fetched.length = 0;
+    renderThreadsView(el);
+    await waitFor(() => fetched.length >= 2, { label: "initial two-root prefetch" });
+    fetched.length = 0;
+    invalidateTaskActivitiesCache({ taskId: "tsk_live_root", contextId: "ctx_two_roots" });
+    await waitFor(() => fetched.some((c) => c.tid === "tsk_live_root" && c.scope === "chain"), { label: "single root refresh" });
+    await sleep(25);
+    assert.equal(fetched.some((c) => c.tid === "tsk_old_done"), false, "不得批量重取无关旧根");
   } finally {
     api.getTaskActivities = origGetTaskActivities;
     api.listThreads = origListThreads;
@@ -365,7 +674,7 @@ test("多节点协作折叠态展示紧凑过程摘要，且 SSE 晚到刷新兼
   }
 });
 
-test("英文模式（en）下 T3 过程预览、里程碑本地化与时间线零中文泄漏", () => {
+test("英文模式（en）下 T3 过程预览、链接折叠、里程碑本地化与时间线零中文泄漏", () => {
   initLocale({ hubDefaultLocale: "en" });
   setLocale("en");
   try {
@@ -382,6 +691,7 @@ test("英文模式（en）下 T3 过程预览、里程碑本地化与时间线�
       source: "direct",
       created_at: Date.parse("2026-12-26T12:29:44.086Z"),
       completed_at: Date.parse("2026-12-26T12:43:00.631Z"),
+      deliverables: Array.from({ length: 4 }, (_, i) => ({ title: `PR #${i + 1}`, url: `https://github.com/org/repo/pull/${i + 1}`, type: "pr", number: i + 1 })),
       receipt: { text: Array.from({ length: 18 }, (_, i) => `Section ${i + 1}: Architecture detail paragraph.`).join("\n") },
       messages: [],
     };
@@ -410,7 +720,7 @@ test("英文模式（en）下 T3 过程预览、里程碑本地化与时间线�
       {
         id: 4, task_id: enTask.id, actor_id: "mac-mini--t3", kind: "system",
         source_type: "runtime_transcript",
-        transcript_meta: { seq: 0, time_source: "message" },
+        transcript_meta: { seq: 0, time_source: "message", partial: true },
         body: "Reviewed Issue #75 and verified 1,103 tests passing.",
         created_at: "2026-12-26T12:36:41.697Z",
       },
@@ -427,6 +737,7 @@ test("英文模式（en）下 T3 过程预览、里程碑本地化与时间线�
       expandedNodeIds: new Set(),
       expandedChainIds: new Set(),
       renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, new Map(), { compactInNode: true }),
+      getNodeActivityStateFn: () => ({ loaded: false, prefetchTruncated: true }),
     });
     const htmlExpanded = renderThreadDetailView(vm, {
       agentMap,
@@ -438,9 +749,23 @@ test("英文模式（en）下 T3 过程预览、里程碑本地化与时间线�
     const hanRe = /[\u3400-\u9fff]/;
     assert.equal(hanRe.test(htmlCollapsed), false, `EN collapsed HTML must contain no Chinese: ${htmlCollapsed.match(/[\u3400-\u9fff]+/g)}`);
     assert.equal(hanRe.test(htmlExpanded), false, `EN expanded HTML must contain no Chinese: ${htmlExpanded.match(/[\u3400-\u9fff]+/g)}`);
-    assert.ok(htmlCollapsed.includes("View log (4)") && htmlCollapsed.includes("1 subagent"));
+    assert.ok(htmlCollapsed.includes("Full timeline (4+)") && htmlCollapsed.includes("Subagent events: 1 started · 1 completed") && !htmlCollapsed.includes("1/1 completed") && htmlCollapsed.includes("Show 2 more links"));
+    assert.ok(!htmlCollapsed.includes("/root/isolation"));
     assert.ok(htmlExpanded.includes("Subagent started: /root/isolation"));
+    assert.ok(!htmlExpanded.includes("10-item cap"));
   } finally {
     setLocale("zh-CN");
   }
+});
+
+test("纠偏结果不受普通进展数量限制，不能用最近里程碑的时间冒充进展时间", () => {
+  const events = [
+    { source: "activity", timeMs: 100, raw: { kind: "system", dedupe_key: "sys:steer_result:123", body: "指示已排队" } },
+    ...Array.from({ length: 9 }, (_, i) => ({ source: "activity", timeMs: 200 + i, raw: { kind: "progress", body: "阶段" + i } })),
+    { source: "activity", timeMs: 350, raw: { kind: "system", source_type: "runtime_transcript", transcript_meta: { kind: "milestone" }, body: "子任务启动：/root/test" } },
+  ];
+  const model = buildNodeProcessDisplayModel(events, { isActive: true });
+  assert.ok(model.displayItems.some(item => item.text === "指示已排队"));
+  assert.equal(model.latestMeaningfulText, "阶段8");
+  assert.equal(model.latestMeaningfulAt, 208);
 });

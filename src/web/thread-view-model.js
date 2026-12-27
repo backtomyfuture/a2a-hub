@@ -2,6 +2,7 @@
 // 负责把底层线程/任务/活动原始数据投影为三层阅读深度：
 // Depth 1（协作概览）、Depth 2（节点内联详情）、Depth 3（原始执行日志）。
 
+import { stripMarkdown } from "./markdown.js";
 import { isEn, localizeHubSystemText, tr } from "./i18n.js";
 
 const TERMINAL_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
@@ -189,7 +190,7 @@ export function extractStructuredReceiptVM(task) {
     const filtered = {};
     let count = 0;
     for (const [k, v] of Object.entries(r.data)) {
-      if (RECEIPT_META_DATA_KEYS.has(k)) continue;
+      if (RECEIPT_META_DATA_KEYS.has(k) || (!hasDeclaredSchema && r.data.worker_key === "t3" && ["thread_link", "thread_status"].includes(k))) continue;
       if (v === undefined || v === null) continue;
       if (typeof v === "string" && !v.trim()) continue;
       if (Array.isArray(v) && v.length === 0) continue;
@@ -1133,16 +1134,108 @@ export function buildThreadListModel(
   };
 }
 
-function buildTextPreview(text, maxLines = 4, maxChars = 320) {
-  const clean = String(text || "").trim();
-  if (!clean) return { preview: "", isLong: false };
-  const lines = clean.split(/\r?\n/);
-  const clippedLines = lines.slice(0, maxLines).join("\n");
-  if (lines.length > maxLines || clippedLines.length > maxChars) {
-    const base = clippedLines.length > maxChars ? clippedLines.slice(0, maxChars) : clippedLines;
-    return { preview: `${base.trimEnd()}…`, isLong: true };
+// 默认展示路径隐藏与 Markdown 安全预览工具（零 DOM 依赖，供预览/摘要/详情共用）。
+const URL_STASH_RE = /(?:https?:\/\/|mailto:)[^\s<>"'`)\]]+/gi;
+const WIN_ABS_PATH_RE = /(?<![A-Za-z0-9:/_.-])[A-Za-z]:\\[^\s,，。；;：:()（）"'「」【】]+/g;
+const POSIX_KNOWN_ROOT_PATH_RE = /(?<![A-Za-z0-9:/_.-])\/(?:root|home|Users|private|var|tmp|opt|etc|usr|srv|mnt|Volumes|app|workspace|workspaces|repo|work)(?:\/[^\s,，。；;：:()（）"'「」【】]*)?/g;
+const POSIX_MULTI_PATH_RE = /(?<![A-Za-z0-9:/_.-])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+(?::\d+(?::\d+)?)?/g;
+const REL_DOT_HOME_PATH_RE = /(?<![A-Za-z0-9:/_.-])(?:\.{1,2}|~)\/[A-Za-z0-9._/-]+(?::\d+(?::\d+)?)?/g;
+const REPO_MULTI_PATH_RE = /(?<![A-Za-z0-9:/_.-])[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_./:-]+(?::\d+(?::\d+)?)?/g;
+const REPO_FILE_PATH_RE = /(?<![A-Za-z0-9:/_.-])[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|mts|ts|tsx|jsx|json|md|css|html|py|go|rs|sh|yaml|yml|toml|sql|txt|log|env)(?::\d+(?::\d+)?)?/gi;
+const SUBAGENT_PATH_PREFIX_RE = /^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])/;
+const SUBAGENT_KNOWN_DIR_PATH_RE = /(?:^|\/|\\)(?:root|home|Users|private|tmp|var|opt|etc|usr|src|tests|docs|bin|scripts|lib|app|workspace|workspaces)[\\/]/;
+const SUBAGENT_FILE_EXT_PATH_RE = /[\\/].*\.(?:mjs|cjs|js|mts|ts|tsx|jsx|json|md|css|html|py|go|rs|sh|yaml|yml|toml|sql|txt|log|env)(?::\d+)*$/i;
+const SUBAGENT_DEEP_SEG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+$/;
+const HUB_FILE_URI_RE = /^(?:hub:\/\/files\/|(?:https?:\/\/[^/]+)?\/api\/v1\/files\/)([a-f0-9]{16,64})(?:[/?#]|$)/i;
+const HUB_FILE_HEX_ID_RE = /^[a-f0-9]{16,64}$/i;
+
+function getAttachmentDedupKey(att) {
+  if (!att) return "";
+  if (typeof att === "string") {
+    const raw = att.trim();
+    const m = HUB_FILE_URI_RE.exec(raw);
+    return m ? `hub:${m[1].toLowerCase()}` : `str:${raw}`;
   }
-  return { preview: clean, isLong: false };
+  if (typeof att === "object") {
+    for (const c of [att.uri, att.url, att.download_path]) {
+      const m = HUB_FILE_URI_RE.exec(String(c || "").trim());
+      if (m) return `hub:${m[1].toLowerCase()}`;
+    }
+    for (const rawId of [att.id, att.file_id]) {
+      const s = String(rawId || "").trim();
+      if (HUB_FILE_HEX_ID_RE.test(s)) return `hub:${s.toLowerCase()}`;
+    }
+    return String(att.id || att.file_id || att.uri || att.url || att.download_path || "");
+  }
+  return "";
+}
+
+export function isTechnicalPath(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return false;
+  if (SUBAGENT_PATH_PREFIX_RE.test(s)) return true;
+  if (SUBAGENT_KNOWN_DIR_PATH_RE.test(s)) return true;
+  if (SUBAGENT_FILE_EXT_PATH_RE.test(s)) return true;
+  if (SUBAGENT_DEEP_SEG_RE.test(s)) return true;
+  return false;
+}
+
+// 在默认展示层（顶部进度、节点摘要、运行/完成预览、异常提示）隐藏技术路径，保留可读文本与 http(s) URL。
+export function hideTechnicalPaths(rawText) {
+  const input = String(rawText ?? "");
+  if (!input) return "";
+  const stashedUrls = [];
+  const stashUrl = (m) => {
+    const idx = stashedUrls.length;
+    stashedUrls.push(m);
+    return `\u0000URL${idx}\u0000`;
+  };
+  let s = input.replace(URL_STASH_RE, stashUrl);
+  const before = s;
+  s = s
+    .replace(WIN_ABS_PATH_RE, " ")
+    .replace(POSIX_KNOWN_ROOT_PATH_RE, " ")
+    .replace(POSIX_MULTI_PATH_RE, " ")
+    .replace(REL_DOT_HOME_PATH_RE, " ")
+    .replace(REPO_MULTI_PATH_RE, (m) => (/^(?:\d{2,4}\/\d{1,2}\/\d{1,2}|[A-Z]+(?:\/[A-Z]+){2,})$/.test(m) ? m : " "))
+    .replace(REPO_FILE_PATH_RE, " ");
+  if (s !== before) {
+    s = s
+      .replace(/[（(]\s*[)）]/g, "")
+      .replace(/「\s*」/g, "")
+      .replace(/\[\s*\]/g, "")
+      .replace(/''|""/g, "")
+      .replace(/\s+(?:和|与|及|and)\s*(?=[,，。；;、]|$)/gi, "")
+      .replace(/[ \t]+([,，。；;、！？：:])/g, "$1")
+      .replace(/([:：])\s*([,，。；;、]|$)/g, "$2")
+      .replace(/([,，；;、])\s*(?:[,，；;、])+/g, "$1")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/^[ \t,，；;、·:：]+/, "")
+      .replace(/[ \t,，；;、:：]+$/, "")
+      .trim();
+  }
+  return s.replace(/\u0000URL(\d+)\u0000/g, (_, idx) => stashedUrls[Number(idx)] ?? "");
+}
+
+function sanitizeSubagentDisplayName(rawSubject) {
+  const s = String(rawSubject ?? "").trim();
+  if (!s) return "";
+  if (isTechnicalPath(s) && !/\s/.test(s)) return "";
+  const cleaned = hideTechnicalPaths(s).trim();
+  return cleaned && !isTechnicalPath(cleaned) ? cleaned : "";
+}
+
+// 折叠时只显示纯文本，避免截断 Markdown 后留下破损标签或不可见的可聚焦链接。
+export function buildMarkdownPreview(text, { maxLines = 5, maxChars = 220 } = {}) {
+  const clean = String(text || "").trim();
+  if (clean.length <= maxChars && clean.split(/\r?\n/).length <= maxLines) {
+    return { preview: clean, isLong: false };
+  }
+  const lines = clean.slice(0, 4096).split(/\r?\n/).filter(line => line.trim());
+  const plain = stripMarkdown(lines.slice(0, maxLines).join("\n")) || clean.slice(0, maxChars);
+  const chars = Array.from(plain);
+  const preview = chars.slice(0, maxChars).join("").trimEnd();
+  return { preview: preview + (lines.length > maxLines || chars.length > maxChars || clean.length > 4096 ? "…" : ""), isLong: true };
 }
 
 function isRedundantWithTitle(title, reqText) {
@@ -1220,24 +1313,30 @@ function collectUniqueDeliverables(tasks) {
 }
 
 // 收集非 internal_handoff 的有效回执附件（含 worker_artifact），避免无正文单任务/终态任务丢失交付附件。
-function collectResultAttachments(tasks, existingDeliverables = []) {
+function collectResultAttachmentsWithSources(tasks, existingDeliverables = []) {
   const seen = new Set(
     existingDeliverables
       .filter((d) => d?.kind === "attachment")
-      .map((d) => String(d?.id || d?.file_id || d?.uri || d?.url || d?.name || ""))
+      .map((d) => getAttachmentDedupKey(d))
       .filter(Boolean)
   );
-  const out = [];
+  const attachments = [];
+  const sourceRefs = [];
   for (const t of tasks) {
     const split = splitAttachmentsByRole(t?.receipt?.attachments, "worker_artifact");
     for (const att of [...split.deliverables, ...split.workerArtifacts, ...split.userInput]) {
-      const k = String(att?.id || att?.file_id || att?.uri || att?.url || att?.name || "");
+      const k = getAttachmentDedupKey(att);
       if (k && seen.has(k)) continue;
       if (k) seen.add(k);
-      out.push(att);
+      attachments.push(att);
+      if (t?.id && k) sourceRefs.push({ taskId: t.id, key: k });
     }
   }
-  return out;
+  return { attachments, sourceRefs };
+}
+
+function collectResultAttachments(tasks, existingDeliverables = []) {
+  return collectResultAttachmentsWithSources(tasks, existingDeliverables).attachments;
 }
 
 export function parseMixedTimestampMs(raw) {
@@ -1379,58 +1478,274 @@ export function classifyProcessActivity(item) {
   return { category: "progress", milestoneKind: "", milestoneStatus: "", subject: body };
 }
 
-function buildNodeProcessSummary(timeline = []) {
+const NORMAL_PROGRESS_LIMIT_ACTIVE = 3;
+const NORMAL_PROGRESS_LIMIT_DONE = 6;
+const NORMAL_PROGRESS_LIMIT_COMPACT = 2;
+const PARTIAL_NOTICE_BODY_RE = /^部分过程记录因截断或数量上限未完整保存/;
+
+// 只有成对的启停记录才能证明已完成，缺失结束记录并不能证明仍在运行。
+function formatSubagentGroupSummary({ unambiguous, map, startedCount, completedCount }) {
+  const en = isEn();
+  if (unambiguous && map.size && completedCount === startedCount) {
+    return {
+      allDone: true,
+      text: en ? `${completedCount} internal subtask${completedCount === 1 ? "" : "s"} completed` : `${completedCount} 个内部子任务已完成`,
+    };
+  }
+  const parts = [];
+  if (startedCount) parts.push(en ? `${startedCount} started` : `${startedCount} 次启动`);
+  if (completedCount) parts.push(en ? `${completedCount} completed` : `${completedCount} 次完成`);
+  return {
+    allDone: false,
+    text: en ? `Subagent events: ${parts.join(" · ")}` : `子任务动态：${parts.join(" · ")}`,
+  };
+}
+
+// 统一纯展示分类模型（绝不修改原始 timeline）：
+// - 默认隐藏技术路径（异常同样不露技术路径）；
+// - 正常子任务启停合并为 1 行，无标题或同名重复绝不猜比例；
+// - 计划进度只保留最新 1 条；
+// - 失败中断、发现、审批追问、纠偏与消息事件绝不受普通条数裁切；
+// - 普通进展运行态保留最近 3 条，完成态单节点保留最近 6 条，多节点紧凑态保留最近 2 条。
+export function buildNodeProcessDisplayModel(timeline = [], { isActive = false, isCompact = false } = {}) {
   const list = Array.isArray(timeline) ? timeline : [];
-  const subagentNames = new Set();
-  const completedSubagents = new Set();
-  let subagentEventCount = 0;
+  const subState = {
+    unambiguous: true,
+    map: new Map(), // rawKey -> { started, completed }
+    startedCount: 0,
+    completedCount: 0,
+    hasFailedOrInterrupted: false,
+    latestTimeMs: null,
+    earliestOrder: Infinity,
+  };
+  let normalSubEventCount = 0;
   let todoCount = 0;
+  let latestTodo = null;
   let excerptCount = 0;
-  let activityCount = 0;
+  let hasCapturePartial = false;
+  let orderCounter = 0;
+  const criticalEvents = [];
+  const allOrdinary = [];
+
   for (const ev of list) {
-    if (!ev || ev.source !== "activity") continue;
-    activityCount += 1;
-    const info = classifyProcessActivity(ev.raw || ev);
+    if (!ev) continue;
+    const ord = orderCounter++;
+    const tsVal = ev.timeMs !== null && ev.timeMs !== undefined ? ev.timeMs : parseMixedTimestampMs(ev.created_at);
+    if (ev.source === "message") {
+      const kind = String(ev.kind || "msg");
+      const rawBody = kind === "error" ? redactSensitiveDisplayText(ev.body || "") : String(ev.body || "");
+      const localized = kind === "auth_request" || kind === "auth_decision"
+        ? localizeHubSystemText(rawBody)
+        : rawBody;
+      // 机主的原始指令和审批对象需要准确保留。
+      const safeText = localized.trim();
+      const disp = {
+        rowKind: "message",
+        kind,
+        isException: kind === "error" || kind === "cancel",
+        text: kind === "error" ? hideTechnicalPaths(rawBody).trim() || tr("执行出现异常", "Execution error") : safeText,
+        timeMs: tsVal,
+        order: ord,
+        raw: ev,
+      };
+      criticalEvents.push(disp);
+      continue;
+    }
+
+    const rawAct = ev.raw && typeof ev.raw === "object" ? ev.raw : ev;
+    if (rawAct?.transcript_meta?.partial === true) hasCapturePartial = true;
+    const info = classifyProcessActivity(rawAct);
+    const bodyRaw = String(rawAct?.body || "").trim();
+
     if (info.category === "milestone") {
       if (info.milestoneKind === "subagent") {
-        subagentEventCount += 1;
-        if (info.subject) {
-          subagentNames.add(info.subject);
-          if (info.milestoneStatus === "completed") completedSubagents.add(info.subject);
+        if (info.milestoneStatus === "failed" || info.milestoneStatus === "interrupted") {
+          subState.hasFailedOrInterrupted = true;
+          const cleanName = sanitizeSubagentDisplayName(info.subject);
+          const text = info.milestoneStatus === "failed"
+            ? (cleanName
+                ? (isEn() ? `Subagent failed: ${cleanName}` : `子任务失败：${cleanName}`)
+                : tr("子任务执行失败", "Subagent failed"))
+            : (cleanName
+                ? (isEn() ? `Subagent interrupted: ${cleanName}` : `子任务中断：${cleanName}`)
+                : tr("子任务执行中断", "Subagent interrupted"));
+          const disp = {
+            rowKind: info.milestoneStatus === "failed" ? "subagent_fail" : "subagent_interrupt",
+            kind: info.milestoneStatus,
+            isException: true,
+            text,
+            timeMs: tsVal,
+            order: ord,
+            raw: ev,
+          };
+          criticalEvents.push(disp);
+          continue;
         }
-      } else if (info.milestoneKind === "todo") {
-        todoCount += 1;
+        // 正常启动 / 完成
+        normalSubEventCount += 1;
+        if (tsVal !== null && (subState.latestTimeMs === null || tsVal >= subState.latestTimeMs)) {
+          subState.latestTimeMs = tsVal;
+        }
+        if (ord < subState.earliestOrder) subState.earliestOrder = ord;
+        const rawKey = String(info.subject || "").trim();
+        if (info.milestoneStatus === "started") subState.startedCount += 1;
+        else subState.completedCount += 1;
+        if (!rawKey) {
+          subState.unambiguous = false;
+        } else {
+          const prev = subState.map.get(rawKey) || { started: 0, completed: 0 };
+          if (info.milestoneStatus === "started") prev.started += 1;
+          else prev.completed += 1;
+          if (prev.started > 1 || prev.completed > 1) subState.unambiguous = false;
+          subState.map.set(rawKey, prev);
+        }
+        continue;
       }
-    } else if (info.category === "excerpt" || info.category === "finding" || info.category === "progress") {
+      if (info.milestoneKind === "todo") {
+        todoCount += 1;
+        const localizedTodo = localizeHubSystemText(bodyRaw);
+        const cleanTodo = hideTechnicalPaths(localizedTodo).trim() || tr("计划进度已更新", "Plan progress updated");
+        latestTodo = {
+          rowKind: "todo",
+          kind: "todo",
+          isException: false,
+          text: cleanTodo,
+          timeMs: tsVal,
+          order: ord,
+          raw: ev,
+        };
+        continue;
+      }
+    }
+
+    if (rawAct?.source_type === "runtime_transcript" && rawAct?.transcript_meta?.partial === true && PARTIAL_NOTICE_BODY_RE.test(bodyRaw)) {
+      // 采集不全提示已由统一状态提示渲染，不在预览列表里占普通条数位
+      continue;
+    }
+
+    if (info.category === "system" && String(rawAct.dedupe_key || "").startsWith("sys:steer_result:")) {
+      criticalEvents.push({ rowKind: "system", text: localizeHubSystemText(bodyRaw), timeMs: tsVal, order: ord, raw: ev });
+      continue;
+    }
+    if (info.category === "finding") {
       excerptCount += 1;
+      const cleanFinding = hideTechnicalPaths(bodyRaw).trim() || tr("发现新线索（已隐藏技术路径）", "Finding reported (technical path hidden)");
+      const disp = {
+        rowKind: "finding",
+        kind: "finding",
+        isException: false,
+        text: cleanFinding,
+        timeMs: tsVal,
+        order: ord,
+        raw: ev,
+      };
+      criticalEvents.push(disp);
+      continue;
+    }
+
+    // 普通进展 / 摘录 / 系统事件
+    if (info.category === "excerpt" || info.category === "progress") excerptCount += 1;
+    const baseText = info.category === "system" || info.category === "milestone"
+      ? localizeHubSystemText(bodyRaw)
+      : bodyRaw;
+    const cleanText = hideTechnicalPaths(baseText).trim();
+    const disp = {
+      rowKind: info.category === "excerpt" ? "excerpt" : (info.category === "system" ? "system" : "progress"),
+      kind: info.category,
+      isException: false,
+      text: cleanText || tr("阶段进展（已隐藏技术路径）", "Progress update (technical path hidden)"),
+      hasOnlyPath: !cleanText && Boolean(bodyRaw),
+      timeMs: tsVal,
+      order: ord,
+      raw: ev,
+    };
+    allOrdinary.push(disp);
+  }
+
+  let subagentSummary = null;
+  let subagentCount = 0;
+  let completedSubagentCount = 0;
+  if (normalSubEventCount > 0) {
+    if (hasCapturePartial || subState.hasFailedOrInterrupted || [...subState.map.values()].some(v => !v.started)) subState.unambiguous = false;
+    const formatted = formatSubagentGroupSummary(subState);
+    subagentSummary = {
+      rowKind: "subagent_group",
+      unambiguous: subState.unambiguous,
+      allDone: formatted.allDone,
+      total: subState.unambiguous ? subState.map.size : 0,
+      completed: subState.unambiguous ? [...subState.map.values()].filter((v) => v.completed > 0).length : 0,
+      startedCount: subState.startedCount,
+      completedCount: subState.completedCount,
+      hasFailedOrInterrupted: subState.hasFailedOrInterrupted,
+      text: formatted.text,
+      timeMs: subState.latestTimeMs,
+      order: subState.earliestOrder,
+    };
+    if (subState.unambiguous && subState.map.size > 0) {
+      subagentCount = subState.map.size;
+      completedSubagentCount = subagentSummary.completed;
     }
   }
-  const subagentCount = subagentNames.size || (subagentEventCount > 0 ? Math.ceil(subagentEventCount / 2) : 0);
+
+  const ordinaryLimit = isCompact
+    ? NORMAL_PROGRESS_LIMIT_COMPACT
+    : (isActive ? NORMAL_PROGRESS_LIMIT_ACTIVE : NORMAL_PROGRESS_LIMIT_DONE);
+  const ordinaryEvents = allOrdinary.slice(-ordinaryLimit);
+  const hiddenOrdinaryCount = Math.max(0, allOrdinary.length - ordinaryEvents.length);
+
+  // 重要/异常事件 + 裁剪后的普通事件按原始时间序合并，子任务汇总与最新计划置于顶部（每类最多 1 行）
+  const bodyItems = [...criticalEvents, ...ordinaryEvents].sort((a, b) => a.order - b.order);
+  const displayItems = [
+    ...(subagentSummary ? [subagentSummary] : []),
+    ...(latestTodo ? [latestTodo] : []),
+    ...bodyItems,
+  ];
+
+  // 汇总文案（绝不包含技术路径，绝不猜测子任务总数或比例）
   const en = isEn();
-  const parts = [];
-  if (subagentCount > 0) {
-    parts.push(en ? `${subagentCount} ${subagentCount === 1 ? "subagent" : "subagents"}` : `${subagentCount} 个子任务`);
+  const summaryParts = [];
+  if (subagentSummary) {
+    summaryParts.push(subagentSummary.text);
   }
-  if (todoCount > 0) {
-    parts.push(en ? `${todoCount} plan ${todoCount === 1 ? "update" : "updates"}` : `${todoCount} 条计划进度`);
+  if (todoCount > 0 && latestTodo) {
+    summaryParts.push(en ? "1 plan status" : "最新计划进度");
   }
   if (excerptCount > 0) {
-    parts.push(en ? `${excerptCount} stage ${excerptCount === 1 ? "update" : "updates"}` : `${excerptCount} 条阶段进展`);
+    summaryParts.push(en ? `${excerptCount} stage ${excerptCount === 1 ? "update" : "updates"}` : `${excerptCount} 条阶段进展`);
   }
-  let summaryText = parts.join(" · ");
-  if (!summaryText && activityCount > 0) {
-    summaryText = en ? `${activityCount} process ${activityCount === 1 ? "event" : "events"}` : `${activityCount} 条执行动态`;
+  let summaryText = summaryParts.join(" · ");
+  const actCount = list.filter((e) => e?.source === "activity").length;
+  if (!summaryText && criticalEvents.length > 0) {
+    summaryText = criticalEvents[criticalEvents.length - 1].text.slice(0, 80);
+  } else if (!summaryText && actCount > 0) {
+    summaryText = en ? `${actCount} process ${actCount === 1 ? "event" : "events"}` : `${actCount} 条执行动态`;
   } else if (!summaryText && list.length > 0) {
     summaryText = en ? `${list.length} ${list.length === 1 ? "event" : "events"}` : `${list.length} 条过程记录`;
   }
+
+  // 顶部 liveProgress / 运行中节点摘要优先选取无路径的有效进展
+  const latestCritical = [...criticalEvents].reverse().find((e) => e.isException || e.rowKind === "finding") || null;
+  const latestUsefulOrdinary = [...allOrdinary].reverse().find((e) => !e.hasOnlyPath) || null;
+  const pickLatest = latestCritical || latestUsefulOrdinary || latestTodo || subagentSummary || null;
+
   return {
-    totalCount: list.length,
-    activityCount,
+    subagentSummary,
+    latestTodo,
+    criticalEvents,
+    ordinaryEvents,
+    hiddenOrdinaryCount,
+    totalRawCount: list.length,
+    activityCount: actCount,
     subagentCount,
-    completedSubagentCount: completedSubagents.size,
+    completedSubagentCount,
     todoCount,
     excerptCount,
+    hasCapturePartial,
+    displayItems,
     summaryText,
+    latestMeaningfulKind: pickLatest?.rowKind || "",
+    latestMeaningfulText: pickLatest ? pickLatest.text : "",
+    latestMeaningfulAt: pickLatest ? pickLatest.timeMs : null,
   };
 }
 
@@ -1440,16 +1755,29 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     : (activitiesByTask?.[task.id] || []);
   const timeline = buildNodeTimeline(task, taskActs);
   const sortedActivityEvents = timeline.filter((ev) => ev.source === "activity");
-  const latestSortedAct = sortedActivityEvents.length ? sortedActivityEvents[sortedActivityEvents.length - 1] : null;
-  const processSummary = buildNodeProcessSummary(timeline);
-  const quality = evaluateReceiptQualityVM(task);
   const isActive = task.state === "working" || task.state === "submitted";
   const isTerminal = TERMINAL_STATES.has(task.state);
+  const processDisplay = buildNodeProcessDisplayModel(timeline, { isActive, isCompact: false });
+  const processSummary = {
+    totalCount: processDisplay.totalRawCount,
+    activityCount: processDisplay.activityCount,
+    subagentCount: processDisplay.subagentCount,
+    completedSubagentCount: processDisplay.completedSubagentCount,
+    todoCount: processDisplay.todoCount,
+    excerptCount: processDisplay.excerptCount,
+    hasCapturePartial: processDisplay.hasCapturePartial,
+    summaryText: processDisplay.summaryText,
+  };
+  const quality = evaluateReceiptQualityVM(task);
   const cleanInput = stripProtocolNoise(task.input_text, task);
+  const inputPreview = buildMarkdownPreview(cleanInput, { maxLines: 3, maxChars: 120 });
   const receiptText = getTaskReceiptText(task);
   const receiptSummary = String(task.receipt?.summary || "").trim();
+  const receiptBodyFull = receiptText || receiptSummary;
+  const receiptPreview = buildMarkdownPreview(receiptBodyFull);
   const structuredResult = extractStructuredReceiptVM(task);
   const progressText = formatTaskProgressText(task.progress);
+  const safeProgressText = hideTechnicalPaths(progressText);
   const agObj = agentMap instanceof Map ? agentMap.get(task.to_agent_id) : agentMap?.[task.to_agent_id];
   const agentName = getActorDisplayName(task.to_agent_id, agentMap, controllerMap);
   const schemaValidation = task.receipt_schema_validation || task.progress?.receipt_schema_validation || null;
@@ -1486,11 +1814,17 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
   };
 
   const t3Pulse = task.progress?.t3_pulse && typeof task.progress.t3_pulse === "object" ? task.progress.t3_pulse : null;
+  const workingShortText = processDisplay.latestMeaningfulText
+    ? processDisplay.latestMeaningfulText.slice(0, 120)
+    : (safeProgressText ||
+        (t3Pulse?.summary
+          ? hideTechnicalPaths(String(t3Pulse.summary)).slice(0, 120)
+          : tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")));
   const shortResult =
     task.state === "completed"
-      ? completedFallbackResult().slice(0, 120)
+      ? hideTechnicalPaths(completedFallbackResult()).slice(0, 120) || completedFallbackResult().slice(0, 120)
       : FAILED_STATES.has(task.state)
-        ? String(failureInfo?.summary || tr("未收到明确失败原因", "No specific failure reason returned")).slice(0, 120)
+        ? hideTechnicalPaths(String(failureInfo?.summary || tr("未收到明确失败原因", "No specific failure reason returned"))).slice(0, 120)
         : task.state === "canceled"
           ? tr("已取消", "Canceled")
           : task.state === "auth-required"
@@ -1498,12 +1832,7 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
             : task.state === "input-required"
               ? tr("等待补充回复", "Awaiting reply")
               : task.state === "working"
-                ? (latestSortedAct?.body
-                    ? localizeHubSystemText(String(latestSortedAct.body)).slice(0, 120)
-                    : (progressText ||
-                        (t3Pulse?.summary
-                          ? String(t3Pulse.summary).slice(0, 120)
-                          : tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet"))))
+                ? workingShortText
                 : tr("排队等待开始", "Queued to start");
 
   const createdAtMs = Number(task.created_at || 0);
@@ -1581,9 +1910,14 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     allActivities: taskActs,
     timeline,
     processSummary,
+    processDisplay,
     cleanInput,
+    inputPreviewText: inputPreview.preview,
+    isInputLong: inputPreview.isLong,
     receiptText,
     receiptSummary,
+    receiptPreviewText: receiptPreview.preview,
+    isReceiptLong: receiptPreview.isLong,
     deliverables: Array.isArray(task.deliverables) ? task.deliverables : [],
     businessAttachments,
     internalHandoffs,
@@ -1642,17 +1976,21 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
   const canDelete = !hasActiveTasks && !hasPendingTasks && !hasNonTerminalWorkflow && !hasActiveCoord;
 
   // 判定线程编排模式：coordinator / workflow / fanout / direct
+  // 同一助手多轮直派（rootTasks >= 2 但只有 1 个目标成员）绝不能误标为多人并行。
   const rootTasks = tasks.filter((t) => !t.parent_task_id);
+  const distinctRootAgents = new Set(
+    rootTasks.map((t) => String(t.to_agent_id || "").trim()).filter(Boolean)
+  );
   let threadMode = "direct";
   if (coordinators.length > 0) threadMode = "coordinator";
   else if (workflowRun) threadMode = "workflow";
-  else if (rootTasks.length >= 2) threadMode = "fanout";
+  else if (distinctRootAgents.size >= 2) threadMode = "fanout";
 
   // 1. 原始需求（严格使用 detail.origin，确保长线程分页切片不会把中间任务当成首条需求）
   const originSrc = detail?.origin || tasks[0] || null;
   const originTaskObj = originSrc?.task_id ? (taskById.get(originSrc.task_id) || originSrc) : originSrc;
   const rawReqText = stripProtocolNoise(originSrc?.input_text || "", originTaskObj);
-  const reqPreview = buildTextPreview(rawReqText, 3, 220);
+  const reqPreview = buildMarkdownPreview(rawReqText, { maxLines: 3, maxChars: 120 });
   const originAttSplit = splitAttachmentsByRole(originSrc?.attachments || [], "user_input");
   const requirement = {
     taskId: originSrc?.task_id || originSrc?.id || "",
@@ -1836,30 +2174,32 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       return ag && ag.online === false;
     });
 
-    // 收集活跃任务的最新业务活动（finding 优先）与结构化 progress
+    // 收集活跃任务的最新业务活动，经统一纯展示分类隐藏技术路径（异常/发现优先，绝不刷屏 /root/*）
     const activeActs = [];
     for (const t of workingTasks) {
       const list = activitiesByTask instanceof Map ? (activitiesByTask.get(t.id) || []) : (activitiesByTask?.[t.id] || []);
-      for (const act of list) {
+      const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
+      const dispModel = buildNodeProcessDisplayModel(buildNodeTimeline(t, list), { isActive: true, isCompact: false });
+      if (dispModel.latestMeaningfulText) {
         activeActs.push({
-          ...act,
-          _timeMs: parseMixedTimestampMs(act?.created_at) ?? 0,
+          isFinding: dispModel.latestMeaningfulKind === "finding",
+          isCritical: ["subagent_fail", "subagent_interrupt"].includes(dispModel.latestMeaningfulKind),
+          displayText: dispModel.latestMeaningfulText,
+          _timeMs: dispModel.latestMeaningfulAt ?? 0,
           task_id: t.id,
-          agent_name: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+          agent_name: agName,
         });
       }
     }
     activeActs.sort((a, b) => {
       if (b._timeMs !== a._timeMs) return b._timeMs - a._timeMs;
-      const bId = Number(b.id);
-      const aId = Number(a.id);
-      if (Number.isFinite(bId) && Number.isFinite(aId) && bId !== aId) return bId - aId;
       return 0;
     });
-    const latestFinding = activeActs.find((a) => a.kind === "finding") || null;
-    const latestAct = latestFinding || activeActs[0] || null;
+    const latestFinding = activeActs.find((a) => a.isFinding) || null;
+    const latestCriticalAct = activeActs.find((a) => a.isCritical) || null;
+    const latestAct = latestCriticalAct || latestFinding || activeActs[0] || null;
     const taskWithProgress = workingTasks.find((t) => formatTaskProgressText(t.progress));
-    const taskProgressLine = taskWithProgress ? formatTaskProgressText(taskWithProgress.progress) : "";
+    const taskProgressLine = taskWithProgress ? hideTechnicalPaths(formatTaskProgressText(taskWithProgress.progress)) : "";
 
     let signalType = "lease";
     let headline = "";
@@ -1906,7 +2246,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     const currentItems = activeTasks.map((t) => ({
       taskId: t.id,
       agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
-      label: String(t.title || "").trim() || getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+      label: hideTechnicalPaths(String(t.title || "").trim()) || getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
       state: t.state,
     }));
     const completedProgressTasks = threadMode === "coordinator"
@@ -1920,14 +2260,14 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             .map((step, idx) => ({
               taskId: "",
               agentName: "",
-              label: String(step?.name || (en ? `Step ${idx + 1}` : `步骤 ${idx + 1}`)).trim(),
+              label: hideTechnicalPaths(String(step?.name || (en ? `Step ${idx + 1}` : `步骤 ${idx + 1}`)).trim()),
               status: workflowRun?.step_states?.[idx]?.status || "pending",
             }))
             .filter((it) => it.status === "completed")
         : completedProgressTasks.map((t) => ({
             taskId: t.id,
             agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
-            label: String(t.title || "").trim() || getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+            label: hideTechnicalPaths(String(t.title || "").trim()) || getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
           }));
 
     const leaderName = activeCoordinator
@@ -1941,13 +2281,13 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       headline = en ? `${names} currently offline; waiting to reconnect` : `${names} 当前离线，等待恢复上线后继续`;
     } else if (latestAct) {
       signalType = "activity";
-      const actTag = latestAct.kind === "finding" ? tr("发现新线索", "reported a finding") : tr("最新进展", "progress update");
+      const actTag = latestAct.isFinding ? tr("发现新线索", "reported a finding") : tr("最新进展", "progress update");
       headline = isWfSerial
         ? en
           ? `Step ${wfStepIndex}/${wfStepTotal}${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${actTag}`
           : `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${actTag}`
         : `${latestAct.agent_name} ${actTag}`;
-      detailLine = localizeHubSystemText(String(latestAct.body || "")).slice(0, 160);
+      detailLine = String(latestAct.displayText || "").slice(0, 160);
     } else if (taskProgressLine) {
       signalType = "activity";
       headline = isWfSerial
@@ -2008,7 +2348,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       signalType,
       headline,
       detailLine,
-      latestActivityAt: latestAct ? (latestAct._timeMs || parseMixedTimestampMs(latestAct.created_at) || 0) : 0,
+      latestActivityAt: latestAct ? (latestAct._timeMs || 0) : 0,
       workingCount: workingTasks.length,
       queuedCount: activeTasks.length - workingTasks.length,
       canSteerCoordinator: Boolean(activeCoordinator),
@@ -2049,7 +2389,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           const agObj = agentMap instanceof Map ? agentMap.get(t.to_agent_id) : agentMap?.[t.to_agent_id];
           const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
           const delivs = collectUniqueDeliverables([t]);
-          const resultAttachments = collectResultAttachments([t], delivs);
+          const attBundle = collectResultAttachmentsWithSources([t], delivs);
           const structuredResult = extractStructuredReceiptVM(t);
           const isFailed = FAILED_STATES.has(t.state);
           const failureInfo = isFailed
@@ -2059,16 +2399,21 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
                 schemaValidation: t.receipt_schema_validation || t.progress?.receipt_schema_validation || null,
               })
             : null;
+          const opText = isFailed ? "" : String(getTaskReceiptText(t) || t.receipt?.summary || "").trim();
+          const opPreview = buildMarkdownPreview(opText);
           return {
             taskId: t.id,
             agentId: t.to_agent_id,
             agentName: agName,
             state: t.state,
             receiptQuality: evaluateReceiptQualityVM(t),
-            text: isFailed ? "" : String(getTaskReceiptText(t) || t.receipt?.summary || "").trim(),
+            text: opText,
+            previewText: opPreview.preview,
+            isLong: opPreview.isLong,
             failureInfo,
             deliverables: delivs,
-            resultAttachments,
+            resultAttachments: attBundle.attachments,
+            resultAttachmentSourceRefs: attBundle.sourceRefs,
             structuredResult,
           };
         }),
@@ -2076,7 +2421,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     } else if (overallStatus === "incomplete" || overallStatus === "stopped") {
       const completedTasks = tasks.filter((t) => t.state === "completed" && evaluateReceiptQualityVM(t) !== "empty");
       const partialDeliverables = collectUniqueDeliverables(completedTasks);
-      const partialAttachments = collectResultAttachments(completedTasks, partialDeliverables);
+      const partialAttBundle = collectResultAttachmentsWithSources(completedTasks, partialDeliverables);
       const failureItems = overallStatus === "stopped"
         ? []
         : collectFailureItems(tasks, { agentMap, controllerMap, coordinator: latestCoordinator, workflowRun });
@@ -2114,7 +2459,8 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         failureItems,
         partialCount: completedTasks.length,
         partialDeliverables,
-        partialAttachments,
+        partialAttachments: partialAttBundle.attachments,
+        partialAttachmentSourceRefs: partialAttBundle.sourceRefs,
         partialOutputs: completedTasks.slice(-3).map((t) => ({
           taskId: t.id,
           agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
@@ -2141,20 +2487,22 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         };
       } else {
         const fullText = String(getTaskReceiptText(finalTask) || finalTask?.receipt?.summary || "").trim();
-        const preview = buildTextPreview(fullText, 5, 360);
+        const preview = buildMarkdownPreview(fullText);
         const deliverables = collectUniqueDeliverables(finalTask ? [finalTask] : []);
-        const resultAttachments = collectResultAttachments(finalTask ? [finalTask] : [], deliverables);
+        const attBundle = collectResultAttachmentsWithSources(finalTask ? [finalTask] : [], deliverables);
         const structuredResult = finalTask ? extractStructuredReceiptVM(finalTask) : null;
         resultSection = {
           mode: "orchestrated_final",
           authorName,
           taskId: finalTask?.id || "",
+          fullTextSourceTaskId: finalTask?.id || "",
           receiptQuality: quality,
           fullText,
           previewText: preview.preview,
           isLong: preview.isLong,
           deliverables,
-          resultAttachments,
+          resultAttachments: attBundle.attachments,
+          resultAttachmentSourceRefs: attBundle.sourceRefs,
           structuredResult,
           limitationNotice: partialLimitationNotice,
         };
@@ -2164,13 +2512,16 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       const finalTasks = [...new Set(lastStep?.task_ids || [])].map((id) => taskById.get(id)).filter(Boolean);
       const primaryTask = finalTasks[0] || [...tasks].reverse().find((t) => t.state === "completed");
       const targetTasks = finalTasks.length ? finalTasks : (primaryTask ? [primaryTask] : []);
-      const fullText = String(workflowRun.final_summary || getTaskReceiptText(primaryTask) || primaryTask?.receipt?.summary || "").trim();
-      const preview = buildTextPreview(fullText, 5, 360);
+      const wfSummary = String(workflowRun.final_summary || "").trim();
+      const primaryReceiptBody = String(getTaskReceiptText(primaryTask) || primaryTask?.receipt?.summary || "").trim();
+      const isIndependentSummary = Boolean(wfSummary && wfSummary !== primaryReceiptBody);
+      const fullText = wfSummary || primaryReceiptBody;
+      const preview = buildMarkdownPreview(fullText);
       const deliverables = collectUniqueDeliverables(targetTasks);
-      const resultAttachments = collectResultAttachments(targetTasks, deliverables);
+      const attBundle = collectResultAttachmentsWithSources(targetTasks, deliverables);
       const structuredResult = primaryTask ? extractStructuredReceiptVM(primaryTask) : null;
       const authorName = getWorkflowDisplayName(workflowRun, { fallback: "" }) || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
-      if (!fullText && !deliverables.length && !resultAttachments.length && !structuredResult) {
+      if (!fullText && !deliverables.length && !attBundle.attachments.length && !structuredResult) {
         resultSection = {
           mode: "empty_receipt",
           authorName,
@@ -2183,12 +2534,15 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           mode: "orchestrated_final",
           authorName,
           taskId: primaryTask?.id || "",
+          // 独立 workflow.final_summary 不可吞掉原任务回执；仅在真正回退展示 primaryTask 回执时记录来源
+          fullTextSourceTaskId: isIndependentSummary ? "" : (primaryTask?.id || ""),
           receiptQuality: primaryTask ? evaluateReceiptQualityVM(primaryTask) : "verified",
           fullText,
           previewText: preview.preview,
           isLong: preview.isLong,
           deliverables,
-          resultAttachments,
+          resultAttachments: attBundle.attachments,
+          resultAttachmentSourceRefs: attBundle.sourceRefs,
           structuredResult,
           limitationNotice: "",
         };
@@ -2208,24 +2562,92 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           };
         } else {
           const fullText = String(getTaskReceiptText(latestCompleted) || latestCompleted.receipt?.summary || "").trim();
-          const preview = buildTextPreview(fullText, 12, 900);
+          const preview = buildMarkdownPreview(fullText);
           const deliverables = collectUniqueDeliverables([latestCompleted]);
-          const resultAttachments = collectResultAttachments([latestCompleted], deliverables);
+          const attBundle = collectResultAttachmentsWithSources([latestCompleted], deliverables);
           const structuredResult = extractStructuredReceiptVM(latestCompleted);
           resultSection = {
             mode: "direct_reply",
             authorName,
             taskId: latestCompleted.id,
+            fullTextSourceTaskId: latestCompleted.id,
             receiptQuality: quality,
             fullText,
             previewText: preview.preview,
             isLong: preview.isLong,
             deliverables,
-            resultAttachments,
+            resultAttachments: attBundle.attachments,
+            resultAttachmentSourceRefs: attBundle.sourceRefs,
             structuredResult,
           };
         }
       }
+    }
+  }
+
+  // 按来源逐项追踪顶部已实际渲染的需求、回执、链接、附件与结构化结果（绝不跨任务误吞，也不吞独立 final_summary/空回执/活跃态）
+  const reqSectionVisible = Boolean(
+    (requirement.text || requirement.attachments.length) &&
+    !(requirement.redundantWithTitle && !requirement.attachments.length)
+  );
+  const topPresented = {
+    reqTaskId: reqSectionVisible && requirement.text ? String(requirement.taskId || "") : "",
+    reqText: reqSectionVisible && requirement.text ? requirement.text : "",
+    reqAttKeys: new Set(),
+    replyByTaskId: new Map(),
+    linkKeys: new Set(),
+    attKeys: new Set(),
+    structuredTaskIds: new Set(),
+  };
+  if (reqSectionVisible && requirement.taskId) {
+    for (const att of requirement.attachments) {
+      const k = getAttachmentDedupKey(att);
+      if (k) topPresented.reqAttKeys.add(`${requirement.taskId}|${k}`);
+    }
+  }
+  const recordDeliverablesPresented = (delivs = []) => {
+    for (const d of delivs) {
+      if (!d || !d.task_id) continue;
+      if (d.kind === "attachment") {
+        const k = getAttachmentDedupKey(d);
+        if (k) topPresented.attKeys.add(`${d.task_id}|${k}`);
+      } else {
+        const url = String(d.url || d.uri || "");
+        if (url) topPresented.linkKeys.add(`${d.task_id}|${url}`);
+      }
+    }
+  };
+  const recordAttRefsPresented = (refs = []) => {
+    for (const ref of refs) {
+      if (ref?.taskId && ref?.key) topPresented.attKeys.add(`${ref.taskId}|${ref.key}`);
+    }
+  };
+  if (resultSection) {
+    if (resultSection.mode === "direct_reply" || resultSection.mode === "orchestrated_final") {
+      if (resultSection.fullTextSourceTaskId && resultSection.fullText) {
+        topPresented.replyByTaskId.set(resultSection.fullTextSourceTaskId, resultSection.fullText.trim());
+      }
+      recordDeliverablesPresented(resultSection.deliverables);
+      recordAttRefsPresented(resultSection.resultAttachmentSourceRefs);
+      if (resultSection.structuredResult && resultSection.taskId) {
+        topPresented.structuredTaskIds.add(resultSection.taskId);
+      }
+    } else if (resultSection.mode === "fanout_opinions") {
+      for (const op of resultSection.opinions || []) {
+        const isFailedOp = FAILED_STATES.has(op.state);
+        if (!isFailedOp && op.text) {
+          topPresented.replyByTaskId.set(op.taskId, op.text.trim());
+        }
+        recordDeliverablesPresented(op.deliverables);
+        recordAttRefsPresented(op.resultAttachmentSourceRefs);
+        if (!isFailedOp && op.structuredResult && op.taskId) {
+          topPresented.structuredTaskIds.add(op.taskId);
+        }
+      }
+    } else if (resultSection.mode === "incomplete") {
+      // 部分失败顶部仅截断展示 200 字摘要，不吞节点完整回执或结构化结果；仅去重已原样呈现的链接与附件芯片
+      recordDeliverablesPresented(resultSection.partialDeliverables);
+      recordAttRefsPresented(resultSection.partialAttachmentSourceRefs);
     }
   }
 
@@ -2490,6 +2912,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     actionTaskIds: new Set(actionItems.map((a) => a.taskId).filter(Boolean)),
     liveProgress,
     resultSection,
+    topPresented,
     processModel: {
       chains,
       hiddenProactiveCount,
@@ -2498,3 +2921,5 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     rawTasks: tasks,
   };
 }
+
+export { getAttachmentDedupKey };
