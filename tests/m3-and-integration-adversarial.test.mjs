@@ -384,18 +384,25 @@ test("D1 complete 与 cancel 都会清掉旁路定时器并中止在途查询", 
   const unhandled = trackUnhandled();
   let mode = "complete";
   let probes = 0;
+  let phaseArmed = 0;
   let sawAbort = false;
   const env = await bootDaemon({
     t3PulseIntervalMs: 20,
     inspectT3ThreadFn: async (_w, _threadId, opts = {}) => {
       probes += 1;
+      // 仅旁路微脉搏调用带 messages: 1；收尾元信息查询直接返回，避免与在途旁路超时竞态。
+      if (opts.messages !== 1) return null;
+      const callMode = mode;
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 400);
+        if (opts.signal?.aborted) return resolve();
+        const timer = setTimeout(resolve, 5000);
+        timer.unref?.();
         opts.signal?.addEventListener("abort", () => {
-          sawAbort = true;
+          if (mode === callMode) sawAbort = true;
           clearTimeout(timer);
           resolve();
         }, { once: true });
+        if (opts.signal) phaseArmed += 1;
       });
       return null;
     },
@@ -411,7 +418,7 @@ test("D1 complete 与 cancel 都会清掉旁路定时器并中止在途查询", 
         });
         return { code: 0, stdout: "", stderr: "" };
       }
-      await sleep(70);
+      await waitFor(() => phaseArmed >= 1, { label: "complete pulse probe armed" });
       return { code: 0, stdout: JSON.stringify({ threadId: "thr_life", status: "completed", reply: "ok" }), stderr: "" };
     },
   });
@@ -427,10 +434,13 @@ test("D1 complete 与 cancel 都会清掉旁路定时器并中止在途查询", 
 
     mode = "cancel";
     sawAbort = false;
+    phaseArmed = 0;
     const cancelTask = await env.owner.dispatchTask({ to: "mac-qa--t3", input_text: "cancel me" });
     const cancelId = cancelTask.tasks[0].id;
     await env.daemon.runOnce();
-    await waitFor(() => env.daemon._taskControlHooks?.has(cancelId), { label: "control hook" });
+    await waitFor(() => env.daemon._taskControlHooks?.has(cancelId) && phaseArmed >= 1, {
+      label: "control hook and cancel pulse probe armed",
+    });
     await env.owner.cancelTask(cancelId, "stop");
     await env.daemon.runOnce();
     await Promise.race([

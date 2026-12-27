@@ -30,7 +30,7 @@ import { resolveDeviceSyncWorkers } from "../src/core/device-sync.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { handleMcpRpcMessage } from "../src/core/mcp-server.mjs";
 import { resolveEffectiveCliEnv } from "../src/core/node-config.mjs";
-import { buildWorkerThinkingCommand, renderWorkerCommand } from "../src/core/receipt.mjs";
+import { buildWorkerThinkingCommand, renderWorkerCommand, shellQuote } from "../src/core/receipt.mjs";
 import { formatAgentsPublicList } from "../src/server/state-views.mjs";
 import { HubStore } from "../src/store/db.mjs";
 
@@ -1575,9 +1575,15 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
   const codexHome = mkTmp("ah-pr2-recheck-codex-");
   const fakeBinDir = mkTmp("ah-pr2-recheck-bin-");
   const markerPath = path.join(fakeBinDir, "codex-ran");
-  const fakeCodex = path.join(fakeBinDir, "codex");
-  fs.writeFileSync(fakeCodex, `#!/bin/sh\necho ran >> "${markerPath}"\nexit 1\n`);
-  fs.chmodSync(fakeCodex, 0o755);
+  const isWin = process.platform === "win32";
+  const fakeCodex = path.join(fakeBinDir, isWin ? "codex.cmd" : "codex");
+  if (isWin) {
+    fs.writeFileSync(fakeCodex, `@echo off\r\necho ran>>"${markerPath}"\r\nexit /b 1\r\n`);
+  } else {
+    fs.writeFileSync(fakeCodex, `#!/bin/sh\necho ran >> "${markerPath}"\nexit 1\n`);
+    fs.chmodSync(fakeCodex, 0o755);
+  }
+  const fakeCodexCmd = `${shellQuote(fakeCodex)} exec --json {model_args} {thinking_args} -`;
   fs.writeFileSync(path.join(hubDir, "config.json"), JSON.stringify({ deviceId: "local-e3" }));
   saveWorkersJson(hubDir, []);
   fs.writeFileSync(path.join(codexHome, "models_cache.json"), "{half-written");
@@ -1603,7 +1609,7 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
         key: "codex",
         name: "Codex",
         platform: "codex",
-        command: `${fakeCodex} exec --json {model_args} {thinking_args} -`,
+        command: fakeCodexCmd,
         default_model: "custom-codex-v9",
         default_thinking: "ultra",
       }),
@@ -1617,7 +1623,7 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
       key: "codex",
       name: "Codex",
       platform: "codex",
-      command: `${fakeCodex} exec --json {model_args} {thinking_args} -`,
+      command: fakeCodexCmd,
       default_model: "custom-codex-v9",
       default_thinking: "high",
     });
@@ -1646,7 +1652,7 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
       key: "codex-empty",
       name: "Codex Empty",
       platform: "codex",
-      command: `${fakeCodex} exec --json {model_args} {thinking_args} -`,
+      command: fakeCodexCmd,
     });
     assert.equal(addedEmpty.ok, true);
     const agEmpty = rt.store.getAgent("local-e3--codex-empty");
@@ -1664,7 +1670,7 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
       key: "codex",
       name: "Codex Keep",
       platform: "codex",
-      command: `${fakeCodex} exec --json {model_args} {thinking_args} -`,
+      command: fakeCodexCmd,
       default_model: "custom-codex-v9",
       default_thinking: "high",
     });
