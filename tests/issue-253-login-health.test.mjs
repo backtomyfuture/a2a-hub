@@ -1157,7 +1157,7 @@ test("PR3 collectDoctorReport: 远端报告剔除本机二进制路径、配置�
     const binDir = path.join(homeDir, `${privateTag}-bin`);
     const t3Home = path.join(homeDir, `${privateTag}-t3`);
     const svcDir = path.join(homeDir, `${privateTag}-systemd`);
-    const missingBin = path.join(binDir, `${privateTag}-missing-cli`);
+    const missingBin = path.join(binDir, `${privateTag}-missing-cli.exe`);
     const nonExecBin = path.join(binDir, `${privateTag}-nonexec-cli`);
     const privateReason = `${privateTag}-REASON-DETAIL`;
     const privateT3Err = `${privateTag}-T3-ERROR-DETAIL`;
