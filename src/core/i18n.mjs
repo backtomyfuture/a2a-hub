@@ -250,6 +250,43 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
     return "Automatically denied after approval timeout";
   }
 
+  // PR 1 严格 Claude/Codex 失败安全双语文案（零自由文本外泄）
+  const EXACT_CLI_FAIL_EN = {
+    "CLI 输出不是合法的 JSONL 事件流，未交付任何内容。": "CLI output is not a valid JSONL event stream; no content was delivered.",
+    "CLI 输出不是合法的 JSON 对象，未交付任何内容。": "CLI output is not valid JSON; no content was delivered.",
+    "CLI 输出包含损坏的终态事件，未交付任何内容。": "CLI output contained a corrupted terminal event; no content was delivered.",
+    "CLI 输出包含超长帧，流已不可信，未交付任何内容。": "CLI output contained an oversized frame; the stream is untrusted and no content was delivered.",
+    "CLI 输出混杂了不兼容的协议终帧，未交付任何内容。": "CLI output mixed incompatible protocol terminal frames; no content was delivered.",
+    "CLI 在轮次结束后才返回终稿，未交付任何内容。": "CLI emitted final output after the turn had already completed; no content was delivered.",
+    "CLI 开启了新轮次但未正常结束，未交付任何内容。": "CLI started a new turn without completing it; no content was delivered.",
+    "CLI 未返回主会话成功终帧，未交付任何内容。": "CLI did not return a primary session success terminal frame; no content was delivered.",
+    "CLI 未返回有效的最终结果正文，未交付任何内容。": "CLI did not return valid final result text; no content was delivered.",
+    "执行失败（未返回具体错误详情）": "Execution failed (no error details returned).",
+    "上游 AI 服务暂时不可用": "Upstream AI service is temporarily unavailable.",
+    "CLI 执行超时": "CLI execution timed out.",
+  };
+  if (EXACT_CLI_FAIL_EN[trimmed]) return EXACT_CLI_FAIL_EN[trimmed];
+  m = /^上游 AI 服务暂时不可用（([^）]+)）$/.exec(trimmed);
+  if (m) return `Upstream AI service is temporarily unavailable (${m[1]}).`;
+  m = /^stdin 写入中断（([A-Z0-9_]+)）$/.exec(trimmed);
+  if (m) return `stdin write interrupted (${m[1]}).`;
+  m = /^CLI 执行超时（(SIG[A-Z0-9]+)）$/.exec(trimmed);
+  if (m) return `CLI execution timed out (${m[1]}).`;
+  m = /^CLI 执行被信号中断（(SIG[A-Z0-9]+)）$/.exec(trimmed);
+  if (m) return `CLI execution terminated by signal (${m[1]}).`;
+  m = /^CLI 执行失败（exit_code=(-?\d+)）$/.exec(trimmed);
+  if (m) return `CLI execution failed (exit_code=${m[1]}).`;
+  m = /^额度已用完(?:（([^）]+)）)?，预计 ([^ ]+ [^ ]+) 恢复$/.exec(trimmed);
+  if (m) return m[1] ? `Quota exhausted (${m[1]}), expected to reset at ${m[2]}.` : `Quota exhausted, expected to reset at ${m[2]}.`;
+  m = /^额度已用完(?:（([^）]+)）)?，请等待额度重置或切换其他模型$/.exec(trimmed);
+  if (m) return m[1] ? `Quota exhausted (${m[1]}), please wait for reset or switch models.` : "Quota exhausted; please wait for reset or switch models.";
+  m = /^请求太频繁，暂时被限流(?:（([^）]+)）)?，预计 ([^ ]+ [^ ]+) 恢复$/.exec(trimmed);
+  if (m) return m[1] ? `Rate limited (${m[1]}), expected to reset at ${m[2]}.` : `Rate limited, expected to reset at ${m[2]}.`;
+  m = /^请求太频繁，暂时被限流(?:（([^）]+)）)?，请稍后再试$/.exec(trimmed);
+  if (m) return m[1] ? `Rate limited (${m[1]}), please try again later.` : "Rate limited; please try again later.";
+  m = /^登录或授权已过期(?:（([^）]+)）)?，需重新登录$/.exec(trimmed);
+  if (m) return m[1] ? `Authentication expired (${m[1]}); please sign in again.` : "Authentication expired; please sign in again.";
+
   // 2) Hub 健康监控告警原因
   m = /^电脑设备「([^」]+)」已失联（上次心跳：([^）]+)）$/.exec(trimmed);
   if (m) return `Device "${m[1]}" is offline (last heartbeat: ${localizeZhAgo(m[2])})`;
@@ -588,6 +625,7 @@ const SERVER_ERROR_CODE_EN = {
   missing_reason: "Approval reason is required.",
   payload_too_large: "Request payload is too large.",
   invalid_body: "Invalid request payload.",
+  invalid_output_mode: "Invalid output_mode value.",
   terminal_task: "Completed or canceled tasks cannot be modified.",
 };
 

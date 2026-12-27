@@ -14,16 +14,20 @@ import {
   clampTimeoutSec,
   enrichWorkerSyncEntry,
   expandWorkerCwdPath,
+  extractLeadingCommandToken,
   findCliSpec,
   resolveWorkerCliSpec,
   getCliConfigPathsForWorker,
+  isStandardBuiltinWorkerTemplate,
   loadConfigJson,
   loadWorkersJson,
   probeCliModelCatalog,
+  probeCliVersion,
   readEnvFileCached,
   resolveClientToken,
   resolveSpecBinary,
   resolveT3TranscriptExcerptsEnabled,
+  resolveWorkerOutputMode,
   resolveWorkerSchemaRepairConfig,
   resolveWorkerSteerMode,
   sanitizeCommandError,
@@ -31,10 +35,11 @@ import {
   taskHeartbeatIntervalMs,
   taskLivenessLeaseSec,
   validateWorkerCommand,
+  whichBinary,
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
-import { buildProcEnv, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import { buildProcEnv, DEFAULT_MAX_LINE_BYTES, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
 import { parseImessageWakeTargets, validateImessageTarget } from "../core/wake-channels.mjs";
 import {
   formatScriptInputsPreview,
@@ -69,14 +74,25 @@ import {
   classifyFailure,
   isBareWrapperErrorText,
   NON_RETRYABLE_FAILURE_CLASSES,
+  normalizeCliFailureMeta,
 } from "../core/failure-classify.mjs";
-import { extractStructuredReceiptFromText, normalizeReceiptSchema, validateReceiptDataAgainstSchema } from "../core/receipt-schema.mjs";
+import {
+  checkNativeReceiptSchemaCompatibility,
+  extractStructuredReceiptFromText,
+  isNativeSchemaDisabled,
+  normalizeReceiptSchema,
+  validateReceiptDataAgainstSchema,
+} from "../core/receipt-schema.mjs";
 import {
   buildNeedsInputPrompt,
+  buildSafeStrictStreamFailure,
   buildWorkerThinkingCommand,
+  createEventStreamState,
   extractDeliverables,
   formatCliFailure,
   isActivityBodyWithinLimit,
+  isLegacyClaudeStaleSessionStream,
+  isStrictCliStream,
   isTransientCliFailure,
   mergeUsageRecord,
   normalizeSteerResultEntry,
@@ -86,14 +102,17 @@ import {
   redactActivityEvidence,
   redactSensitiveText,
   renderWorkerCommand,
+  resolveStrictStreamResult,
   runIdsMatch,
   sanitizePulseSummary,
+  sanitizeStrictProgress,
   STEER_RESULT_STATUSES,
+  validateCliStreamCompletion,
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
-import { extractStreamProgressHint, WarmWorkerPool } from "../core/worker-transport.mjs";
+import { WARM_STDOUT_MAX_LINE_BYTES, WarmWorkerPool } from "../core/worker-transport.mjs";
 import { collectDoctorReport } from "../cli/doctor.mjs";
 import { sanitizeDoctorReport, validateRemoteDeviceSettingsPatch } from "../core/device-settings.mjs";
 import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
@@ -133,8 +152,6 @@ const DEFAULT_RISK_PATTERNS = [
   /\b(?:curl|wget)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
   /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b/i,
 ];
-
-const VALID_WORKER_OUTPUT_MODES = new Set(["auto", "text", "json", "jsonl"]);
 
 const DEFAULT_MODEL_PROBE_INTERVAL_MS = 6 * 3600 * 1000;
 const DEFAULT_CONFIG_WATCH_INTERVAL_MS = 5000;
@@ -618,17 +635,7 @@ function createT3PulseController({
 }
 
 function extractBinFromCommand(command) {
-  const raw = String(command || "").trim();
-  if (!raw) return "";
-  if (raw.startsWith('"')) {
-    const end = raw.indexOf('"', 1);
-    return end > 1 ? raw.slice(1, end) : "";
-  }
-  if (raw.startsWith("'")) {
-    const end = raw.indexOf("'", 1);
-    return end > 1 ? raw.slice(1, end) : "";
-  }
-  return raw.split(/\s+/)[0] || "";
+  return extractLeadingCommandToken(command)?.value || "";
 }
 
 function normalizeProbeResult(raw) {
@@ -762,6 +769,7 @@ export class DeviceDaemon {
     probeBackoffScheduleMs = DEFAULT_PROBE_BACKOFF_SCHEDULE_MS,
     reconnectSyncMinIntervalMs = DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS,
     probeModelsFn = probeCliModelCatalog,
+    probeCliVersionFn = probeCliVersion,
     inspectT3ThreadFn = undefined,
     t3PulseIntervalMs = undefined,
     ensureT3ProjectFn = undefined,
@@ -823,6 +831,8 @@ export class DeviceDaemon {
         ? rawReconnectMinMs
         : DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS;
     this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
+    this.probeCliVersionFn = typeof probeCliVersionFn === "function" ? probeCliVersionFn : probeCliVersion;
+    this._cliVersionCache = new Map();
     this.collectGitChangesFn = typeof collectGitChangesFn === "function" ? collectGitChangesFn : null;
     this.inspectT3ThreadFn =
       inspectT3ThreadFn !== undefined
@@ -2489,10 +2499,6 @@ export class DeviceDaemon {
     const isT3 = isT3Worker(worker);
     const cliSpec = resolveWorkerCliSpec(worker);
     const specKey = String(cliSpec?.key || worker.platform || worker.key || "").trim().toLowerCase();
-    const rawWorkerOutputMode = String(worker.output_mode || "").trim().toLowerCase();
-    const outputMode = VALID_WORKER_OUTPUT_MODES.has(rawWorkerOutputMode)
-      ? rawWorkerOutputMode
-      : (cliSpec?.outputMode || "auto");
     const executionHint = String(
       worker.prompt_hint || cliSpec?.promptHint || ""
     ).trim();
@@ -2615,17 +2621,23 @@ export class DeviceDaemon {
     const streamedOutputRing = createBoundedTextRing(RECOVERY_RING_MAX_BYTES);
     const recentStages = [];
     let sawToolExecution = false;
+    let sawStageOutput = false;
+    let sawLineOverflow = false;
+    let sawSoftLineOverflow = false;
+    let lastRunStreamState = null;
     let t3Pulse = null;
-    const updateLiveProgress = (prog) => {
+    const updateLiveProgress = (prog, { strictStream = false } = {}) => {
       if (!prog || typeof prog !== "object") return;
       const now = Date.now();
-      const stage = prog.stage ? String(prog.stage) : liveProgress.stage;
-      const detail = prog.detail !== undefined ? String(prog.detail) : liveProgress.detail;
+      const safeProg = strictStream ? sanitizeStrictProgress("", prog) : prog;
+      if (!safeProg) return;
+      const stage = safeProg.stage ? String(safeProg.stage) : liveProgress.stage;
+      const detail = safeProg.detail !== undefined ? String(safeProg.detail) : liveProgress.detail;
       if (stage === "tool_use" || stage === "tool_result") {
         sawToolExecution = true;
       }
-      if (prog.stage) liveProgress.stage = stage;
-      if (prog.detail !== undefined) liveProgress.detail = detail;
+      if (safeProg.stage) liveProgress.stage = stage;
+      if (safeProg.detail !== undefined) liveProgress.detail = detail;
       liveProgress.updated_at = now;
       const prev = recentStages[recentStages.length - 1];
       if (prev && prev.stage === stage && prev.detail === detail) {
@@ -2635,16 +2647,23 @@ export class DeviceDaemon {
         if (recentStages.length > 10) recentStages.shift();
       }
     };
-    const handleStdoutLine = (line) => {
-      streamedOutputRing.push(line);
-      const hint = extractStreamProgressHint(line);
-      if (!hint) return;
-      if (hint.runId) recordCliRunId(hint.runId);
-      if (hint.sessionId) {
-        streamedSessionId = hint.sessionId;
-        t3Pulse?.activateThread(hint.sessionId);
+    const applyStreamClassification = (classified, { suppressProgress = false, strictStream = false } = {}) => {
+      if (!classified || classified.mixedProtocol) return;
+      // 工具迹象一经出现立即锁定，不受后续输出环形缓冲淘汰影响。
+      if (classified.sawTool) sawToolExecution = true;
+      // 嵌套子代理帧不得修改主会话归属、run_id 或上报主轮非工具进度（如 completed/error/init）。
+      if (classified.isNested) {
+        if (!suppressProgress && classified.progress && (classified.progress.stage === "tool_use" || classified.progress.stage === "tool_result")) {
+          updateLiveProgress(classified.progress, { strictStream });
+        }
+        return;
       }
-      if (hint.progress) updateLiveProgress(hint.progress);
+      if (classified.runId) recordCliRunId(classified.runId);
+      if (classified.sessionId) {
+        streamedSessionId = classified.sessionId;
+        t3Pulse?.activateThread(classified.sessionId);
+      }
+      if (!suppressProgress && classified.progress) updateLiveProgress(classified.progress, { strictStream });
     };
     const hbClient = {
       heartbeat: (id, payload = {}) => {
@@ -2849,10 +2868,80 @@ export class DeviceDaemon {
       task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)
         ? task.params.receipt_schema
         : null;
-    const effectiveOutputModeFor = (runRes) =>
-      runRes?.warm && runRes?.protocol === "claude-stream-json" ? "jsonl" : outputMode;
+    let lastExecutedTpl = activeTpl;
+    const runParsedCache = new WeakMap();
+    const effectiveOutputModeFor = (runRes, tpl = lastExecutedTpl) =>
+      runRes?.warm && runRes?.protocol === "claude-stream-json"
+        ? "jsonl"
+        : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
+    const buildParseOpts = (runRes, tpl = lastExecutedTpl) => ({
+      outputMode: effectiveOutputModeFor(runRes, tpl),
+      hasReceiptSchema: Boolean(rawReceiptSchema),
+      workerPlatform: cliSpec?.platform || worker.platform || "",
+      cliKey: specKey,
+      strictFinalOnly: runRes.code !== 0 || Boolean(runRes.timedOut || runRes.signal || runRes.stdinError),
+      ...(runRes.stdoutTruncation ? { stdoutTruncation: runRes.stdoutTruncation } : {}),
+    });
+    const parseRunOutput = (runRes, tpl = lastExecutedTpl) => {
+      if (runRes && runParsedCache.has(runRes)) {
+        return runParsedCache.get(runRes);
+      }
+      return parseCliOutput(runRes.stdout, runRes.stderr, buildParseOpts(runRes, tpl));
+    };
+    const createRunStreamTracker = ({ warmMode = false, resumeSessionId = "", tpl = lastExecutedTpl } = {}) => {
+      const trackerOutputMode = warmMode ? "jsonl" : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
+      const trackerIsStrict = isStrictCliStream({
+        outputMode: trackerOutputMode,
+        workerPlatform: cliSpec?.platform || worker.platform || "",
+        cliKey: specKey,
+      });
+      const streamState = createEventStreamState({
+        outputMode: trackerOutputMode,
+        hasReceiptSchema: Boolean(rawReceiptSchema),
+        workerPlatform: cliSpec?.platform || worker.platform || "",
+        cliKey: specKey,
+        expectedSessionId: resumeSessionId,
+        retainDetails: false,
+        ...(trackerIsStrict ? { maxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
+      });
+      const handleStdoutLine = (line, meta = null) => {
+        const rawLine = String(line ?? "");
+        if (meta?.truncated !== true) {
+          streamedOutputRing.push(rawLine);
+        }
+        const classified = streamState.pushLine(rawLine, meta);
+        const isSoftOversized = Boolean(trackerIsStrict && rawLine.length > DEFAULT_MAX_LINE_BYTES);
+        if (isSoftOversized) sawSoftLineOverflow = true;
+        applyStreamClassification(classified, {
+          suppressProgress: isSoftOversized,
+          strictStream: trackerIsStrict,
+        });
+      };
+      const onStdoutLineOverflow = () => {
+        streamState.markOverflow();
+        if (streamState.isStrict) sawLineOverflow = true;
+      };
+      const finish = (runRes) => {
+        if (runRes?.stdoutLineOverflow) {
+          streamState.markOverflow();
+          if (streamState.isStrict) sawLineOverflow = true;
+        }
+        const snap = streamState.snapshot();
+        if (snap.sawTool) sawToolExecution = true;
+        if (snap.sawStageOutput) sawStageOutput = true;
+        if (snap.sawLineOverflow) sawLineOverflow = true;
+        if (snap.sawSoftLineOverflow) sawSoftLineOverflow = true;
+        lastRunStreamState = snap;
+        if (streamState.isStrict && runRes && typeof runRes === "object") {
+          runParsedCache.set(runRes, resolveStrictStreamResult(streamState, runRes, buildParseOpts(runRes, tpl)));
+        }
+        return runRes;
+      };
+      return { isStrict: trackerIsStrict, onStdoutLine: handleStdoutLine, onStdoutLineOverflow, finish };
+    };
     const runWorkerProcess = async (execCmd, useArgPrompt, stdinBody, curRunDir, resumeSessionId = "", runSignal = hb.signal) => {
       streamedOutputRing.clear();
+      lastRunStreamState = null;
       const taskEnv = {
         AH_AGENT_ID: task.to_agent_id,
         AH_DEVICE_ID: this.deviceId,
@@ -2869,6 +2958,11 @@ export class DeviceDaemon {
       const bypassWarmForWorktree = requestedIsolation === "worktree" || Boolean(wtInfo);
       const bypassWarmForSchema = Boolean(rawReceiptSchema);
       if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
+        const warmTracker = createRunStreamTracker({
+          warmMode: warmProtocol === "claude-stream-json",
+          resumeSessionId,
+          tpl: lastExecutedTpl,
+        });
         const warmRes = await this.warmPool.execute({
           worker: workerForRender,
           prompt: stdinBody,
@@ -2884,15 +2978,22 @@ export class DeviceDaemon {
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
-          onProgress: (prog) => {
-            if (prog?.sessionId) streamedSessionId = prog.sessionId;
-            updateLiveProgress(prog);
-          },
-          onStdoutLine: handleStdoutLine,
+          // claude-stream-json 仅走 onStdoutLine 单一回调驱动状态与进度，禁止与 onProgress 双写互相覆盖。
+          ...(warmProtocol === "claude-stream-json"
+            ? {}
+            : {
+                onProgress: (prog) => {
+                  if (prog?.sessionId) streamedSessionId = prog.sessionId;
+                  updateLiveProgress(prog, { strictStream: warmTracker.isStrict });
+                },
+              }),
+          onStdoutLine: warmTracker.onStdoutLine,
+          onStdoutLineOverflow: warmTracker.onStdoutLineOverflow,
         });
         if (!warmRes?.fallbackToCold) {
-          return warmRes;
+          return warmTracker.finish(warmRes);
         }
+        streamedOutputRing.clear();
         this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
       } else if (warmProtocol && this.warmPool?.enabled && (bypassWarmForWorktree || bypassWarmForSchema)) {
         const skipReason = bypassWarmForWorktree ? "worktree_isolation" : "receipt_schema";
@@ -2918,7 +3019,12 @@ export class DeviceDaemon {
           };
         }
       }
-      return await this.runner(
+      const coldTracker = createRunStreamTracker({
+        warmMode: false,
+        resumeSessionId,
+        tpl: lastExecutedTpl,
+      });
+      const coldRes = await this.runner(
         execCmd,
         useArgPrompt ? null : stdinBody,
         timeoutSec,
@@ -2926,12 +3032,15 @@ export class DeviceDaemon {
         coldTaskEnv,
         {
           signal: runSignal,
+          ...(coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
-          onStdoutLine: handleStdoutLine,
+          onStdoutLine: coldTracker.onStdoutLine,
+          onStdoutLineOverflow: coldTracker.onStdoutLineOverflow,
         }
       );
+      return coldTracker.finish(coldRes);
     };
 
     let effectiveThinking = "";
@@ -3018,6 +3127,33 @@ export class DeviceDaemon {
       let normalizedReceiptSchema = null;
       let schemaFilePath = "";
       let schemaJsonStr = "";
+      let nativeReceiptSchemaForCli = null;
+      const logSchemaSkip = (reason, detail = {}) => {
+        this.logger.warn?.(
+          `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）跳过 CLI 原生 schema 注入 (${reason}${detail.byteLen ? `, ${detail.byteLen}B` : ""})，将依赖 Hub 终审校验`
+        );
+      };
+      const isGatedBuiltinSchemaCli = specKey === "codex" || specKey === "claude";
+      const nativeSchemaArgsForTemplate = (tpl, targetWorker = worker) => {
+        if (!nativeReceiptSchemaForCli) {
+          return { schemaFile: "", schemaJson: "", receiptSchema: null };
+        }
+        if (
+          isGatedBuiltinSchemaCli &&
+          !isStandardBuiltinWorkerTemplate(targetWorker, {
+            commandTemplate: tpl,
+            cliSpec,
+            platform: this.platform,
+          }).matched
+        ) {
+          return { schemaFile: "", schemaJson: "", receiptSchema: null };
+        }
+        return {
+          schemaFile: schemaFilePath,
+          schemaJson: schemaJsonStr,
+          receiptSchema: nativeReceiptSchemaForCli,
+        };
+      };
       if (rawReceiptSchema) {
         try {
           normalizedReceiptSchema = normalizeReceiptSchema(rawReceiptSchema);
@@ -3028,22 +3164,86 @@ export class DeviceDaemon {
             `[device-daemon] 任务 ${task.id} 的 receipt_schema 校验失败，已跳过 CLI 原生 schema 注入: ${err?.message || String(err)}`
           );
         }
-        if (normalizedReceiptSchema && runDir) {
-          schemaFilePath = path.join(runDir, "receipt-schema.json");
-          schemaJsonStr = JSON.stringify(normalizedReceiptSchema);
-          try {
-            fs.writeFileSync(schemaFilePath, JSON.stringify(normalizedReceiptSchema, null, 2), { mode: 0o600 });
-            try { fs.chmodSync(schemaFilePath, 0o600); } catch {}
-          } catch {
-            schemaFilePath = "";
+        if (normalizedReceiptSchema) {
+          let probedCliVersion = "";
+          let skipReason = "";
+          if (isGatedBuiltinSchemaCli) {
+            if (isNativeSchemaDisabled(specKey, this.env)) {
+              skipReason = "native_schema_disabled";
+            } else {
+              const builtinMatch = isStandardBuiltinWorkerTemplate(worker, {
+                commandTemplate: activeTpl,
+                cliSpec,
+                platform: this.platform,
+              });
+              if (!builtinMatch.matched) {
+                skipReason = builtinMatch.reason || "nonstandard_template";
+              } else {
+                const rawBinTok = builtinMatch.binToken;
+                let resolvedBin = rawBinTok === "{bin}" || !rawBinTok
+                  ? ((cliSpec && resolveSpecBinary(cliSpec)) || "")
+                  : rawBinTok;
+                if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
+                  resolvedBin =
+                    whichBinary(resolvedBin, {
+                      env: this.env,
+                      homeDir: this.homeDir,
+                      platform: this.platform,
+                      fsImpl: this.fsImpl,
+                    }) || resolvedBin;
+                }
+                if (resolvedBin) {
+                  let cacheKey = resolvedBin;
+                  try {
+                    const st = this.fsImpl.statSync(resolvedBin);
+                    cacheKey = `${resolvedBin}\0${st.mtimeMs}\0${st.size}`;
+                  } catch {}
+                  if (this._cliVersionCache.has(cacheKey)) {
+                    probedCliVersion = this._cliVersionCache.get(cacheKey);
+                  } else {
+                    try {
+                      probedCliVersion = String(
+                        (await this.probeCliVersionFn(resolvedBin, { env: this.env, signal: hb.signal })) || ""
+                      ).trim();
+                    } catch {
+                      probedCliVersion = "";
+                    }
+                    // 严禁缓存取消、失败或空结果，避免瞬态故障永久禁用原生 Schema。
+                    if (probedCliVersion && !hb.signal?.aborted) {
+                      this._cliVersionCache.set(cacheKey, probedCliVersion);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (skipReason) {
+            logSchemaSkip(skipReason);
+          } else {
+            const compat = checkNativeReceiptSchemaCompatibility(normalizedReceiptSchema, {
+              cliKey: specKey,
+              cliVersion: probedCliVersion,
+              platform: this.platform,
+              env: this.env,
+            });
+            if (!compat.compatible) {
+              logSchemaSkip(compat.reason, compat);
+            } else {
+              nativeReceiptSchemaForCli = normalizedReceiptSchema;
+              if (runDir) {
+                schemaFilePath = path.join(runDir, "receipt-schema.json");
+                schemaJsonStr = JSON.stringify(normalizedReceiptSchema);
+                try {
+                  fs.writeFileSync(schemaFilePath, JSON.stringify(normalizedReceiptSchema, null, 2), { mode: 0o600 });
+                  try { fs.chmodSync(schemaFilePath, 0o600); } catch {}
+                } catch {
+                  schemaFilePath = "";
+                }
+              }
+            }
           }
         }
       }
-      const logSchemaSkip = (reason, detail = {}) => {
-        this.logger.warn?.(
-          `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）跳过 CLI 原生 schema 注入 (${reason}${detail.byteLen ? `, ${detail.byteLen}B` : ""})，将依赖 Hub 终审校验`
-        );
-      };
       const planned = buildWorkerThinkingCommand({
         worker: workerForRender,
         model: requestedModel,
@@ -3051,6 +3251,7 @@ export class DeviceDaemon {
         resume: isT3 && canResume,
       });
       effectiveThinking = planned.effectiveLevel;
+      const initSchemaArgs = nativeSchemaArgsForTemplate(activeTpl, workerForRender);
       const cmd = renderWorkerCommand({
         worker: workerForRender,
         prompt: promptText,
@@ -3061,9 +3262,7 @@ export class DeviceDaemon {
         homeDir: this.homeDir,
         env: this.env,
         workspaceDir: effectiveWorkspaceDir,
-        schemaFile: schemaFilePath,
-        schemaJson: schemaJsonStr,
-        receiptSchema: normalizedReceiptSchema,
+        ...initSchemaArgs,
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
@@ -3327,7 +3526,8 @@ export class DeviceDaemon {
           }
           steerRestartCount += 1;
           ran = true;
-          const prevRestartParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+          const prevRestartParsed = parseRunOutput(res, lastExecutedTpl);
+          if (prevRestartParsed.sawTool) sawToolExecution = true;
           if (prevRestartParsed.runId) recordCliRunId(prevRestartParsed.runId);
           const activeSess = prevRestartParsed.sessionId || streamedSessionId || effectivePrevSessionId;
           if (activeSess) effectivePrevSessionId = activeSess;
@@ -3352,6 +3552,7 @@ export class DeviceDaemon {
             : workerForRender;
           const steerTpl = useResumeForSteer ? effectiveResumeCmd : worker.command;
           const steerUsesPromptArg = /\{prompt(?:_file)?\}/.test(String(steerTpl || ""));
+          const steerSchemaArgs = nativeSchemaArgsForTemplate(steerTpl, steerWorker);
           const steerCmd = renderWorkerCommand({
             worker: steerWorker,
             prompt: steerPrompt,
@@ -3362,15 +3563,14 @@ export class DeviceDaemon {
             homeDir: this.homeDir,
             env: this.env,
             workspaceDir: effectiveWorkspaceDir,
-            schemaFile: schemaFilePath,
-            schemaJson: schemaJsonStr,
-            receiptSchema: normalizedReceiptSchema,
+            ...steerSchemaArgs,
             onSchemaSkip: logSchemaSkip,
           });
           steeredVia = useResumeForSteer ? "restart" : "cold_restart";
           if (useResumeForSteer && activeSess) {
             t3Pulse?.activateThread(activeSess);
           }
+          lastExecutedTpl = steerTpl;
           attemptAbort = new AbortController();
           res = await runWorkerProcess(
             steerCmd,
@@ -3400,14 +3600,66 @@ export class DeviceDaemon {
       // 仅在进程非零退出或结构化解析明确报错时，才检查是否为过期会话并降级重建；绝不对 exit 0 正常成功输出触发重跑。
       // thread ... not found 仅匹配 thread 语义的 CLI（t3/codex/amp），避免误伤其他 CLI 的测试/代码文本。
       if (!hb.isAborted() && canResume && worker.command) {
-        const firstParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
-        const failedResume = res.code !== 0 || Boolean(firstParsed.isError);
+        const firstParsed = parseRunOutput(res, lastExecutedTpl);
+        if (firstParsed.sawTool) sawToolExecution = true;
+        const failedResume = res.code !== 0 || Boolean(res.stdinError) || Boolean(firstParsed.isError);
         if (failedResume) {
           const errPool = `${firstParsed.isError ? firstParsed.text : ""}\n${res.stderr || ""}`;
+          const firstIsStrict = isStrictCliStream({
+            outputMode: effectiveOutputModeFor(res, lastExecutedTpl),
+            workerPlatform: cliSpec?.platform || worker.platform || "",
+            cliKey: specKey,
+          });
+          const firstIsLegacyClaudeStale = isLegacyClaudeStaleSessionStream(firstParsed, {
+            expectedSessionId: effectivePrevSessionId,
+            cliKey: specKey,
+            workerPlatform: cliSpec?.platform || worker.platform || "",
+          });
           const isStaleSession =
             STALE_SESSION_RE.test(errPool) ||
-            (THREAD_BASED_CLI_KEYS.has(specKey) && T3_THREAD_NOT_FOUND_RE.test(errPool));
-          if (isStaleSession) {
+            (THREAD_BASED_CLI_KEYS.has(specKey) && T3_THREAD_NOT_FOUND_RE.test(errPool)) ||
+            firstIsLegacyClaudeStale;
+          const isCleanWarmLegacyClaudeStale = Boolean(
+            res.warm &&
+            res.protocol === "claude-stream-json" &&
+            firstIsLegacyClaudeStale &&
+            !sawToolExecution &&
+            !firstParsed.sawTool &&
+            !sawStageOutput &&
+            !sawLineOverflow &&
+            !sawSoftLineOverflow &&
+            !res.stdoutLineOverflow &&
+            !lastRunStreamState?.sawLineOverflow &&
+            !lastRunStreamState?.sawSoftLineOverflow &&
+            !firstParsed.corruptJsonl &&
+            !firstParsed.lineOverflow &&
+            !firstParsed.mixedProtocol &&
+            !firstParsed.lateFinalAnswer
+          );
+          const hasUncertainBeforeRetry =
+            sawToolExecution ||
+            Boolean(firstParsed.sawTool) ||
+            (!isCleanWarmLegacyClaudeStale && (Boolean(res.sawBusinessProgress) || Boolean(res.writeAttempted))) ||
+            Boolean(res.warm && res.stdoutLineOverflow) ||
+            recentStages.some((s) => s?.stage === "tool_use" || s?.stage === "tool_result") ||
+            (firstIsStrict &&
+              (sawLineOverflow ||
+                sawSoftLineOverflow ||
+                Boolean(res.stdoutLineOverflow) ||
+                Boolean(lastRunStreamState?.sawLineOverflow) ||
+                Boolean(lastRunStreamState?.sawSoftLineOverflow) ||
+                Boolean(firstParsed.corruptJsonl) ||
+                Boolean(firstParsed.lineOverflow) ||
+                Boolean(firstParsed.mixedProtocol) ||
+                Boolean(firstParsed.lateFinalAnswer) ||
+                sawStageOutput ||
+                (Boolean(firstParsed.stageText) && !firstIsLegacyClaudeStale) ||
+                (!firstParsed.isError && firstParsed.hasExtractedText && String(firstParsed.text || "").trim())));
+          if (isStaleSession && hasUncertainBeforeRetry) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 已检测到工具、阶段输出、超长行溢出或协议异常迹象，禁止因 stale session 自动重建重跑`
+            );
+          } else if (isStaleSession) {
             this.logger.warn?.(
               `[device-daemon] 会话 ${effectivePrevSessionId} 已失效，清除旧会话并新建线程重试任务 ${task.id}`
             );
@@ -3448,6 +3700,7 @@ export class DeviceDaemon {
               resume: false,
             });
             effectiveThinking = freshPlanned.effectiveLevel;
+            const freshSchemaArgs = nativeSchemaArgsForTemplate(worker.command, workerForRender);
             const freshCmd = renderWorkerCommand({
               worker: workerForRender,
               prompt: promptText,
@@ -3458,11 +3711,10 @@ export class DeviceDaemon {
               homeDir: this.homeDir,
               env: this.env,
               workspaceDir: effectiveWorkspaceDir,
-              schemaFile: schemaFilePath,
-              schemaJson: schemaJsonStr,
-              receiptSchema: normalizedReceiptSchema,
+              ...freshSchemaArgs,
               onSchemaSkip: logSchemaSkip,
             });
+            lastExecutedTpl = worker.command;
             attemptAbort = new AbortController();
             if (usedT3Mcp) {
               res = await runT3McpOnce({
@@ -3498,13 +3750,28 @@ export class DeviceDaemon {
       const computeIsNeedsInput = (runRes, parsedOut) =>
         (runRes.code === 2 || runRes.code === 0) &&
         (Boolean(parsedOut.needsInput) || (runRes.code === 2 && T3_WAITING_STDERR_RE.test(String(runRes.stderr || ""))));
-      const saveHealthySession = (sessionId, runRes, parsedOut, needsInputFlag) => {
-        // 仅在执行成功或进入合法追问挂起态且非临时 worktree 时保存会话，防止失败运行或临时目录污染健康会话
+      const saveHealthySession = (sessionId, runRes, parsedOut, needsInputFlag, tpl = lastExecutedTpl) => {
+        const sc = validateCliStreamCompletion(parsedOut, {
+          outputMode: effectiveOutputModeFor(runRes, tpl),
+          workerPlatform: cliSpec?.platform || worker.platform || "",
+          cliKey: specKey,
+        });
+        // 仅在执行成功通过终态校验（或合法追问挂起）且无 stdinError/超时/损坏且非临时 worktree 时保存会话，防止失败污染健康会话。
         if (
           requestedIsolation !== "worktree" &&
           sessionId &&
+          !runRes.stdinError &&
+          !runRes.timedOut &&
+          !runRes.signal &&
           !parsedOut.isError &&
-          (runRes.code === 0 || needsInputFlag)
+          !parsedOut.invalidJsonl &&
+          !parsedOut.invalidJson &&
+          !parsedOut.corruptJsonl &&
+          !parsedOut.lineOverflow &&
+          !runRes.stdoutLineOverflow &&
+          !parsedOut.mixedProtocol &&
+          !parsedOut.lateFinalAnswer &&
+          ((runRes.code === 0 && sc.ok) || needsInputFlag)
         ) {
           const seqNums = [Number(task.changed_seq || 0)];
           const histIds = [];
@@ -3525,27 +3792,29 @@ export class DeviceDaemon {
         }
       };
 
-      const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+      const parsed = parseRunOutput(res, lastExecutedTpl);
+      if (parsed.sawTool) sawToolExecution = true;
       if (parsed.runId) recordCliRunId(parsed.runId);
       const resolvedSessionId = parsed.sessionId || streamedSessionId || "";
       const activeSessionId = resolvedSessionId || effectivePrevSessionId || "";
       const isNeedsInput = computeIsNeedsInput(res, parsed);
-      saveHealthySession(resolvedSessionId, res, parsed, isNeedsInput);
 
       // 收尾前再排空一次在途到达的 restart 纠偏，避免进程刚结束时到达的 steer 被漏掉
       let finalParsed = parsed;
       let finalActiveSessionId = activeSessionId;
+      let finalSessionToSave = resolvedSessionId;
       let finalIsNeedsInput = isNeedsInput;
       await waitNativeSteersIdle();
       if (!hb.isAborted() && pendingRestartSteers.length > 0 && steerRestartCount < 5) {
         const ranLateSteer = await drainPendingRestartSteers();
         if (ranLateSteer) {
-          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+          finalParsed = parseRunOutput(res, lastExecutedTpl);
+          if (finalParsed.sawTool) sawToolExecution = true;
           if (finalParsed.runId) recordCliRunId(finalParsed.runId);
           const lateResolvedSessionId = finalParsed.sessionId || streamedSessionId || "";
           finalActiveSessionId = lateResolvedSessionId || effectivePrevSessionId || activeSessionId;
+          finalSessionToSave = lateResolvedSessionId || finalActiveSessionId;
           finalIsNeedsInput = computeIsNeedsInput(res, finalParsed);
-          saveHealthySession(finalActiveSessionId, res, finalParsed, finalIsNeedsInput);
         }
       }
       if (hb.isAborted()) {
@@ -3554,7 +3823,15 @@ export class DeviceDaemon {
         rememberReceipt();
         return;
       }
-      if (res.code === 0 && !finalParsed.isError && !finalIsNeedsInput) {
+      // 保留早捕获的 finalActiveSessionId 供检查点使用，仅在终态判定确认健康后才写入 sessionStore。
+      saveHealthySession(finalSessionToSave, res, finalParsed, finalIsNeedsInput, lastExecutedTpl);
+      const finalOutputMode = effectiveOutputModeFor(res, lastExecutedTpl);
+      const streamCompletion = validateCliStreamCompletion(finalParsed, {
+        outputMode: finalOutputMode,
+        workerPlatform: cliSpec?.platform || worker.platform || "",
+        cliKey: specKey,
+      });
+      if (res.code === 0 && !res.stdinError && !finalParsed.isError && !finalIsNeedsInput && streamCompletion.ok) {
         let threadInfo = null;
         const confirmedRunsForInspect = t3Transport ? t3Transport.getObservedRunIds() : [...cliObservedRunIds];
         const hasCompleteT3Meta = Boolean(finalParsed.threadLink && finalParsed.actualModel && finalParsed.status);
@@ -3600,11 +3877,19 @@ export class DeviceDaemon {
         let schemaFailErrors = [];
 
         if (declaredReceiptSchema) {
-          let extracted = extractStructuredReceiptFromText(text, declaredReceiptSchema);
-          let localCheck = validateReceiptDataAgainstSchema(
-            declaredReceiptSchema,
-            extracted.found ? extracted.data : {}
-          );
+          const directStructuredCheck =
+            finalParsed.structuredOutput !== undefined
+              ? validateReceiptDataAgainstSchema(declaredReceiptSchema, finalParsed.structuredOutput)
+              : null;
+          let extracted = directStructuredCheck?.valid
+            ? { found: true, data: finalParsed.structuredOutput, transfer: null }
+            : extractStructuredReceiptFromText(text, declaredReceiptSchema);
+          let localCheck = directStructuredCheck?.valid
+            ? directStructuredCheck
+            : validateReceiptDataAgainstSchema(
+                declaredReceiptSchema,
+                extracted.found ? extracted.data : {}
+              );
 
           // Issue #157：本地预检未通过时，默认严禁重跑全权限 resume_command（防止工具重复产生副作用）；
           // 仅当本地 workers.json 配置了专用只读/无工具 repair_command，或机主对非高危 Worker 显式开启
@@ -3612,10 +3897,25 @@ export class DeviceDaemon {
           const repairCfg = resolveWorkerSchemaRepairConfig(worker, {
             resumeTemplate: workerForRender.resume_command || effectiveResumeCmd,
           });
+          const isStrictBeforeRepair = isStrictCliStream({
+            outputMode: effectiveOutputModeFor(res, lastExecutedTpl),
+            workerPlatform: cliSpec?.platform || worker.platform || "",
+            cliKey: specKey,
+          });
+          const blockResumeReplayForOverflow =
+            repairCfg.mode === "resume_opt_in" &&
+            isStrictBeforeRepair &&
+            (sawLineOverflow ||
+              sawSoftLineOverflow ||
+              Boolean(res.stdoutLineOverflow) ||
+              Boolean(lastRunStreamState?.sawLineOverflow) ||
+              Boolean(lastRunStreamState?.sawSoftLineOverflow) ||
+              Boolean(finalParsed.lineOverflow));
           const canRunRepair =
             !localCheck.valid &&
             !hb.isAborted() &&
             repairCfg.mode !== "off" &&
+            !blockResumeReplayForOverflow &&
             (!repairCfg.requiresSession || Boolean(finalActiveSessionId));
           if (canRunRepair) {
             const repairPromptLines = [
@@ -3642,6 +3942,9 @@ export class DeviceDaemon {
               ? { ...workerForRender, resume_command: repairCfg.template }
               : { ...workerForRender, command: repairCfg.template, resume_command: "" };
             const repairUsesPromptArg = /\{prompt(?:_file)?\}/.test(repairCfg.template);
+            const repairSchemaArgs = repairCfg.mode === "repair_command"
+              ? { schemaFile: "", schemaJson: "", receiptSchema: null }
+              : nativeSchemaArgsForTemplate(repairCfg.template, repairWorker);
             const repairCmd = renderWorkerCommand({
               worker: repairWorker,
               prompt: repairPrompt,
@@ -3652,9 +3955,7 @@ export class DeviceDaemon {
               homeDir: this.homeDir,
               env: this.env,
               workspaceDir: effectiveWorkspaceDir,
-              schemaFile: schemaFilePath,
-              schemaJson: schemaJsonStr,
-              receiptSchema: normalizedReceiptSchema,
+              ...repairSchemaArgs,
               onSchemaSkip: logSchemaSkip,
             });
             attemptAbort = new AbortController();
@@ -3668,8 +3969,22 @@ export class DeviceDaemon {
             );
             saveTaskRunLogs(runDir, repairRes);
             if (!hb.isAborted()) {
-              const repairParsed = parseCliOutput(repairRes.stdout, repairRes.stderr, { outputMode: effectiveOutputModeFor(repairRes) });
-              if (repairRes.code === 0 && !repairParsed.isError && !repairParsed.needsInput && repairParsed.text) {
+              const repairParsed = parseRunOutput(repairRes, repairCfg.template);
+              if (repairParsed.sawTool) sawToolExecution = true;
+              const repairStreamCompletion = validateCliStreamCompletion(repairParsed, {
+                outputMode: effectiveOutputModeFor(repairRes, repairCfg.template),
+                workerPlatform: cliSpec?.platform || worker.platform || "",
+                cliKey: specKey,
+              });
+              if (
+                repairRes.code === 0 &&
+                !repairRes.stdinError &&
+                !repairParsed.isError &&
+                !repairParsed.needsInput &&
+                !repairParsed.invalidJson &&
+                repairStreamCompletion.ok &&
+                repairParsed.text
+              ) {
                 text = repairParsed.text;
                 finalParsed = {
                   ...finalParsed,
@@ -3804,12 +4119,17 @@ export class DeviceDaemon {
       } else {
         const ringText = streamedOutputRing.text();
         if (!String(res.stdout || "").trim() && ringText) {
+          const prevRes = res;
           res = { ...res, stdout: ringText };
           saveTaskRunLogs(runDir, res);
-          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
-          if (finalParsed.runId) recordCliRunId(finalParsed.runId);
-          const recoveredSessionId = finalParsed.sessionId || streamedSessionId || "";
-          if (recoveredSessionId) finalActiveSessionId = recoveredSessionId;
+          // 严格流已在流式状态机内完成整条流裁决，仅非严格或无流缓存时才用 64KB 诊断环形缓冲重解析。
+          if (!runParsedCache.has(prevRes)) {
+            finalParsed = parseRunOutput(res, lastExecutedTpl);
+            if (finalParsed.sawTool) sawToolExecution = true;
+            if (finalParsed.runId) recordCliRunId(finalParsed.runId);
+            const recoveredSessionId = finalParsed.sessionId || streamedSessionId || "";
+            if (recoveredSessionId) finalActiveSessionId = recoveredSessionId;
+          }
         }
         let threadInfo = null;
         const confirmedRunsForFail = t3Transport ? t3Transport.getObservedRunIds() : [...cliObservedRunIds];
@@ -3864,19 +4184,46 @@ export class DeviceDaemon {
           gitStatusResult = { changes: [], status: "error" };
         }
         const gitShortChanges = gitStatusResult.changes;
-        // 结构化流/JSON 若仅产生控制/错误事件而无助手正文，绝不回退原始 JSONL（避免回传用户提示词与工具输出噪声）
+        const isStrictJsonlStream = isStrictCliStream({
+          outputMode: finalOutputMode,
+          workerPlatform: cliSpec?.platform || worker.platform || "",
+          cliKey: specKey,
+        });
+        const strictFailureSurface = isStrictJsonlStream || Boolean(finalParsed.invalidJson);
+        // 结构化流/JSON 若仅产生控制/错误事件或损坏 JSON/JSONL 而无助手正文，绝不回退原始输出（避免回传提示词/阶段文字/工具输出噪声）
         const partialText = String(
           finalParsed.hasExtractedText
             ? (finalParsed.isError ? "" : finalParsed.text)
-            : (!finalParsed.structured ? (finalParsed.text || ringText || res.stdout || "") : "")
+            : (!finalParsed.structured && !finalParsed.invalidJsonl && !finalParsed.invalidJson && !strictFailureSurface
+                ? (finalParsed.text || ringText || res.stdout || "")
+                : "")
         ).trim();
+        // 异常退出时若仅产出阶段/commentary 文本，只保留在本机 checkpoint.json 中，绝不冒充正式回执也不发往 Hub。
+        const stageOnlyText = !partialText && finalParsed.stageText ? String(finalParsed.stageText).trim() : "";
+        const checkpointText = partialText || stageOnlyText;
         const partialOutputBytes = Buffer.byteLength(partialText, "utf8");
+        const stageOutputBytes = Buffer.byteLength(stageOnlyText, "utf8");
         const partialDeliverables = filterSafeHubDeliverables(extractDeliverables(partialText));
+        const hasExplicitStreamReason =
+          !streamCompletion.ok &&
+          streamCompletion.reason &&
+          streamCompletion.reason !== "stream_error" &&
+          (res.code === 0 ||
+            finalParsed.invalidJson ||
+            finalParsed.invalidJsonl ||
+            finalParsed.corruptJsonl ||
+            finalParsed.lineOverflow ||
+            finalParsed.mixedProtocol ||
+            finalParsed.lateFinalAnswer);
         const fullCheckpoint = {
           version: 1,
           task_id: task.id,
           worker_key: worker.key,
-          reason: res.timedOut ? "timeout" : (res.signal ? `signal_${res.signal}` : `exit_${res.code}`),
+          reason: res.timedOut
+            ? "timeout"
+            : (res.stdinError
+                ? `stdin_${res.stdinError.code}`
+                : (hasExplicitStreamReason ? streamCompletion.reason : (res.signal ? `signal_${res.signal}` : `exit_${res.code}`))),
           captured_at: Date.now(),
           session_id: finalActiveSessionId || "",
           session_resumable: Boolean(finalActiveSessionId && effectiveResumeCmd && requestedIsolation !== "worktree"),
@@ -3884,7 +4231,9 @@ export class DeviceDaemon {
           last_detail: liveProgress.detail || "",
           recent_stages: recentStages.slice(-10),
           partial_output_bytes: partialOutputBytes,
-          partial_output_excerpt: sliceTailUtf8(partialText, 4000),
+          partial_output_excerpt: sliceTailUtf8(checkpointText, 4000),
+          ...(stageOnlyText ? { stage_only: true } : {}),
+          ...(res.stdinError ? { stdin_error_code: String(res.stdinError.code || "STDIN_ERROR").slice(0, 64) } : {}),
           deliverables_so_far: partialDeliverables,
           workspace_changes: gitShortChanges.slice(0, GIT_STATUS_MAX_LINES),
           workspace_changes_status: gitStatusResult.status,
@@ -3897,13 +4246,47 @@ export class DeviceDaemon {
             try { fs.chmodSync(cpPath, 0o600); } catch {}
           } catch {}
         }
+        const safeLastProg = strictFailureSurface
+          ? sanitizeStrictProgress("", { stage: fullCheckpoint.last_stage, detail: fullCheckpoint.last_detail })
+          : null;
+        const safeLastStage = safeLastProg ? safeLastProg.stage : fullCheckpoint.last_stage;
+        const safeLastDetail = safeLastProg ? safeLastProg.detail : fullCheckpoint.last_detail;
+        const safeRecentStages = strictFailureSurface
+          ? fullCheckpoint.recent_stages.map((s) => {
+              const sp = sanitizeStrictProgress("", { stage: s?.stage, detail: s?.detail });
+              return { at: s?.at, stage: sp.stage, detail: sp.detail };
+            })
+          : fullCheckpoint.recent_stages;
+        const safeStdinErrCode = res.stdinError
+          ? (/^[A-Z0-9_]{1,40}$/.test(String(res.stdinError.code || "").trim().toUpperCase())
+              ? String(res.stdinError.code).trim().toUpperCase()
+              : "STDIN_ERROR")
+          : "";
         const compactCheckpoint = {
           ...fullCheckpoint,
-          partial_output_excerpt: redactSensitiveText(sliceTailUtf8(partialText, 2000)),
+          ...(res.stdinError && strictFailureSurface
+            ? { reason: `stdin_${safeStdinErrCode}`, stdin_error_code: safeStdinErrCode }
+            : {}),
+          last_stage: safeLastStage,
+          last_detail: safeLastDetail,
+          recent_stages: safeRecentStages,
+          // 严格 Claude/Codex 失败与阶段文字一律不将摘录或未确认交付物发往 Hub；本机 checkpoint.json 仍完整保留。
+          partial_output_excerpt: (stageOnlyText || strictFailureSurface) ? "" : redactSensitiveText(sliceTailUtf8(partialText, 2000)),
+          ...(strictFailureSurface ? { deliverables_so_far: [] } : {}),
         };
 
         await releaseWorktreeOnce();
-        const formattedFailure = formatCliFailure(finalParsed, res.stderr, res.code, {
+        const normErrMeta = normalizeCliFailureMeta(finalParsed.errorMeta);
+        const stdinErrText = res.stdinError
+          ? `stdin 写入中断（${res.stdinError.code}）：${res.stdinError.message}`
+          : "";
+        const streamFailMsg =
+          !streamCompletion.ok && !finalParsed.isError && res.code === 0 && !res.stdinError
+            ? streamCompletion.message
+            : ((finalParsed.invalidJsonl || finalParsed.invalidJson || finalParsed.corruptJsonl || finalParsed.lineOverflow || finalParsed.mixedProtocol || finalParsed.lateFinalAnswer)
+                ? streamCompletion.message
+                : "");
+        const formattedFailure = streamFailMsg || formatCliFailure(finalParsed, res.stderr, res.code, {
           signal: res.signal,
           timedOut: Boolean(res.timedOut),
         });
@@ -3914,12 +4297,16 @@ export class DeviceDaemon {
         const t3MsgFallback = t3ErrorText || t3FallbackError;
         const parsedHumanText = finalParsed.hasExtractedText ? String(finalParsed.text || "").trim() : "";
         const stderrClean = String(res.stderr || "").trim();
+        // 本地分类始终保留真实 stderr 与结构化错误（不让固定 streamFailMsg 掩盖 401/429/503）。
         const rawErrorCandidates = [
-          finalParsed.isError && parsedHumanText ? parsedHumanText : "",
+          finalParsed.isError && !finalParsed.invalidJsonl && !finalParsed.invalidJson && parsedHumanText ? parsedHumanText : "",
+          normErrMeta.errorText,
+          stdinErrText,
           t3ErrorText,
           stderrClean,
           t3FallbackError,
           parsedHumanText,
+          streamFailMsg,
           formattedFailure,
         ].filter((s) => s && !isBareWrapperErrorText(s));
         const rawErrorText = rawErrorCandidates[0] || "";
@@ -3931,10 +4318,13 @@ export class DeviceDaemon {
           }
         })();
         const actualModelForFail = String(finalParsed.actualModel || threadInfo?.actualModel || "").trim();
+        // 失败分类仅在本地使用允许字段与真实 stderr，禁止把整个原始事件对象写到 Hub。
         const classified = classifyFailure({
           error: rawErrorText || formattedFailure,
           errorText: rawErrorText,
           stderr: res.stderr,
+          errorClass: normErrMeta.errorClass,
+          resetAt: normErrMeta.resetAt,
           actualModel: actualModelForFail,
           model: requestedModel,
           platform: worker.platform || worker.key || "",
@@ -3943,14 +4333,35 @@ export class DeviceDaemon {
           signal: res.signal,
           timedOut: Boolean(res.timedOut),
         });
-        let errMsg =
-          classified.error_class === "quota_exhausted" ||
-          classified.error_class === "rate_limited" ||
-          classified.error_class === "auth_expired"
-            ? classified.error_message
-            : (t3MsgFallback && !finalParsed.hasExtractedText
-                ? redactSensitiveText(t3MsgFallback).slice(0, 1000)
-                : (isBareWrapperErrorText(formattedFailure) ? classified.error_message : redactSensitiveText(formattedFailure)));
+        let errMsg = "";
+        let failErrorText = classified.error_text;
+        if (strictFailureSurface) {
+          // 严格 Claude/Codex 失败仅上传白名单安全信息与固定双语文案，严禁泄露任意 stderr、阶段文本、命令或工具原文。
+          const safeStrict = buildSafeStrictStreamFailure({
+            classified,
+            streamCompletion,
+            parsed: finalParsed,
+            code: res.code,
+            signal: res.signal,
+            timedOut: Boolean(res.timedOut),
+            stdinError: res.stdinError,
+          });
+          errMsg = safeStrict.error;
+          failErrorText = safeStrict.error_text;
+        } else {
+          errMsg =
+            classified.error_class === "quota_exhausted" ||
+            classified.error_class === "rate_limited" ||
+            classified.error_class === "auth_expired"
+              ? classified.error_message
+              : (streamFailMsg
+                  ? streamFailMsg
+                  : (stdinErrText && (!rawErrorText || rawErrorText === stdinErrText)
+                      ? redactSensitiveText(stdinErrText)
+                      : (t3MsgFallback && !finalParsed.hasExtractedText
+                          ? redactSensitiveText(t3MsgFallback).slice(0, 1000)
+                          : (isBareWrapperErrorText(formattedFailure) ? classified.error_message : redactSensitiveText(formattedFailure)))));
+        }
         if (!usedT3Mcp && isT3 && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
           const stopHint =
             "提示：超时或取消仅终止了本地 t3 CLI 进程，T3 Code 后台线程可能仍在运行，如需彻底停止请在 T3 Code 桌面端中止该线程。";
@@ -3961,10 +4372,11 @@ export class DeviceDaemon {
               : `${errMsg.slice(0, Math.max(0, budget))}…\n${stopHint}`;
           }
         }
-        // 已执行工具调用、存在工作区变更（含截断/超时无法确认清洁）或已产出部分助手正文时，
+        // 已执行工具调用、存在工作区变更（含截断/超时无法确认清洁）或已产出部分助手/阶段正文时，
         // 严禁按瞬态网络错误自动重跑，避免重复触发外部副作用。
         const hadToolExecution =
           sawToolExecution ||
+          Boolean(finalParsed.sawTool) ||
           recentStages.some((s) => s?.stage === "tool_use" || s?.stage === "tool_result");
         const hasWorkspaceMutationOrUnknown =
           gitShortChanges.length > 0 ||
@@ -3975,9 +4387,34 @@ export class DeviceDaemon {
         const hasT3CurrentTurnOutput = isT3 && Boolean(String(threadInfo?.lastAssistantText || "").trim());
         const unconfirmedT3FailRun = isT3 && Boolean(finalActiveSessionId) && confirmedRunsForFail.length === 0;
         const hasPotentialSideEffects =
-          hadToolExecution || hasWorkspaceMutationOrUnknown || partialOutputBytes > 0 || hasT3CurrentTurnOutput || unconfirmedT3FailRun;
+          hadToolExecution ||
+          sawStageOutput ||
+          Boolean(res.sawBusinessProgress) ||
+          Boolean(res.writeAttempted) ||
+          Boolean(res.warm && res.stdoutLineOverflow) ||
+          (isStrictJsonlStream &&
+            (sawLineOverflow ||
+              sawSoftLineOverflow ||
+              Boolean(res.stdoutLineOverflow) ||
+              Boolean(lastRunStreamState?.sawLineOverflow) ||
+              Boolean(lastRunStreamState?.sawSoftLineOverflow))) ||
+          hasWorkspaceMutationOrUnknown ||
+          partialOutputBytes > 0 ||
+          stageOutputBytes > 0 ||
+          hasT3CurrentTurnOutput ||
+          unconfirmedT3FailRun;
+        const hasCorruptOrNonRetryableProtocol = Boolean(
+          res.stdinError ||
+          res.code === 0 ||
+          finalParsed.invalidJsonl ||
+          finalParsed.invalidJson ||
+          finalParsed.corruptJsonl ||
+          finalParsed.lineOverflow ||
+          finalParsed.mixedProtocol ||
+          finalParsed.lateFinalAnswer
+        );
         const retryable =
-          hasPotentialSideEffects || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
+          hasPotentialSideEffects || hasCorruptOrNonRetryableProtocol || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
             ? false
             : isTransientCliFailure({
                 parsed: finalParsed,
@@ -3995,7 +4432,7 @@ export class DeviceDaemon {
           error: errMsg,
           retryable,
           error_class: classified.error_class,
-          error_text: classified.error_text,
+          error_text: failErrorText,
           reset_at: classified.reset_at,
           error_provider: classified.error_provider,
           actual_model: classified.actual_model,

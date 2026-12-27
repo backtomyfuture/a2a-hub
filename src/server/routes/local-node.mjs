@@ -8,11 +8,15 @@ import os from "node:os";
 import path from "node:path";
 import {
   KNOWN_CLIS,
+  VALID_CLI_OUTPUT_MODES,
+  applyWorkerTemplateUpgrade,
+  controlKeysIn,
   discoverLocalWorkers,
   isT3Worker,
   loadAppEnv,
   loadConfigJson,
   loadWorkersJson,
+  planWorkerTemplateUpgrade,
   resolveT3TranscriptExcerptsEnabled,
   saveConfigJson,
   writeLockedAppEnvVars,
@@ -28,6 +32,7 @@ import {
 } from "../../core/node-config.mjs";
 import { inspectInstalledService } from "../../core/node-runtime.mjs";
 import { redactSensitiveText } from "../../core/receipt.mjs";
+import { isScriptWorker } from "../../core/script-worker.mjs";
 import {
   authorizeT3Mcp,
   inspectT3McpStatus,
@@ -200,7 +205,7 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
   };
 }
 
-function listLocalWorkersPayload({ configDir, env, homeDir }) {
+function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.platform }) {
   const raw = loadWorkersJson(configDir);
   const workersList = Array.isArray(raw) ? raw : [];
   const items = workersList
@@ -217,6 +222,7 @@ function listLocalWorkersPayload({ configDir, env, homeDir }) {
         preset: String(w.preset || w.platform || ""),
         command: String(w.command || ""),
         resume_command: String(w.resume_command || ""),
+        output_mode: String(w.output_mode || ""),
         description: String(w.summary || w.description || ""),
         cwd: String(w.cwd || ""),
         timeout_sec: w.timeout_sec ?? null,
@@ -225,6 +231,12 @@ function listLocalWorkersPayload({ configDir, env, homeDir }) {
         model: String(w.default_model || w.model || ""),
         enabled: w.enabled !== false,
       };
+      if (kind !== "script") {
+        const upPlan = planWorkerTemplateUpgrade(w, { env, platform });
+        if (upPlan && upPlan.reason !== "not_upgradable_builtin") {
+          item.template_upgrade = upPlan;
+        }
+      }
       if (kind !== "script" && isT3) {
         item.save_transcript_excerpts = resolveT3TranscriptExcerptsEnabled(w);
         item.t3_status = sanitizeT3Status(
@@ -521,7 +533,7 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   if (method === "GET" && subPath === "/workers") {
     return sendJson(res, 200, {
       ok: true,
-      ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir }),
+      ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
     });
   }
 
@@ -536,7 +548,7 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       repaired: merged?.repaired || [],
       discovered_count: Array.isArray(discovered) ? discovered.length : Object.keys(discovered || {}).length,
       restart_required: true,
-      ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir }),
+      ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
     });
   }
 
@@ -597,6 +609,55 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
     });
   }
 
+  // 8c. POST /workers/:key/upgrade（按单个助手预览或执行安全模板升级；写前重读并校验指纹，保留所有个性化设置）
+  const upgradeMatch = /^\/workers\/([^/]+)\/upgrade$/.exec(subPath);
+  if (upgradeMatch && method === "POST") {
+    let workerKey = "";
+    try {
+      workerKey = decodeURIComponent(upgradeMatch[1]).trim();
+    } catch {
+      return sendError(res, 400, "Worker key 编码非法", "invalid_worker_key");
+    }
+    if (!WORKER_KEY_RE.test(workerKey)) {
+      return sendError(res, 400, "Worker key 仅允许字母、数字与 . _ -（最多 64 字符）", "invalid_worker_key");
+    }
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+    }
+    const badCtrl = controlKeysIn(body);
+    if (badCtrl.length > 0) {
+      return sendError(res, 400, `禁止传入执行控制字段: ${badCtrl.join(", ")}`, "exec_control_key_forbidden");
+    }
+    const allowedKeys = new Set(["dry_run", "expected_fingerprint"]);
+    const unknownKeys = Object.keys(body).filter((k) => !allowedKeys.has(k));
+    if (unknownKeys.length > 0) {
+      return sendError(res, 400, `不支持的升级参数: ${unknownKeys.join(", ")}`, "invalid_params");
+    }
+    if (body.dry_run !== undefined && typeof body.dry_run !== "boolean") {
+      return sendError(res, 400, "dry_run 必须是布尔值", "invalid_params");
+    }
+    if (body.expected_fingerprint !== undefined && typeof body.expected_fingerprint !== "string") {
+      return sendError(res, 400, "expected_fingerprint 必须是字符串", "invalid_params");
+    }
+    const result = applyWorkerTemplateUpgrade(configDir, workerKey, {
+      dryRun: Boolean(body.dry_run),
+      expectedFingerprint: String(body.expected_fingerprint || "").trim(),
+      env: processEnv,
+      platform,
+    });
+    if (result.reason === "worker_not_found") {
+      return sendError(res, 404, `未找到 Worker: ${workerKey}`, "worker_not_found");
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      dry_run: Boolean(body.dry_run),
+      result: redactDeep(result),
+      restart_required: Boolean(result.changed && !body.dry_run),
+      ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+    });
+  }
+
   // 9. PUT /workers/:key & DELETE /workers/:key
   const workerMatch = /^\/workers\/([^/]+)$/.exec(subPath);
   if (workerMatch) {
@@ -641,10 +702,15 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         );
       }
 
-      // 编辑已有 agent Worker 时若请求未传 resume_command / save_transcript_excerpts，保留既有值防止静默丢失。
-      const existingWorker = kind === "agent"
+      // 编辑同类型 agent Worker 时若请求未传 resume_command / output_mode / save_transcript_excerpts，保留既有值；
+      // 切换 script <-> agent 时严格隔离，绝不跨类型继承字段。
+      const rawExisting = kind === "agent"
         ? loadWorkersJson(configDir).find((w) => w && w.key === workerKey) || null
         : null;
+      const existingWorker =
+        rawExisting && !isScriptWorker(rawExisting) && String(rawExisting.type || "").trim().toLowerCase() !== "script"
+          ? rawExisting
+          : null;
       const resolvedResume = body.resume_command !== undefined
         ? String(body.resume_command)
         : existingWorker?.resume_command
@@ -656,6 +722,40 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       const hasExistingTranscript = Boolean(
         existingWorker && Object.prototype.hasOwnProperty.call(existingWorker, "save_transcript_excerpts")
       );
+      const hasExistingOutputMode = Boolean(
+        existingWorker && Object.prototype.hasOwnProperty.call(existingWorker, "output_mode")
+      );
+      let explicitAgentOutputMode;
+      let clearAgentOutputMode = false;
+      if (kind === "agent" && body.output_mode !== undefined) {
+        if (body.output_mode === null) {
+          clearAgentOutputMode = true;
+        } else if (typeof body.output_mode !== "string") {
+          const enReq = isEnLocale(resolveRequestLocale(req, { url, configDir, processEnv }));
+          return sendError(
+            res,
+            400,
+            enReq ? "output_mode must be a string" : "output_mode 必须是字符串",
+            "invalid_output_mode"
+          );
+        } else {
+          const normOut = body.output_mode.trim().toLowerCase();
+          if (!normOut) {
+            clearAgentOutputMode = true;
+          } else if (!VALID_CLI_OUTPUT_MODES.has(normOut)) {
+            const allowed = [...VALID_CLI_OUTPUT_MODES].join(" / ");
+            const enReq = isEnLocale(resolveRequestLocale(req, { url, configDir, processEnv }));
+            return sendError(
+              res,
+              400,
+              enReq ? `output_mode only supports: ${allowed}` : `output_mode 仅支持 ${allowed}`,
+              "invalid_output_mode"
+            );
+          } else {
+            explicitAgentOutputMode = normOut;
+          }
+        }
+      }
 
       const flags = {
         key: workerKey,
@@ -686,6 +786,15 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
       const entry = prepared?.entry || prepared;
       const entryKind = prepared?.kind || kind;
+      if (entryKind === "agent") {
+        if (clearAgentOutputMode) {
+          delete entry.output_mode;
+        } else if (explicitAgentOutputMode !== undefined) {
+          entry.output_mode = explicitAgentOutputMode;
+        } else if (existingWorker && hasExistingOutputMode) {
+          entry.output_mode = existingWorker.output_mode;
+        }
+      }
       if (entryKind === "agent" && isT3Worker(entry)) {
         if (body.save_transcript_excerpts !== undefined) {
           entry.save_transcript_excerpts = body.save_transcript_excerpts;

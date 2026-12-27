@@ -5,11 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { isTaskApproved } from "../core/server-secret.mjs";
 import { isCodeBuddyEnterpriseBinary } from "../core/cli-catalog.mjs";
-import { clampTimeoutSec, findCliSpec, loadConfigJson, resolveClientToken, resolveWorkerCliSpec, taskHeartbeatIntervalMs, taskLivenessLeaseSec, whichBinary } from "../core/config.mjs";
+import { clampTimeoutSec, extractLeadingCommandToken, findCliSpec, loadConfigJson, resolveClientToken, resolveWorkerCliSpec, resolveWorkerOutputMode, taskHeartbeatIntervalMs, taskLivenessLeaseSec, whichBinary } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
+import { classifyFailure, isBareWrapperErrorText, NON_RETRYABLE_FAILURE_CLASSES, normalizeCliFailureMeta } from "../core/failure-classify.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
-import { formatCliFailure, isTransientCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
+import { buildSafeStrictStreamFailure, createEventStreamState, formatCliFailure, isStrictCliStream, isTransientCliFailure, renderWorkerCommand, resolveStrictStreamResult, validateCliStreamCompletion } from "../core/receipt.mjs";
 import { buildThinkingArgs, isThinkingEmbeddedInModel, normalizeThinkingLevel } from "../core/thinking.mjs";
+import { WARM_STDOUT_MAX_LINE_BYTES } from "../core/worker-transport.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import { buildTaskPrompt, isClaimConflictError, prepareTaskRunDir, saveTaskRunLogs, sleepAbortable, startTaskHeartbeat } from "./task-runner.mjs";
 
@@ -173,8 +175,9 @@ export class AgentDaemon {
     }
 
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(this.command || ""));
-    const cmdFirstTok = String(this.command || "").trim().replace(/^["']|["']$/g, "").split(/\s+/)[0] || "";
-    const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
+    // 复用共享命令首词解析，正确保留带引号含空格的绝对路径。
+    const cmdFirstTok = extractLeadingCommandToken(this.command)?.value || "";
+    const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok.replace(/\\/g, "/")).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
     // 中台侧 Agent id 常带设备前缀（mac-1--cli）。platform=codebuddy 会先落到公开版，
     // 只有命令本身能自证是企业版 cli 时才改用企业版目录，避免凭 id 后缀误认。
     const namedSpec = resolveWorkerCliSpec({ platform: this.platform, key: this.agentId });
@@ -185,15 +188,35 @@ export class AgentDaemon {
     } else if (!spec && cmdBinBase && cmdBinBase.toLowerCase() !== "cli") {
       spec = findCliSpec(cmdBinBase);
     }
-    const outputMode = spec?.outputMode || "auto";
+    const effectivePlatform = (spec && spec.platform) || this.platform || "";
+    const outputMode = resolveWorkerOutputMode(
+      { key: this.agentId, platform: effectivePlatform, command: this.command },
+      { commandTemplate: this.command, cliSpec: spec }
+    );
     const requestedModel = String(claimed.model || "").trim();
     const rawThinking = normalizeThinkingLevel(claimed.thinking_level || "");
-    const effectivePlatform = (spec && spec.platform) || this.platform || "";
     const requestedThinking = isThinkingEmbeddedInModel(requestedModel, effectivePlatform || this.agentId)
       ? ""
       : rawThinking;
     const { effectiveLevel: effectiveThinking } = buildThinkingArgs(spec?.thinking || null, requestedThinking);
     const timeoutSec = clampTimeoutSec(claimed.timeout_sec);
+    // 每轮独立流式有界状态机（不保留原始帧）：锁存工具/阶段/溢出与被省略的早期错误、损坏或跨协议帧。
+    const isStrictAgentStream = isStrictCliStream({
+      outputMode,
+      workerPlatform: effectivePlatform,
+      cliKey: spec?.key || "",
+    });
+    const streamState = createEventStreamState({
+      outputMode,
+      workerPlatform: effectivePlatform,
+      cliKey: spec?.key || "",
+      retainDetails: false,
+      ...(isStrictAgentStream ? { maxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
+    });
+    let sawLineOverflow = false;
+    const handleStdoutLine = (line, meta = null) => {
+      streamState.pushLine(line, meta);
+    };
     const hb = startTaskHeartbeat({
       client: this.client,
       taskId: claimed.id,
@@ -240,8 +263,14 @@ export class AgentDaemon {
             },
             {
               signal: hb.signal,
+              ...(isStrictAgentStream ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
               onSpawn: (child) => {
                 recordActiveWorker({ configDir: this.configDir, taskId: claimed.id, runDir, pid: child?.pid });
+              },
+              onStdoutLine: handleStdoutLine,
+              onStdoutLineOverflow: () => {
+                streamState.markOverflow();
+                if (isStrictAgentStream) sawLineOverflow = true;
               },
             }
           );
@@ -268,8 +297,25 @@ export class AgentDaemon {
           markHubReceipt({ configDir: this.configDir, taskId: claimed.id, runDir });
           return;
         }
-        const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
-        if (res.code === 0 && !parsed.isError) {
+        if (res.stdoutLineOverflow) {
+          streamState.markOverflow();
+          if (isStrictAgentStream) sawLineOverflow = true;
+        }
+        const streamSnap = streamState.snapshot();
+        const parseOpts = {
+          outputMode,
+          workerPlatform: effectivePlatform,
+          cliKey: spec?.key || "",
+          strictFinalOnly: res.code !== 0 || Boolean(res.timedOut || res.signal || res.stdinError),
+          ...(res.stdoutTruncation ? { stdoutTruncation: res.stdoutTruncation } : {}),
+        };
+        const parsed = resolveStrictStreamResult(streamState, res, parseOpts);
+        const streamCompletion = validateCliStreamCompletion(parsed, {
+          outputMode,
+          workerPlatform: effectivePlatform,
+          cliKey: spec?.key || "",
+        });
+        if (res.code === 0 && !res.stdinError && !parsed.isError && !parsed.invalidJson && streamCompletion.ok) {
           const text = parsed.text || "(完成)";
           await this.client.complete(claimed.id, {
             summary: text.slice(0, 240),
@@ -284,19 +330,109 @@ export class AgentDaemon {
             ...claimTokenOpt,
           });
         } else {
-          const retryable = isTransientCliFailure({
-            parsed,
+          const strictFailureSurface =
+            isStrictCliStream({ outputMode, workerPlatform: effectivePlatform, cliKey: spec?.key || "" }) ||
+            Boolean(parsed.invalidJson);
+          const normErrMeta = normalizeCliFailureMeta(parsed.errorMeta);
+          const stdinErrText = res.stdinError
+            ? `stdin 写入中断（${res.stdinError.code}）：${res.stdinError.message}`
+            : "";
+          const streamFailMsg =
+            !streamCompletion.ok && !parsed.isError && res.code === 0 && !res.stdinError
+              ? streamCompletion.message
+              : ((parsed.invalidJsonl || parsed.invalidJson || parsed.corruptJsonl || parsed.mixedProtocol || parsed.lateFinalAnswer)
+                  ? streamCompletion.message
+                  : "");
+          const formattedFailure = streamFailMsg || formatCliFailure(parsed, res.stderr, res.code, {
+            signal: res.signal,
+            timedOut: Boolean(res.timedOut),
+          });
+          const parsedHumanText = parsed.hasExtractedText ? String(parsed.text || "").trim() : "";
+          const stderrClean = String(res.stderr || "").trim();
+          // 本地分类保留真实 stderr，避免固定文案掩盖 401/429/503。
+          const rawErrorCandidates = [
+            parsed.isError && !parsed.invalidJsonl && !parsed.invalidJson && parsedHumanText ? parsedHumanText : "",
+            normErrMeta.errorText,
+            stdinErrText,
+            stderrClean,
+            parsedHumanText,
+            streamFailMsg,
+            formattedFailure,
+          ].filter((s) => s && !isBareWrapperErrorText(s));
+          const rawErrorText = rawErrorCandidates[0] || "";
+          const localTz = (() => {
+            try {
+              return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+            } catch {
+              return "";
+            }
+          })();
+          const classified = classifyFailure({
+            error: rawErrorText || formattedFailure,
+            errorText: rawErrorText,
             stderr: res.stderr,
+            errorClass: normErrMeta.errorClass,
+            resetAt: normErrMeta.resetAt,
+            actualModel: String(parsed.actualModel || "").trim(),
+            model: requestedModel,
+            platform: effectivePlatform || this.agentId || "",
+            timezone: localTz,
             code: res.code,
             signal: res.signal,
             timedOut: Boolean(res.timedOut),
           });
+          const safeStrict = strictFailureSurface
+            ? buildSafeStrictStreamFailure({
+                classified,
+                streamCompletion,
+                parsed,
+                code: res.code,
+                signal: res.signal,
+                timedOut: Boolean(res.timedOut),
+                stdinError: res.stdinError,
+              })
+            : null;
+          const agentHasPotentialSideEffects = Boolean(
+            streamSnap.sawTool ||
+            streamSnap.sawStageOutput ||
+            (isStrictAgentStream &&
+              (sawLineOverflow ||
+                Boolean(res.stdoutLineOverflow) ||
+                Boolean(streamSnap.sawLineOverflow) ||
+                Boolean(streamSnap.sawSoftLineOverflow))) ||
+            parsed.sawTool ||
+            parsed.stageText ||
+            (!parsed.isError && parsed.hasExtractedText && String(parsed.text || "").trim())
+          );
+          const hasCorruptOrNonRetryableProtocol = Boolean(
+            res.stdinError ||
+            res.code === 0 ||
+            parsed.invalidJsonl ||
+            parsed.invalidJson ||
+            parsed.corruptJsonl ||
+            parsed.lineOverflow ||
+            parsed.mixedProtocol ||
+            parsed.lateFinalAnswer
+          );
+          const retryable =
+            agentHasPotentialSideEffects || hasCorruptOrNonRetryableProtocol || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
+              ? false
+              : isTransientCliFailure({
+                  parsed,
+                  stderr: res.stderr,
+                  code: res.code,
+                  signal: res.signal,
+                  timedOut: Boolean(res.timedOut),
+                });
           await this.client.fail(claimed.id, {
-            error: formatCliFailure(parsed, res.stderr, res.code, {
-              signal: res.signal,
-              timedOut: Boolean(res.timedOut),
-            }),
+            error: safeStrict ? safeStrict.error : (streamFailMsg || stdinErrText || formattedFailure),
             retryable,
+            error_class: classified.error_class,
+            error_text: safeStrict ? safeStrict.error_text : classified.error_text,
+            reset_at: classified.reset_at,
+            error_provider: classified.error_provider,
+            actual_model: classified.actual_model,
+            timezone: localTz,
             ...claimTokenOpt,
           });
         }

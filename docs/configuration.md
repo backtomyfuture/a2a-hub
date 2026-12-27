@@ -41,7 +41,8 @@
 - **Windows 一行启动或挂载（`ah.cmd` PATH 行为）**：
   - `$env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex`
   - `install.ps1` 生成的 `%USERPROFILE%\.a2a-hub\bin\ah.cmd` 会优先检测并使用系统 `PATH` 中版本 `>= 24` 的 `node`（便于未来升级系统 Node 26+ 时自动切换），仅当未命中或版本低于 24 时回退到脚本安装的 `%USERPROFILE%\.local\node-v24\node.exe`。
-- **增量发现本机 28 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描本机工具」。
+- **增量发现本机 28 种 CLI**：新装 CLI 工具后执行 `ah workers scan` 或在控制台点击设备行的「扫描本机工具」。
+- **按助手安全升级内置模板（Claude / Codex）**：旧版 `claude` / `codex` 条目升级到 `stdin` 单次传入、`stream-json --verbose` 与显式 `{schema_args}` 新模板时，请在本机执行 `ah workers upgrade --dry-run` 预览，再对单个助手执行 `ah workers upgrade <key>`（或通过本机 `ah ui` / `/#local-node` 的「③ 本机 Workers → 预览升级」确认）；升级按旧模板指纹核对并在写前重读 `workers.json`，遇到任何手工修改或 `output_mode` 冲突自动跳过，保留开关、工作区、审批、模型、环境、热池与原二进制路径（变更记录保存在 `0600` 的 `template-migrations.json`）。未设置 `output_mode` 的历史 Claude `--output-format json` 模板仍按 `json` 解析。严格 Claude/Codex JSONL 流的完整单行解析硬上限与热池统一为 `4 * 1024 * 1024`（4 MiB）字符，原始 `stdout` 总捕获（64 KiB 头 + 1 MiB 尾）及其他 CLI 默认 256 KiB 单行上限保持不变；单行超过 4 MiB 硬上限时按不可信流 fail closed（不交付、不自动重试、不重建过期会话、不回退冷执行、不泄露原文）。如需回退，可在本机设置 `AH_LEGACY_CLI_TEMPLATES=1`（停用新模板生成）或 `AH_DISABLE_NATIVE_SCHEMA=1`（或 `codex` / `claude`，停用对应 CLI 原生 Schema 注入并保留 Hub 终审与新旧输出解析）。
 
 ## 容器与 PaaS 云端部署（Docker / Railway）
 

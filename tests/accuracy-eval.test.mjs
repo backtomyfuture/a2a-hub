@@ -215,7 +215,7 @@ test("2. 28-CLI 输出解析对抗矩阵：全量 outputMode 校验、零劫持�
     }
   }
   assert.equal(findCliSpec("gemini")?.outputMode, "text");
-  assert.equal(findCliSpec("claude")?.outputMode, "json");
+  assert.equal(findCliSpec("claude")?.outputMode, "jsonl");
   assert.equal(findCliSpec("codex")?.outputMode, "jsonl");
 
   // text 模式完全忽略嵌入 JSON 与 JSONL

@@ -159,8 +159,8 @@ const HELP_COMMANDS = {
       打开本机节点管理界面（Hub 同机在线时直达控制台 /#local-node；纯节点或离线时启动 127.0.0.1 精简回环服务）`,
   agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
       说明：--category 仅切换文本输出中优先展示的类别遥测统计，不过滤 Agent 列表`,
-  workers: `  ah workers <list | scan [--probe-models] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
-      管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；auth t3 默认纯本机免浏览器一键配对 T3 MCP（失败自动回退浏览器），也支持查看/撤销`,
+  workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
+      管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；upgrade 按单个助手预览（--dry-run）并安全升级 claude/codex 内置模板，跳过任何手改并保留个性化设置；auth t3 默认纯本机免浏览器一键配对 T3 MCP（失败自动回退浏览器），也支持查看/撤销`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
       创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
@@ -214,8 +214,8 @@ const HELP_COMMANDS_EN = {
       Open local node management UI (reuses Hub /#local-node when running locally; otherwise starts a 127.0.0.1 loopback server)`,
   agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
       List or pause/resume agents (--category selects preferred telemetry category in text view)`,
-  workers: `  ah workers <list | scan [--probe-models] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
-      Manage local workers.json (supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
+  workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
+      Manage local workers.json (upgrade previews/applies safe per-assistant claude/codex template upgrades while preserving custom settings; supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
       Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs)`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
@@ -739,13 +739,68 @@ async function main() {
       applyScannedWorkers,
       findReferencedScriptsUnderConfigDir,
       formatWorkerListLine,
+      formatWorkerUpgradePlanLines,
       prepareAddWorkerEntry,
       removeWorkerEntry,
       runScriptWorkerDryTest,
       runT3WorkersAuth,
+      runWorkerTemplateUpgrade,
       upsertWorkerEntry,
     } = workerCliMod;
     const sub = flags._[1] || "list";
+    if (sub === "upgrade") {
+      const targetKey = String(flags.key || flags._[2] || "").trim();
+      const dryRun = Boolean(flags["dry-run"]);
+      const expectedFingerprint =
+        typeof flags["expected-fingerprint"] === "string" ? flags["expected-fingerprint"].trim() : "";
+      if (!targetKey && !dryRun) {
+        throw new Error(
+          t(
+            "用法: ah workers upgrade <key> [--dry-run] [--json] [--expected-fingerprint <sha256>]（或 ah workers upgrade --dry-run 预览可升级项）",
+            "Usage: ah workers upgrade <key> [--dry-run] [--json] [--expected-fingerprint <sha256>] (or ah workers upgrade --dry-run to preview all upgradable assistants)"
+          )
+        );
+      }
+      const out = runWorkerTemplateUpgrade({
+        configDir,
+        workerKey: targetKey,
+        dryRun,
+        expectedFingerprint,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(out, null, 2));
+        return out.ok === false ? 1 : 0;
+      }
+      if (Array.isArray(out.plans)) {
+        if (out.plans.length === 0) {
+          console.log(
+            t(
+              "未检测到可预览升级的内置 Claude / Codex 助手。",
+              "No built-in Claude / Codex assistants found to preview for upgrade."
+            )
+          );
+          return 0;
+        }
+        for (const p of out.plans) {
+          for (const line of formatWorkerUpgradePlanLines(p, { locale: cliLocale })) {
+            console.log(line);
+          }
+        }
+        return 0;
+      }
+      for (const line of formatWorkerUpgradePlanLines(out, { locale: cliLocale })) {
+        console.log(line);
+      }
+      if (out.status === "upgraded") {
+        console.log(
+          t(
+            "  ✓ 已原子写入 workers.json 并记录迁移快照；守护进程将在下次同步/任务时使用新模板。",
+            "  ✓ Atomically updated workers.json and recorded migration snapshot; the daemon will use the new template on the next sync/task."
+          )
+        );
+      }
+      return out.ok === false ? 1 : 0;
+    }
     if (sub === "list") {
       const workers = loadWorkersJson(configDir);
       if (!workers.length) {

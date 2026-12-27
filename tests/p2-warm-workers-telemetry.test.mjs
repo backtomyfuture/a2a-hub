@@ -1084,7 +1084,7 @@ const hasSchema = schemaIdx >= 0;
 fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, isWarm, cwd: process.cwd(), hasSchema, resumeId, args }) + "\\n");
 
 if (!isWarm) {
-  let out = { type: "result", subtype: "success", is_error: false, session_id: "cold_" + process.pid, result: hasSchema ? JSON.stringify({ status: "ok", mode: "cold_schema" }) : "cold_ok:" + process.cwd() };
+  let out = { type: "result", subtype: "success", is_error: false, session_id: "cold_" + process.pid, result: JSON.stringify({ status: "ok", mode: "cold_schema" }) };
   process.stdout.write(JSON.stringify(out) + "\\n");
   process.exit(0);
 }
@@ -1105,10 +1105,10 @@ rl.on("line", (line) => {
   process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sid }) + "\\n");
   process.stdout.write(JSON.stringify({
     type: "assistant",
-    message: { role: "assistant", content: [{ type: "text", text: "前序assistant帧正文:" + process.pid }] },
+    message: { role: "assistant", content: [{ type: "text", text: "中间草稿不应泄露" }] },
   }) + "\\n");
-  // 故意让末行 result 为空串，验证 DeviceDaemon 必须以 outputMode="jsonl" 解析以保留前序 assistant 帧
-  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: sid, result: "" }) + "\\n");
+  // 终帧不重复带 session_id，验证 DeviceDaemon 必须以 outputMode="jsonl" 解析以从首帧提取会话归属且仅交付终帧正文
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "热流终帧正文:" + process.pid }) + "\\n");
 });
 `
   );
@@ -1173,7 +1173,7 @@ rl.on("line", (line) => {
     assert.equal(daemon.warmPool.stats().size, 0, "receipt_schema 任务不得在热池中创建常驻进程");
     const inv1 = readInvocations();
     assert.equal(inv1.at(-1).isWarm, false);
-    assert.equal(inv1.at(-1).hasSchema, true, "冷启动应原生透传 --json-schema");
+    assert.equal(inv1.at(-1).hasSchema, false, "非内置包装命令不得误注入原生 --json-schema");
 
     // 2. P0-2: isolation="worktree" 必须跳过热池，任务结束后 worktree 干净删除且热池仍为 0
     const tWt = rt.taskService.dispatchTasks({
@@ -1195,7 +1195,7 @@ rl.on("line", (line) => {
     assert.notEqual(wtCwdNorm, path.resolve(fs.realpathSync(repoDir)).toLowerCase());
     assert.equal(fs.existsSync(inv2.at(-1).cwd), false, "临时 worktree 目录应在任务完成后无锁冲突删除");
 
-    // 3. P1-1: 常规 claude-stream-json 热池任务末行 result="" 时，必须走 jsonl 解析保留前序 assistant 帧正文
+    // 3. P1-1: 常规 claude-stream-json 热池任务必须走 jsonl 解析（提取首帧 session_id 且仅交付终帧正文，不泄露中间草稿）
     const ctxWarm = "ctx_p8a_warm_jsonl";
     const tWarm = rt.taskService.dispatchTasks({
       fromNode: "owner",
@@ -1208,7 +1208,8 @@ rl.on("line", (line) => {
     await daemon.executeTask(cWarm);
     const doneWarm = rt.taskService.getTaskDetail(tWarm.id);
     assert.equal(doneWarm.state, "completed");
-    assert.match(doneWarm.receipt?.text || "", /^前序assistant帧正文:\d+$/, "热流必须走 jsonl 保留前序 assistant 帧正文");
+    assert.match(doneWarm.receipt?.text || "", /^热流终帧正文:\d+$/, "热流必须走 jsonl 交付终帧正式正文且不泄露草稿");
+    assert.match(doneWarm.receipt?.data?.session_id || "", /^warm_\d+$/, "热流必须走 jsonl 从首帧提取 session_id");
     assert.equal(daemon.warmPool.stats().size, 1);
 
     // 4. P1-3: stale_session 触发时，必须同步驱逐热池中旧进程并在全新进程上重建成功
@@ -1225,7 +1226,7 @@ rl.on("line", (line) => {
     await daemon.executeTask(cStale);
     const doneStale = rt.taskService.getTaskDetail(tStale.id);
     assert.equal(doneStale.state, "completed", "stale_session 清理并驱逐热池后应重试成功");
-    assert.match(doneStale.receipt?.text || "", /^前序assistant帧正文:\d+$/);
+    assert.match(doneStale.receipt?.text || "", /^热流终帧正文:\d+$/);
     const invAll = readInvocations();
     const staleWarmInvs = invAll.filter((x) => x.isWarm && x.resumeId === "sess_stale_dead");
     const freshWarmInv = invAll.at(-1);

@@ -154,6 +154,119 @@ export function isBareWrapperErrorText(raw) {
   return false;
 }
 
+const CODEX_ERROR_INFO_CLASS_MAP = new Map([
+  ["usagelimitexceeded", "quota_exhausted"],
+  ["usage_limit_exceeded", "quota_exhausted"],
+  ["insufficientquota", "quota_exhausted"],
+  ["insufficient_quota", "quota_exhausted"],
+  ["ratelimitexceeded", "rate_limited"],
+  ["rate_limit_exceeded", "rate_limited"],
+  ["ratelimited", "rate_limited"],
+  ["rate_limited", "rate_limited"],
+  ["toomanyrequests", "rate_limited"],
+  ["too_many_requests", "rate_limited"],
+  ["unauthorized", "auth_expired"],
+  ["authenticationfailed", "auth_expired"],
+  ["authentication_failed", "auth_expired"],
+  ["authexpired", "auth_expired"],
+  ["auth_expired", "auth_expired"],
+  ["invalidapikey", "auth_expired"],
+  ["invalid_api_key", "auth_expired"],
+  ["servererror", "provider_error"],
+  ["server_error", "provider_error"],
+  ["internalservererror", "provider_error"],
+  ["internal_server_error", "provider_error"],
+  ["badgateway", "provider_error"],
+  ["bad_gateway", "provider_error"],
+  ["serviceunavailable", "provider_error"],
+  ["service_unavailable", "provider_error"],
+  ["overloaded", "provider_error"],
+  ["httpconnectionfailed", "provider_error"],
+  ["http_connection_failed", "provider_error"],
+  ["responsestreamdisconnected", "provider_error"],
+  ["response_stream_disconnected", "provider_error"],
+  ["responsestreamconnectionfailed", "provider_error"],
+  ["response_stream_connection_failed", "provider_error"],
+  ["contextwindowexceeded", "task_error"],
+  ["context_window_exceeded", "task_error"],
+  ["sandboxerror", "task_error"],
+  ["sandbox_error", "task_error"],
+  ["badrequest", "task_error"],
+  ["bad_request", "task_error"],
+]);
+
+const CLAUDE_ASSISTANT_ERROR_CLASS_MAP = new Map([
+  ["rate_limit", "rate_limited"],
+  ["billing_error", "quota_exhausted"],
+  ["authentication_failed", "auth_expired"],
+  ["server_error", "provider_error"],
+]);
+
+// 归一化 Codex/Claude 结构化错误元信息（仅读取允许的标量字段，严禁透传整帧原始事件）。
+export function normalizeCliFailureMeta(errorMeta) {
+  if (!errorMeta || typeof errorMeta !== "object" || Array.isArray(errorMeta)) {
+    return { errorClass: "", resetAt: "", errorText: "" };
+  }
+  let errorClass = "";
+  const explicitClass = typeof errorMeta.error_class === "string" ? errorMeta.error_class.trim().toLowerCase() : "";
+  if (explicitClass && FAILURE_CLASS_SET.has(explicitClass)) {
+    errorClass = explicitClass;
+  }
+  if (!errorClass && typeof errorMeta.codex_error_info === "string") {
+    const key = errorMeta.codex_error_info.trim().toLowerCase();
+    if (CODEX_ERROR_INFO_CLASS_MAP.has(key)) {
+      errorClass = CODEX_ERROR_INFO_CLASS_MAP.get(key);
+    }
+  }
+  if (!errorClass && typeof errorMeta.assistant_error === "string") {
+    const key = errorMeta.assistant_error.trim().toLowerCase();
+    if (CLAUDE_ASSISTANT_ERROR_CLASS_MAP.has(key)) {
+      errorClass = CLAUDE_ASSISTANT_ERROR_CLASS_MAP.get(key);
+    }
+  }
+  if (!errorClass && typeof errorMeta.subtype === "string") {
+    const sub = errorMeta.subtype.trim().toLowerCase();
+    if (sub === "error_max_turns" || sub === "error_max_budget_usd" || sub === "error_max_structured_output_retries") {
+      errorClass = "task_error";
+    }
+  }
+
+  let resetAt = "";
+  const rawReset = errorMeta.reset_at ?? errorMeta.resets_at;
+  if (typeof rawReset === "number" && Number.isFinite(rawReset) && rawReset > 0) {
+    // Codex 等提供方常以 Unix 秒数上报 resets_at，统一转为毫秒数字再交给 parseResetAt 校验边界。
+    resetAt = rawReset >= 1e9 && rawReset < 1e11 ? Math.trunc(rawReset * 1000) : Math.trunc(rawReset);
+  } else if (typeof rawReset === "string") {
+    const trimmed = rawReset.trim();
+    if (/^\d{9,11}$/.test(trimmed)) {
+      resetAt = Number(trimmed) * 1000;
+    } else if (/^\d{12,15}$/.test(trimmed)) {
+      resetAt = Number(trimmed);
+    } else if (trimmed) {
+      resetAt = trimmed.slice(0, 256);
+    }
+  }
+
+  let errorText = "";
+  if (Array.isArray(errorMeta.errors) && errorMeta.errors.length > 0) {
+    const uniq = [];
+    const seen = new Set();
+    for (const item of errorMeta.errors) {
+      if (typeof item !== "string") continue;
+      const clean = sanitizeFailureText(item, { maxLen: 600 });
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      uniq.push(clean);
+      if (uniq.length >= 8) break;
+    }
+    if (uniq.length > 0) {
+      errorText = sanitizeFailureText(uniq.join("\n"), { maxLen: 2000 });
+    }
+  }
+
+  return { errorClass, resetAt, errorText };
+}
+
 export function normalizeFailureClass(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   return FAILURE_CLASS_SET.has(s) ? s : "unknown";
@@ -853,10 +966,11 @@ function buildFailureCopy({ errorClass, errorProvider, resetAt, errorText, timez
     };
   }
   if (errorClass === "provider_error") {
-    const suffix = firstLine ? `：${firstLine}` : "";
+    const base = `上游 AI 服务暂时不可用${providerLabel}`;
+    const suffix = firstLine && firstLine !== base ? `：${firstLine}` : "";
     return {
-      summary: `上游 AI 服务暂时不可用${providerLabel}${suffix}`,
-      error_message: `上游 AI 服务暂时不可用${providerLabel}${suffix}`,
+      summary: `${base}${suffix}`,
+      error_message: `${base}${suffix}`,
       leader_hint: "上游服务瞬时异常，可稍后重试或改派其他节点。",
     };
   }

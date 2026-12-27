@@ -8,8 +8,8 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 
 | CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
 | --- | --- | --- | --- |
-| `claude` | Claude Code | `claude` | `-p --output-format json --dangerously-skip-permissions`，支持 `--resume` |
-| `codex` | Codex CLI | `codex` | `exec --dangerously-bypass-approvals-and-sandbox --json`，支持 `exec resume` |
+| `claude` | Claude Code | `claude` | `-p --output-format stream-json --verbose --dangerously-skip-permissions`（stdin 单次传入，支持 `{schema_args}`、`--resume` 与防递归提示） |
+| `codex` | Codex CLI | `codex` | `exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {schema_args} -`（末尾 `-` stdin 传入；`exec resume` 将 `{schema_args}` 置于 `{session}` 前，原生 `--output-schema` 仅对已验证版本 `>=0.180.0` 且满足严格对象子集时注入，含防递归提示） |
 | `opencode` | OpenCode | `opencode` | `run --format json`，支持 `-s {session}` 续接 |
 | `gemini` | Gemini CLI | `gemini` | `-p {prompt} --yolo` |
 | `aider` | Aider | `aider` | `--yes --no-auto-commits --message` |
@@ -37,7 +37,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `qoder` | Qoder CLI | `qodercli` / `qoder` | `-p {prompt} --output-format json --yolo` |
 | `t3` | T3 Code | `t3` | `thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -`（stdin `-` 传参，默认工作区 `~/.t3/scratch`），支持 `<provider>/<model>`、思考等级、`thread send` 续接与 `input-required` 原生追问 |
 
-新装 CLI 后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板，加 `--probe-models` 可探测 CLI 可用模型列表），或在控制台「助手与电脑」打开对应电脑的「更多」菜单，选择「扫描本机工具」或「刷新模型」（抽屉内也可点击「刷新模型」）。
+新装 CLI 后执行 `ah workers scan`（加 `--probe-models` 可探测 CLI 可用模型列表），或在控制台「助手与电脑」打开对应电脑的「更多」菜单，选择「扫描本机工具」或「刷新模型」（抽屉内也可点击「刷新模型」）。如需升级已有 `claude` / `codex` 旧版内置模板，请使用按助手安全预览升级：`ah workers upgrade <key> --dry-run`（或本机 `ah ui` / `/#local-node` 面板），任一手改或 `output_mode` 冲突都会自动跳过。
 
 - **T3 Code（`t3`）本地多 Agent 编排节点**：通过 `-` 从 stdin 读入任务提示词（彻底规避 Windows `cmd.exe` 多行截断、长度上限与引号转义隐患），通过 `{cwd}` 绑定工作区目录（默认 `~/.t3/scratch`，若设置了环境变量 `T3CODE_HOME` 则优先使用 `$T3CODE_HOME/scratch`；要为特定仓库建专属 T3 Worker，只需在 `workers.json` 或控制台「工作目录」填该仓库路径即可；新装 T3 Code 首次使用前需在 T3 中打开一次对应工作区或执行 `t3 project add <目录>`）。
   - **可信文件夹白名单（`~/.t3/trusted-folders.json`）**：支持通过 `~/.t3/trusted-folders.json`（或 `$T3CODE_HOME/trusted-folders.json`）声明跨父目录、带自定义别名的可信工作区白名单（`{"version":1,"folders":[{"name":"...","path":"..."}]}`）。文件存在即接管 T3 工作区清单并忽略 `workspace_root`，5 秒热感知变更并支持 `ah doctor` 诊断；若文件损坏或条目全被过滤则 fail-closed 暴露空清单，文件不存在时平滑回退 `workspace_root`。
