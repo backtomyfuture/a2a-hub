@@ -71,8 +71,31 @@ jobs:
   check-macos:
     name: check (macos-15 / node 24)
     needs: plan
-    if: needs.plan.outputs.run_macos == 'true'
+    if: needs.plan.outputs.run_macos == 'true' && github.event_name == 'pull_request'
     runs-on: macos-15
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: install
+        run: if [ -f package-lock.json ]; then npm ci --omit=dev; fi
+      - name: check-docs
+        run: node scripts/check-docs.mjs
+      - name: test
+        run: npm test
+
+  check-macos-selfhosted:
+    name: check (macos-selfhosted / node 24)
+    needs: plan
+    if: needs.plan.outputs.run_macos == 'true' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, macOS, mini]
     timeout-minutes: 15
     defaults:
       run:
