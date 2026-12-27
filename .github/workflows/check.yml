@@ -24,23 +24,7 @@ jobs:
     steps:
       - name: decide macos
         id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-          HAS_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
-        run: |
-          if [ "$EVENT_NAME" != "pull_request" ] || [ "$HAS_MACOS_LABEL" = "true" ]; then
-            echo "run_macos=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          changed=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[].filename')
-          if printf '%s\n' "$changed" | grep -Eq '^(bin/ah\.mjs|install\.sh|src/cli/(service|setup|doctor|ui)\.mjs|src/core/(workspace|workspace-edit|node-runtime|wake-channels|t3-mcp-auth|proc)\.mjs|src/client/device-daemon\.mjs|src/server/routes/local-node\.mjs)$'; then
-            echo "run_macos=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_macos=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: echo "run_macos=true" >> "$GITHUB_OUTPUT"
 
   check:
     name: check (${{ matrix.os }} / node ${{ matrix.node }})
@@ -71,7 +55,7 @@ jobs:
   check-macos:
     name: check (macos-15 / node 24)
     needs: plan
-    if: needs.plan.outputs.run_macos == 'true' && github.event_name == 'pull_request'
+    if: needs.plan.outputs.run_macos == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-15
     timeout-minutes: 15
     defaults:
@@ -94,7 +78,7 @@ jobs:
   check-macos-selfhosted:
     name: check (macos-selfhosted / node 24)
     needs: plan
-    if: needs.plan.outputs.run_macos == 'true' && github.event_name != 'pull_request'
+    if: needs.plan.outputs.run_macos == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, macOS, mini]
     timeout-minutes: 15
     defaults:
