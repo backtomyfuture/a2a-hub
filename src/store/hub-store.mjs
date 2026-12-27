@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { RESERVED_AGENT_IDS, isValidAgentId } from "../core/access.mjs";
 import { sanitizeCommandError } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import {
@@ -423,7 +424,18 @@ export class HubStore {
 
   // ---- Auth Lookup & Touch ----
 
-  authenticateOAuthAccessToken(rawToken, now = Date.now()) {
+  authenticateOAuthAccessToken(rawToken, now = Date.now(), { recordUsage = true } = {}) {
+    const result = this._lookupOAuthAccessToken(rawToken, now);
+    if (result.ok && recordUsage) this.recordOAuthUsage(result, now);
+    return result;
+  }
+
+  recordOAuthUsage({ oauthGrantId, oauthClientId }, now) {
+    this.touchOAuthGrantUsed(oauthGrantId, now);
+    this.touchOAuthClientUsed(oauthClientId, now);
+  }
+
+  _lookupOAuthAccessToken(rawToken, now) {
     const token = String(rawToken || "").trim();
     if (!token || !token.startsWith("ah_oa_")) {
       return { ok: false, error: "invalid_token" };
@@ -435,8 +447,6 @@ export class HubStore {
         this._authCache.delete(digest);
         return { ok: false, error: "invalid_token" };
       }
-      this.touchOAuthGrantUsed(cached.result.oauthGrantId, now, 60_000);
-      this.touchOAuthClientUsed(cached.result.oauthClientId, now, 60_000);
       if (cached.result.actorType === "agent") {
         const extra = this._agentSeenExtra(cached.result.agent);
         return {
@@ -467,8 +477,6 @@ export class HubStore {
       if (!agentRow.enabled || meta?.revoked_at) {
         return { ok: false, error: "invalid_token" };
       }
-      this.touchOAuthGrantUsed(row.id, now, 60_000);
-      this.touchOAuthClientUsed(row.client_id, now, 60_000);
       // 直接基于已查出的 agentRow 构造控制端投影，消除二次查询与冗余 9 列 JSON 反序列化。
       const result = {
         ok: true,
@@ -481,8 +489,6 @@ export class HubStore {
       this._putAuthCache(digest, { kind: "oauth", tokenExpiresAt, cachedAt: Date.now(), result });
       return result;
     }
-    this.touchOAuthGrantUsed(row.id, now, 60_000);
-    this.touchOAuthClientUsed(row.client_id, now, 60_000);
     const agent = serializeAgent(agentRow, this._agentSeenExtra(agentRow));
     const result = {
       ok: true,
@@ -935,11 +941,17 @@ export class HubStore {
   createAgent(input) {
     return this.transaction(() => {
       const now = Date.now();
-      const id = String(input.id).trim();
-      if (id === "__hub__" || id === "owner") {
+      const id = typeof input.id === "string" ? input.id.trim() : "";
+      if (RESERVED_AGENT_IDS.has(id)) {
         const err = new Error(`Agent ID 不能使用系统保留标识 ${id}`);
         err.statusCode = 400;
         err.code = "reserved_agent_id";
+        throw err;
+      }
+      if (!isValidAgentId(id)) {
+        const err = new Error(`Agent ID 格式不合法: ${id}`);
+        err.statusCode = 400;
+        err.code = "invalid_agent_id";
         throw err;
       }
       const existing = this.stmt("SELECT * FROM agents WHERE id = ?").get(id);

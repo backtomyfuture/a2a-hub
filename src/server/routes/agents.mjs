@@ -1,5 +1,6 @@
 // 平台模板、Agent 注册与名片、接入引导、收件箱与水位拉取。
 
+import { RESERVED_AGENT_IDS, isValidAgentId } from "../../core/access.mjs";
 import { loadWorkersJson, sanitizeSlug, saveWorkersJson } from "../../core/config.mjs";
 import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import { serializeOAuthGrantSummary } from "../../store/db.mjs";
@@ -92,9 +93,22 @@ export async function handleAgentRoutes(ctx) {
     }
     const platform = String(body.platform || "generic").trim();
     const tpl = findTemplate(configDir, platform);
-    const id = sanitizeSlug(body.id || name, "agent");
-    if (id === "__hub__" || id === "owner") {
+    if (body.id != null && typeof body.id !== "string") {
+      return sendError(res, 400, "Agent ID 必须是字符串", "invalid_agent_id");
+    }
+    const rawId = body.id?.trim() || "";
+    let id = sanitizeSlug(rawId || name, rawId ? "" : "agent");
+    if (rawId && RESERVED_AGENT_IDS.has(id)) {
       return sendError(res, 400, `Agent ID 不能使用系统保留标识 ${id}`, "reserved_agent_id");
+    }
+    if (rawId && !isValidAgentId(id)) {
+      return sendError(res, 400, "Agent ID 仅允许字母、数字、点、下划线和短横线，不能单独使用 . 或 ..", "invalid_agent_id");
+    }
+    // 只为自动生成或模板预填的代号顺延。手输冲突仍由 createAgent 返回 409。
+    if (!rawId || (body.id_is_default === true && rawId === tpl.default_id)) {
+      const base = isValidAgentId(id) ? id : "agent";
+      id = base;
+      for (let n = 2; store.getAgent(id) || store.getDevice(id); n++) id = `${base}-${n}`;
     }
     const webhookUrl = String(body.webhook_url || "").trim();
     if (webhookUrl) {

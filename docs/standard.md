@@ -32,15 +32,17 @@
 - **健康与发现（免鉴权）**：
   - `GET /api/v1/health`
   - `GET /.well-known/agent.json`
-- **MCP OAuth 2.1 + PKCE 认证与发现**（始终启用，拒绝任何绕过；`/api/v1/mcp` 仅开放给通过 OAuth 2.1 授权的 Agent 与控制端）：
-  - `GET /.well-known/oauth-protected-resource` 与 `GET /.well-known/oauth-protected-resource/api/v1/mcp`（RFC 9728 受保护资源元数据，`resource` 为无末尾斜杠的 `<origin>/api/v1/mcp`；公网部署建议设置 `AH_PUBLIC_URL`，未配置时仅回环反代来源采信 `X-Forwarded-*`）
-  - `GET /.well-known/oauth-authorization-server` 与 `GET /.well-known/oauth-authorization-server/api/v1/mcp`（RFC 8414 授权服务器元数据）
+- **MCP OAuth 2.1 + PKCE 认证与发现**（始终启用，拒绝任何绕过；通用入口允许已授权的 Agent 和控制端，专属入口只允许对应 Agent）：
+  - `GET|OPTIONS /.well-known/oauth-protected-resource`、`GET|OPTIONS /.well-known/oauth-protected-resource/api/v1/mcp` 与 `GET|OPTIONS /.well-known/oauth-protected-resource/api/v1/mcp/agents/:agent_id`（RFC 9728 受保护资源元数据，`resource` 精确为无末尾斜杠的 `<origin>/api/v1/mcp` 或 `<origin>/api/v1/mcp/agents/:agent_id`，`authorization_servers` 仍为根 origin；公网部署建议设置 `AH_PUBLIC_URL`，未配置时仅回环反代来源采信 `X-Forwarded-*`；未登录仅校验 ID 格式，不查数据库，零枚举泄漏）
+  - `GET|OPTIONS /.well-known/oauth-authorization-server`、`GET|OPTIONS /.well-known/oauth-authorization-server/api/v1/mcp` 与兼容别名 `GET|OPTIONS /.well-known/oauth-authorization-server/api/v1/mcp/agents/:agent_id`（RFC 8414 授权服务器元数据，`issuer` 仍为根 origin）
+  - 原始路径与资源严格校验：对照原始路径和 `new URL()` 解析结果，合法 `agent_id` 仅允许 `[A-Za-z0-9._-]+` 并排除单独 `.` / `..` 及系统保留字（`__hub__`、`owner`）；专属地址禁止百分号编码、点段、反斜杠、路径折叠、尾斜杠、查询参数与片段。一次请求只支持一个 `resource`，禁止携带凭据、查询参数或片段。通用 `resource` 仍兼容末尾的斜杠。
   - `POST /oauth/register`（RFC 7591 动态客户端注册，仅支持公开客户端 `token_endpoint_auth_method = "none"`，校验 `redirect_uris` 白名单、单 IP 速率限制与 200 条上限）
-  - `GET|POST /oauth/authorize`（零 JS 机主同意页，未登录先两步验证机主口令、不泄露 Agent 名单且口令校验按 IP 限流；强制 PKCE `S256`、无状态 HMAC 一次性 CSRF 令牌与严格 CSP/防嵌入头，仅允许绑定独立/云端 Agent 或外部控制端 `controller`，**严禁绑定 `owner` 或 `device-worker`**，且不开放 CORS）
-  - `POST /oauth/token`（支持 `authorization_code` 与 `refresh_token` 滚动刷新；Access Token `ah_oa_` TTL 2 小时，Refresh Token `ah_or_` 每次刷新滚动续期 90 天（滑动有效期）并带 30 秒并发刷新宽限，宽限外重放旧 Refresh Token 立即吊销整条授权）
+  - `GET|POST /oauth/authorize`（零 JS 机主同意页，未登录先两步验证机主口令、不泄露 Agent 名单或目标存在性且口令校验按 IP 限流；强制 PKCE `S256`、浏览器级绑定 Cookie 与单次表单 nonce 解耦并 HMAC 绑定完整授权意图（`client_id` / `redirect_uri` / `response_type` / `code_challenge` / `code_challenge_method` / `scope` / `resource` / `state`）防同步篡改 `target+resource`，支持同浏览器多标签乱序与语言切换；专属 `resource` 登录后渲染单助手一键确认卡（不存在返回 404、`device-worker`/`controller` 返回 403 HTML 不重定向），审批时二次核验 `target` 与身份，通用资源或缺少 `resource` 时保留原身份选择页；**严禁绑定 `owner` 或 `device-worker`**，且不开放 CORS）
+  - `POST /oauth/token`（支持 `authorization_code` 与 `refresh_token` 滚动刷新；换票保留显式 `resource` 一致性，缺传时仍按签发目标约束；Access Token `ah_oa_` TTL 2 小时，Refresh Token `ah_or_` 每次刷新滚动续期 90 天并带 30 秒并发刷新宽限。普通刷新与宽限缓存返回前校验专属 `resource` 与身份 ID 和类型，不匹配返回 `400 invalid_target` 且不错误轮换；超宽限旧 Refresh Token 先行触发整条授权吊销，避免借错配 `resource` 绕过吊销）
   - `POST /oauth/revoke`（RFC 7009 令牌撤销，按哈希吊销授权并在关联 OAuth 控制端无剩余活跃授权时联动撤销控制端）
-  - 401 发现挑战：`WWW-Authenticate`（含 `resource_metadata`，失效/过期/非 OAuth 令牌追加 `error="invalid_token"`）仅在 `/api/v1/mcp` 返回，不影响其他 REST 接口。
-  - `/api/v1/mcp` 与 OAuth 边界：`ah_oa_` 及所有鉴权均不接受 `?token=`；OAuth Access Token 在路由层纵深隔离仅放行 `/api/v1/mcp` 与 `/api/v1/files*`（其余 `/api/*` 返回 `403 oauth_scope_forbidden`）。`/api/v1/mcp` 已下线静态控制端 Token、Owner Token 与 `ah mcp` stdio 桥接。
+  - 401 发现挑战与专属身份强匹配：`WWW-Authenticate`（`resource_metadata` 精确指向同路径元数据，失效/过期/非 OAuth 令牌追加 `error="invalid_token"`）仅在 MCP 端点返回；访问专属 `/api/v1/mcp/agents/:agent_id` 时有效 OAuth Token 必须满足 `actor.kind === "agent" && actor.id === agent_id`，否则返回 `403 mcp_agent_mismatch`（不查目标存在性、无业务副作用）。通用入口与同身份专属入口可共用同一份有效凭据。
+  - `/api/v1/mcp*` 与 OAuth 边界：`ah_oa_` 及所有鉴权均不接受 `?token=`；OAuth Access Token 在路由层纵深隔离仅放行 `/api/v1/mcp`、合法 `/api/v1/mcp/agents/:agent_id` 与 `/api/v1/files*`（其余 `/api/*` 返回 `403 oauth_scope_forbidden`）。`/api/v1/mcp` 已下线静态控制端 Token、Owner Token 与 `ah mcp` stdio 桥接。
+  - 分期策略与验证限制：当前阶段保留 8 套 MCP 模板默认 `mcp_url` 为通用 `/api/v1/mcp`，不全量切换、不重写提示词、不加全局开关；服务端在 `mcp_onboarding` 中为合法独立/云端 MCP 助手轻量附加 `agent_mcp_url`，供机主在助手详情现有 MCP 区域折叠展开试用。创建助手时拒绝 `.` / `..` 与系统保留字，空 `id` 或前端自动预填的模板默认代号（`id_is_default: true`）顺延 `-2`/`-3`，手输冲突原样 `409`。跨客户端 URL 索引去重、`resource` 携带差异与并发刷新仍需真实客户端实机验证。
   - 边界隔离：OAuth 2.1 授权仅用于外部 MCP 客户端接入认证，与 A2A 八态任务 `auth-required`（机主审批高危操作，`from_node === "owner"`）完全分离。
 - **认证与控制台状态**：
   - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`（控制台使用 `HttpOnly; SameSite=Lax` 的 `ah_session` Cookie 或本机一次性 `?login=` 码登录，不提供 `?token=` 直登）

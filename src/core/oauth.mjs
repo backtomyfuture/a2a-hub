@@ -4,6 +4,7 @@
 
 import crypto from "node:crypto";
 import { timingSafeEqualStr } from "./access.mjs";
+import { MCP_BASE_PATH, buildAgentMcpUrl, normalizeOAuthOrigin, parseOAuthResource } from "./mcp-path.mjs";
 import { generateToken, hashToken } from "../store/db.mjs";
 
 export const OAUTH_ACCESS_TOKEN_TTL_SEC = 7200;
@@ -38,27 +39,14 @@ export function normalizeOAuthScope() {
 }
 
 export function normalizeOAuthResource(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return "";
-  try {
-    const u = new URL(s);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-    if (u.username || u.password || u.search || u.hash) return "";
-    const pathname = u.pathname.replace(/\/+$/, "");
-    return `${u.origin}${pathname}`;
-  } catch {
-    return "";
-  }
+  const parsed = parseOAuthResource(raw, "");
+  return parsed.ok && !parsed.empty ? parsed.resource : "";
 }
 
-// RFC 8707 resource 校验：未传则兼容放行；传了则必须匹配本 Hub 的 /api/v1/mcp 或同源根路径，防止令牌受众混淆。
+// RFC 8707 resource 校验：未传则兼容放行；传了则必须精确匹配本 Hub 的通用或合法专属 MCP 资源。
 export function isValidOAuthResource(rawResource, origin) {
-  const raw = String(rawResource || "").trim();
-  if (!raw) return true;
-  const norm = normalizeOAuthResource(raw);
-  const normOrigin = normalizeOAuthResource(origin);
-  if (!norm || !normOrigin) return false;
-  return norm === `${normOrigin}/api/v1/mcp` || norm === normOrigin;
+  const parsed = parseOAuthResource(rawResource, origin);
+  return parsed.ok && (parsed.empty || Boolean(parsed.origin && origin));
 }
 
 const FORBIDDEN_REDIRECT_SCHEMES = new Set([
@@ -333,10 +321,11 @@ export class OAuthService {
     return Number(this._now()) || Date.now();
   }
 
-  getProtectedResourceMetadata(origin) {
-    const cleanOrigin = String(origin || "").replace(/\/+$/, "");
+  getProtectedResourceMetadata(origin, agentId = "") {
+    const cleanOrigin = normalizeOAuthOrigin(origin) || String(origin || "").replace(/\/+$/, "");
+    const resource = agentId ? buildAgentMcpUrl(cleanOrigin, agentId) : `${cleanOrigin}${MCP_BASE_PATH}`;
     return {
-      resource: `${cleanOrigin}/api/v1/mcp`,
+      resource,
       authorization_servers: [cleanOrigin],
       scopes_supported: ["mcp"],
       bearer_methods_supported: ["header"],
@@ -344,7 +333,7 @@ export class OAuthService {
   }
 
   getAuthorizationServerMetadata(origin) {
-    const cleanOrigin = String(origin || "").replace(/\/+$/, "");
+    const cleanOrigin = normalizeOAuthOrigin(origin) || String(origin || "").replace(/\/+$/, "");
     return {
       issuer: cleanOrigin,
       authorization_endpoint: `${cleanOrigin}/oauth/authorize`,
@@ -360,54 +349,104 @@ export class OAuthService {
     };
   }
 
-  // 无状态 HMAC 签发 CSRF 令牌，避免高频 GET 刷满服务端 Map 驱逐正常用户表单。
-  issueCsrfToken() {
+  _hashAuthorizationIntent(intent = {}) {
+    const canonical = JSON.stringify([
+      String(intent.client_id ?? ""),
+      String(intent.redirect_uri ?? ""),
+      String(intent.response_type ?? ""),
+      String(intent.code_challenge ?? ""),
+      String(intent.code_challenge_method ?? ""),
+      normalizeOAuthScope(intent.scope),
+      String(intent.resource ?? ""),
+      String(intent.state ?? ""),
+    ]);
+    return crypto.createHash("sha256").update(canonical, "utf8").digest("base64url");
+  }
+
+  _verifyCsrfBrowserCookie(rawCookie, ts = this.now()) {
+    const c = String(rawCookie || "").trim();
+    if (!c) return null;
+    const parts = c.split(".");
+    if (parts.length !== 3) return null;
+    const [expStr, browserToken, mac] = parts;
+    if (
+      !/^\d+$/.test(expStr) ||
+      !/^[A-Za-z0-9_-]{16,64}$/.test(browserToken) ||
+      !/^[A-Za-z0-9_-]{32,128}$/.test(mac)
+    ) {
+      return null;
+    }
+    const exp = Number(expStr);
+    if (!Number.isSafeInteger(exp) || exp <= ts) return null;
+    const expectedMac = crypto
+      .createHmac("sha256", this._csrfSecret)
+      .update(`browser-v2:${expStr}.${browserToken}`)
+      .digest("base64url");
+    if (!timingSafeEqualStr(mac, expectedMac)) return null;
+    return { browserToken };
+  }
+
+  // 浏览器级绑定 Cookie 与单次表单 nonce 解耦：复用浏览器标识并续期，避免多标签页或切语言互相覆盖。
+  ensureCsrfBrowserBinding(existingCookie = "") {
+    const ts = this.now();
+    const valid = this._verifyCsrfBrowserCookie(existingCookie, ts);
+    const exp = ts + OAUTH_CSRF_TTL_MS;
+    const browserToken = valid ? valid.browserToken : crypto.randomBytes(16).toString("base64url");
+    const payload = `${exp}.${browserToken}`;
+    const mac = crypto
+      .createHmac("sha256", this._csrfSecret)
+      .update(`browser-v2:${payload}`)
+      .digest("base64url");
+    return { browserToken, browserCookieValue: `${payload}.${mac}` };
+  }
+
+  // 无状态 HMAC 签发绑定浏览器标识与完整授权意图的单次表单令牌（防同步篡改 target+resource）。
+  issueFormCsrfToken({ browserToken, intent = {} } = {}) {
     const ts = this.now();
     const exp = ts + OAUTH_CSRF_TTL_MS;
     const nonce = crypto.randomBytes(16).toString("base64url");
-    const payload = `${exp}.${nonce}`;
-    const mac = crypto.createHmac("sha256", this._csrfSecret).update(payload).digest("base64url");
-    return `${payload}.${mac}`;
+    const intentHash = this._hashAuthorizationIntent(intent);
+    const mac = crypto
+      .createHmac("sha256", this._csrfSecret)
+      .update(`form-v2:${exp}.${nonce}.${String(browserToken || "")}.${intentHash}`)
+      .digest("base64url");
+    return `${exp}.${nonce}.${mac}`;
   }
 
-  // 仅在校验通过后记录已消费 nonce，防止单次有效表单被重放，同时免疫 GET 驱逐 DoS。
-  consumeCsrfToken(cookieValue, formValue) {
+  consumeFormCsrfToken({ browserCookie = "", formToken = "", intent = {} } = {}) {
     const ts = this.now();
     for (const [k, exp] of this._usedCsrfNonces) {
       if (exp <= ts) this._usedCsrfNonces.delete(k);
     }
-    const c = String(cookieValue || "").trim();
-    const f = String(formValue || "").trim();
-    if (!c || !f || !timingSafeEqualStr(c, f)) {
-      return false;
-    }
+    const browser = this._verifyCsrfBrowserCookie(browserCookie, ts);
+    if (!browser) return { ok: false };
+    const f = String(formToken || "").trim();
     const parts = f.split(".");
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3) return { ok: false };
     const [expStr, nonce, mac] = parts;
-    if (!/^\d+$/.test(expStr) || !/^[A-Za-z0-9_-]{16,64}$/.test(nonce) || !/^[A-Za-z0-9_-]{32,128}$/.test(mac)) {
-      return false;
+    if (
+      !/^\d+$/.test(expStr) ||
+      !/^[A-Za-z0-9_-]{16,64}$/.test(nonce) ||
+      !/^[A-Za-z0-9_-]{32,128}$/.test(mac)
+    ) {
+      return { ok: false };
     }
     const exp = Number(expStr);
-    if (!Number.isSafeInteger(exp) || exp <= ts) {
-      return false;
-    }
+    if (!Number.isSafeInteger(exp) || exp <= ts) return { ok: false };
+    const intentHash = this._hashAuthorizationIntent(intent);
     const expectedMac = crypto
       .createHmac("sha256", this._csrfSecret)
-      .update(`${expStr}.${nonce}`)
+      .update(`form-v2:${expStr}.${nonce}.${browser.browserToken}.${intentHash}`)
       .digest("base64url");
-    if (!timingSafeEqualStr(mac, expectedMac)) {
-      return false;
-    }
-    if (this._usedCsrfNonces.has(nonce)) {
-      return false;
-    }
+    if (!timingSafeEqualStr(mac, expectedMac)) return { ok: false };
+    if (this._usedCsrfNonces.has(nonce)) return { ok: false };
     while (this._usedCsrfNonces.size >= OAUTH_MAX_USED_CSRF_NONCES) {
       const oldest = this._usedCsrfNonces.keys().next().value;
       if (!oldest) break;
       this._usedCsrfNonces.delete(oldest);
     }
     this._usedCsrfNonces.set(nonce, exp);
-    return true;
+    return { ok: true };
   }
 
   _pruneOwnerAuthFailures(ts) {
@@ -700,23 +739,34 @@ export class OAuthService {
       };
     }
 
-    const rawRes = String(resource || "").trim();
-    if (rawRes) {
-      if (origin && !isValidOAuthResource(rawRes, origin)) {
-        return {
-          ok: false,
-          status: 400,
-          error: "invalid_target",
-          error_description: "resource 与当前 Hub MCP 资源不匹配",
-        };
-      }
-      const normRes = normalizeOAuthResource(rawRes);
-      if (!normRes || (entry.resource && entry.resource !== normRes)) {
+    const parsedRes = parseOAuthResource(resource, origin);
+    if (!parsedRes.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_target",
+        error_description: "resource 与当前 Hub MCP 资源不匹配",
+      };
+    }
+    if (!parsedRes.empty) {
+      if (entry.resource && entry.resource !== parsedRes.resource) {
         return {
           ok: false,
           status: 400,
           error: "invalid_target",
           error_description: "resource 与授权阶段不一致",
+        };
+      }
+      // 授权时缺传 resource、换票时补传专属 resource，仍必须与签发目标身份及类型一致。
+      if (
+        parsedRes.kind === "agent" &&
+        (entry.targetKind !== "agent" || entry.targetId !== parsedRes.agentId)
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_target",
+          error_description: "resource 与授权绑定助手不匹配",
         };
       }
     }
@@ -814,14 +864,24 @@ export class OAuthService {
     };
   }
 
-  _isGrantActorActive(grant) {
-    if (!grant) return false;
+  _getActiveGrantActor(grant) {
+    if (!grant) return null;
     const ag = this.store.getAgent(grant.actor_id);
-    if (!ag || ag.kind === "device-worker") return false;
+    if (!ag || ag.kind === "device-worker") return null;
     if (ag.kind === "controller") {
-      return Boolean(ag.enabled && !ag.metadata?.revoked_at);
+      return ag.enabled && !ag.metadata?.revoked_at ? ag : null;
     }
-    return true;
+    return ag;
+  }
+
+  _matchesRequestedResource(parsedRes, actor) {
+    if (!parsedRes || parsedRes.empty || parsedRes.kind !== "agent") return true;
+    return Boolean(
+      actor &&
+      actor.kind !== "device-worker" &&
+      actor.kind !== "controller" &&
+      actor.id === parsedRes.agentId
+    );
   }
 
   clearGraceCacheForGrant(grantId) {
@@ -866,8 +926,8 @@ export class OAuthService {
     const ts = this.now();
     this._pruneExpiredGraceCache(ts);
 
-    const rawRes = String(resource || "").trim();
-    if (rawRes && origin && !isValidOAuthResource(rawRes, origin)) {
+    const parsedRes = parseOAuthResource(resource, origin);
+    if (!parsedRes.ok) {
       return {
         ok: false,
         status: 400,
@@ -918,13 +978,23 @@ export class OAuthService {
           error_description: "refresh_token 已过期",
         };
       }
-      if (!this._isGrantActorActive(currentGrant)) {
+      const activeActor = this._getActiveGrantActor(currentGrant);
+      if (!activeActor) {
         this._revokeGrantAndCleanup(currentGrant, ts);
         return {
           ok: false,
           status: 400,
           error: "invalid_grant",
           error_description: "关联身份已失效",
+        };
+      }
+      // 轮换前校验专属 resource 与真实身份 ID/类型一致，避免错配刷新错误轮换令牌。
+      if (!this._matchesRequestedResource(parsedRes, activeActor)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_target",
+          error_description: "resource 与当前授权身份不匹配",
         };
       }
 
@@ -962,6 +1032,7 @@ export class OAuthService {
         grantId: currentGrant.id,
         clientId: currentGrant.client_id,
         actorId: currentGrant.actor_id,
+        actorKind: activeActor.kind,
         expiresAt: graceUntil,
         payload,
       });
@@ -988,7 +1059,8 @@ export class OAuthService {
 
     const inGrace = prevGrant.prev_grace_until !== null && ts < Number(prevGrant.prev_grace_until);
     if (!inGrace) {
-      // 超过 30 秒宽限期重放已轮换的旧 Refresh Token，按令牌泄露处理立即吊销整条授权。
+      // 超过 30 秒宽限期重放已轮换的旧 Refresh Token，先于专属 resource 校验立即吊销整条授权，
+      // 防止攻击者借错配 resource 绕过重放吊销。
       this._revokeGrantAndCleanup(prevGrant, ts);
       return {
         ok: false,
@@ -998,7 +1070,8 @@ export class OAuthService {
       };
     }
 
-    if (!this._isGrantActorActive(prevGrant)) {
+    const activePrevActor = this._getActiveGrantActor(prevGrant);
+    if (!activePrevActor) {
       this._revokeGrantAndCleanup(prevGrant, ts);
       return {
         ok: false,
@@ -1008,8 +1081,25 @@ export class OAuthService {
       };
     }
 
+    // 宽限缓存返回前同样校验专属 resource 与真实身份 ID/类型一致。
+    if (!this._matchesRequestedResource(parsedRes, activePrevActor)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_target",
+        error_description: "resource 与当前授权身份不匹配",
+      };
+    }
+
     const cached = this._graceCache.get(digest);
-    if (cached && cached.grantId === prevGrant.id && cached.clientId === prevGrant.client_id && ts < cached.expiresAt) {
+    if (
+      cached &&
+      cached.grantId === prevGrant.id &&
+      cached.clientId === prevGrant.client_id &&
+      cached.actorId === activePrevActor.id &&
+      cached.actorKind === activePrevActor.kind &&
+      ts < cached.expiresAt
+    ) {
       return { ok: true, status: 200, payload: cached.payload };
     }
 

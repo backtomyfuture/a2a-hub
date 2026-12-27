@@ -1085,6 +1085,8 @@ export function renderAgentDrawer(root, refreshFn) {
         role: agent.role || "worker",
         showTokenBanner: true,
         compact: true,
+        showDedicatedTrial: true,
+        agentId: agent.id || "",
       })}
       <button type="button" class="btn btn-primary btn-sm" id="drawer-copy-prompt">${isMcp ? tr("复制激活提示词", "Copy activation prompt") : tr("复制完整接入提示词", "Copy full setup prompt")}</button>
     `;

@@ -10,10 +10,10 @@ import {
   normalizeLocale,
   resolveRequestLocale,
 } from "../../core/i18n.mjs";
+import { isOAuthPath, parseOAuthDiscoveryPath, parseOAuthResource } from "../../core/mcp-path.mjs";
 import {
   isLoopbackRemoteAddress,
   isValidCodeChallenge,
-  isValidOAuthResource,
   matchRegisteredRedirectUri,
   normalizeOAuthScope,
   resolveOAuthOrigin,
@@ -140,13 +140,13 @@ function isHttpsRequest(req) {
   return proto === "https";
 }
 
-function buildCsrfCookieHeader(req, tokenValue, { clear = false } = {}) {
+function buildCsrfCookieHeader(req, tokenValue) {
   const parts = [
-    `${CSRF_COOKIE_NAME}=${clear ? "" : encodeURIComponent(tokenValue)}`,
+    `${CSRF_COOKIE_NAME}=${encodeURIComponent(tokenValue)}`,
     "Path=/oauth/authorize",
     "HttpOnly",
     "SameSite=Lax",
-    clear ? "Max-Age=0" : "Max-Age=900",
+    "Max-Age=900",
   ];
   if (isHttpsRequest(req)) parts.push("Secure");
   return parts.join("; ");
@@ -211,10 +211,8 @@ async function readOAuthParamsBody(req) {
     return parsed;
   }
   const sp = new URLSearchParams(raw);
-  const out = {};
-  for (const [k, v] of sp.entries()) {
-    out[k] = v;
-  }
+  const out = Object.fromEntries(sp);
+  if (sp.getAll("resource").length > 1) out.resource = sp.getAll("resource");
   return out;
 }
 
@@ -306,12 +304,48 @@ function buildCallbackBannerHtml(redirectHost, redirectUri, locale = "zh-CN") {
   return `<div class="banner">授权完成后将跳回目标：<strong>${escapeHtml(redirectHost)}</strong><div class="banner-uri">完整回调地址：${escapeHtml(redirectUri)}</div>请确认该回调地址与你正在使用的客户端一致。</div>`;
 }
 
+function resolveLockedAgent(store, agentId, locale = "zh-CN") {
+  const en = isEnLocale(locale);
+  const ag = agentId ? store.getAgent(agentId) : null;
+  if (!ag) {
+    return {
+      ok: false,
+      status: 404,
+      title: en ? "Agent not found" : "助手不存在",
+      message: en
+        ? "The agent referenced by this dedicated connection URL is not registered on this hub."
+        : "此专属连接地址对应的助手尚未在中台注册。",
+    };
+  }
+  if (ag.kind === "device-worker" || ag.kind === "controller") {
+    return {
+      ok: false,
+      status: 403,
+      title: en ? "Forbidden identity type" : "禁止绑定的身份类型",
+      message: en
+        ? "Local device workers or external controllers cannot be bound via a dedicated agent URL."
+        : "本机 CLI 执行器或外部控制端不可通过助手专属连接地址绑定。",
+    };
+  }
+  return { ok: true, agent: ag };
+}
+
+function issueAuthorizeFormCsrf(oauthService, browserBinding, oauthParams) {
+  const binding = browserBinding || oauthService.ensureCsrfBrowserBinding("");
+  const csrfToken = oauthService.issueFormCsrfToken({
+    browserToken: binding.browserToken,
+    intent: oauthParams,
+  });
+  return { csrfToken, browserCookieValue: binding.browserCookieValue };
+}
+
 // 第 1 步登录页：未登录状态下绝不查询或输出任何 Agent 名单、ID 或角色信息。
 function renderLoginStepPage({
   req,
   res,
   status = 200,
   oauthService,
+  browserBinding = null,
   client,
   oauthParams,
   errorMessage = "",
@@ -319,7 +353,7 @@ function renderLoginStepPage({
   extraSetCookies = [],
 }) {
   const en = isEnLocale(locale);
-  const csrfToken = oauthService.issueCsrfToken();
+  const { csrfToken, browserCookieValue } = issueAuthorizeFormCsrf(oauthService, browserBinding, oauthParams);
   const clientLabel = sanitizeDisplayText(client.client_name, 120) || client.client_id;
   const redirectHost = formatRedirectDestination(oauthParams.redirect_uri);
   const hiddenInputs = buildHiddenOAuthInputs(csrfToken, oauthParams, locale);
@@ -359,7 +393,7 @@ ${hiddenInputs}
 </form>
 <p class="muted">未验证机主身份前，本页面不会展示任何助手列表或控制端信息。</p>`;
 
-  const cookies = [buildCsrfCookieHeader(req, csrfToken), ...extraSetCookies].filter(Boolean);
+  const cookies = [buildCsrfCookieHeader(req, browserCookieValue), ...extraSetCookies].filter(Boolean);
   return sendHtmlPage(
     res,
     status,
@@ -370,14 +404,34 @@ ${hiddenInputs}
   );
 }
 
+// 专属资源直接确认身份，不渲染其他助手或控制端选项。
+function renderLockedAgent(agent, locale) {
+  const en = isEnLocale(locale);
+  const { roleLabel, permLabel } = agentRoleExplain(agent, locale);
+  return `
+<input type="hidden" name="target" value="agent:${escapeHtml(agent.id)}" />
+<h2>${en ? "Locked to this agent" : "确认绑定助手"}</h2>
+<div class="opt" style="cursor:default">
+  <div class="opt-head">
+    <span>${escapeHtml(agent.name || agent.id)}</span>
+    <span class="badge">${escapeHtml(roleLabel)}</span>
+    <span class="badge">${escapeHtml(agent.id)}</span>
+  </div>
+  <div class="opt-meta" style="margin-left:0">${en ? "This dedicated URL connects only to this agent." : "已按专属连接地址锁定此助手，确认后将直接绑定。"}</div>
+  <div class="opt-meta" style="margin-left:0">${escapeHtml(permLabel)}</div>
+</div>`;
+}
+
 function renderConsentPage({
   req,
   res,
   status = 200,
   oauthService,
+  browserBinding = null,
   client,
   oauthParams,
-  agents,
+  agents = [],
+  lockedAgent = null,
   selectedTarget = "",
   controllerName = "",
   errorMessage = "",
@@ -385,7 +439,7 @@ function renderConsentPage({
   locale = "zh-CN",
 }) {
   const en = isEnLocale(locale);
-  const csrfToken = oauthService.issueCsrfToken();
+  const { csrfToken, browserCookieValue } = issueAuthorizeFormCsrf(oauthService, browserBinding, oauthParams);
   const clientLabel = sanitizeDisplayText(client.client_name, 120) || client.client_id;
   const redirectHost = formatRedirectDestination(oauthParams.redirect_uri);
   // 始终默认选中外部控制端，绑定已有 Agent 需机主显式点选，避免撞名误绑。
@@ -412,15 +466,8 @@ function renderConsentPage({
   const hiddenInputs = buildHiddenOAuthInputs(csrfToken, oauthParams, locale);
   const langSwitchHref = buildAuthorizeLangSwitchHref(oauthParams, en ? "zh-CN" : "en");
 
-  const inner = en
-    ? `
-<h1>Authorize External Tool for a2a-hub</h1>
-<p>Application <strong>${escapeHtml(clientLabel)}</strong> requests MCP access to your hub.</p>
-${buildCallbackBannerHtml(redirectHost, oauthParams.redirect_uri, locale)}
-${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
-<form method="post">
-${hiddenInputs}
-<h2>Choose identity (direct binding to owner or local device workers is forbidden)</h2>
+  const identity = lockedAgent ? renderLockedAgent(lockedAgent, locale) : en
+    ? `<h2>Choose identity (direct binding to owner or local device workers is forbidden)</h2>
 <label class="opt">
   <div class="opt-head">
     <input type="radio" name="target" value="controller"${ctlChecked} />
@@ -432,7 +479,30 @@ ${hiddenInputs}
     <input type="text" name="controller_name" maxlength="80" value="${escapeHtml(ctlNameVal)}" placeholder="Controller display name (e.g. Cursor / Claude Code)" />
   </div>
 </label>
-${agentRadios || `<p class="muted">No standalone or cloud agents available to bind. Use the External Controller option above.</p>`}
+${agentRadios || `<p class="muted">No standalone or cloud agents available to bind. Use the External Controller option above.</p>`}`
+    : `<h2>选择接入身份（禁止直接绑定机主或本机执行器）</h2>
+<label class="opt">
+  <div class="opt-head">
+    <input type="radio" name="target" value="controller"${ctlChecked} />
+    <span>作为外部控制端指挥中台</span>
+    <span class="badge">controller</span>
+  </div>
+  <div class="opt-meta">适合 Cursor / Claude Code 等外部工具，不占助手名额；权限对齐总管控制面，不能审批或改系统设置。</div>
+  <div class="opt-meta">
+    <input type="text" name="controller_name" maxlength="80" value="${escapeHtml(ctlNameVal)}" placeholder="控制端显示名称（如 Cursor / Claude Code）" />
+  </div>
+</label>
+${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可直接使用上方外部控制端接入。</p>`}`;
+
+  const inner = en
+    ? `
+<h1>Authorize External Tool for a2a-hub</h1>
+<p>Application <strong>${escapeHtml(clientLabel)}</strong> requests MCP access to your hub.</p>
+${buildCallbackBannerHtml(redirectHost, oauthParams.redirect_uri, locale)}
+${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
+<form method="post">
+${hiddenInputs}
+${identity}
 <p class="muted">Verified via your active browser owner session.</p>
 <div class="row">
   <button class="no" type="submit" name="decision" value="deny">Deny</button>
@@ -447,19 +517,7 @@ ${buildCallbackBannerHtml(redirectHost, oauthParams.redirect_uri, locale)}
 ${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
 <form method="post">
 ${hiddenInputs}
-<h2>选择接入身份（禁止直接绑定机主或本机执行器）</h2>
-<label class="opt">
-  <div class="opt-head">
-    <input type="radio" name="target" value="controller"${ctlChecked} />
-    <span>作为外部控制端指挥中台</span>
-    <span class="badge">controller</span>
-  </div>
-  <div class="opt-meta">适合 Cursor / Claude Code 等外部工具，不占助手名额；权限对齐总管控制面，不能审批或改系统设置。</div>
-  <div class="opt-meta">
-    <input type="text" name="controller_name" maxlength="80" value="${escapeHtml(ctlNameVal)}" placeholder="控制端显示名称（如 Cursor / Claude Code）" />
-  </div>
-</label>
-${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可直接使用上方外部控制端接入。</p>`}
+${identity}
 <p class="muted">已通过当前浏览器机主会话认证，无需重复输入口令。</p>
 <div class="row">
   <button class="no" type="submit" name="decision" value="deny">拒绝</button>
@@ -468,7 +526,7 @@ ${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可
 </form>
 <p class="muted">本授权仅开放 MCP 工具与附件接口，不包含系统设置与机主高危审批签名权限。</p>`;
 
-  const cookies = [buildCsrfCookieHeader(req, csrfToken), ...extraSetCookies].filter(Boolean);
+  const cookies = [buildCsrfCookieHeader(req, browserCookieValue), ...extraSetCookies].filter(Boolean);
   return sendHtmlPage(
     res,
     status,
@@ -476,17 +534,6 @@ ${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可
     inner,
     { "Set-Cookie": cookies.length === 1 ? cookies[0] : cookies },
     { locale, langSwitchHref }
-  );
-}
-
-function isOAuthPath(pathname) {
-  return (
-    pathname === "/.well-known/oauth-protected-resource" ||
-    pathname === "/.well-known/oauth-protected-resource/api/v1/mcp" ||
-    pathname === "/.well-known/oauth-authorization-server" ||
-    pathname === "/.well-known/oauth-authorization-server/api/v1/mcp" ||
-    pathname.startsWith("/.well-known/oauth-") ||
-    pathname.startsWith("/oauth/")
   );
 }
 
@@ -509,11 +556,9 @@ export async function handleOAuthRoutes(ctx) {
 
   if (!isOAuthPath(pathname)) return false;
 
-  // ---- 1. RFC 9728 受保护资源元数据 ----
-  if (
-    pathname === "/.well-known/oauth-protected-resource" ||
-    pathname === "/.well-known/oauth-protected-resource/api/v1/mcp"
-  ) {
+  // ---- 1 & 2. RFC 9728 受保护资源元数据 与 RFC 8414 授权服务器元数据（含专属路径别名，零枚举不查 DB） ----
+  const discovery = parseOAuthDiscoveryPath(pathname);
+  if (discovery) {
     if (method === "OPTIONS") return sendOAuthOptions(res, "GET, OPTIONS");
     if (method !== "GET") {
       res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "GET, OPTIONS", "Cache-Control": "no-store" });
@@ -521,22 +566,10 @@ export async function handleOAuthRoutes(ctx) {
       return true;
     }
     const origin = resolveOAuthOrigin(req, getHubUrl);
-    return sendJson(res, 200, oauthService.getProtectedResourceMetadata(origin), OAUTH_CORS_HEADERS);
-  }
-
-  // ---- 2. RFC 8414 授权服务器元数据 ----
-  if (
-    pathname === "/.well-known/oauth-authorization-server" ||
-    pathname === "/.well-known/oauth-authorization-server/api/v1/mcp"
-  ) {
-    if (method === "OPTIONS") return sendOAuthOptions(res, "GET, OPTIONS");
-    if (method !== "GET") {
-      res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "GET, OPTIONS", "Cache-Control": "no-store" });
-      res.end();
-      return true;
-    }
-    const origin = resolveOAuthOrigin(req, getHubUrl);
-    return sendJson(res, 200, oauthService.getAuthorizationServerMetadata(origin), OAUTH_CORS_HEADERS);
+    const meta = discovery.surface === "prm"
+      ? oauthService.getProtectedResourceMetadata(origin, discovery.agentId)
+      : oauthService.getAuthorizationServerMetadata(origin);
+    return sendJson(res, 200, meta, OAUTH_CORS_HEADERS);
   }
 
   // ---- 3. RFC 7591 动态客户端注册 ----
@@ -579,13 +612,47 @@ export async function handleOAuthRoutes(ctx) {
     let locale = resolveRequestLocale(req, { url, configDir, env, processEnv });
     const localeCookie = explicitQueryLang ? buildLocaleCookieHeader(req, explicitQueryLang) : "";
 
+    const cookies = parseCookies(req);
     if (method === "POST") {
       form = await readFormParams(req);
       const formLang = normalizeLocale(form.get("lang"));
       if (formLang) locale = formLang;
-      const cookies = parseCookies(req);
-      if (!oauthService.consumeCsrfToken(cookies[CSRF_COOKIE_NAME], form.get("csrf_token"))) {
-        const en = isEnLocale(locale);
+    }
+    const en = isEnLocale(locale);
+
+    // POST 时严格只读取表单字段参与授权意图绑定，防止删除隐藏域后回落 URL query 绕过或错配。
+    const pickParam = (key) => {
+      if (form) return form.has(key) ? String(form.get(key) ?? "") : "";
+      return String(url.searchParams.get(key) ?? "");
+    };
+
+    const clientId = pickParam("client_id").trim();
+    const redirectUri = pickParam("redirect_uri");
+    const responseType = pickParam("response_type").trim();
+    const codeChallenge = pickParam("code_challenge").trim();
+    const codeChallengeMethod = pickParam("code_challenge_method").trim();
+    const scope = normalizeOAuthScope(pickParam("scope"));
+    const resource = pickParam("resource");
+    const state = pickParam("state");
+
+    const oauthIntent = {
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: responseType,
+      code_challenge: codeChallenge,
+      code_challenge_method: codeChallengeMethod,
+      scope,
+      resource,
+      state,
+    };
+
+    if (method === "POST") {
+      const csrfCheck = oauthService.consumeFormCsrfToken({
+        browserCookie: cookies[CSRF_COOKIE_NAME],
+        formToken: form.get("csrf_token"),
+        intent: oauthIntent,
+      });
+      if (!csrfCheck.ok) {
         return sendHtmlError(
           res,
           403,
@@ -598,21 +665,7 @@ export async function handleOAuthRoutes(ctx) {
         );
       }
     }
-    const en = isEnLocale(locale);
-
-    const pickParam = (key) => {
-      if (form && form.has(key)) return String(form.get(key) || "");
-      return String(url.searchParams.get(key) || "");
-    };
-
-    const clientId = pickParam("client_id").trim();
-    const redirectUri = pickParam("redirect_uri");
-    const responseType = pickParam("response_type").trim();
-    const codeChallenge = pickParam("code_challenge").trim();
-    const codeChallengeMethod = pickParam("code_challenge_method").trim();
-    const scope = normalizeOAuthScope(pickParam("scope"));
-    const resource = pickParam("resource").trim();
-    const state = pickParam("state");
+    const browserBinding = oauthService.ensureCsrfBrowserBinding(cookies[CSRF_COOKIE_NAME]);
 
     // client_id 与 redirect_uri 未通过白名单校验前，绝不允许任何 302 重定向。
     const client = clientId ? store.getOAuthClient(clientId) : null;
@@ -639,14 +692,8 @@ export async function handleOAuthRoutes(ctx) {
 
     const origin = resolveOAuthOrigin(req, getHubUrl);
     const oauthParams = {
+      ...oauthIntent,
       client_id: client.client_id,
-      redirect_uri: redirectUri,
-      response_type: responseType,
-      code_challenge: codeChallenge,
-      code_challenge_method: codeChallengeMethod,
-      scope,
-      resource,
-      state,
     };
 
     if (responseType !== "code") {
@@ -663,7 +710,8 @@ export async function handleOAuthRoutes(ctx) {
         state,
       });
     }
-    if (!isValidOAuthResource(resource, origin)) {
+    const parsedResource = parseOAuthResource(resource, origin);
+    if (!parsedResource.ok || (form || url.searchParams).getAll("resource").length > 1) {
       return redirectWithOAuthParams(res, redirectUri, {
         error: "invalid_target",
         error_description: en ? "resource does not match this Hub MCP resource" : "resource 参数与当前 Hub MCP 资源不匹配",
@@ -678,45 +726,60 @@ export async function handleOAuthRoutes(ctx) {
     });
     const isOwnerLoggedIn = Boolean(sessionActor.authenticated && sessionActor.kind === "owner");
 
-    if (method === "GET") {
-      if (!isOwnerLoggedIn) {
-        return renderLoginStepPage({
-          req,
-          res,
-          status: 200,
-          oauthService,
-          client,
-          oauthParams,
-          locale,
-          extraSetCookies: localeCookie ? [localeCookie] : [],
-        });
+    const renderAuthorizedConsent = (extraSetCookies = []) => {
+      let lockedAgent = null;
+      if (parsedResource.kind === "agent") {
+        const locked = resolveLockedAgent(store, parsedResource.agentId, locale);
+        if (!locked.ok) {
+          const headers = extraSetCookies.length
+            ? { "Set-Cookie": extraSetCookies.length === 1 ? extraSetCookies[0] : extraSetCookies }
+            : {};
+          return sendHtmlError(res, locked.status, locked.title, locked.message, headers, locale);
+        }
+        lockedAgent = locked.agent;
       }
-      const eligibleAgents = store.listAgents().filter((ag) => ag.kind !== "device-worker");
       return renderConsentPage({
         req,
         res,
         status: 200,
         oauthService,
+        browserBinding,
         client,
         oauthParams,
-        agents: eligibleAgents,
+        lockedAgent,
+        agents: lockedAgent ? [] : store.listAgents().filter((ag) => ag.kind !== "device-worker"),
         locale,
-        extraSetCookies: localeCookie ? [localeCookie] : [],
+        extraSetCookies,
       });
+    };
+
+    if (method === "GET") {
+      const extraCookies = localeCookie ? [localeCookie] : [];
+      if (!isOwnerLoggedIn) {
+        // 未登录仅校验格式，绝不查询目标 Agent 存在性，避免枚举泄漏。
+        return renderLoginStepPage({
+          req,
+          res,
+          status: 200,
+          oauthService,
+          browserBinding,
+          client,
+          oauthParams,
+          locale,
+          extraSetCookies: extraCookies,
+        });
+      }
+      return renderAuthorizedConsent(extraCookies);
     }
 
     const decision = String(form.get("decision") || "").trim();
     if (decision === "deny") {
-      return redirectWithOAuthParams(
-        res,
-        redirectUri,
-        {
-          error: "access_denied",
-          error_description: en ? "Owner denied the authorization request" : "机主拒绝了本次授权请求",
-          state,
-        },
-        [buildCsrfCookieHeader(req, "", { clear: true })]
-      );
+      // 多标签页共享浏览器绑定 Cookie，拒绝或完成单个标签时不清除，避免打断其他标签。
+      return redirectWithOAuthParams(res, redirectUri, {
+        error: "access_denied",
+        error_description: en ? "Owner denied the authorization request" : "机主拒绝了本次授权请求",
+        state,
+      });
     }
     if (decision !== "login" && decision !== "approve") {
       return sendHtmlError(
@@ -743,7 +806,6 @@ export async function handleOAuthRoutes(ctx) {
             : `机主口令验证失败次数过多，请在 ${rateCheck.retryAfterSec} 秒后重试。`,
           {
             "Retry-After": String(rateCheck.retryAfterSec),
-            "Set-Cookie": buildCsrfCookieHeader(req, "", { clear: true }),
           },
           locale
         );
@@ -762,7 +824,6 @@ export async function handleOAuthRoutes(ctx) {
               : `机主口令验证失败次数过多，请在 ${failState.retryAfterSec} 秒后重试。`,
             {
               "Retry-After": String(failState.retryAfterSec),
-              "Set-Cookie": buildCsrfCookieHeader(req, "", { clear: true }),
             },
             locale
           );
@@ -772,6 +833,7 @@ export async function handleOAuthRoutes(ctx) {
           res,
           status: 401,
           oauthService,
+          browserBinding,
           client,
           oauthParams,
           errorMessage: en ? "Incorrect owner token. Please try again." : "机主口令不正确，请重新输入。",
@@ -785,24 +847,12 @@ export async function handleOAuthRoutes(ctx) {
     }
 
     if (decision === "login") {
-      const eligibleAgents = store.listAgents().filter((ag) => ag.kind !== "device-worker");
-      return renderConsentPage({
-        req,
-        res,
-        status: 200,
-        oauthService,
-        client,
-        oauthParams,
-        agents: eligibleAgents,
-        extraSetCookies: sessionSetCookie ? [sessionSetCookie] : [],
-        locale,
-      });
+      return renderAuthorizedConsent(sessionSetCookie ? [sessionSetCookie] : []);
     }
 
     const selectedTarget = String(form.get("target") || "").trim();
     const controllerName = sanitizeDisplayText(form.get("controller_name"), 80);
-    const setCookies = [buildCsrfCookieHeader(req, "", { clear: true })];
-    if (sessionSetCookie) setCookies.push(sessionSetCookie);
+    const setCookies = sessionSetCookie ? [sessionSetCookie] : [];
 
     // 严格阻断任何越权绑定 owner 或 device-worker 的尝试。
     const explicitActorKind = String(form.get("actor_kind") || "").trim().toLowerCase();
@@ -819,7 +869,28 @@ export async function handleOAuthRoutes(ctx) {
 
     let targetKind = "";
     let targetId = "";
-    if (selectedTarget === "controller") {
+    if (parsedResource.kind === "agent") {
+      // 专属路径审批二次核验：target 必须与专属 resource 严格匹配，不允许篡改或回退到控制端/其他助手。
+      const expectedTarget = `agent:${parsedResource.agentId}`;
+      if (selectedTarget !== expectedTarget) {
+        return sendHtmlError(
+          res,
+          403,
+          en ? "Identity mismatch" : "授权身份不匹配",
+          en
+            ? "This dedicated connection URL only allows binding its designated agent."
+            : "此专属连接地址仅允许绑定对应的助手，拒绝改绑其他身份。",
+          {},
+          locale
+        );
+      }
+      const locked = resolveLockedAgent(store, parsedResource.agentId, locale);
+      if (!locked.ok) {
+        return sendHtmlError(res, locked.status, locked.title, locked.message, {}, locale);
+      }
+      targetKind = "agent";
+      targetId = locked.agent.id;
+    } else if (selectedTarget === "controller") {
       targetKind = "controller";
     } else if (selectedTarget.startsWith("agent:")) {
       const aid = selectedTarget.slice("agent:".length).trim();
@@ -863,7 +934,7 @@ export async function handleOAuthRoutes(ctx) {
       codeChallenge,
       codeChallengeMethod,
       scope,
-      resource,
+      resource: parsedResource.empty ? "" : parsedResource.resource,
       targetKind,
       targetId,
       controllerName: controllerName || sanitizeDisplayText(client.client_name, 80),

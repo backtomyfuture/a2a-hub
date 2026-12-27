@@ -23,6 +23,12 @@ import {
 } from "../core/controller-presence.mjs";
 import { OAuthService, resolveOAuthOrigin } from "../core/oauth.mjs";
 import {
+  buildProtectedResourceMetadataUrl,
+  isOAuthPath,
+  parseMcpEndpointPath,
+  parseRawMcpRoute,
+} from "../core/mcp-path.mjs";
+import {
   SESSION_COOKIE_NAME,
   buildSetSessionCookieHeader,
   checkSpoofedHeader,
@@ -66,26 +72,15 @@ import {
 const LOCAL_NODE_WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const ALLOWED_LOGIN_NEXT = new Map([["local-node", "/#local-node"]]);
 
-function isOAuthPath(pathname) {
-  return (
-    pathname === "/.well-known/oauth-protected-resource" ||
-    pathname === "/.well-known/oauth-protected-resource/api/v1/mcp" ||
-    pathname === "/.well-known/oauth-authorization-server" ||
-    pathname === "/.well-known/oauth-authorization-server/api/v1/mcp" ||
-    pathname.startsWith("/.well-known/oauth-") ||
-    pathname.startsWith("/oauth/")
-  );
-}
-
 function isJsonRpcProtocolError(rpcRes) {
   if (!rpcRes || typeof rpcRes !== "object" || Array.isArray(rpcRes)) return false;
   const code = rpcRes.error?.code;
   return code === -32700 || code === -32600 || code === -32601 || code === -32602;
 }
 
-function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false } = {}) {
+function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false, agentId = "" } = {}) {
   const origin = resolveOAuthOrigin(req, getHubUrl);
-  const resourceMetaUrl = `${origin}/.well-known/oauth-protected-resource/api/v1/mcp`;
+  const resourceMetaUrl = buildProtectedResourceMetadataUrl(origin, agentId);
   const wwwAuth = invalidToken
     ? `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}", error="invalid_token"`
     : `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}"`;
@@ -225,7 +220,8 @@ export function startHubHttpServer({
       getListeningPort,
     };
 
-    if (pathname === "/api/v1/mcp") {
+    const mcpRoute = parseMcpEndpointPath(pathname);
+    if (mcpRoute) {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
       if (method === "OPTIONS") {
@@ -251,25 +247,37 @@ export function startHubHttpServer({
       store,
       serverSecret,
       now: oaService.now(),
+      // 专属地址核对身份后才记录最近使用时间，避免错配的客户端看起来已连通。
+      recordOAuthUsage: !mcpRoute?.agentId,
     });
     if (!actor.authenticated) {
-      if (pathname === "/api/v1/mcp") {
-        return sendMcpUnauthorized(req, res, getHubUrl, { invalidToken: Boolean(actor.invalidToken) });
+      if (mcpRoute) {
+        return sendMcpUnauthorized(req, res, getHubUrl, {
+          invalidToken: Boolean(actor.invalidToken),
+          agentId: mcpRoute.agentId,
+        });
       }
       return sendError(res, 401, actor.invalidToken ? "无效的访问令牌" : "未登录或缺少 Bearer Token", "unauthorized");
     }
-    if (pathname === "/api/v1/mcp" && (!actor.viaOAuth || (actor.kind !== "agent" && actor.kind !== "controller"))) {
-      return sendMcpUnauthorized(req, res, getHubUrl, { invalidToken: Boolean(req.headers.authorization) });
+    if (mcpRoute && (!actor.viaOAuth || (actor.kind !== "agent" && actor.kind !== "controller"))) {
+      return sendMcpUnauthorized(req, res, getHubUrl, {
+        invalidToken: Boolean(req.headers.authorization),
+        agentId: mcpRoute.agentId,
+      });
     }
+    if (mcpRoute?.kind === "agent" && (actor.kind !== "agent" || actor.id !== mcpRoute.agentId)) {
+      return sendError(res, 403, "当前 OAuth 令牌与专属 MCP 路径身份不匹配", "mcp_agent_mismatch");
+    }
+
     const spoofErr = checkSpoofedHeader(req, actor);
     if (spoofErr) {
       return sendError(res, 403, spoofErr, "impersonation_forbidden");
     }
 
-    // 纵深隔离：OAuth Access Token 仅放行 /api/v1/mcp 与 /api/v1/files*。
+    // 纵深隔离：OAuth Access Token 仅放行 /api/v1/mcp、合法专属 /api/v1/mcp/agents/:id 与 /api/v1/files*。
     if (actor.viaOAuth) {
       const oauthAllowed =
-        pathname === "/api/v1/mcp" ||
+        Boolean(mcpRoute) ||
         pathname === "/api/v1/files" ||
         /^\/api\/v1\/files\/[a-f0-9]{16,64}(?:\/meta)?$/.test(pathname);
       if (!oauthAllowed) {
@@ -277,10 +285,12 @@ export function startHubHttpServer({
       }
     }
 
+    if (mcpRoute?.agentId) store.recordOAuthUsage(actor, oaService.now());
+
     const ctx = { ...ctxBase, actor };
 
     // ---- 2.5 原生 Streamable HTTP MCP 网关入口 (JSON-RPC 2.0，纯 OAuth 2.1) ----
-    if (pathname === "/api/v1/mcp") {
+    if (mcpRoute) {
       const mcpCtx = actor.kind === "controller"
         ? {
             actorKind: "controller",
@@ -594,8 +604,11 @@ export function startHubHttpServer({
   const server = http.createServer(async (req, res) => {
     res._acceptEncoding = String(req.headers["accept-encoding"] || "");
     try {
-      const url = new URL(req.url || "/", "http://127.0.0.1");
+      const rawUrl = req.url || "/";
+      const url = new URL(rawUrl, "http://127.0.0.1");
       const pathname = url.pathname;
+      const check = parseRawMcpRoute(rawUrl, pathname);
+      if (!check.ok) return sendError(res, check.status, check.message, check.code);
 
       // 本机一次性登录码（?login=）：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /（白名单 next 仅放行 local-node）。
       if ((req.method || "GET") === "GET" && pathname === "/") {

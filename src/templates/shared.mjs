@@ -1,6 +1,9 @@
 // 平台模板库公共协议片段与 MCP / 设备挂载命令生成器。
 // 供 src/templates/platforms/*.mjs 复用，避免 13 个平台各自重复拼写基础协议条款。
 
+import { buildAgentMcpUrl } from "../core/mcp-path.mjs";
+import { isValidAgentId } from "../core/access.mjs";
+
 export function shellSingleQuoteEscape(str) {
   return String(str).replace(/'/g, "'\\''");
 }
@@ -450,10 +453,16 @@ export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "
   const mcpUrl = `${baseUrl}/api/v1/mcp`;
   const rawConnect = String(tpl?.connect_mode || tpl?.preferred_connect || "").trim().toLowerCase();
   const connectMode = rawConnect === "mcp" ? "mcp" : "http";
+  const canUseDedicated =
+    connectMode === "mcp" &&
+    agent?.kind !== "device-worker" &&
+    agent?.kind !== "controller" &&
+    isValidAgentId(agent?.id);
 
   return {
     connect_mode: connectMode,
     mcp_url: mcpUrl,
+    ...(canUseDedicated ? { agent_mcp_url: buildAgentMcpUrl(baseUrl, agent.id) } : {}),
     mcp_prompt: mcpPrompt || buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl }),
   };
 }

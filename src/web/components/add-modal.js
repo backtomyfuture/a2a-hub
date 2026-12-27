@@ -159,6 +159,7 @@ export function renderAddModal(root, refreshFn) {
     const transportSelect = formEl.querySelector('select[name="transport"]');
     const pollInput = formEl.querySelector('input[name="poll_interval_min"]');
     const nameInput = formEl.querySelector('input[name="name"]');
+    let idManuallyEdited = false;
     const idInput = formEl.querySelector('input[name="id"]');
     const summaryInput = formEl.querySelector('textarea[name="summary"]');
     const webhookBox = formEl.querySelector("#agent-webhook-fields");
@@ -219,6 +220,10 @@ export function renderAddModal(root, refreshFn) {
     pollInput?.addEventListener("input", () => {
       autoAdjustedPollForWake = false;
     });
+    idInput?.addEventListener("input", () => {
+      // 用户手动修改过代号才按手输处理（冲突返回 409）；清空后恢复为空 ID 自动生成。
+      idManuallyEdited = Boolean(idInput.value.trim());
+    });
 
     tplSelect?.addEventListener("change", () => {
       const prevTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
@@ -233,7 +238,7 @@ export function renderAddModal(root, refreshFn) {
       if (nameInput && (!nameInput.value.trim() || nameInput.value.trim() === (prevTpl.default_name || ""))) {
         nameInput.value = nextTpl.default_name || "";
       }
-      if (idInput && (!idInput.value.trim() || idInput.value.trim() === (prevTpl.default_id || ""))) {
+      if (idInput && !idManuallyEdited) {
         idInput.value = nextTpl.default_id || "";
       }
       if (summaryInput && (!summaryInput.value.trim() || summaryInput.value.trim() === (prevTpl.summary_hint || ""))) {
@@ -290,10 +295,13 @@ export function renderAddModal(root, refreshFn) {
               target: String(fd.get("wake_target") || "").trim(),
             }
           : undefined;
+        const rawAgentId = String(fd.get("id") || "").trim();
+        const isDefaultAgentId = Boolean(rawAgentId && !idManuallyEdited);
         const res = await api.createAgent({
           platform: selectedTemplateId,
           name: String(fd.get("name") || "").trim(),
-          id: String(fd.get("id") || "").trim() || undefined,
+          id: rawAgentId || undefined,
+          ...(isDefaultAgentId ? { id_is_default: true } : {}),
           role: String(fd.get("role") || curTpl.role),
           transport: actualTransport,
           poll_interval_min: Number(fd.get("poll_interval_min") || curTpl.poll_interval_min || 5),

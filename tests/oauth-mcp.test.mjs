@@ -506,14 +506,14 @@ test("4. 授权同意页安全：零 JS CSP、不跳非法回调、CSRF 403、�
       body: new URLSearchParams({
         csrf_token: csrf1,
         client_id: clientId,
-        redirect_uri: "https://grok.com/oauth/callback",
+        redirect_uri: "http://127.0.0.1:45555/cb",
         response_type: "code",
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
         target: "agent:grok-helper",
         owner_token: "wrong_secret",
         decision: "approve",
-        state: "s2",
+        state: "st_page",
       }).toString(),
     });
     assert.equal(wrongPass.status, 401);
@@ -566,12 +566,13 @@ test("4. 授权同意页安全：零 JS CSP、不跳非法回调、CSRF 403、�
       body: new URLSearchParams({
         csrf_token: csrfStep2,
         client_id: clientId,
-        redirect_uri: "https://grok.com/oauth/callback",
+        redirect_uri: "http://127.0.0.1:45555/cb",
         response_type: "code",
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
         target: "owner",
         decision: "approve",
+        state: "st_page",
       }).toString(),
     });
     assert.equal(bindOwner.status, 403);
@@ -586,19 +587,28 @@ test("4. 授权同意页安全：零 JS CSP、不跳非法回调、CSRF 403、�
       body: new URLSearchParams({
         csrf_token: csrf3,
         client_id: clientId,
-        redirect_uri: "https://grok.com/oauth/callback",
+        redirect_uri: "http://127.0.0.1:45555/cb",
         response_type: "code",
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
         target: "agent:mac-local--claude",
         owner_token: ownerToken,
         decision: "approve",
+        state: "st_page",
       }).toString(),
     });
     assert.equal(bindDw.status, 403);
 
     // 用户点击拒绝 -> 302 error=access_denied
-    const page3 = await rawHttpRequest(rt.url, `/oauth/authorize?${qs.toString()}`);
+    const denyQs = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: "https://grok.com/oauth/callback",
+      response_type: "code",
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      state: "st_deny",
+    });
+    const page3 = await rawHttpRequest(rt.url, `/oauth/authorize?${denyQs.toString()}`);
     const csrf4 = extractHiddenInput(page3.raw, "csrf_token");
     const csrfCookie4 = extractCookiePair(page3.setCookies, "ah_oauth_csrf");
     const denied = await rawHttpRequest(rt.url, "/oauth/authorize", {
@@ -1385,6 +1395,7 @@ test("14 & 15. 同意页口令 IP 限流（429 + Retry-After + 窗口恢复 + �
           response_type: "code",
           code_challenge: codeChallenge,
           code_challenge_method: "S256",
+          state: "st_rl",
           owner_token: "bad_pass",
           decision: "login",
         }).toString(),
@@ -1411,6 +1422,7 @@ test("14 & 15. 同意页口令 IP 限流（429 + Retry-After + 窗口恢复 + �
         response_type: "code",
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
+        state: "st_rl",
         owner_token: ownerToken,
         decision: "login",
       }).toString(),
@@ -1436,6 +1448,7 @@ test("14 & 15. 同意页口令 IP 限流（429 + Retry-After + 窗口恢复 + �
           response_type: "code",
           code_challenge: codeChallenge,
           code_challenge_method: "S256",
+          state: "st_rl",
           owner_token: "bad_pass",
           decision: "login",
         }).toString(),
@@ -1456,6 +1469,7 @@ test("14 & 15. 同意页口令 IP 限流（429 + Retry-After + 窗口恢复 + �
         response_type: "code",
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
+        state: "st_rl",
         owner_token: ownerToken,
         decision: "login",
       }).toString(),
@@ -1478,6 +1492,7 @@ test("14 & 15. 同意页口令 IP 限流（429 + Retry-After + 窗口恢复 + �
           response_type: "code",
           code_challenge: codeChallenge,
           code_challenge_method: "S256",
+          state: "st_rl",
           owner_token: "bad_pass",
           decision: "login",
         }).toString(),

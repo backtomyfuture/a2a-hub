@@ -15,6 +15,29 @@ function renderCleanUrlBlock(cleanMcpUrl) {
   `;
 }
 
+function renderDedicatedTrialBlock(agentMcpUrl, agentId = "") {
+  if (!agentMcpUrl) return "";
+  const suggestedName = escapeHtml(`a2a-${agentId || "bot"}`);
+  return `
+    <details class="adv-details" data-dedicated-mcp-trial style="margin-top:8px">
+      <summary>${tr("多助手独立连接地址（试用）", "Dedicated per-agent URL (beta)")}</summary>
+      <div class="stack-sm" style="margin-top:8px">
+        <div class="row-between" style="gap:8px">
+          <span class="muted" style="font-size:12px">${tr("同一客户端账号需绑定多个助手时可试用此专属地址：", "Try this URL when binding multiple agents under the same client account:")}</span>
+          <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-agent-mcp-url>${tr("复制专属地址", "Copy dedicated URL")}</button>
+        </div>
+        <div class="code-box" style="max-height:70px" data-dedicated-agent-mcp-url>${escapeHtml(agentMcpUrl)}</div>
+        <div class="muted" style="font-size:12px">
+          ${tr(
+            `单独新建连接（如 ${suggestedName}），只为这个助手的自动化启用。若连错助手，请在「已授权的 MCP 连接」中断开对应授权，再用专属地址重连。`,
+            `Create a separate connection (e.g. ${suggestedName}) and enable it only for this agent’s automations. If you connected the wrong agent, revoke that grant under Authorized MCP Connections and reconnect with the dedicated URL.`
+          )}
+        </div>
+      </div>
+    </details>
+  `;
+}
+
 // 共享的 Agent 接入提示词面板（供 add-modal 与 agent-drawer 复用）：
 // 单轨呈现——MCP 平台统一展示 OAuth 2.1 接入地址 + 激活提示词；HTTP/CLI 仅展示 1 步提示词。
 export function renderAgentOnboardingSection({
@@ -26,10 +49,13 @@ export function renderAgentOnboardingSection({
   role = "worker",
   showTokenBanner = false,
   compact = false,
+  showDedicatedTrial = false,
+  agentId = "",
 } = {}) {
   const isMcp = Boolean(mcpOnboarding && connectMode !== "http");
   const activePrompt = isMcp ? (mcpOnboarding.mcp_prompt || promptText) : promptText;
   const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
+  const agentMcpUrl = isMcp && showDedicatedTrial ? String(mcpOnboarding?.agent_mcp_url || "").trim() : "";
   const isLeader = role === "leader";
   const isDot = String(platform || "").trim().toLowerCase() === "chatgpt-dot";
   const mcpTip = isDot
@@ -52,6 +78,7 @@ export function renderAgentOnboardingSection({
     ? `<div class="card stack-sm" style="padding:${compact ? "10px" : "12px"};background:var(--bg)">
         <div style="font-weight:600;font-size:12px">${tr("步骤 1：连接 a2a-hub MCP 服务", "Step 1: Connect the a2a-hub MCP server")}</div>
         ${renderCleanUrlBlock(cleanMcpUrl)}
+        ${renderDedicatedTrialBlock(agentMcpUrl, agentId)}
         ${leaderWarningHtml}
       </div>`
     : "";
@@ -85,9 +112,13 @@ export function bindAgentOnboardingEvents(container, {
   const isMcp = Boolean(mcpOnboarding && connectMode !== "http");
   const activePrompt = isMcp ? (mcpOnboarding.mcp_prompt || promptText) : promptText;
   const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
+  const agentMcpUrl = isMcp ? String(mcpOnboarding?.agent_mcp_url || "").trim() : "";
 
   container.querySelector("[data-onboarding-copy-mcp-url]")?.addEventListener("click", () => {
     copyText(cleanMcpUrl, tr("已复制 MCP 地址", "MCP URL copied"));
+  });
+  container.querySelector("[data-onboarding-copy-agent-mcp-url]")?.addEventListener("click", () => {
+    copyText(agentMcpUrl, tr("已复制专属 MCP 地址", "Dedicated MCP URL copied"));
   });
   return { activePrompt };
 }
