@@ -13,15 +13,18 @@ import {
   copyText,
   escapeHtml,
   formatCooldownLabel,
+  formatModelCatalogHint,
   formatRelativeTime,
   formatTelemetryDuration,
+  isAgentSuggestedCatalog,
   isModelInAgentCatalog,
   isScriptAgent,
   normalizeModelPickerEntries,
   renderModelPicker,
   renderThinkingSelect,
   resolveThinkingControlState,
-  thinkingChoiceId,
+  resolveThinkingSelectionState,
+  SAVED_THINKING_CONFLICT_VALUE,
   showToast,
   stateLabel,
   stateTone,
@@ -153,17 +156,20 @@ export function refreshAgentDrawerStatus(root) {
   }
 }
 
-function resolveDrawerModelInvalidMessage(agent, modelVal) {
+function resolveDrawerModelHint(agent, modelVal) {
   const m = String(modelVal || "").trim();
-  if (!m) return "";
+  if (!m) return { text: "", tone: "" };
   const configured = agentConfiguredModel(agent);
   const catalogCheck = isModelInAgentCatalog(agent, m);
-  if (!catalogCheck.valid || (agent?.default_model_invalid && m === configured)) {
-    return isEn()
-      ? `Configured default model "${m}" is not in this CLI's latest catalog. Choose another model or switch back to "Follow CLI default".`
-      : `当前配置的默认模型「${m}」不在该终端最新可用目录中，请重新选择或切回「跟随终端默认」`;
+  if (!catalogCheck.valid || (!catalogCheck.suggested && agent?.default_model_invalid && m === configured)) {
+    return {
+      text: isEn()
+        ? `Configured default model "${m}" is not in this CLI's latest catalog. Choose another model or switch back to "Follow CLI default".`
+        : `当前配置的默认模型「${m}」不在该终端最新可用目录中，请重新选择或切回「跟随终端默认」`,
+      tone: "warning",
+    };
   }
-  return "";
+  return formatModelCatalogHint(agent, m);
 }
 
 export function renderMcpEventsStatusCard(agent) {
@@ -342,6 +348,7 @@ export function renderAgentDrawer(root, refreshFn) {
   const configuredModel = agentConfiguredModel(agent);
   const detectedModel = String(agent.detected_model || "").trim();
   const modelOptions = normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
+  const allowCustomModel = isAgentSuggestedCatalog(agent);
   const agentConstraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
   const modelEmptyLabel = agentDefaultModelOptionLabel(agent, { forDrawer: true });
   const thinkingEmptyLabel = agent.default_thinking
@@ -351,17 +358,32 @@ export function renderAgentDrawer(root, refreshFn) {
     : tr("跟随默认", "Use default");
   const canProbeModels = !isScript && Boolean(agent.can_refresh_models || isDeviceWorker);
   const curThinking = String(agent.default_thinking || "").trim();
-  // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
-  const thinkingUnsupported = Boolean(
-    agent.thinking_supported === false ||
-      (agent.thinking_supported === undefined &&
-        isDeviceWorker &&
-        Array.isArray(agent.thinking_levels) &&
-        agent.thinking_levels.length === 0)
-  );
+  // 动态计算当前助手是否明确不支持思考等级，避免刷新模型目录后 submit 闭包仍读取旧布尔值。
+  const isDrawerThinkingUnsupported = (targetAgent) =>
+    Boolean(
+      targetAgent?.thinking_supported === false ||
+        (targetAgent?.thinking_supported === undefined &&
+          targetAgent?.kind === "device-worker" &&
+          !isAgentSuggestedCatalog(targetAgent) &&
+          Array.isArray(targetAgent?.thinking_levels) &&
+          targetAgent.thinking_levels.length === 0)
+    );
   const previewModel = isDeviceWorker ? configuredModel : (configuredModel || detectedModel);
   const thinkingState = resolveThinkingControlState(agent, previewModel);
-  const initialInvalidMsg = resolveDrawerModelInvalidMessage(agent, configuredModel);
+  const initialThinkingSelection = resolveThinkingSelectionState({
+    agent,
+    model: previewModel,
+    value: curThinking,
+    state: thinkingState,
+  });
+  const initialHasSavedConflict = Boolean(isDeviceWorker && curThinking && !initialThinkingSelection.valid && !thinkingState.embedded);
+  const initialModelHint = resolveDrawerModelHint(agent, configuredModel);
+  const initialModelHintClass =
+    initialModelHint.tone === "warning"
+      ? "error-banner"
+      : initialModelHint.tone === "muted"
+        ? "muted"
+        : "error-banner hidden";
 
   root.innerHTML = `
     <div class="drawer-backdrop" data-drawer-backdrop>
@@ -534,7 +556,7 @@ export function renderAgentDrawer(root, refreshFn) {
               : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
                   <div class="field">
                     <div class="row-between" style="gap:6px">
-                      <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">${tr("默认模型", "Default model")}</label>
+                      <label for="${modelOptions.length && !allowCustomModel ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">${tr("默认模型", "Default model")}</label>
                       ${
                         canProbeModels
                           ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">${tr("刷新模型", "Refresh models")}</button>`
@@ -549,21 +571,39 @@ export function renderAgentDrawer(root, refreshFn) {
                         value: configuredModel,
                         options: modelOptions,
                         emptyLabel: modelEmptyLabel,
+                        allowCustom: allowCustomModel,
                       })}
                     </div>
-                    <div id="drawer-default-model-invalid" class="error-banner ${initialInvalidMsg ? "" : "hidden"}" style="font-size:11px;padding:6px 8px;margin-top:6px">
-                      ${escapeHtml(initialInvalidMsg)}
+                    <div id="drawer-default-model-invalid" class="${initialModelHintClass}" style="font-size:11px;${initialModelHint.tone === "warning" ? "padding:6px 8px;" : ""}margin-top:6px">
+                      ${escapeHtml(initialModelHint.text)}
                     </div>
                   </div>
-                  <div id="drawer-default-thinking-box" class="field ${thinkingState.visible ? "" : "hidden"}">
+                  <div id="drawer-default-thinking-box" class="field ${thinkingState.visible || initialHasSavedConflict ? "" : "hidden"}">
                     <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">${tr("默认思考等级", "Default thinking level")}</label>
                     ${renderThinkingSelect({
                       selectId: "drawer-default-thinking",
                       name: "default_thinking",
-                      value: curThinking,
+                      value: initialThinkingSelection.value,
                       state: thinkingState,
                       emptyLabel: thinkingEmptyLabel,
+                      agent,
+                      model: previewModel,
+                      allowSavedExtended: initialThinkingSelection.savedAllowed,
+                      conflictPlaceholder: initialHasSavedConflict,
+                      incompatibleValue: initialThinkingSelection.incompatibleValue,
                     })}
+                    ${
+                      initialHasSavedConflict
+                        ? `<div data-thinking-warning class="muted" style="font-size:11px;color:var(--warning);margin-top:4px">${escapeHtml(
+                            tr(
+                              `已保存的思考等级「${curThinking}」与当前目录冲突；仅改备注不会清除原设置，如需生效请重新选择档位或切回「跟随默认」`,
+                              `Saved thinking level "${curThinking}" conflicts with the current catalog; editing notes alone keeps it unchanged—pick a level or switch back to "Use default" to update`
+                            )
+                          )}</div>`
+                        : thinkingState.suggested && thinkingState.hint
+                          ? `<div class="muted" style="font-size:11px;margin-top:4px">${escapeHtml(thinkingState.hint)}</div>`
+                          : ""
+                    }
                   </div>
                 </div>`
           }
@@ -841,27 +881,67 @@ export function renderAgentDrawer(root, refreshFn) {
   });
 
   let activeThinkingDraft = curThinking;
+  let modelTouched = false;
+  let thinkingTouched = false;
   const syncDrawerInvalidHint = (modelDraftVal) => {
     const warnEl = root.querySelector("#drawer-default-model-invalid");
     if (!warnEl) return;
-    const msg = resolveDrawerModelInvalidMessage(agent, modelDraftVal);
-    warnEl.textContent = msg;
-    warnEl.classList?.toggle("hidden", !msg);
+    const hint = resolveDrawerModelHint(agent, modelDraftVal);
+    warnEl.textContent = hint.text;
+    const isWarn = hint.tone === "warning";
+    const isMuted = hint.tone === "muted";
+    warnEl.classList?.toggle("error-banner", isWarn);
+    warnEl.classList?.toggle("muted", isMuted);
+    warnEl.classList?.toggle("hidden", !hint.text);
+    if (warnEl.style) warnEl.style.padding = isWarn ? "6px 8px" : "";
   };
 
-  const syncDrawerThinkingBox = (modelDraftVal) => {
+  const bindDrawerThinkingSelect = () => {
+    root.querySelector("#drawer-default-thinking")?.addEventListener("change", (e) => {
+      const nextVal = String(e.target?.value ?? "").trim();
+      if (nextVal === SAVED_THINKING_CONFLICT_VALUE) return;
+      thinkingTouched = true;
+      activeThinkingDraft = nextVal;
+      root.querySelector("#drawer-default-thinking-box [data-thinking-warning]")?.remove?.();
+    });
+  };
+  bindDrawerThinkingSelect();
+
+  const syncDrawerThinkingBox = (modelDraftVal, { fromModelChange = false } = {}) => {
     syncDrawerInvalidHint(modelDraftVal);
     const tBox = root.querySelector("#drawer-default-thinking-box");
     const curSel = root.querySelector("#drawer-default-thinking");
-    if (curSel && !curSel.disabled) activeThinkingDraft = String(curSel.value ?? "");
+    if (curSel && !curSel.disabled) {
+      const selVal = String(curSel.value ?? "").trim();
+      if (selVal !== SAVED_THINKING_CONFLICT_VALUE) activeThinkingDraft = selVal;
+    }
     const draftModel = String(modelDraftVal || "").trim();
     const effectivePreviewModel = isDeviceWorker ? draftModel : (draftModel || String(agent.detected_model || "").trim());
     const nextState = resolveThinkingControlState(agent, effectivePreviewModel);
-    const nextIds = nextState.levels.map((lv) => thinkingChoiceId(lv));
-    if (!nextState.visible || !nextState.supported) activeThinkingDraft = "";
-    else if (activeThinkingDraft && !nextIds.includes(activeThinkingDraft)) activeThinkingDraft = "";
+    const selState = resolveThinkingSelectionState({
+      agent,
+      model: effectivePreviewModel,
+      value: activeThinkingDraft,
+      state: nextState,
+    });
+    let warningText = "";
+    let showConflict = false;
+    if (activeThinkingDraft && !selState.valid) {
+      if (fromModelChange) {
+        activeThinkingDraft = "";
+        warningText = selState.warning;
+      } else {
+        showConflict = Boolean(isDeviceWorker && activeThinkingDraft && !nextState.embedded);
+        warningText = showConflict
+          ? tr(
+              `已保存的思考等级「${activeThinkingDraft}」与当前目录冲突；仅改备注不会清除原设置，如需生效请重新选择档位或切回「跟随默认」`,
+              `Saved thinking level "${activeThinkingDraft}" conflicts with the current catalog; editing notes alone keeps it unchanged—pick a level or switch back to "Use default" to update`
+            )
+          : selState.warning;
+      }
+    }
     if (!tBox) return;
-    tBox.classList?.toggle("hidden", !nextState.visible);
+    tBox.classList?.toggle("hidden", !nextState.visible && !warningText);
     const nextThinkingEmpty = agent.default_thinking
       ? isEn()
         ? `Use default (${agent.default_thinking})`
@@ -872,11 +952,18 @@ export function renderAgentDrawer(root, refreshFn) {
       ${renderThinkingSelect({
         selectId: "drawer-default-thinking",
         name: "default_thinking",
-        value: activeThinkingDraft,
+        value: selState.value,
         state: nextState,
         emptyLabel: nextThinkingEmpty,
+        agent,
+        model: effectivePreviewModel,
+        allowSavedExtended: selState.savedAllowed,
+        conflictPlaceholder: showConflict,
+        incompatibleValue: selState.incompatibleValue,
       })}
+      ${warningText ? `<div data-thinking-warning class="muted" style="font-size:11px;color:var(--warning);margin-top:4px">${escapeHtml(warningText)}</div>` : nextState.suggested && nextState.hint ? `<div class="muted" style="font-size:11px;margin-top:4px">${escapeHtml(nextState.hint)}</div>` : ""}
     `;
+    bindDrawerThinkingSelect();
   };
 
   const bindDrawerModelControl = () => {
@@ -884,7 +971,10 @@ export function renderAgentDrawer(root, refreshFn) {
       root,
       selectId: "drawer-default-model-select",
       inputId: "drawer-default-model",
-      onChange: syncDrawerThinkingBox,
+      onChange: (val) => {
+        modelTouched = true;
+        syncDrawerThinkingBox(val, { fromModelChange: true });
+      },
     });
   };
   bindDrawerModelControl();
@@ -903,12 +993,24 @@ export function renderAgentDrawer(root, refreshFn) {
       if (res?.capabilities_reported !== undefined) agent.capabilities_reported = Boolean(res.capabilities_reported);
       if (res?.detected_model !== undefined) agent.detected_model = String(res.detected_model || "").trim();
       if (res?.detected_thinking !== undefined) agent.detected_thinking = String(res.detected_thinking || "").trim();
+      if (Array.isArray(res?.thinking_levels)) agent.thinking_levels = res.thinking_levels;
+      if (res?.thinking_supported !== undefined) agent.thinking_supported = Boolean(res.thinking_supported);
+      if (Array.isArray(res?.cli_thinking_levels)) agent.cli_thinking_levels = res.cli_thinking_levels;
+      else if (res?.catalog_mode !== undefined) delete agent.cli_thinking_levels;
+      if (res?.default_model_invalid !== undefined) agent.default_model_invalid = Boolean(res.default_model_invalid);
+      if (res?.catalog_mode !== undefined) {
+        agent.catalog_mode = res.catalog_mode;
+        agent.metadata = { ...(agent.metadata || {}) };
+        if (res.catalog_mode) agent.metadata.catalog_mode = res.catalog_mode;
+        else delete agent.metadata.catalog_mode;
+      }
 
       const cnt = Number(res?.probed_count ?? res?.models?.length ?? 0);
       // 保留用户在抽屉表单里尚未保存的草稿（空草稿绝不硬填成 detected_model）
       const modelEl = root.querySelector("#drawer-default-model-select") || root.querySelector("#drawer-default-model");
       const curDraftVal = String(modelEl ? modelEl.value : configuredModel).trim();
       const nextModels = normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
+      const nextAllowCustom = isAgentSuggestedCatalog(agent);
       const box = root.querySelector("#drawer-default-model-box");
       if (box) {
         box.innerHTML = renderModelPicker({
@@ -918,6 +1020,7 @@ export function renderAgentDrawer(root, refreshFn) {
           value: curDraftVal,
           options: nextModels,
           emptyLabel: agentDefaultModelOptionLabel(agent, { forDrawer: true }),
+          allowCustom: nextAllowCustom,
         });
         bindDrawerModelControl();
         syncDrawerThinkingBox(curDraftVal);
@@ -937,6 +1040,35 @@ export function renderAgentDrawer(root, refreshFn) {
     const submittedModel = String(fd.get("default_model") || "").trim();
     const effectivePreviewModel = isDeviceWorker ? submittedModel : (submittedModel || String(agent.detected_model || "").trim());
     const submitThinkingState = resolveThinkingControlState(agent, effectivePreviewModel);
+    const currentThinkingUnsupported = isDrawerThinkingUnsupported(agent);
+    const savedModel = agentConfiguredModel(agent);
+    const rawThinkingEntry = fd.get("default_thinking");
+    const rawSubmittedThinking = String(rawThinkingEntry ?? "").trim();
+    const explicitClearSavedConflict = Boolean(
+      isDeviceWorker &&
+        curThinking &&
+        thinkingTouched &&
+        rawThinkingEntry !== null &&
+        rawSubmittedThinking === "" &&
+        activeThinkingDraft === ""
+    );
+    const keepSavedConflictUntouched = Boolean(
+      isDeviceWorker &&
+        !modelTouched &&
+        !thinkingTouched &&
+        submittedModel === savedModel &&
+        rawSubmittedThinking === SAVED_THINKING_CONFLICT_VALUE
+    );
+    const liveSel = resolveThinkingSelectionState({
+      agent,
+      model: effectivePreviewModel,
+      value: activeThinkingDraft,
+      state: submitThinkingState,
+    });
+    const omitUntouchedConflict = Boolean(
+      keepSavedConflictUntouched ||
+        (isDeviceWorker && !modelTouched && !thinkingTouched && submittedModel === savedModel && curThinking && !liveSel.valid)
+    );
     const patch = {
       name: String(fd.get("name") || "").trim(),
       summary: String(fd.get("summary") || "").trim(),
@@ -945,16 +1077,22 @@ export function renderAgentDrawer(root, refreshFn) {
       ...(!isScript
         ? {
             role: String(fd.get("role") || "worker"),
-            default_model: submittedModel,
-            // 当工具本身不支持思考等级时不得覆写清空；若工具支持但未选模型或模型不支持，则跟随清空。
-            ...(!thinkingUnsupported
-              ? {
-                  default_thinking:
-                    submitThinkingState.visible && submitThinkingState.supported
-                      ? String(fd.get("default_thinking") ?? "").trim()
-                      : "",
-                }
-              : {}),
+            ...(omitUntouchedConflict
+              ? {}
+              : {
+                  default_model: submittedModel,
+                  // 工具本身不支持思考等级时默认不覆写清空，避免误清；
+                  // 仅机主主动将已有冲突切回「跟随默认」时明确提交空字符串清除。
+                  ...((!currentThinkingUnsupported || explicitClearSavedConflict) &&
+                  rawSubmittedThinking !== SAVED_THINKING_CONFLICT_VALUE
+                    ? {
+                        default_thinking:
+                          submitThinkingState.visible && submitThinkingState.supported
+                            ? rawSubmittedThinking
+                            : "",
+                      }
+                    : {}),
+                }),
           }
         : {}),
     };

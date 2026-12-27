@@ -194,13 +194,15 @@ test("能力卡：T3 与 Grok 只接受卡上的原词，失败探测不覆盖�
 test("M4 & S3: 本机 add-worker 校验失败零副作用、默认清理告警日志与空卡↔非空卡切换", async () => {
   const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-m4-hub-"));
   const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-m4-dev-"));
+  const t3Home = fs.mkdtempSync(path.join(os.tmpdir(), "ah-m4-t3-"));
+  writeT3GrokCache(t3Home, ["grok-4.7"]);
   fs.writeFileSync(path.join(hubDir, "config.json"), JSON.stringify({ deviceId: "local-m4" }));
   saveWorkersJson(hubDir, []);
 
   const rt = await startHubRuntime({
     configDir: hubDir,
     listen: "127.0.0.1:0",
-    env: { AH_API_TOKEN: "m4_owner", AH_DEVICE_ID: "" },
+    env: { AH_API_TOKEN: "m4_owner", AH_DEVICE_ID: "", T3CODE_HOME: path.join(t3Home, ".t3") },
     withDeviceDaemon: true,
   });
 
@@ -213,19 +215,33 @@ test("M4 & S3: 本机 add-worker 校验失败零副作用、默认清理告警�
   try {
     const owner = new GatewayClient(rt.url, { token: "m4_owner" });
 
-    // 1) M4: 本机 add-worker 传入非法 default_model（不在文件能力卡内）返回 400 且不写 workers.json / hub.db
+    // 1) M4: 权威能力卡（T3）传入不存在的 default_model 返回 400 model_not_supported 且不写 workers.json / hub.db
     await assert.rejects(
       () => owner.post("/api/v1/devices/local-m4/workers", {
-        key: "claude",
-        name: "Claude Bad Model",
-        platform: "claude-code",
-        command: "claude -p {prompt}",
-        default_model: "nonexistent-model-xyz",
+        key: "t3",
+        name: "T3 Bad Model",
+        platform: "t3",
+        command: "t3 thread start --wait --json {model_args} {thinking_args} -",
+        default_model: "grok/nonexistent-model-xyz",
       }),
       (err) => err.status === 400 && err.code === "model_not_supported"
     );
     assert.deepEqual(loadWorkersJson(hubDir), [], "M4: 校验失败后 workers.json 必须保持未写入");
-    assert.equal(rt.store.getAgent("local-m4--claude"), null, "M4: 校验失败后 hub.db 不得残留 agent");
+    assert.equal(rt.store.getAgent("local-m4--t3"), null, "M4: 校验失败后 hub.db 不得残留 agent");
+
+    // 1b) M4: 建议能力卡（Claude）仍严格拦截非法语法模型参数（如 --flag）且零副作用
+    await assert.rejects(
+      () => owner.post("/api/v1/devices/local-m4/workers", {
+        key: "claude",
+        name: "Claude Illegal Model",
+        platform: "claude-code",
+        command: "claude -p {prompt}",
+        default_model: "--bad-flag",
+      }),
+      (err) => err.status === 400 && err.code === "invalid_model"
+    );
+    assert.deepEqual(loadWorkersJson(hubDir), [], "M4: 非法模型参数后 workers.json 必须保持未写入");
+    assert.equal(rt.store.getAgent("local-m4--claude"), null, "M4: 非法模型参数后 hub.db 不得残留 agent");
 
     // 2) M4: 本机 add-worker 传入非法 default_thinking（超出模型支持列表）同样返回 400 且零副作用
     await assert.rejects(
@@ -309,5 +325,6 @@ test("M4 & S3: 本机 add-worker 校验失败零副作用、默认清理告警�
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });
     fs.rmSync(devDir, { recursive: true, force: true });
+    fs.rmSync(t3Home, { recursive: true, force: true });
   }
 });

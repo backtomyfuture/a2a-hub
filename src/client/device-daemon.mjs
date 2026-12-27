@@ -50,8 +50,11 @@ import {
   scriptRequiresApproval,
 } from "../core/script-worker.mjs";
 import {
+  CATALOG_MODES,
+  capabilityCardFromFiles,
   capabilityCardFromProbe,
-  isNonEmptyCapabilityCard,
+  isExplicitCapabilityCard,
+  normalizeCatalogMode,
 } from "../core/capability-card.mjs";
 import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
 import {
@@ -119,7 +122,9 @@ import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
 import {
   mutateWorkersJson,
   patchNodeAppEnv,
+  pickCliDirEnv,
   readNodeAppEnvState,
+  resolveEffectiveCliEnv,
   resolveImessageWakeEnabled,
   resolveRemoteDeviceSettingsWithSource,
 } from "../core/node-config.mjs";
@@ -660,11 +665,14 @@ function normalizeProbeResult(raw) {
     const authoritative = raw.authoritative !== undefined
       ? Boolean(raw.authoritative && (models.length > 0 || catalog.length > 0))
       : models.length > 0 || catalog.length > 0;
+    const explicitMode = normalizeCatalogMode(raw.catalog_mode);
+    const catalogMode = explicitMode || (authoritative ? "authoritative" : "");
     return {
       models,
       model_catalog: catalog,
       detected_model: String(raw.detected_model || "").trim(),
       authoritative,
+      ...(catalogMode ? { catalog_mode: catalogMode } : {}),
     };
   }
   return { models: [], model_catalog: [], detected_model: "", authoritative: false };
@@ -856,6 +864,7 @@ export class DeviceDaemon {
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
     this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
     this._appEnvInitialized = false;
+    this._lastCliDirEnvSig = "";
     this._refreshAppEnvState();
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
     this._lastSettingsApply = null;
@@ -884,6 +893,10 @@ export class DeviceDaemon {
     this._lastSyncedPayloadJson = "";
     this._probedCapabilities = new Map();
     this._capabilityCards = new Map();
+    this._transientCardErrorKeys = new Set();
+    this._codexCacheRetryCounts = new Map();
+    this._hubSupportsCatalogMode = null;
+    this._warnedOldHubCatalogMode = false;
     this._probeFailCounts = new Map();
     this._probeNextAllowedAt = new Map();
     this._probeDegradedKeys = new Set();
@@ -917,11 +930,31 @@ export class DeviceDaemon {
     this._t3McpForcedInvalid = false;
   }
 
+  _effectiveCliEnv() {
+    return resolveEffectiveCliEnv(this.configDir, this.env);
+  }
+
+  getCapabilityCardSnapshot() {
+    const out = new Map();
+    for (const w of this.workers) {
+      if (!w || !w.key) continue;
+      const card = this._capabilityCards.get(w.key);
+      const isT3 = isT3Worker(w);
+      const transient = this._transientCardErrorKeys.has(w.key);
+      const included = !transient && isExplicitCapabilityCard(card, { isT3 });
+      out.set(w.key, {
+        included,
+        count: included && Array.isArray(card?.models) ? card.models.length : 0,
+      });
+    }
+    return out;
+  }
+
   _inspectT3Mcp(worker = null) {
     return inspectT3McpStatus({
       configDir: this.configDir,
       homeDir: this.homeDir,
-      env: this.env,
+      env: this._effectiveCliEnv(),
       worker,
       fsImpl: this.fsImpl,
     });
@@ -932,7 +965,7 @@ export class DeviceDaemon {
     try {
       // 只作废被拒实例的凭据；无法确定实例时作废全部，宁可降级也不误报 native。
       const baseDir = worker
-        ? resolveT3BaseDir({ worker, homeDir: this.homeDir, env: this.env })
+        ? resolveT3BaseDir({ worker, homeDir: this.homeDir, env: this._effectiveCliEnv() })
         : "";
       invalidateT3McpCredential(this.configDir, { fsImpl: this.fsImpl, baseDir });
     } catch {}
@@ -1287,6 +1320,7 @@ export class DeviceDaemon {
   }
 
   _computeCliConfigSignature() {
+    const cliEnv = this._effectiveCliEnv();
     const paths = new Set();
     const nextCliMap = new Map();
     const nextWsMap = new Map();
@@ -1300,7 +1334,7 @@ export class DeviceDaemon {
     };
     for (const w of this.workers) {
       if (!w || !w.key) continue;
-      const wPaths = getCliConfigPathsForWorker(w, this.homeDir, this.env);
+      const wPaths = getCliConfigPathsForWorker(w, this.homeDir, cliEnv);
       const wSigs = [];
       for (const p of [...new Set(wPaths)].sort()) {
         paths.add(p);
@@ -1312,7 +1346,7 @@ export class DeviceDaemon {
       const wsRoot = resolveWorkerWorkspaceRoot(w, {
         platform: this.platform,
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
         fsImpl,
         ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
       });
@@ -1352,7 +1386,7 @@ export class DeviceDaemon {
       const baseDir = resolveT3BaseDir({
         worker: w,
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
       });
       allParts.push(`t3mcp-rt:${w.key}=${getStatSig(t3ServerRuntimePath(baseDir))}`);
     }
@@ -1446,16 +1480,23 @@ export class DeviceDaemon {
   }
 
   _buildSyncPayload() {
+    const cliEnv = this._effectiveCliEnv();
     const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
     for (const k of this._capabilityCards.keys()) {
       if (!activeKeys.has(k)) this._capabilityCards.delete(k);
+    }
+    for (const k of this._transientCardErrorKeys) {
+      if (!activeKeys.has(k)) this._transientCardErrorKeys.delete(k);
+    }
+    for (const k of this._codexCacheRetryCounts.keys()) {
+      if (!activeKeys.has(k)) this._codexCacheRetryCounts.delete(k);
     }
     const hasEnabledT3 = this.workers.some((w) => w && w.enabled !== false && isT3Worker(w));
     let t3TrustedResult = null;
     if (hasEnabledT3) {
       t3TrustedResult = loadT3TrustedFolders({
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
         platform: this.platform,
         fsImpl: this.fsImpl,
       });
@@ -1478,17 +1519,18 @@ export class DeviceDaemon {
           }
         }
         const spec = resolveWorkerCliSpec(w);
+        const wIsT3 = isT3Worker(w);
         const card = this._capabilityCards.get(w.key);
         const wsOpts = {
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
-          ...(t3TrustedResult && isT3Worker(w) ? { trustedFoldersResult: t3TrustedResult } : {}),
+          ...(t3TrustedResult && wIsT3 ? { trustedFoldersResult: t3TrustedResult } : {}),
           workspaceEdit: { remote_edit: this.remoteWorkspaceEdit, applied: this._lastWorkspaceApply.get(w.key) },
         };
-        const t3McpStatus = isT3Worker(w)
+        const t3McpStatus = wIsT3
           ? (() => {
               const st = this._inspectT3Mcp(w);
               if (this._t3McpForcedInvalid) {
@@ -1497,11 +1539,43 @@ export class DeviceDaemon {
               return st;
             })()
           : null;
-        if (isNonEmptyCapabilityCard(card)) {
+        if (this._transientCardErrorKeys.has(w.key)) {
+          return enrichWorkerSyncEntry(w, {
+            ...wsOpts,
+            commandError,
+            omitCapabilityCard: true,
+            ...(t3McpStatus ? { t3McpStatus } : {}),
+          });
+        }
+        if (isExplicitCapabilityCard(card, { isT3: wIsT3 })) {
           return enrichWorkerSyncEntry(w, {
             ...wsOpts,
             commandError,
             capabilityCard: card,
+            ...(t3McpStatus ? { t3McpStatus } : {}),
+          });
+        }
+        if (spec?.key === "codex") {
+          const freshCodex = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (freshCodex && isExplicitCapabilityCard(freshCodex)) {
+            this._capabilityCards.set(w.key, freshCodex);
+            this._transientCardErrorKeys.delete(w.key);
+            this._codexCacheRetryCounts.delete(w.key);
+            return enrichWorkerSyncEntry(w, {
+              ...wsOpts,
+              commandError,
+              capabilityCard: freshCodex,
+              ...(t3McpStatus ? { t3McpStatus } : {}),
+            });
+          }
+          if (freshCodex === null) {
+            this._transientCardErrorKeys.add(w.key);
+            if (!this._codexCacheRetryCounts.has(w.key)) this._codexCacheRetryCounts.set(w.key, 2);
+          }
+          return enrichWorkerSyncEntry(w, {
+            ...wsOpts,
+            commandError,
+            omitCapabilityCard: true,
             ...(t3McpStatus ? { t3McpStatus } : {}),
           });
         }
@@ -1533,7 +1607,7 @@ export class DeviceDaemon {
       else {
         res = applyWorkspaceRoot(this.configDir, workerKey, root, {
           homeDir: this.homeDir,
-          env: this.env,
+          env: this._effectiveCliEnv(),
           platform: this.platform,
           fsImpl: this.fsImpl,
         });
@@ -1762,7 +1836,7 @@ export class DeviceDaemon {
       try {
         const raw = await this.collectDoctorReportFn({
           configDir: this.configDir,
-          env: this.env,
+          env: this._effectiveCliEnv(),
           homeDir: this.homeDir,
           platform: this.platform,
           fsImpl: this.fsImpl,
@@ -1830,6 +1904,9 @@ export class DeviceDaemon {
 
     const nextTargetsSig = this.imessageWakeTargets.join(",");
     const nextOverridesSig = this.imessageOverriddenByEnv.join(",");
+    const nextCliDirEnvSig = JSON.stringify(pickCliDirEnv(this._effectiveCliEnv()));
+    const prevCliDirEnvSig = this._lastCliDirEnvSig || "";
+    this._lastCliDirEnvSig = nextCliDirEnvSig;
     const changed =
       this._appEnvInitialized === true &&
       (prevImessageEnabled !== this.imessageWakeEnabled ||
@@ -1837,7 +1914,8 @@ export class DeviceDaemon {
         prevTargetsSig !== nextTargetsSig ||
         prevRemoteEdit !== this.remoteWorkspaceEdit ||
         prevRemoteSource !== this.remoteSettingsSource ||
-        prevOverridesSig !== nextOverridesSig);
+        prevOverridesSig !== nextOverridesSig ||
+        prevCliDirEnvSig !== nextCliDirEnvSig);
     this._appEnvInitialized = true;
     if (changed) {
       this._pendingConfigSync = true;
@@ -1888,12 +1966,25 @@ export class DeviceDaemon {
       return null;
     }
 
+    const hasSuggestedCard = payload.some((w) => w?.metadata?.catalog_mode === CATALOG_MODES.SUGGESTED);
     const res = await this.client.syncDevice(
       this.deviceId,
       payload,
       deviceMeta,
       { signal: this._pollAbort.signal }
     );
+    if (res && typeof res === "object") {
+      const hubSupports = res.hub_capabilities?.catalog_mode === true;
+      this._hubSupportsCatalogMode = hubSupports;
+      if (hasSuggestedCard && !hubSupports && !this._warnedOldHubCatalogMode) {
+        this._warnedOldHubCatalogMode = true;
+        this.logger.warn?.(
+          "[device-daemon] 当前 Hub 版本较旧，不支持建议能力卡（catalog_mode=suggested），自定义模型或思考档位可能被旧版严格校验拦截，请先升级 Hub。"
+        );
+      } else if (hubSupports) {
+        this._warnedOldHubCatalogMode = false;
+      }
+    }
     this._lastSyncedPayloadJson = nextJson;
     this._lastSyncSuccessAt = Date.now();
     return res;
@@ -1923,6 +2014,17 @@ export class DeviceDaemon {
         for (const k of this._lastChangedCliWorkerKeys) {
           this._pendingConfigWorkerKeys.add(k);
         }
+      }
+    } else if (this._codexCacheRetryCounts.size > 0) {
+      // 半写/损坏文件在同 mtimeMs/size 下有限次重读（仅读本地文件，绝不启动 CLI）。
+      for (const [k, remaining] of [...this._codexCacheRetryCounts.entries()]) {
+        if (remaining <= 0) {
+          this._codexCacheRetryCounts.delete(k);
+          continue;
+        }
+        this._codexCacheRetryCounts.set(k, remaining - 1);
+        this._pendingConfigWorkerKeys.add(k);
+        if (!this._pendingConfigProbeReason) this._pendingConfigProbeReason = "cli_config_changed";
       }
     }
     if (!this._pendingConfigSync && !this._pendingConfigProbeReason) return false;
@@ -1971,6 +2073,12 @@ export class DeviceDaemon {
     for (const k of this._capabilityCards.keys()) {
       if (!activeKeys.has(k)) this._capabilityCards.delete(k);
     }
+    for (const k of this._transientCardErrorKeys) {
+      if (!activeKeys.has(k)) this._transientCardErrorKeys.delete(k);
+    }
+    for (const k of this._codexCacheRetryCounts.keys()) {
+      if (!activeKeys.has(k)) this._codexCacheRetryCounts.delete(k);
+    }
     for (const k of this._probeFailCounts.keys()) {
       if (!activeKeys.has(k)) this._probeFailCounts.delete(k);
     }
@@ -1991,14 +2099,15 @@ export class DeviceDaemon {
         !isScriptWorker(w) &&
         (filterSet ? filterSet.has(w.key) : (!workerKey || w.key === workerKey))
     );
+    const cliEnv = this._effectiveCliEnv();
     await Promise.allSettled(
       targets.map(async (w) => {
         const spec = resolveWorkerCliSpec(w);
         if (!spec) return;
         if (spec.key === "t3") {
           try {
-            const card = readT3CapabilityCard(this.homeDir, this.env);
-            if (isNonEmptyCapabilityCard(card)) {
+            const card = readT3CapabilityCard(this.homeDir, cliEnv);
+            if (isExplicitCapabilityCard(card, { isT3: true })) {
               this._capabilityCards.set(w.key, card);
               this._probeFailCounts.delete(w.key);
               this._probeNextAllowedAt.delete(w.key);
@@ -2009,7 +2118,35 @@ export class DeviceDaemon {
           }
           return;
         }
-        if (!spec.modelsCommand?.length) return;
+        if (spec.key === "codex") {
+          // Codex 仅在启动、手动刷新或文件变更/短暂重试时读取缓存；周期探测不重复读盘也不启动 CLI。
+          if (isPeriodicProbe && !bypassBackoff && this._capabilityCards.has(w.key) && !this._transientCardErrorKeys.has(w.key)) {
+            return;
+          }
+          const card = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (card && isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+            this._transientCardErrorKeys.delete(w.key);
+            this._codexCacheRetryCounts.delete(w.key);
+            this._probeFailCounts.delete(w.key);
+            this._probeNextAllowedAt.delete(w.key);
+            this._probeDegradedKeys.delete(w.key);
+          } else {
+            // 半写/损坏等暂时失败：保留上次快照，不在本轮同步覆盖。
+            this._transientCardErrorKeys.add(w.key);
+            if (reason === "cli_config_changed" && !this._codexCacheRetryCounts.has(w.key)) {
+              this._codexCacheRetryCounts.set(w.key, 2);
+            }
+          }
+          return;
+        }
+        if (!spec.modelsCommand?.length) {
+          const card = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (card && isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+          }
+          return;
+        }
         const nextAllowedAt = this._probeNextAllowedAt.get(w.key) || 0;
         if (isPeriodicProbe && !bypassBackoff && Date.now() < nextAllowedAt) {
           return;
@@ -2017,7 +2154,7 @@ export class DeviceDaemon {
         const cmdBin = extractBinFromCommand(w.command);
         const binPath =
           (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
-          resolveSpecBinary(spec) ||
+          resolveSpecBinary(spec, (name) => whichBinary(name, { env: cliEnv, homeDir: this.homeDir, platform: this.platform, fsImpl: this.fsImpl })) ||
           cmdBin ||
           "";
         let normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
@@ -2026,7 +2163,7 @@ export class DeviceDaemon {
             reason,
             worker: w,
             signal: this._pollAbort.signal,
-            env: this.env,
+            env: cliEnv,
             homeDir: this.homeDir,
             fsImpl: this.fsImpl,
           });
@@ -2034,9 +2171,15 @@ export class DeviceDaemon {
         } catch {
           normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
         }
-        if (normalized.authoritative && (normalized.models.length > 0 || normalized.model_catalog.length > 0)) {
+        const canAcceptProbe =
+          (normalized.authoritative || normalized.catalog_mode === CATALOG_MODES.SUGGESTED) &&
+          (normalized.models.length > 0 || normalized.model_catalog.length > 0);
+        if (canAcceptProbe) {
           const card = capabilityCardFromProbe(spec, normalized);
-          if (isNonEmptyCapabilityCard(card)) this._capabilityCards.set(w.key, card);
+          if (isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+            this._transientCardErrorKeys.delete(w.key);
+          }
           this._probedCapabilities.set(w.key, normalized);
           this._probeFailCounts.delete(w.key);
           this._probeNextAllowedAt.delete(w.key);
@@ -2149,13 +2292,14 @@ export class DeviceDaemon {
   }
 
   async _executeScriptTask(task, worker, { claimToken, claimTokenOpt } = {}) {
+    const cliEnv = this._effectiveCliEnv();
     const requestedWorkspace = String(task.workspace || "").trim();
     let resolvedWorkspaceDir = "";
     if (requestedWorkspace) {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
@@ -2255,6 +2399,7 @@ export class DeviceDaemon {
       } catch {}
 
       const taskEnv = {
+        ...pickCliDirEnv(cliEnv),
         AH_AGENT_ID: task.to_agent_id,
         AH_DEVICE_ID: this.deviceId,
         AH_WORKER_KEY: worker.key,
@@ -2454,6 +2599,7 @@ export class DeviceDaemon {
     }
 
     // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
+    const cliEnv = this._effectiveCliEnv();
     const requestedModel = String(task.model || "").trim();
     const requestedWorkspace = String(task.workspace || "").trim();
     const requestedIsolation = String(task.params?.isolation || "").trim().toLowerCase() === "worktree" ? "worktree" : "shared";
@@ -2463,7 +2609,7 @@ export class DeviceDaemon {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
@@ -2513,7 +2659,7 @@ export class DeviceDaemon {
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
     const card = this._capabilityCards.get(worker.key);
-    const workerForRender = isNonEmptyCapabilityCard(card)
+    const workerForRender = isExplicitCapabilityCard(card)
       ? { ...worker, model_catalog: card.models }
       : worker;
     // 仅当派单方显式传入 timeout_sec（params._timeout_explicit=true）时才覆盖 worker.timeout_sec，
@@ -2943,6 +3089,7 @@ export class DeviceDaemon {
       streamedOutputRing.clear();
       lastRunStreamState = null;
       const taskEnv = {
+        ...pickCliDirEnv(cliEnv),
         AH_AGENT_ID: task.to_agent_id,
         AH_DEVICE_ID: this.deviceId,
         AH_WORKER_KEY: worker.key,
@@ -3168,7 +3315,7 @@ export class DeviceDaemon {
           let probedCliVersion = "";
           let skipReason = "";
           if (isGatedBuiltinSchemaCli) {
-            if (isNativeSchemaDisabled(specKey, this.env)) {
+            if (isNativeSchemaDisabled(specKey, cliEnv)) {
               skipReason = "native_schema_disabled";
             } else {
               const builtinMatch = isStandardBuiltinWorkerTemplate(worker, {
@@ -3186,7 +3333,7 @@ export class DeviceDaemon {
                 if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
                   resolvedBin =
                     whichBinary(resolvedBin, {
-                      env: this.env,
+                      env: cliEnv,
                       homeDir: this.homeDir,
                       platform: this.platform,
                       fsImpl: this.fsImpl,
@@ -3203,7 +3350,7 @@ export class DeviceDaemon {
                   } else {
                     try {
                       probedCliVersion = String(
-                        (await this.probeCliVersionFn(resolvedBin, { env: this.env, signal: hb.signal })) || ""
+                        (await this.probeCliVersionFn(resolvedBin, { env: cliEnv, signal: hb.signal })) || ""
                       ).trim();
                     } catch {
                       probedCliVersion = "";
@@ -3224,7 +3371,7 @@ export class DeviceDaemon {
               cliKey: specKey,
               cliVersion: probedCliVersion,
               platform: this.platform,
-              env: this.env,
+              env: cliEnv,
             });
             if (!compat.compatible) {
               logSchemaSkip(compat.reason, compat);
@@ -3260,7 +3407,7 @@ export class DeviceDaemon {
         model: requestedModel,
         thinkingLevel: rawThinking,
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
         workspaceDir: effectiveWorkspaceDir,
         ...initSchemaArgs,
         onSchemaSkip: logSchemaSkip,
@@ -3432,7 +3579,7 @@ export class DeviceDaemon {
         t3Transport = this.t3McpTransportFactory({
           configDir: this.configDir,
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           worker,
           fetchImpl: this.fetchImpl,
           fsImpl: this.fsImpl,
@@ -3561,7 +3708,7 @@ export class DeviceDaemon {
             model: requestedModel,
             thinkingLevel: rawThinking,
             homeDir: this.homeDir,
-            env: this.env,
+            env: cliEnv,
             workspaceDir: effectiveWorkspaceDir,
             ...steerSchemaArgs,
             onSchemaSkip: logSchemaSkip,
@@ -3709,7 +3856,7 @@ export class DeviceDaemon {
               model: requestedModel,
               thinkingLevel: rawThinking,
               homeDir: this.homeDir,
-              env: this.env,
+              env: cliEnv,
               workspaceDir: effectiveWorkspaceDir,
               ...freshSchemaArgs,
               onSchemaSkip: logSchemaSkip,
@@ -3953,7 +4100,7 @@ export class DeviceDaemon {
               model: requestedModel,
               thinkingLevel: rawThinking,
               homeDir: this.homeDir,
-              env: this.env,
+              env: cliEnv,
               workspaceDir: effectiveWorkspaceDir,
               ...repairSchemaArgs,
               onSchemaSkip: logSchemaSkip,
@@ -4178,7 +4325,7 @@ export class DeviceDaemon {
               };
             }
           } else {
-            gitStatusResult = await collectReadonlyGitStatus(execCwd, { fsImpl: this.fsImpl, env: this.env });
+            gitStatusResult = await collectReadonlyGitStatus(execCwd, { fsImpl: this.fsImpl, env: cliEnv });
           }
         } catch {
           gitStatusResult = { changes: [], status: "error" };

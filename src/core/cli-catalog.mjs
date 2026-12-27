@@ -11,8 +11,10 @@ import { mutateWorkersJson } from "./node-config.mjs";
 import { writeJsonAtomic } from "./config.mjs";
 import { isT3Worker } from "./workspace.mjs";
 import {
+  CATALOG_MODES,
   capabilityCardFromFiles,
-  isNonEmptyCapabilityCard,
+  isExplicitCapabilityCard,
+  normalizeCatalogMode,
 } from "./capability-card.mjs";
 import {
   isThinkingEmbeddedInModel,
@@ -1035,6 +1037,22 @@ const CLI_CONFIG_PATH_PARTS = {
   t3: [".t3", "userdata", "settings.json"],
 };
 
+export function resolveCodexHomeDir(homeDir = os.homedir(), env = process.env) {
+  const raw = String(env?.CODEX_HOME || "").trim();
+  if (raw) {
+    return expandHomePath(raw, homeDir, process.platform === "win32");
+  }
+  return path.join(homeDir, ".codex");
+}
+
+export function resolveCodexConfigPath(homeDir = os.homedir(), env = process.env) {
+  return path.join(resolveCodexHomeDir(homeDir, env), "config.toml");
+}
+
+export function resolveCodexModelsCachePath(homeDir = os.homedir(), env = process.env) {
+  return path.join(resolveCodexHomeDir(homeDir, env), "models_cache.json");
+}
+
 export function resolveT3SettingsPath(homeDir = os.homedir(), env = process.env) {
   const t3Home = String(env?.T3CODE_HOME || "").trim();
   if (t3Home) return path.join(t3Home, "userdata", "settings.json");
@@ -1096,6 +1114,9 @@ export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env =
   if (spec?.key === "t3") {
     return listT3WatchPaths(homeDir, env);
   }
+  if (spec?.key === "codex") {
+    return [resolveCodexConfigPath(homeDir, env), resolveCodexModelsCachePath(homeDir, env)];
+  }
   const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
   if (!parts) return [];
   const paths = [path.join(homeDir, ...parts)];
@@ -1114,9 +1135,9 @@ export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env =
 }
 
 // 仅解析 TOML 顶层键值，遇到首个 [section] 即停止，避免误读 [profiles.xxx] 等分段覆盖配置。
-function parseTopLevelTomlString(tomlPath, tomlKey) {
-  if (!fs.existsSync(tomlPath)) return "";
-  const raw = fs.readFileSync(tomlPath, "utf8");
+function parseTopLevelTomlString(tomlPath, tomlKey, fsImpl = fs) {
+  if (!fsImpl.existsSync(tomlPath)) return "";
+  const raw = fsImpl.readFileSync(tomlPath, "utf8");
   const escapedKey = String(tomlKey || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const keyRe = new RegExp(`^\\s*${escapedKey}\\s*=\\s*(.+)$`);
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -1198,7 +1219,8 @@ export function detectDefaultModel(key, homeDir = os.homedir(), env = process.en
       if (typeof s?.model === "string") return safe(s.model);
     } else if (TOML_MODEL_SPECS[key]) {
       const { parts, key: tomlKey } = TOML_MODEL_SPECS[key];
-      return safe(parseTopLevelTomlString(path.join(homeDir, ...parts), tomlKey));
+      const tomlPath = key === "codex" ? resolveCodexConfigPath(homeDir, env) : path.join(homeDir, ...parts);
+      return safe(parseTopLevelTomlString(tomlPath, tomlKey));
     } else if (key === "droid") {
       const f = readDroidSettings(homeDir);
       // 新版 Droid 优先将默认模型写入 sessionDefaultSettings.model，仅在其缺失时才回退旧版顶层字段
@@ -1244,7 +1266,7 @@ export function detectDefaultThinking(key, homeDir = os.homedir(), env = process
     }
     if (TOML_MODEL_SPECS[key]) {
       const { parts, thinkingKeys = [] } = TOML_MODEL_SPECS[key];
-      const tomlPath = path.join(homeDir, ...parts);
+      const tomlPath = key === "codex" ? resolveCodexConfigPath(homeDir, env) : path.join(homeDir, ...parts);
       return pickNorm(thinkingKeys.map((tk) => parseTopLevelTomlString(tomlPath, tk)));
     }
     if (key === "pi") {
@@ -1422,13 +1444,168 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
       }
     }
   }
-  return { detected_model: detected, models };
+  return { detected_model: detected, models, catalog_mode: CATALOG_MODES.AUTHORITATIVE };
+}
+
+const CODEX_MODELS_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const CODEX_MAX_MODELS = 200;
+const _syncPauseBuf = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function syncPauseMs(ms) {
+  const dur = Math.min(Math.max(Number(ms) || 0, 0), 50);
+  if (dur <= 0 || !_syncPauseBuf) return;
+  try {
+    Atomics.wait(_syncPauseBuf, 0, 0, dur);
+  } catch {}
+}
+
+function readCodexConfigDefaultModel(homeDir, env, fsImpl = fs) {
+  try {
+    return sanitizeDetectedModel(parseTopLevelTomlString(resolveCodexConfigPath(homeDir, env), "model", fsImpl));
+  } catch {
+    return "";
+  }
+}
+
+function parseCodexReasoningLevels(item) {
+  const hasSupported = Boolean(item && typeof item === "object" && Array.isArray(item.supported_reasoning_levels));
+  const hasThinkingValues = Boolean(item && typeof item === "object" && Array.isArray(item.thinking_values));
+  if (!hasSupported && !hasThinkingValues) {
+    return { declared: false, values: [] };
+  }
+  const rawList = hasSupported ? item.supported_reasoning_levels : item.thinking_values;
+  const values = [];
+  const seen = new Set();
+  for (const lv of rawList) {
+    const rawId = typeof lv === "string" ? lv : (lv && typeof lv === "object" ? (lv.effort ?? lv.id ?? "") : "");
+    const id = normalizeThinkingLevel(typeof rawId === "string" ? rawId : "", { strict: false });
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = lv && typeof lv === "object" && typeof lv.label === "string" ? lv.label.trim().slice(0, 80) : "";
+    values.push(label && label !== id ? { id, label } : { id });
+  }
+  return { declared: true, values };
+}
+
+// 读取 Codex 本机 models_cache.json 与 config.toml（限量、拒软链、半写短暂重试，始终仅作 suggested）。
+// 返回值语义：null 表示暂时读取/解析失败（调用方应保留上次快照）；对象含 catalog_mode:"suggested"（含显式空卡）。
+export function readCodexCapabilityCard(
+  homeDir = os.homedir(),
+  env = process.env,
+  { fsImpl = fs, maxRetries = 2, retryDelayMs = 15, sleepFn = null } = {}
+) {
+  const detected = readCodexConfigDefaultModel(homeDir, env, fsImpl);
+  const cachePath = resolveCodexModelsCachePath(homeDir, env);
+  const retries = Math.min(Math.max(Number(maxRetries) || 0, 0), 5);
+  const pause = typeof sleepFn === "function" ? sleepFn : syncPauseMs;
+
+  let parsed = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let st;
+    try {
+      st = typeof fsImpl.lstatSync === "function" ? fsImpl.lstatSync(cachePath) : fsImpl.statSync(cachePath);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        // 缓存文件不存在：有 config.toml 默认模型则仅作为建议项，否则返回显式空建议卡以清除过期严格目录。
+        return {
+          detected_model: detected,
+          models: detected ? [{ id: detected }] : [],
+          catalog_mode: CATALOG_MODES.SUGGESTED,
+        };
+      }
+      return null;
+    }
+    if (!st?.isFile?.() || st.isSymbolicLink?.() || Number(st.size) > CODEX_MODELS_CACHE_MAX_BYTES) {
+      return null;
+    }
+    if (Number(st.size) === 0) {
+      if (attempt < retries) {
+        pause(retryDelayMs);
+        continue;
+      }
+      return null;
+    }
+    let raw;
+    try {
+      raw = fsImpl.readFileSync(cachePath, "utf8");
+    } catch {
+      return null;
+    }
+    if (Buffer.byteLength(raw, "utf8") > CODEX_MODELS_CACHE_MAX_BYTES) {
+      return null;
+    }
+    try {
+      parsed = JSON.parse(raw);
+      break;
+    } catch (err) {
+      if (err instanceof SyntaxError && attempt < retries) {
+        pause(retryDelayMs);
+        continue;
+      }
+      return null;
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.models)) {
+    return null;
+  }
+
+  const models = [];
+  const seen = new Set();
+  for (const item of parsed.models) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (item.hidden === true) continue;
+    if (item.visibility !== undefined && item.visibility !== null) {
+      if (typeof item.visibility !== "string") continue;
+      const vis = item.visibility.trim().toLowerCase();
+      // 显式出现的空白 visibility 一律视为非列表项过滤，避免 "" / "   " 漏进目录。
+      if (vis !== "list") continue;
+    }
+    const rawId = typeof item.slug === "string" ? item.slug : (typeof item.id === "string" ? item.id : "");
+    const id = rawId.trim();
+    if (!id || /\s/.test(id) || seen.has(id) || !isValidModelInput(id)) continue;
+    seen.add(id);
+
+    const rawLabel =
+      typeof item.display_name === "string"
+        ? item.display_name
+        : typeof item.label === "string"
+          ? item.label
+          : typeof item.name === "string"
+            ? item.name
+            : "";
+    const label = rawLabel.trim().slice(0, 120);
+    const reasoning = parseCodexReasoningLevels(item);
+    const entry = {
+      id,
+      ...(label && label !== id ? { label } : {}),
+    };
+    if (reasoning.declared) {
+      if (reasoning.values.length > 0) {
+        entry.thinking_values = reasoning.values;
+      } else {
+        entry.options = { thinking: false };
+      }
+    }
+    models.push(entry);
+    if (models.length >= CODEX_MAX_MODELS) break;
+  }
+
+  // 默认值与目录分开：不将缓存中不存在的 config.toml model 强行并入目录。
+  return {
+    detected_model: detected,
+    models,
+    catalog_mode: CATALOG_MODES.SUGGESTED,
+  };
 }
 
 // 从本地 CLI 配置文件收集用户收藏或自定义的非密钥模型候选 ID。
 export function detectConfiguredModels(key, homeDir = os.homedir(), env = process.env) {
   if (key === "t3") {
     return (readT3CapabilityCard(homeDir, env)?.models || []).map((m) => m.id);
+  }
+  if (key === "codex") {
+    return (readCodexCapabilityCard(homeDir, env)?.models || []).map((m) => m.id);
   }
   if (key !== "droid") return [];
   const f = readDroidSettings(homeDir);
@@ -2733,22 +2910,27 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     t3McpStatus = null,
   } = opts || {};
   const scriptMode = isScriptWorker(worker);
+  const entryIsT3 = !scriptMode && isT3WorkerLike(worker);
   const spec = scriptMode ? null : resolveWorkerCliSpec(worker);
 
   let card = null;
   if (!scriptMode) {
-    if (isNonEmptyCapabilityCard(capabilityCard)) {
+    if (isExplicitCapabilityCard(capabilityCard, { isT3: entryIsT3 })) {
+      const rawCardMode = normalizeCatalogMode(capabilityCard.catalog_mode);
+      const cardMode = entryIsT3 && rawCardMode === CATALOG_MODES.SUGGESTED ? "" : rawCardMode;
       card = {
         detected_model: String(capabilityCard.detected_model || "").trim(),
         models: Array.isArray(capabilityCard.models) ? capabilityCard.models : [],
+        ...(cardMode ? { catalog_mode: cardMode } : {}),
       };
     } else if (!omitCapabilityCard && spec && spec.key !== "t3" && !spec.modelsCommand?.length) {
-      card = capabilityCardFromFiles(spec, homeDir, env);
+      card = capabilityCardFromFiles(spec, homeDir, env, { fsImpl });
     }
   }
 
   const baseMeta = worker.metadata && typeof worker.metadata === "object" ? { ...worker.metadata } : {};
   delete baseMeta.detected_thinking;
+  delete baseMeta.catalog_mode;
   if (scriptMode) {
     baseMeta.worker_kind = "script";
     baseMeta.steer_mode = "none";
@@ -2787,8 +2969,13 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     else delete baseMeta.command_error;
   }
 
-  const includeCard = !scriptMode && isNonEmptyCapabilityCard(card);
+  const includeCard = !scriptMode && isExplicitCapabilityCard(card, { isT3: entryIsT3 });
   const catalog = includeCard ? card.models : [];
+  if (includeCard) {
+    const rawCardMode = normalizeCatalogMode(card.catalog_mode);
+    const cardMode = entryIsT3 && rawCardMode === CATALOG_MODES.SUGGESTED ? "" : rawCardMode;
+    if (cardMode) baseMeta.catalog_mode = cardMode;
+  }
   // 快捷命令默认不扫描系统「文稿」目录，仅在显式配置非空 workspace_root 时才暴露工作区，避免个人文档目录名污染公开列表。
   const hasExplicitScriptWorkspaceRoot =
     scriptMode && typeof worker.workspace_root === "string" && worker.workspace_root.trim().length > 0;
@@ -2836,7 +3023,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
           capability_card_included: true,
           model_catalog: catalog,
           models: catalog.map((m) => m.id),
-          capabilities_reported: true,
+          capabilities_reported: catalog.length > 0,
           detected_model: String(card.detected_model || "").trim(),
         }
       : {}),

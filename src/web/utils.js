@@ -794,10 +794,143 @@ export function getAgentCatalogIds(agent) {
 export function isModelInAgentCatalog(agent, model) {
   const m = String(model || "").trim();
   const available = getAgentCatalogIds(agent);
+  const suggested = isAgentSuggestedCatalog(agent);
+  if (suggested) {
+    return {
+      valid: true,
+      available,
+      suggested: true,
+      inCatalog: !m || available.length === 0 ? true : available.includes(m),
+    };
+  }
   if (!m || available.length === 0) {
     return { valid: true, available };
   }
   return { valid: available.includes(m), available };
+}
+
+export function agentCatalogMode(agent) {
+  const mode = String(agent?.catalog_mode ?? agent?.metadata?.catalog_mode ?? "").trim().toLowerCase();
+  // T3 始终只认权威目录，统一忽略 suggested 标记。
+  if (mode === "suggested" && agentIsT3(agent)) return "";
+  return mode === "suggested" || mode === "authoritative" ? mode : "";
+}
+
+export const SAVED_THINKING_CONFLICT_VALUE = "__saved_thinking_conflict__";
+const CODEX_SAVED_EXTENDED_THINKING = new Set(["ultra", "persistent"]);
+
+function agentIsCodex(agent) {
+  const platform = String(agent?.platform || "").trim().toLowerCase();
+  const key = String(agent?.worker_key || agent?.key || "").trim().toLowerCase();
+  return platform === "codex" || key === "codex";
+}
+
+// 与后端 isSavedCodexExtendedThinkingAllowed 对齐：仅 Codex 建议卡缺模型或缺档位证据时，
+// 机主既有已保存的同一个非空模型 + ultra/persistent 组合可按原值保留展示并交终端确认。
+export function isSavedCodexExtendedThinkingValue(agent, model = "", thinkingValue = "") {
+  if (!isAgentSuggestedCatalog(agent) || !agentIsCodex(agent)) return false;
+  const reqModel = String(model || "").trim();
+  const reqThinking = String(thinkingValue || "").trim();
+  if (!reqModel || !CODEX_SAVED_EXTENDED_THINKING.has(reqThinking)) return false;
+  const savedModel = String(agent?.default_model || "").trim();
+  const savedThinking = String(agent?.default_thinking || "").trim();
+  if (!savedModel || savedModel !== reqModel || savedThinking !== reqThinking) return false;
+  if (isModelThinkingEmbedded(agent, reqModel)) return false;
+  const entry = findAgentCatalogEntry(agent, reqModel);
+  if (entry) {
+    if (entry.options?.thinking === false || entry.options?.thinking_embedded === true) return false;
+    if (catalogThinkingChoices(entry).length > 0) return false;
+  }
+  return true;
+}
+
+export function resolveThinkingSelectionState({ agent = null, model = "", value = "", state = null } = {}) {
+  const resolved = state || resolveThinkingControlState(agent, model);
+  const raw = String(value || "").trim();
+  const cur = raw === SAVED_THINKING_CONFLICT_VALUE ? "" : raw;
+  const options = Array.isArray(resolved?.levels)
+    ? resolved.levels
+        .map((lv) => ({
+          id: thinkingChoiceId(lv),
+          label: thinkingChoiceLabel(lv) || thinkingChoiceId(lv),
+        }))
+        .filter((lv) => lv.id)
+    : [];
+  if (!cur) {
+    return { value: "", valid: true, savedAllowed: false, incompatibleValue: "", warning: "", options };
+  }
+  if (!resolved?.visible || !resolved?.supported) {
+    return {
+      value: "",
+      valid: false,
+      savedAllowed: false,
+      incompatibleValue: cur,
+      warning: tr(
+        `原档位「${cur}」在当前模型下不被支持，请重新选择档位或跟随终端默认`,
+        `Previous thinking level "${cur}" is not supported for this model — choose a level or follow CLI default`
+      ),
+      options,
+    };
+  }
+  if (options.some((lv) => lv.id === cur)) {
+    return { value: cur, valid: true, savedAllowed: false, incompatibleValue: "", warning: "", options };
+  }
+  if (isSavedCodexExtendedThinkingValue(agent, model, cur)) {
+    return { value: cur, valid: true, savedAllowed: true, incompatibleValue: "", warning: "", options };
+  }
+  return {
+    value: "",
+    valid: false,
+    savedAllowed: false,
+    incompatibleValue: cur,
+    warning: tr(
+      `原档位「${cur}」不被当前模型确认支持，请重新选择档位或跟随终端默认`,
+      `Previous thinking level "${cur}" is not confirmed for this model — choose a level or follow CLI default`
+    ),
+    options,
+  };
+}
+
+export function isAgentSuggestedCatalog(agent) {
+  if (!agent || agent.kind !== "device-worker") return false;
+  if (agentIsT3(agent)) return false;
+  return agentCatalogMode(agent) === "suggested";
+}
+
+function cliThinkingFallbackChoices(agent) {
+  const raw = Array.isArray(agent?.cli_thinking_levels) ? agent.cli_thinking_levels : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = thinkingChoiceId(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(typeof item === "string" ? { id, label: id } : { id, label: thinkingChoiceLabel(item) || id });
+  }
+  return out;
+}
+
+export function formatModelCatalogHint(agent, modelVal) {
+  const m = String(modelVal || "").trim();
+  if (!m) return { text: "", tone: "" };
+  const check = isModelInAgentCatalog(agent, m);
+  if (!check.valid) {
+    return {
+      text: isEn()
+        ? `Note: "${m}" is not in this agent's latest catalog (available: ${check.available.slice(0, 6).join(", ")})`
+        : `提示：「${m}」不在该节点最新可用目录中（可用：${check.available.slice(0, 6).join("、")}）`,
+      tone: "warning",
+    };
+  }
+  if (check.suggested && check.inCatalog === false) {
+    return {
+      text: isEn()
+        ? `Custom model "${m}" (availability will be verified by the CLI)`
+        : `自定义模型「${m}」，实际可用性由终端确认`,
+      tone: "muted",
+    };
+  }
+  return { text: "", tone: "" };
 }
 
 export function agentDefaultModelOptionLabel(agent, { forDrawer = false } = {}) {
@@ -873,22 +1006,43 @@ function agentIsT3(agent) {
   return platform === "t3" || key === "t3";
 }
 
-// 电脑 Worker 的思考选项只来自所选模型的能力卡。云端 Agent 仍用自己上报的等级。
+// 电脑 Worker 的思考选项优先来自所选模型的能力卡；
+// 建议目录缺项时仅回退本 CLI 明确支持的安全原词并标注由终端确认。云端 Agent 仍用自己上报的等级。
 export function resolveThinkingControlState(agent, selectedModel = "") {
   const model = String(selectedModel || "").trim();
   const selectModelFirst = tr("请先选择模型", "Select a model first");
   const notSupported = tr("该模型不支持思考等级", "Thinking level not supported for this model");
+  const cliUnsupported = tr("该终端不支持传递思考等级", "This CLI does not support passing thinking levels");
+  const suggestedHint = tr("建议档位，实际支持情况由终端确认", "Suggested levels; verified by the CLI");
   if (agent?.kind === "device-worker") {
+    const isSuggested = isAgentSuggestedCatalog(agent);
     const targetId = model || (agentIsT3(agent) ? "" : String(agent.detected_model || "").trim());
     if (!targetId) {
+      if (isSuggested) {
+        const fallback = cliThinkingFallbackChoices(agent);
+        if (fallback.length) {
+          return { visible: true, supported: true, levels: fallback, suggested: true, reason: "", hint: suggestedHint };
+        }
+        return { visible: true, supported: false, levels: [], reason: cliUnsupported };
+      }
       return { visible: true, supported: false, levels: [], reason: selectModelFirst };
     }
     const entry = findAgentCatalogEntry(agent, targetId);
-    if (isModelThinkingEmbedded(agent, targetId) || entry?.options?.thinking === false || entry?.options?.thinking_embedded === true) {
+    if (isModelThinkingEmbedded(agent, targetId)) {
       return { visible: true, supported: false, levels: [], embedded: true, reason: notSupported };
+    }
+    if (entry?.options?.thinking === false) {
+      return { visible: true, supported: false, levels: [], reason: notSupported };
     }
     const levels = catalogThinkingChoices(entry);
     if (!levels.length) {
+      if (isSuggested) {
+        const fallback = cliThinkingFallbackChoices(agent);
+        if (fallback.length) {
+          return { visible: true, supported: true, levels: fallback, suggested: true, reason: "", hint: suggestedHint };
+        }
+        return { visible: true, supported: false, levels: [], reason: cliUnsupported };
+      }
       return { visible: true, supported: false, levels: [], reason: notSupported };
     }
     return { visible: true, supported: true, levels, reason: "" };
@@ -926,24 +1080,53 @@ export function renderThinkingSelect({
   value = "",
   state,
   emptyLabel = null,
+  agent = null,
+  model = "",
+  allowSavedExtended = undefined,
+  conflictPlaceholder = false,
+  incompatibleValue = "",
 } = {}) {
   const effectiveEmpty = emptyLabel ?? tr("跟随默认", "Use default");
   const idAttr = selectId ? ` id="${escapeHtml(selectId)}"` : "";
+  const rawCur = String(value || "").trim();
+  const cur = rawCur === SAVED_THINKING_CONFLICT_VALUE ? "" : rawCur;
+  const conflictLabelVal = String(incompatibleValue || cur || "").trim();
   if (!state?.visible) {
     return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state?.reason || tr("请先选择模型", "Select a model first"))}</option></select>`;
   }
   if (!state.supported) {
+    if (conflictPlaceholder && conflictLabelVal) {
+      return `
+        <select name="${escapeHtml(name)}"${idAttr}>
+          <option value="${escapeHtml(SAVED_THINKING_CONFLICT_VALUE)}" disabled selected>${escapeHtml(conflictLabelVal)} (${escapeHtml(tr("原保存，当前目录不支持", "saved, not supported by current catalog"))})</option>
+          <option value="">${escapeHtml(effectiveEmpty)}</option>
+        </select>
+      `;
+    }
     return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state.reason || tr("该模型不支持思考等级", "Thinking level not supported for this model"))}</option></select>`;
   }
-  const cur = String(value || "").trim();
   const options = state.levels.map((lv) => ({
     id: thinkingChoiceId(lv),
     label: thinkingChoiceLabel(lv) || thinkingChoiceId(lv),
   })).filter((lv) => lv.id);
+  const inOptions = Boolean(cur && options.some((lv) => lv.id === cur));
+  const keepCustomSaved = Boolean(
+    cur &&
+      !inOptions &&
+      (allowSavedExtended !== undefined
+        ? allowSavedExtended
+        : agent
+          ? isSavedCodexExtendedThinkingValue(agent, model, cur)
+          : false)
+  );
+  const showConflict = Boolean(conflictPlaceholder && conflictLabelVal && !inOptions && !keepCustomSaved);
+  const effectiveSelected = inOptions ? cur : "";
   return `
     <select name="${escapeHtml(name)}"${idAttr}>
-      <option value="" ${!cur ? "selected" : ""}>${escapeHtml(effectiveEmpty)}</option>
-      ${options.map((lv) => `<option value="${escapeHtml(lv.id)}" ${cur === lv.id ? "selected" : ""}>${escapeHtml(lv.label)}</option>`).join("")}
+      <option value="" ${!effectiveSelected && !keepCustomSaved && !showConflict ? "selected" : ""}>${escapeHtml(effectiveEmpty)}</option>
+      ${options.map((lv) => `<option value="${escapeHtml(lv.id)}" ${effectiveSelected === lv.id ? "selected" : ""}>${escapeHtml(lv.label)}</option>`).join("")}
+      ${keepCustomSaved ? `<option value="${escapeHtml(cur)}" selected>${escapeHtml(cur)} (${escapeHtml(tr("已保存，由终端确认", "saved, verified by CLI"))})</option>` : ""}
+      ${showConflict ? `<option value="${escapeHtml(SAVED_THINKING_CONFLICT_VALUE)}" disabled selected>${escapeHtml(conflictLabelVal)} (${escapeHtml(tr("原保存，当前目录未确认", "saved, not confirmed by catalog"))})</option>` : ""}
     </select>
   `;
 }
@@ -961,7 +1144,8 @@ export function normalizeModelPickerEntries(rawOptions = []) {
   return out;
 }
 
-// 有候选模型（卡非空）只渲染 <select> 下拉框；无候选模型（空卡）退回文本 <input>。
+// 权威/旧版有候选模型（卡非空）只渲染 <select> 下拉框；
+// 建议目录（allowCustom=true）使用 <input list> + <datalist> 允许手填合法模型；空卡退回纯文本 <input>。
 export function renderModelPicker({
   selectId,
   inputId,
@@ -969,12 +1153,22 @@ export function renderModelPicker({
   value = "",
   options = [],
   emptyLabel = null,
+  allowCustom = false,
 } = {}) {
   const effectiveEmpty = emptyLabel ?? tr("跟随工具默认", "Follow tool default");
   const entries = normalizeModelPickerEntries(options);
   const cur = String(value || "").trim();
   if (!entries.length) {
     return `<input id="${escapeHtml(inputId)}" type="text" name="${escapeHtml(inputName)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(effectiveEmpty)}" />`;
+  }
+  if (allowCustom) {
+    const listId = `${selectId}-list`;
+    return `<input id="${escapeHtml(inputId)}" type="text" name="${escapeHtml(inputName)}" list="${escapeHtml(listId)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(effectiveEmpty)}" autocomplete="off" /><datalist id="${escapeHtml(listId)}">${entries
+      .map((m) => {
+        const text = m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id;
+        return `<option value="${escapeHtml(m.id)}" label="${escapeHtml(text)}"></option>`;
+      })
+      .join("")}</datalist>`;
   }
   const hasMatch = entries.some((m) => m.id === cur);
   const shown = hasMatch ? cur : "";
@@ -1020,6 +1214,7 @@ export function renderAgentModelThinkingPair({
   modelLabel = null,
   thinkingLabel = null,
   rowClass = "sch-step-model-row",
+  conflictPlaceholder = false,
 } = {}) {
   const en = isEn();
   const effectiveModelLabel = modelLabel ?? tr("模型（可选）", "Model (optional)");
@@ -1031,27 +1226,29 @@ export function renderAgentModelThinkingPair({
   const modelOptions = !agent
     ? normalizeModelPickerEntries([curModel])
     : normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
+  const allowCustom = isAgentSuggestedCatalog(agent);
   const activeModel = isDevice ? (curModel || agentConfiguredModel(agent)) : (curModel || hintModel);
   const thinkingState = resolveThinkingControlState(agent, activeModel);
   const rawThinking = String(thinkingValue || "").trim();
-  const levelIds = thinkingState.levels.map((lv) => thinkingChoiceId(lv));
-  const curThinking = thinkingState.supported && levelIds.includes(rawThinking) ? rawThinking : "";
+  const selState = resolveThinkingSelectionState({
+    agent,
+    model: activeModel,
+    value: rawThinking,
+    state: thinkingState,
+  });
   const emptyThinkingLabel = agent?.default_thinking
     ? en
       ? `Use default (${agent.default_thinking})`
       : `跟随默认（${agent.default_thinking}）`
     : tr("跟随默认", "Use default");
-  const catalogCheck = isModelInAgentCatalog(agent, curModel);
-  const warnMsg = !catalogCheck.valid
-    ? en
-      ? `Note: "${curModel}" is not in this agent's latest catalog (available: ${catalogCheck.available.slice(0, 6).join(", ")})`
-      : `提示：「${curModel}」不在该 Agent 最新可用目录中（可用：${catalogCheck.available.slice(0, 6).join("、")}）`
-    : "";
+  const modelHint = formatModelCatalogHint(agent, curModel);
+  const hintColor = modelHint.tone === "warning" ? "color:var(--warning);" : "";
+  const showThinkingBox = Boolean(thinkingState.visible || selState.warning);
 
   return `
     <div class="${escapeHtml(rowClass)}">
       <div class="field">
-        <label for="${escapeHtml(modelOptions.length ? selectId : inputId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveModelLabel)}</label>
+        <label for="${escapeHtml(modelOptions.length && !allowCustom ? selectId : inputId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveModelLabel)}</label>
         ${renderModelPicker({
           selectId,
           inputId,
@@ -1059,18 +1256,25 @@ export function renderAgentModelThinkingPair({
           value: curModel,
           options: modelOptions,
           emptyLabel: emptyModelLabel,
+          allowCustom,
         })}
-        <div id="${escapeHtml(warnId)}" class="muted ${warnMsg ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:3px">${escapeHtml(warnMsg)}</div>
+        <div id="${escapeHtml(warnId)}" class="muted ${modelHint.text ? "" : "hidden"}" style="font-size:11px;${hintColor}margin-top:3px">${escapeHtml(modelHint.text)}</div>
       </div>
-      <div id="${escapeHtml(thinkingBoxId)}" class="field ${thinkingState.visible ? "" : "hidden"}">
+      <div id="${escapeHtml(thinkingBoxId)}" class="field ${showThinkingBox ? "" : "hidden"}">
         <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveThinkingLabel)}</label>
         ${renderThinkingSelect({
           selectId: thinkingSelectId,
           name: thinkingName,
-          value: curThinking,
+          value: selState.value,
           state: thinkingState,
           emptyLabel: emptyThinkingLabel,
+          agent,
+          model: activeModel,
+          allowSavedExtended: selState.savedAllowed,
+          conflictPlaceholder: Boolean(conflictPlaceholder && selState.incompatibleValue && !thinkingState.embedded),
+          incompatibleValue: selState.incompatibleValue,
         })}
+        ${selState.warning ? `<div data-thinking-warning class="muted" style="font-size:11px;color:var(--warning);margin-top:3px">${escapeHtml(selState.warning)}</div>` : thinkingState.suggested && thinkingState.hint ? `<div class="muted" style="font-size:11px;margin-top:3px">${escapeHtml(thinkingState.hint)}</div>` : ""}
       </div>
     </div>
   `;
@@ -1092,6 +1296,8 @@ export function bindAgentModelThinkingPair({
 } = {}) {
   const effectiveThinkingLabel = thinkingLabel ?? tr("思考等级（可选）", "Thinking level (optional)");
   let thinkingDraft = String(initialThinking || "").trim();
+  if (thinkingDraft === SAVED_THINKING_CONFLICT_VALUE) thinkingDraft = "";
+  let thinkingWarning = "";
   const isDevice = agent?.kind === "device-worker";
   const emptyThinkingLabel = agent?.default_thinking
     ? isEn()
@@ -1101,7 +1307,11 @@ export function bindAgentModelThinkingPair({
 
   const bindThinkingSelect = () => {
     root?.querySelector?.(`#${thinkingSelectId}`)?.addEventListener("change", (e) => {
-      thinkingDraft = String(e.target?.value ?? "").trim();
+      const nextVal = String(e.target?.value ?? "").trim();
+      if (nextVal === SAVED_THINKING_CONFLICT_VALUE) return;
+      thinkingDraft = nextVal;
+      thinkingWarning = "";
+      root?.querySelector?.(`#${thinkingBoxId} [data-thinking-warning]`)?.remove?.();
       onThinkingChange?.(thinkingDraft);
     });
   };
@@ -1116,43 +1326,50 @@ export function bindAgentModelThinkingPair({
 
       const warnEl = root?.querySelector?.(`#${warnId}`);
       if (warnEl) {
-        const check = isModelInAgentCatalog(agent, m);
-        if (!check.valid) {
-          warnEl.textContent = isEn()
-            ? `Note: "${m}" is not in this agent's latest catalog (available: ${check.available.slice(0, 6).join(", ")})`
-            : `提示：「${m}」不在该 Agent 最新可用目录中（可用：${check.available.slice(0, 6).join("、")}）`;
-          warnEl.classList?.remove("hidden");
-        } else {
-          warnEl.textContent = "";
-          warnEl.classList?.add("hidden");
-        }
+        const hint = formatModelCatalogHint(agent, m);
+        warnEl.textContent = hint.text;
+        if (warnEl.style) warnEl.style.color = hint.tone === "warning" ? "var(--warning)" : "";
+        warnEl.classList?.toggle("hidden", !hint.text);
       }
 
       const tBox = root?.querySelector?.(`#${thinkingBoxId}`);
       if (tBox) {
         const curSel = root?.querySelector?.(`#${thinkingSelectId}`);
-        if (curSel && !curSel.disabled) thinkingDraft = String(curSel.value ?? "").trim();
+        if (curSel && !curSel.disabled) {
+          const curVal = String(curSel.value ?? "").trim();
+          if (curVal !== SAVED_THINKING_CONFLICT_VALUE) thinkingDraft = curVal;
+        }
         const activeModel = isDevice
           ? (m || agentConfiguredModel(agent))
           : (m || (agent ? effectiveAgentModel(agent) : ""));
         const nextState = resolveThinkingControlState(agent, activeModel);
-        const nextIds = nextState.levels.map((lv) => thinkingChoiceId(lv));
-        if (!nextState.visible || !nextState.supported) {
+        const selState = resolveThinkingSelectionState({
+          agent,
+          model: activeModel,
+          value: thinkingDraft,
+          state: nextState,
+        });
+        if (thinkingDraft && !selState.valid) {
+          thinkingWarning = selState.warning;
           thinkingDraft = "";
-        } else if (thinkingDraft && !nextIds.includes(thinkingDraft)) {
-          thinkingDraft = "";
+        } else {
+          thinkingWarning = "";
         }
         onThinkingChange?.(thinkingDraft);
-        tBox.classList?.toggle("hidden", !nextState.visible);
+        tBox.classList?.toggle("hidden", !nextState.visible && !thinkingWarning);
         tBox.innerHTML = `
           <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(effectiveThinkingLabel)}</label>
           ${renderThinkingSelect({
             selectId: thinkingSelectId,
             name: thinkingName,
-            value: thinkingDraft,
+            value: selState.value,
             state: nextState,
             emptyLabel: emptyThinkingLabel,
+            agent,
+            model: activeModel,
+            allowSavedExtended: selState.savedAllowed,
           })}
+          ${thinkingWarning ? `<div data-thinking-warning class="muted" style="font-size:11px;color:var(--warning);margin-top:3px">${escapeHtml(thinkingWarning)}</div>` : nextState.suggested && nextState.hint ? `<div class="muted" style="font-size:11px;margin-top:3px">${escapeHtml(nextState.hint)}</div>` : ""}
         `;
         bindThinkingSelect();
       }

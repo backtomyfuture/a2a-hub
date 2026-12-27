@@ -90,6 +90,7 @@ test("精准探测修复：droid 优先级、codex 只读顶层 TOML、清理过
     ]);
     assert.deepEqual(getCliConfigPathsForWorker({ key: "codex", platform: "codex" }, homeDir), [
       path.join(homeDir, ".codex", "config.toml"),
+      path.join(homeDir, ".codex", "models_cache.json"),
     ]);
     assert.deepEqual(getCliConfigPathsForWorker({ key: "custom-sh", platform: "cli" }, homeDir), []);
 

@@ -19,6 +19,7 @@ import {
   renderAgentModelThinkingPair,
   renderScriptInputsFields,
   resolveThinkingControlState,
+  SAVED_THINKING_CONFLICT_VALUE,
   showToast,
   sortAgentsForDisplay,
 } from "../utils.js";
@@ -1151,6 +1152,7 @@ function renderStepModelThinkingHtml(idx, st, agentMap) {
     thinkingSelectId: `sch-step-${idx}-thinking`,
     thinkingName: `step_${idx}_thinking`,
     warnId: `sch-step-${idx}-model-warn`,
+    conflictPlaceholder: true,
   });
 }
 
@@ -1171,6 +1173,7 @@ function renderSummarizeModelSlotHtml(draft, agentMap) {
     warnId: "sch-summarize-model-warn",
     modelLabel: tr("收尾模型（可选）", "Summary model (optional)"),
     thinkingLabel: tr("收尾思考等级（可选）", "Summary thinking level (optional)"),
+    conflictPlaceholder: true,
   });
 }
 
@@ -2511,7 +2514,10 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
       const mEl = root.querySelector(`#sch-step-${idx}-model-select`) || root.querySelector(`#sch-step-${idx}-model-input`);
       if (mEl) st.model = String(mEl.value || "").trim();
       const tEl = root.querySelector(`#sch-step-${idx}-thinking`);
-      if (tEl && !tEl.disabled) st.thinking_level = String(tEl.value || "").trim();
+      if (tEl && !tEl.disabled) {
+        const nextThinking = String(tEl.value || "").trim();
+        if (nextThinking !== SAVED_THINKING_CONFLICT_VALUE) st.thinking_level = nextThinking;
+      }
       syncStepInputsFromDom(idx);
     });
   };

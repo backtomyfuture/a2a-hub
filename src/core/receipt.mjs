@@ -53,7 +53,11 @@ export function buildWorkerThinkingCommand({ worker, model = "", thinkingLevel =
   }
   const built = buildThinkingArgs(thinkingSpec, level, { t3OptionSpec });
   if (!built.supported || !built.args) {
-    throw makeHttpError(`无法传递思考等级「${level}」`, 400, "thinking_not_supported");
+    const noMode = !thinkingSpec || typeof thinkingSpec !== "object" || !thinkingSpec.mode || thinkingSpec.mode === "none";
+    const msg = noMode
+      ? `当前终端不支持传递思考等级「${level}」`
+      : `无法传递思考等级「${level}」`;
+    throw makeHttpError(msg, 400, "thinking_not_supported");
   }
   return { args: built.args, effectiveLevel: built.effectiveLevel };
 }
