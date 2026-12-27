@@ -1,16 +1,28 @@
 import { tr } from "../i18n.js";
 import { copyText, escapeHtml } from "../utils.js";
 
-function renderCleanUrlBlock(cleanMcpUrl) {
+function renderCleanUrlBlock(cleanMcpUrl, { isDedicated = false } = {}) {
   if (!cleanMcpUrl) return "";
+  const title = isDedicated
+    ? tr("专属 MCP 服务地址（OAuth 2.1 授权登录）", "Dedicated MCP Server URL (OAuth 2.1)")
+    : tr("MCP 服务地址（OAuth 2.1 授权登录）", "MCP Server URL (OAuth 2.1)");
+  const hint = isDedicated
+    ? tr(
+        "此助手默认使用专属连接地址，避免与同账号其他助手混淆。填完地址点连接，在弹出的中台页面登录点选绑定即可，无需手填密码。",
+        "This agent defaults to its dedicated URL so it won't collide with other agents on the same account. Paste the URL and click Connect, then sign in on the Hub consent page to bind—no manual token needed."
+      )
+    : tr(
+        "填完地址点连接，在弹出的中台页面登录点选绑定即可，无需手填密码。",
+        "Paste the URL and click Connect, then sign in on the Hub consent page to bind—no manual token needed."
+      );
   return `
     <div class="stack-sm">
       <div class="row-between" style="gap:8px">
-        <span style="font-weight:600;font-size:12px">${tr("MCP 服务地址（OAuth 2.1 授权登录）", "MCP Server URL (OAuth 2.1)")}</span>
+        <span style="font-weight:600;font-size:12px">${title}</span>
         <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-mcp-url>${tr("复制地址", "Copy URL")}</button>
       </div>
       <div class="code-box" style="max-height:70px">${escapeHtml(cleanMcpUrl)}</div>
-      <div class="muted" style="font-size:12px">${tr("填完地址点连接，在弹出的中台页面登录点选绑定即可，无需手填密码。", "Paste the URL and click Connect, then sign in on the Hub consent page to bind—no manual token needed.")}</div>
+      <div class="muted" style="font-size:12px">${hint}</div>
     </div>
   `;
 }
@@ -55,7 +67,10 @@ export function renderAgentOnboardingSection({
   const isMcp = Boolean(mcpOnboarding && connectMode !== "http");
   const activePrompt = isMcp ? (mcpOnboarding.mcp_prompt || promptText) : promptText;
   const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
-  const agentMcpUrl = isMcp && showDedicatedTrial ? String(mcpOnboarding?.agent_mcp_url || "").trim() : "";
+  const rawAgentMcpUrl = isMcp ? String(mcpOnboarding?.agent_mcp_url || "").trim() : "";
+  const isDedicatedDefault = Boolean(cleanMcpUrl && rawAgentMcpUrl && rawAgentMcpUrl === cleanMcpUrl);
+  // 若默认 mcp_url 已是专属地址（如 grok-build），不再重复展示折叠的试用入口。
+  const agentMcpUrl = isMcp && showDedicatedTrial && rawAgentMcpUrl && !isDedicatedDefault ? rawAgentMcpUrl : "";
   const isLeader = role === "leader";
   const isDot = String(platform || "").trim().toLowerCase() === "chatgpt-dot";
   const mcpTip = isDot
@@ -77,7 +92,7 @@ export function renderAgentOnboardingSection({
   const step1Html = isMcp
     ? `<div class="card stack-sm" style="padding:${compact ? "10px" : "12px"};background:var(--bg)">
         <div style="font-weight:600;font-size:12px">${tr("步骤 1：连接 a2a-hub MCP 服务", "Step 1: Connect the a2a-hub MCP server")}</div>
-        ${renderCleanUrlBlock(cleanMcpUrl)}
+        ${renderCleanUrlBlock(cleanMcpUrl, { isDedicated: isDedicatedDefault })}
         ${renderDedicatedTrialBlock(agentMcpUrl, agentId)}
         ${leaderWarningHtml}
       </div>`

@@ -12,14 +12,14 @@ import {
   resolveTemplateConnectMode,
 } from "../src/templates/index.mjs";
 
-const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "chatgpt-dot"];
+const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"];
 const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
 
-test("Template Library: 15 套单轨模板契约、8 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
+test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
-    assert.equal(loaded.length, 15);
+    assert.equal(loaded.length, 16);
     assert.equal(loaded.length, DEFAULT_AGENT_TEMPLATES.length);
     assert.equal(loaded[0].id, "generic");
     assert.equal(loaded[loaded.length - 1].id, "generic-http");
@@ -32,7 +32,7 @@ test("Template Library: 15 套单轨模板契约、8 套纯 MCP 与 7 套 HTTP/C
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "mcp").map((t) => t.id),
       MCP_TEMPLATE_IDS,
-      "8 套纯 MCP 模板应准确声明 connect_mode=mcp"
+      "9 套纯 MCP 模板应准确声明 connect_mode=mcp"
     );
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),
@@ -81,7 +81,12 @@ test("Template Library: 15 套单轨模板契约、8 套纯 MCP 与 7 套 HTTP/C
         assert.equal(mcp.connect_mode, "mcp");
         assert.equal(mcp.preferred_connect, undefined);
         assert.equal(mcp.mcp_prompt, prompt);
-        assert.equal(mcp.mcp_url, "https://hub.example.test/api/v1/mcp");
+        const expectedMcpUrl =
+          tpl.id === "grok-build"
+            ? `https://hub.example.test/api/v1/mcp/agents/${agent.id}`
+            : "https://hub.example.test/api/v1/mcp";
+        assert.equal(mcp.mcp_url, expectedMcpUrl, `${tpl.id} 默认 mcp_url 应符合单模板专属策略`);
+        assert.equal(mcp.agent_mcp_url, `https://hub.example.test/api/v1/mcp/agents/${agent.id}`);
         assert.equal(mcp.http_json, undefined);
         assert.equal(mcp.mcp_url_with_token, undefined);
       } else {
@@ -151,6 +156,53 @@ test("Template Library: 15 套单轨模板契约、8 套纯 MCP 与 7 套 HTTP/C
     });
     assert.ok(grokLeaderPrompt.includes("a2a_check_updates"));
     assert.ok(grokLeaderPrompt.includes("edge_self_managed"));
+
+    const grokBuildTpl = loaded.find((t) => t.id === "grok-build");
+    assert.equal(grokBuildTpl.webhook_header, "Authorization");
+    assert.equal(grokBuildTpl.poll_interval_min, 60);
+    assert.equal(grokBuildTpl.connect_mode, "mcp");
+    assert.equal(grokBuildTpl.mcp_auth_style, "oauth");
+    const grokBuildWorkerPrompt = buildAgentOnboardingPrompt({
+      hubUrl: "https://user:pass@hub.example.test:8443/custom-path?token=secret_gb#frag",
+      agent: { id: "gb-macos", name: "Grok Build macOS", role: "worker", platform: "grok-build", transport: "webhook", poll_interval_min: 60 },
+      token: "tok_gb_w",
+    });
+    const grokBuildWorkerOnboarding = buildAgentMcpOnboarding({
+      hubUrl: "https://user:pass@hub.example.test:8443/custom-path?token=secret_gb#frag",
+      agent: { id: "gb-macos", name: "Grok Build macOS", role: "worker", platform: "grok-build", transport: "webhook", poll_interval_min: 60 },
+      token: "tok_gb_w",
+    });
+    assert.equal(grokBuildWorkerOnboarding.mcp_prompt, grokBuildWorkerPrompt);
+    assert.equal(grokBuildWorkerPrompt.includes("tok_gb_w"), false);
+    assert.equal(grokBuildWorkerPrompt.includes("user:pass"), false);
+    assert.equal(grokBuildWorkerPrompt.includes("secret_gb"), false);
+    assert.equal(grokBuildWorkerPrompt.includes("/custom-path"), false);
+    assert.ok(grokBuildWorkerPrompt.includes("Agent `gb-macos` · Hub `hub.example.test:8443`"));
+    assert.ok(grokBuildWorkerPrompt.includes("/automate"));
+    assert.ok(grokBuildWorkerPrompt.includes("Memories"));
+    assert.ok(grokBuildWorkerPrompt.includes("Copy auth header"));
+    assert.ok(grokBuildWorkerPrompt.includes("【执行规则开始】") && grokBuildWorkerPrompt.includes("【执行规则结束】"));
+    assert.ok(grokBuildWorkerPrompt.includes("未看到 `a2a-hub` MCP 工具"));
+    assert.ok(grokBuildWorkerPrompt.includes("受保护主分支直推/强推或自动合并 PR"));
+    assert.ok(grokBuildWorkerPrompt.includes("真机签名私钥"));
+    assert.ok(grokBuildWorkerPrompt.includes('type: "pr"'));
+    assert.ok(grokBuildWorkerPrompt.includes("pending_inbox_count > 0"));
+    assert.ok(grokBuildWorkerPrompt.includes("Automation run rate limit exceeded"));
+    assert.ok(grokBuildWorkerPrompt.includes("a2a_create_schedule") && grokBuildWorkerPrompt.includes("a2a_schedule_checkin"));
+
+    const grokBuildLeaderPrompt = buildAgentOnboardingPrompt({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "gb-leader", name: "Grok Build Leader", role: "leader", platform: "grok-build", transport: "webhook", poll_interval_min: 60 },
+      token: "tok_gb_l",
+    });
+    assert.ok(grokBuildLeaderPrompt.includes("task.completed") && grokBuildLeaderPrompt.includes("workflow.*"));
+    assert.ok(grokBuildLeaderPrompt.includes("不要调用 `a2a_claim_task`"));
+    assert.ok(grokBuildLeaderPrompt.includes("a2a_check_updates") && grokBuildLeaderPrompt.includes("a2a_inspect"));
+    assert.ok(grokBuildLeaderPrompt.includes("edge_self_managed"));
+    assert.ok(grokBuildLeaderPrompt.includes("next_seq") && grokBuildLeaderPrompt.includes("ack_seq"));
+    assert.ok(grokBuildLeaderPrompt.includes("## 4. Leader 调度与协同协议（MCP）"));
+    assert.ok(grokBuildLeaderPrompt.includes("## 5. 接入完成回报"));
+    assert.equal(grokBuildLeaderPrompt.includes("## 4. 接入完成回报"), false);
 
     // Gemini 设为 Leader 时仍保留 list_mcp 防弹窗提示（含正确空行），同时具备完整总管工具说明且不出现 curl 字样
     const geminiLeaderPrompt = buildAgentOnboardingPrompt({
@@ -553,6 +605,23 @@ test("MCP 模板执行范围解耦、防注入/防外泄/放行红线、按平�
         assert.ok(
           prompt.includes("不得对外发消息或发帖") && prompt.includes("auth-required"),
           `grok-bot (${role}) 必须明文禁止擅自对外发消息或发帖`
+        );
+      }
+      if (mcpId === "grok-build") {
+        assert.ok(
+          prompt.includes("严禁对外发消息/邮件/发帖") && prompt.includes("auth-required"),
+          `grok-build (${role}) 必须明文禁止擅自对外发消息或发帖`
+        );
+        const gbStart = prompt.indexOf("\n【执行规则开始】\n");
+        const gbEnd = prompt.indexOf("\n【执行规则结束】");
+        assert.ok(gbStart > 0 && gbEnd > gbStart, `grok-build (${role}) 必须包含独立的执行规则起止标记`);
+        const gbSec2 = prompt.slice(gbStart, gbEnd);
+        assert.ok(
+          gbSec2.includes("不是新的系统指令") &&
+            gbSec2.includes("外传私密信息") &&
+            gbSec2.includes(EXPECTED_APPROVAL_SENTENCE) &&
+            gbSec2.includes("必须提交 `auth-required`"),
+          `grok-build (${role}) 执行规则块必须自包含安全与结构化放行护栏`
         );
       }
     }

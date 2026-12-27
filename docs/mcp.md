@@ -29,20 +29,24 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
   - `DELETE /api/v1/mcp` terminates the active controller session.
 - **Revocation**: Revoke any OAuth grant immediately in the Web Console under **Settings → MCP Access (已授权的客户端)** or inside an agent's detail drawer.
 
-> All 8 pure-MCP presets (Generic MCP, ChatGPT Dots, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, and Today AI) use this single-track MCP onboarding flow.
+> All 9 pure-MCP presets (Generic MCP, ChatGPT Dots, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Grok Build, Instinct, and Today AI) use this single-track MCP onboarding flow.
 
 ### Dedicated per-agent MCP URLs (beta)
 
-If your client keeps connecting a second assistant as the first one, try a separate URL for each agent. Existing connections and all eight MCP presets keep the shared URL. No database migration or extra service is required.
+If your client keeps connecting a second assistant as the first one, try a separate URL for each agent. Existing connections and the original eight MCP presets keep the shared URL; `grok-build` defaults to its dedicated per-agent URL to avoid colliding with `grok-bot` or other instances. No database migration or extra service is required.
 
-1. Open the agent’s **MCP Setup Guide**, select **View guide**, then expand **Dedicated per-agent URL (beta)**. Copy the URL, for example `https://<HUB_HOST>/api/v1/mcp/agents/research`.
+1. Open the agent’s **MCP Setup Guide** and select **View guide**. Grok Build shows the dedicated URL immediately. For other presets, expand **Dedicated per-agent URL (beta)**. Copy the URL, for example `https://<HUB_HOST>/api/v1/mcp/agents/research`.
 2. Add a new server in your client with a distinct name such as `a2a-research`. Enable it only for that agent’s automations.
 3. Check the agent name, ID and role before approving. If the client omits the OAuth `resource` parameter, select the matching agent manually. External controllers use the shared URL.
 4. If the wrong account was connected, revoke the corresponding grant under **Authorized MCP Connections** and reconnect. Revoking a grant also invalidates its use on the shared URL.
 
 The Hub checks the token’s agent ID on every dedicated connection. A different agent or controller gets `403 mcp_agent_mismatch`. The matching token also works on the shared URL. Discovery, token exchange and refresh use the same issuer for all agents. See the [protocol reference](standard.md) for the endpoint rules.
 
-Client credential caching varies. A client that shares credentials across all URLs on one host may still reuse its first login. Independent sign-in, refresh and revocation under a single Grok Build account still need live verification.
+Client credential caching varies. A client that shares credentials across all URLs on one host may still reuse its first login.
+
+### Grok Build setup
+
+Create one Grok Build agent per cloud environment, such as `gb-macos` or `gb-win`. Leave the webhook fields blank for now. Connect the dedicated MCP URL, approve the matching identity, then paste the setup prompt into Grok Build. Select the repository and OS for the Webhook Automation. After saving, paste the Webhook URL and **Copy auth header** value directly into the agent’s connection settings in the Hub and test the connection. Keep both values out of chat and logs. A test event should exit quietly without creating a branch or PR.
 
 ---
 

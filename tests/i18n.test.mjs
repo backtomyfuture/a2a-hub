@@ -390,8 +390,9 @@ test("web/i18n: locale switching, error translation, deprecated error codes, and
   }
 });
 
-test("templates: all 15 built-in templates produce clean English metadata & onboarding prompts with zero Chinese leaks", () => {
+test("templates: all 16 built-in templates produce clean English metadata & onboarding prompts with zero Chinese leaks", () => {
   const enTemplates = loadAgentTemplates("", { locale: "en" });
+  assert.equal(enTemplates.length, 16);
   assert.equal(enTemplates.length, DEFAULT_AGENT_TEMPLATES.length);
 
   for (const tpl of enTemplates) {
@@ -421,6 +422,27 @@ test("templates: all 15 built-in templates produce clean English metadata & onbo
     assert.ok(prompt.length > 100, `${tpl.id} EN prompt should not be empty`);
     assert.equal(/\{\{\s*(base|node|role|token|interval)\s*\}\}/.test(prompt), false, `${tpl.id} EN prompt has unresolved placeholders`);
     assertNoHan(prompt, `template ${tpl.id} EN onboarding prompt`);
+
+    if (tpl.id === "grok-build") {
+      assertNoHan(tpl.webhook_url_placeholder, "grok-build webhook_url_placeholder");
+      assertNoHan(tpl.webhook_key_placeholder, "grok-build webhook_key_placeholder");
+      assert.equal(tpl.name, "Grok Build Cloud Agent (Webhook + MCP)");
+      assert.ok(prompt.includes("/automate"));
+      assert.ok(prompt.includes("disable Memories"));
+      assert.ok(prompt.includes("Copy auth header"));
+      assert.ok(prompt.includes('type: "pr"'));
+      assert.ok(prompt.includes("pending_inbox_count > 0"));
+      assert.ok(prompt.includes("OAuth expired"));
+      const gbLeaderPrompt = buildAgentOnboardingPrompt({
+        hubUrl: "https://hub.example.test",
+        agent: { ...agent, id: "gb-leader", role: "leader" },
+        token,
+        template: tpl,
+        locale: "en",
+      });
+      assertNoHan(gbLeaderPrompt, "template grok-build EN leader prompt");
+      assert.ok(gbLeaderPrompt.includes("a2a_check_updates") && gbLeaderPrompt.includes("a2a_inspect"));
+    }
 
     if (resolveTemplateConnectMode(tpl) === "mcp") {
       assert.ok(prompt.includes("a2a_register"), `${tpl.id} EN MCP prompt must reference a2a_register`);

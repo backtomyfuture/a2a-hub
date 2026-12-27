@@ -15,6 +15,7 @@ import * as gemini from "./platforms/gemini.mjs";
 import * as generic from "./platforms/generic.mjs";
 import * as genericHttp from "./platforms/generic-http.mjs";
 import * as grokBot from "./platforms/grok-bot.mjs";
+import * as grokBuild from "./platforms/grok-build.mjs";
 import * as instinct from "./platforms/instinct.mjs";
 import * as lingguang from "./platforms/lingguang.mjs";
 import * as muse from "./platforms/muse.mjs";
@@ -38,6 +39,7 @@ const PLATFORM_MODULES = [
   gemini,
   amazonQuick,
   grokBot,
+  grokBuild,
   instinct,
   today,
   chatgptDot,

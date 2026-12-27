@@ -697,8 +697,8 @@ test("D3 待处理请求使用中性文案，且五态完整", () => {
 
 // ---------------------------------------------------------------- 维度 4
 
-test("D4 15 套模板的汇报指引、MCP/HTTP 边界与 ah/a2a_report 参数一致，且无新配置项", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15);
+test("D4 16 套模板的汇报指引、MCP/HTTP 边界与 ah/a2a_report 参数一致，且无新配置项", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 16);
   const ah = fs.readFileSync(path.join(ROOT, "bin/ah.mjs"), "utf8");
   const reportBlock = ah.slice(ah.indexOf("report:"), ah.indexOf("report:") + 900);
   assert.match(reportBlock, /--finding/);

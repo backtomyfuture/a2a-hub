@@ -447,10 +447,12 @@ export function buildAgentMcpPrompt({
   ].join("\n");
 }
 
+// 仅 grok-build 默认直接下发专属 MCP 入口避免多实例 OAuth 串号；既有 8 套 MCP 模板维持通用入口不变。
+const DEDICATED_MCP_DEFAULT_TEMPLATE_IDS = new Set(["grok-build"]);
+
 export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "" }) {
   const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const tpl = template || {};
-  const mcpUrl = `${baseUrl}/api/v1/mcp`;
   const rawConnect = String(tpl?.connect_mode || tpl?.preferred_connect || "").trim().toLowerCase();
   const connectMode = rawConnect === "mcp" ? "mcp" : "http";
   const canUseDedicated =
@@ -458,11 +460,17 @@ export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "
     agent?.kind !== "device-worker" &&
     agent?.kind !== "controller" &&
     isValidAgentId(agent?.id);
+  const agentMcpUrl = canUseDedicated ? buildAgentMcpUrl(baseUrl, agent.id) : "";
+  const templateId = String(tpl?.id || agent?.platform || "").trim().toLowerCase();
+  const mcpUrl =
+    agentMcpUrl && DEDICATED_MCP_DEFAULT_TEMPLATE_IDS.has(templateId)
+      ? agentMcpUrl
+      : `${baseUrl}/api/v1/mcp`;
 
   return {
     connect_mode: connectMode,
     mcp_url: mcpUrl,
-    ...(canUseDedicated ? { agent_mcp_url: buildAgentMcpUrl(baseUrl, agent.id) } : {}),
+    ...(canUseDedicated ? { agent_mcp_url: agentMcpUrl } : {}),
     mcp_prompt: mcpPrompt || buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl }),
   };
 }

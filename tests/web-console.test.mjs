@@ -238,7 +238,7 @@ test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", (
   }
 });
 
-test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专属接入提示词", () => {
+test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专属接入提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES[0].id, "generic");
   assert.equal(DEFAULT_AGENT_TEMPLATES[DEFAULT_AGENT_TEMPLATES.length - 1].id, "generic-http");
   assert.equal(
@@ -252,14 +252,15 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "gemini" && t.name.includes("桌面端") && t.connect_mode === "mcp" && t.poll_interval_min === 60));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.poll_interval_min === 15));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook" && t.connect_mode === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-build" && t.transport === "webhook" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.webhook_header === "Authorization" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "instinct" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 5 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "chatgpt-dot" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
-  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
+  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15, "应包含 15 套单轨模板");
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 16, "应包含 16 套单轨模板");
   for (const removedId of [
     "coze",
     "dify",
@@ -2833,6 +2834,86 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
     renderAddModal(formRoot, async () => {});
     assert.equal(formRoot.innerHTML.includes('<details class="adv-details" open>'), false, "默认 generic MCP 模板不应强制展开高级设置");
     assert.equal(/name="webhook_url"[^>]*\brequired\b/.test(formRoot.innerHTML), false, "Webhook URL 不应设为必填，避免 Grok Bot 先后顺序死锁");
+    assert.ok(formRoot.innerHTML.includes('value="grok-build"'), "添加助手表单应列出 grok-build 模板");
+
+    // 5) 切换 grok-build 时（中英文）：自动填好名称/占位提示/Authorization 访问密钥标签并允许先留空后补填；图标映射为 grok
+    const { resolveAgentBrand } = await import("../src/web/icons.js");
+    const { setLocale } = await import("../src/web/i18n.js");
+    const { loadAgentTemplates } = await import("../src/templates/index.mjs");
+    assert.deepEqual(resolveAgentBrand({ id: "grok-build", kind: "cloud" }), { brand: "grok" });
+    assert.deepEqual(resolveAgentBrand({ id: "gb-macos", platform: "grok-build", kind: "cloud" }), { brand: "grok" });
+
+    for (const loc of ["zh-CN", "en"]) {
+      setLocale(loc, { persist: false, notify: false });
+      const localizedTemplates = loadAgentTemplates("", { locale: loc });
+      const gbTpl = localizedTemplates.find((t) => t.id === "grok-build");
+      resetAddModalState("agent");
+      setState({ showAddModal: "agent", templates: localizedTemplates });
+      const listeners = new Map();
+      const mkEl = (tag = "div") => ({
+        tag,
+        value: "",
+        textContent: "",
+        required: true,
+        open: false,
+        placeholder: "",
+        classList: { toggle() {} },
+        addEventListener(type, fn) { listeners.set(`${tag}:${type}`, fn); },
+      });
+      const tplSelectEl = mkEl("tplSelect");
+      tplSelectEl.value = "grok-build";
+      const roleSelectEl = mkEl("roleSelect");
+      const transportSelectEl = mkEl("transportSelect");
+      const pollInputEl = mkEl("pollInput");
+      const nameInputEl = mkEl("nameInput");
+      const idInputEl = mkEl("idInput");
+      const summaryInputEl = mkEl("summaryInput");
+      const webhookUrlEl = mkEl("webhookUrl");
+      const webhookSecretEl = mkEl("webhookSecret");
+      const webhookSecretLabelEl = mkEl("webhookSecretLabel");
+      const hintEl = mkEl("hint");
+      const detailsEl = mkEl("details");
+      const formEl = {
+        addEventListener() {},
+        querySelector(sel) {
+          return ({
+            "#select-agent-template": tplSelectEl,
+            'select[name="role"]': roleSelectEl,
+            'select[name="transport"]': transportSelectEl,
+            'input[name="poll_interval_min"]': pollInputEl,
+            'input[name="name"]': nameInputEl,
+            'input[name="id"]': idInputEl,
+            'textarea[name="summary"]': summaryInputEl,
+            'input[name="webhook_url"]': webhookUrlEl,
+            'input[name="webhook_secret"]': webhookSecretEl,
+            "#agent-webhook-secret-label": webhookSecretLabelEl,
+            "#tpl-preset-hint": hintEl,
+            "details.adv-details": detailsEl,
+          })[sel] || null;
+        },
+      };
+      const gbRoot = {
+        innerHTML: "",
+        querySelector: (sel) => (sel === "#form-create-agent" ? formEl : null),
+        querySelectorAll: () => [],
+      };
+      renderAddModal(gbRoot, async () => {});
+      assert.ok(gbRoot.innerHTML.includes(gbTpl.name), `${loc} 表单应展示 grok-build 名称`);
+      listeners.get("tplSelect:change")?.();
+      assert.equal(nameInputEl.value, "Grok Build");
+      assert.equal(idInputEl.value, "grok-build");
+      assert.equal(transportSelectEl.value, "webhook");
+      assert.equal(pollInputEl.value, "60");
+      assert.equal(webhookUrlEl.required, false);
+      assert.equal(webhookUrlEl.placeholder, gbTpl.webhook_url_placeholder);
+      assert.equal(webhookSecretEl.placeholder, gbTpl.webhook_key_placeholder);
+      assert.equal(webhookSecretLabelEl.textContent, loc === "en" ? "Access Key" : "访问密钥（Key）");
+      assert.equal(detailsEl.open, true);
+      if (loc === "en") {
+        assert.equal(/[\u4e00-\u9fff]/.test(gbTpl.name + gbTpl.webhook_url_placeholder + gbTpl.webhook_key_placeholder + webhookSecretLabelEl.textContent), false);
+      }
+    }
+    setLocale("zh-CN", { persist: false, notify: false });
     setState({ showAddModal: null });
   } finally {
     await rt.stop();
