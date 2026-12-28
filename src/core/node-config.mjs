@@ -64,6 +64,18 @@ export const NODE_ENV_FIELD_SPECS = Object.freeze({
     sensitive: false,
     aliases: Object.freeze([]),
   }),
+  AH_NATIVE_CODEX: Object.freeze({
+    reload: "hot",
+    remoteEditable: false,
+    sensitive: false,
+    aliases: Object.freeze([]),
+  }),
+  AH_NATIVE_CLAUDE: Object.freeze({
+    reload: "hot",
+    remoteEditable: false,
+    sensitive: false,
+    aliases: Object.freeze([]),
+  }),
 });
 
 // 硬锁死远端可写环境变量白名单：禁止远程改写任何凭据或远程编辑总开关本身，防止远端提权扩大编辑面。
@@ -170,6 +182,16 @@ export function parseBoolEnv(raw, defaultValue = false) {
 // 本机 Mac iMessage 提醒必须显式开启（默认关闭），防止未授权设备被远程触发系统自动化。
 export function resolveImessageWakeEnabled(env = {}, defaultValue = false) {
   return parseBoolEnv(env?.AH_IMESSAGE_WAKE, defaultValue);
+}
+
+// 本机 Codex 原生执行路径紧急开关（默认开启，仅本机可控热更新，不影响已运行任务）。
+export function resolveNativeCodexEnabled(env = {}, defaultValue = true) {
+  return parseBoolEnv(env?.AH_NATIVE_CODEX, defaultValue);
+}
+
+// 本机 Claude 原生双向流执行路径紧急开关（默认开启，仅本机可控热更新，不影响已运行任务）。
+export function resolveNativeClaudeEnabled(env = {}, defaultValue = true) {
+  return parseBoolEnv(env?.AH_NATIVE_CLAUDE, defaultValue);
 }
 
 // 远程设备设置开关解析：新键 AH_REMOTE_DEVICE_SETTINGS 优先于旧键 AH_REMOTE_WORKSPACE_EDIT，均未设则回退 defaultValue。
@@ -384,7 +406,12 @@ export function patchNodeAppEnv(
       continue;
     }
 
-    if (key === "AH_REMOTE_DEVICE_SETTINGS" || key === "AH_REMOTE_WORKSPACE_EDIT") {
+    if (
+      key === "AH_REMOTE_DEVICE_SETTINGS" ||
+      key === "AH_REMOTE_WORKSPACE_EDIT" ||
+      key === "AH_NATIVE_CODEX" ||
+      key === "AH_NATIVE_CLAUDE"
+    ) {
       const trimmed = strVal.trim();
       if (!trimmed) {
         normalizedUpdates[key] = null;

@@ -142,8 +142,18 @@ import {
   readNodeAppEnvState,
   resolveEffectiveCliEnv,
   resolveImessageWakeEnabled,
+  resolveNativeClaudeEnabled,
+  resolveNativeCodexEnabled,
   resolveRemoteDeviceSettingsWithSource,
 } from "../core/node-config.mjs";
+import {
+  createOneShotCliAdapter,
+  createT3McpAdapter,
+  createWarmPoolAdapter,
+  normalizeActualExecutionMode,
+  normalizeActualSteerMode,
+  startExecution,
+} from "../core/runtime-execution.mjs";
 import {
   acquireGitWorktree,
   isT3Worker,
@@ -2505,6 +2515,8 @@ export class DeviceDaemon {
     const prevRemoteEdit = this.remoteWorkspaceEdit;
     const prevRemoteSource = this.remoteSettingsSource || "";
     const prevOverridesSig = Array.isArray(this.imessageOverriddenByEnv) ? this.imessageOverriddenByEnv.join(",") : "";
+    const prevNativeCodex = this.nativeCodexEnabled;
+    const prevNativeClaude = this.nativeClaudeEnabled;
 
     const envState = this.configDir
       ? readNodeAppEnvState(this.configDir, { processEnv: this.env, fsImpl: this.fsImpl })
@@ -2513,6 +2525,8 @@ export class DeviceDaemon {
     const remoteRes = resolveRemoteDeviceSettingsWithSource(mergedEnv, this._allowRemoteWorkspaceEditDefault);
     this.remoteWorkspaceEdit = Boolean(remoteRes.enabled);
     this.remoteSettingsSource = remoteRes.source || "default";
+    this.nativeCodexEnabled = resolveNativeCodexEnabled(mergedEnv, true);
+    this.nativeClaudeEnabled = resolveNativeClaudeEnabled(mergedEnv, true);
     this.imessageOverriddenByEnv = (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
       (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
     );
@@ -2539,6 +2553,8 @@ export class DeviceDaemon {
         prevRemoteEdit !== this.remoteWorkspaceEdit ||
         prevRemoteSource !== this.remoteSettingsSource ||
         prevOverridesSig !== nextOverridesSig ||
+        prevNativeCodex !== this.nativeCodexEnabled ||
+        prevNativeClaude !== this.nativeClaudeEnabled ||
         prevCliDirEnvSig !== nextCliDirEnvSig);
     this._appEnvInitialized = true;
     if (changed) {
@@ -3146,6 +3162,8 @@ export class DeviceDaemon {
   }
 
   async executeTask(task) {
+    // 每次启动新任务前热刷新本机开关（如 AH_NATIVE_CODEX / AH_NATIVE_CLAUDE），已运行任务保持原通道收尾。
+    this._refreshAppEnvState();
     const claimToken = task.claim_token || undefined;
     const claimTokenOpt = claimToken ? { claimToken } : {};
     const worker = this._findWorkerByAgentId(task.to_agent_id);
@@ -3379,6 +3397,7 @@ export class DeviceDaemon {
     let steeredVia = "";
     let attemptAbort = null;
     let t3Transport = null;
+    let currentExecution = null;
     let usedT3Mcp = false;
     let steerDrainOpen = true;
     const inflightSteerIds = new Set();
@@ -3386,21 +3405,29 @@ export class DeviceDaemon {
     let nativeSteerDraining = false;
     const activeExec = {
       steer: async (text, { steerId } = {}) => {
-        if (t3Transport) return await t3Transport.steer(text, { steerId });
-        const warm = this.warmPool?.steerActiveTask?.(task.id, { steerId, text });
-        return {
-          delivered: Boolean(warm?.delivered),
-          status: warm?.delivered ? "steered" : (warm?.reason === "too_late" ? "too_late" : "failed"),
-          ...(warm?.delivered ? { via: "native" } : {}),
-          ...(warm?.reason ? { reason: warm.reason } : {}),
-        };
+        if (currentExecution) return await currentExecution.steer(text, { steerId });
+        return { delivered: false, status: "failed", reason: "no_active_thread" };
       },
       interrupt: async (reason) => {
+        if (currentExecution) {
+          await currentExecution.interrupt(reason);
+          return;
+        }
         if (t3Transport) await t3Transport.interrupt(reason);
       },
     };
 
-    const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
+    const liveProgress = {
+      stage: "running",
+      detail: "",
+      execution_mode: normalizeActualExecutionMode(t3McpReady ? "t3_mcp" : "cold_cli", "cold_cli"),
+      actual_steer_mode: normalizeActualSteerMode(workerSteerMode, "none"),
+      updated_at: Date.now(),
+    };
+    const setExecutionModeProgress = (mode, steerMode) => {
+      liveProgress.execution_mode = normalizeActualExecutionMode(mode, "cold_cli");
+      liveProgress.actual_steer_mode = normalizeActualSteerMode(steerMode, "none");
+    };
     let sentProgressCounts = false;
     let streamedSessionId = "";
     const cliObservedRunIds = new Set();
@@ -3464,8 +3491,16 @@ export class DeviceDaemon {
           : (payload.progress && typeof payload.progress === "object" ? payload.progress : { stage: "running" });
         const safeCounts = liveProgress.counts ? sanitizeSafeProgressCounts(liveProgress.counts) : null;
         if (safeCounts) sentProgressCounts = true;
+        const safeExecutionMode = liveProgress.execution_mode
+          ? normalizeActualExecutionMode(liveProgress.execution_mode, "cold_cli")
+          : "";
+        const safeActualSteerMode = liveProgress.actual_steer_mode
+          ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
+          : "";
         const mergedProgress = {
           ...baseProgress,
+          ...(safeExecutionMode ? { execution_mode: safeExecutionMode } : {}),
+          ...(safeActualSteerMode ? { actual_steer_mode: safeActualSteerMode } : {}),
           ...(pulseSnap ? { t3_pulse: pulseSnap } : {}),
           ...(safeCounts ? { counts: safeCounts } : (sentProgressCounts ? { counts: null } : {})),
         };
@@ -3540,9 +3575,9 @@ export class DeviceDaemon {
       try {
         while (nativeSteerQueue.length > 0) {
           const item = nativeSteerQueue[0];
-          if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !t3Transport?.activeThreadId && !hb.isAborted()) {
+          if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !currentExecution && !hb.isAborted()) {
             await sleepAbortable(40, hb.signal);
-            if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !t3Transport?.activeThreadId && !hb.isAborted()) continue;
+            if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !currentExecution && !hb.isAborted()) continue;
           }
           nativeSteerQueue.shift();
           const sid = item.steer_id;
@@ -3570,8 +3605,15 @@ export class DeviceDaemon {
             if (!hb.isAborted()) void hb.flush?.();
             continue;
           }
-          // 本任务按 T3 MCP 原生通道启动过（含 401 降级回 CLI 的情形）就不得把纠偏转成 CLI 冷重跑，避免再开第二个 thread。
-          if (!t3McpReady && effectiveResumeCmd && steerRestartCount < 5) {
+          // 本任务按 T3 MCP 原生通道启动过（含 401 降级回 CLI 的情形）、未知/迟到或启动前降级结算均不得转为重启。
+          if (
+            !t3McpReady &&
+            !usedT3Mcp &&
+            effectiveResumeCmd &&
+            steerRestartCount < 5 &&
+            deliveredRes?.status === "failed" &&
+            deliveredRes?.reason !== "fallback_to_cold"
+          ) {
             seenSteerIds.add(sid);
             pendingRestartSteers.push({ steer_id: sid, text: stext });
             abortCurrentAttempt("steer_restart");
@@ -4142,12 +4184,11 @@ export class DeviceDaemon {
       }
       // 在启动可能有业务钩子的进程或发送任何业务帧之前，必须先向新 Hub 取得认领轮次级确认；
       // 主动 restart 纠偏前再次幂等核验租约存活，租约失效时立刻阻止继续发指令。
-      if (requiresReplayGuard && this._hubSupportsReplayGuard !== false && !isRepair && !skipReplayGuardConfirm) {
-        await confirmReplayGuard({ forceCheck: replayGuardArmed && isSteerRestart });
-        if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || runSignal?.aborted) {
-          return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
-        }
-      }
+      const needReplayGuardConfirm =
+        requiresReplayGuard && this._hubSupportsReplayGuard !== false && !isRepair && !skipReplayGuardConfirm;
+      const runReplayGuardOnce = needReplayGuardConfirm
+        ? () => confirmReplayGuard({ forceCheck: replayGuardArmed && isSteerRestart })
+        : null;
       streamedOutputRing.clear();
       lastRunStreamState = null;
       const echoInputs = isRepair
@@ -4172,7 +4213,16 @@ export class DeviceDaemon {
       ).trim();
       const bypassWarmForWorktree = requestedIsolation === "worktree" || Boolean(wtInfo);
       const bypassWarmForSchema = Boolean(rawReceiptSchema);
+      let guardCheckedInWarm = false;
       if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
+        const coldSteerMode = resolveWorkerSteerMode({
+          ...worker,
+          warm_protocol: "",
+          transport_mode: "",
+          native_transport: "",
+          native_steer: false,
+          ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
+        });
         const warmTracker = createRunStreamTracker({
           warmMode: warmProtocol === "claude-stream-json",
           resumeSessionId,
@@ -4180,33 +4230,60 @@ export class DeviceDaemon {
           disableTranscript: isRepair,
           echoInputs,
         });
-        const warmRes = await this.warmPool.execute({
-          worker: workerForRender,
-          prompt: stdinBody,
-          task,
-          sessionId: resumeSessionId,
-          cwd: execCwd,
-          model: requestedModel,
-          thinkingLevel: effectiveThinking || rawThinking,
-          timeoutSec,
-          env: taskEnv,
-          homeDir: this.homeDir,
+        setExecutionModeProgress("warm_pool", workerSteerMode);
+        const warmExec = startExecution({
+          taskId: task.id,
+          mode: "warm_pool",
+          steerMode: workerSteerMode,
           signal: runSignal,
-          onSpawn: (child) => {
-            recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+          logger: this.logger,
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
           },
-          // claude-stream-json 仅走 onStdoutLine 单一回调驱动状态与进度，禁止与 onProgress 双写互相覆盖。
-          ...(warmProtocol === "claude-stream-json"
-            ? {}
-            : {
-                onProgress: (prog) => {
-                  if (prog?.sessionId) streamedSessionId = prog.sessionId;
-                  updateLiveProgress(prog, { strictStream: warmTracker.isStrict });
-                },
-              }),
-          onStdoutLine: warmTracker.onStdoutLine,
-          onStdoutLineOverflow: warmTracker.onStdoutLineOverflow,
+          adapter: createWarmPoolAdapter({
+            warmPool: this.warmPool,
+            taskId: task.id,
+            steerMode: workerSteerMode,
+            coldSteerMode,
+            signal: runSignal,
+            confirmReplayGuard: runReplayGuardOnce
+              ? async () => {
+                  await runReplayGuardOnce();
+                  guardCheckedInWarm = true;
+                }
+              : null,
+            shouldFallbackToCold: (warmRes) =>
+              !(replayGuardArmed && !PRE_SPAWN_WARM_SKIP_REASONS.has(String(warmRes?.reason || ""))),
+            executeArgs: {
+              worker: workerForRender,
+              prompt: stdinBody,
+              task,
+              sessionId: resumeSessionId,
+              cwd: execCwd,
+              model: requestedModel,
+              thinkingLevel: effectiveThinking || rawThinking,
+              timeoutSec,
+              env: taskEnv,
+              homeDir: this.homeDir,
+            },
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+            },
+            // claude-stream-json 仅走 onStdoutLine 单一回调驱动状态与进度，禁止与 onProgress 双写互相覆盖。
+            ...(warmProtocol === "claude-stream-json"
+              ? {}
+              : {
+                  onProgress: (prog) => {
+                    if (prog?.sessionId) streamedSessionId = prog.sessionId;
+                    updateLiveProgress(prog, { strictStream: warmTracker.isStrict });
+                  },
+                }),
+            onStdoutLine: warmTracker.onStdoutLine,
+            onStdoutLineOverflow: warmTracker.onStdoutLineOverflow,
+          }),
         });
+        currentExecution = warmExec;
+        const warmRes = await warmExec.result;
         if (!warmRes?.fallbackToCold) {
           return warmTracker.finish(warmRes);
         }
@@ -4228,6 +4305,8 @@ export class DeviceDaemon {
           });
         }
         streamedOutputRing.clear();
+        workerSteerMode = coldSteerMode;
+        setExecutionModeProgress("cold_cli", coldSteerMode);
         this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
       } else if (warmProtocol && this.warmPool?.enabled && (bypassWarmForWorktree || bypassWarmForSchema)) {
         const skipReason = bypassWarmForWorktree ? "worktree_isolation" : "receipt_schema";
@@ -4260,22 +4339,37 @@ export class DeviceDaemon {
         disableTranscript: isRepair,
         echoInputs,
       });
-      const coldRes = await this.runner(
-        execCmd,
-        useArgPrompt ? null : stdinBody,
-        timeoutSec,
-        execCwd,
-        coldTaskEnv,
-        {
+      const coldActualSteerMode = isRepair ? "none" : workerSteerMode;
+      setExecutionModeProgress("cold_cli", coldActualSteerMode);
+      const coldExec = startExecution({
+        taskId: task.id,
+        mode: "cold_cli",
+        steerMode: coldActualSteerMode,
+        signal: runSignal,
+        logger: this.logger,
+        onModeChange: ({ executionMode, actualSteerMode }) => {
+          setExecutionModeProgress(executionMode, actualSteerMode);
+        },
+        adapter: createOneShotCliAdapter({
+          command: execCmd,
+          stdinText: useArgPrompt ? null : stdinBody,
+          timeoutSec,
+          cwd: execCwd,
+          env: coldTaskEnv,
+          runner: this.runner,
+          runnerOpts: coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : null,
           signal: runSignal,
-          ...(coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
+          steerMode: coldActualSteerMode,
+          confirmReplayGuard: guardCheckedInWarm ? null : runReplayGuardOnce,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
           onStdoutLine: coldTracker.onStdoutLine,
           onStdoutLineOverflow: coldTracker.onStdoutLineOverflow,
-        }
-      );
+        }),
+      });
+      currentExecution = coldExec;
+      const coldRes = await coldExec.result;
       return coldTracker.finish(coldRes);
     };
 
@@ -4679,32 +4773,49 @@ export class DeviceDaemon {
         });
         usedT3Mcp = true;
         const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
-        return await t3Transport.executeTask({
-          task,
-          promptText: prompt,
-          workspaceDir: effectiveWorkspaceDir || execCwd,
-          requestedModel,
-          thinkingLevel: rawThinking,
-          modelCatalog: Array.isArray(workerForRender.model_catalog) ? workerForRender.model_catalog : [],
-          outputSchema: normalizedReceiptSchema,
-          canResume: resume,
-          resumeAfterQuestion: resumeQuestion,
-          sessionId: sessId,
-          timeoutSec,
+        setExecutionModeProgress("t3_mcp", workerSteerMode);
+        const t3Exec = startExecution({
+          taskId: task.id,
+          mode: "t3_mcp",
+          steerMode: workerSteerMode,
           signal: runSignal,
-          saveTranscriptExcerpts: transcriptOn,
-          isTranscriptEnabled: () => !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
-          onMilestones: enqueueWorkingMilestones,
-          onSessionId: (tid) => {
-            streamedSessionId = tid;
-            t3Pulse?.activateThread(tid);
+          logger: this.logger,
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
           },
-          onPulseSnapshot: (pulse) => {
-            if (!pulse) return;
-            t3Pulse?.activateThread(pulse.thread?.threadId || streamedSessionId);
-          },
-          attemptNonce: `${Date.now()}`,
+          adapter: createT3McpAdapter({
+            transport: t3Transport,
+            steerMode: workerSteerMode,
+            signal: runSignal,
+            executeArgs: {
+              task,
+              promptText: prompt,
+              workspaceDir: effectiveWorkspaceDir || execCwd,
+              requestedModel,
+              thinkingLevel: rawThinking,
+              modelCatalog: Array.isArray(workerForRender.model_catalog) ? workerForRender.model_catalog : [],
+              outputSchema: normalizedReceiptSchema,
+              canResume: resume,
+              resumeAfterQuestion: resumeQuestion,
+              sessionId: sessId,
+              timeoutSec,
+              saveTranscriptExcerpts: transcriptOn,
+              isTranscriptEnabled: () => !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+              onMilestones: enqueueWorkingMilestones,
+              onSessionId: (tid) => {
+                streamedSessionId = tid;
+                t3Pulse?.activateThread(tid);
+              },
+              onPulseSnapshot: (pulse) => {
+                if (!pulse) return;
+                t3Pulse?.activateThread(pulse.thread?.threadId || streamedSessionId);
+              },
+              attemptNonce: `${Date.now()}`,
+            },
+          }),
         });
+        currentExecution = t3Exec;
+        return await t3Exec.result;
       };
 
       let res;
@@ -5875,10 +5986,17 @@ export class DeviceDaemon {
       t3Pulse?.stop();
       unregisterControlHook();
       unregisterTranscriptStopper();
+      if (currentExecution) {
+        if (hb.isAborted()) {
+          try { await currentExecution.interrupt("canceled"); } catch {}
+          try { await currentExecution.result.catch(() => {}); } catch {}
+        } else {
+          try { await currentExecution.closeSteerWindow({ graceMs: 0 }); } catch {}
+        }
+      } else if (!keepWorktreeForInput && hb.isAborted()) {
+        try { await activeExec.interrupt("canceled"); } catch {}
+      }
       if (!keepWorktreeForInput) {
-        try {
-          if (hb.isAborted()) await activeExec.interrupt("canceled");
-        } catch {}
         try { await releaseWorktreeOnce(); } catch {}
       }
       try { releaseWorkspaceLock?.(); } catch {}

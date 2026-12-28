@@ -3252,6 +3252,7 @@ export const STEER_RESULT_REASONS = new Set([
   "network_error",
   "unknown",
   "steer_failed",
+  "fallback_to_cold",
   "unsupported",
   "limit_reached",
 ]);
