@@ -123,7 +123,7 @@ export function createInProcessDeviceClient({
       if (deviceMeta?.capabilities && typeof broker.setDeviceCapabilities === "function") {
         broker.setDeviceCapabilities(devId, deviceMeta.capabilities);
       }
-      return { ok: true, ...synced, hub_capabilities: { catalog_mode: true } };
+      return { ok: true, ...synced, hub_capabilities: { catalog_mode: true, replay_guard: true } };
     },
 
     async reportWakeResult(targetDeviceId, result = {}) {
@@ -231,9 +231,21 @@ export function createInProcessDeviceClient({
 
     async heartbeat(
       taskId,
-      { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids, steerResults, steer_results } = {}
+      {
+        progress = {},
+        leaseSec,
+        claimToken,
+        claim_token,
+        ackSteerIds,
+        ack_steer_ids,
+        steerResults,
+        steer_results,
+        replayGuardArm,
+        replay_guard_arm,
+      } = {}
     ) {
       const existing = assertTaskOperable(taskId);
+      const effReplayGuardArm = replay_guard_arm !== undefined ? replay_guard_arm : replayGuardArm;
       const task = wrapServiceCall(() =>
         taskService.heartbeat(taskId, {
           actorId: existing.to_agent_id,
@@ -244,6 +256,7 @@ export function createInProcessDeviceClient({
           requireClaimTokenOnRetry: true,
           ackSteerIds: ackSteerIds ?? ack_steer_ids ?? [],
           steerResults: steerResults ?? steer_results ?? [],
+          replayGuardArm: effReplayGuardArm,
         })
       );
       const slimTask = {
@@ -253,7 +266,12 @@ export function createInProcessDeviceClient({
         updated_at: task.updated_at,
         progress: task.progress,
       };
-      return { ok: true, task: slimTask, pending_steers: task.pending_steers || [] };
+      return {
+        ok: true,
+        task: slimTask,
+        pending_steers: task.pending_steers || [],
+        ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
+      };
     },
 
     async reportActivity(taskId, payload = {}) {

@@ -148,7 +148,9 @@ export async function handleWorkflowRoutes(ctx) {
       });
     }
     if (action === "retry") {
-      const resRetry = workflowService.retryStep(runId);
+      const resRetry = workflowService.retryStep(runId, {
+        confirmReplay: body.confirm_replay === true || body.confirmReplay === true,
+      });
       return sendJson(res, 200, {
         ok: true,
         ...resRetry,

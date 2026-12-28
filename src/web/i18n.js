@@ -300,6 +300,8 @@ const ERROR_CODE_EN = {
   forbidden_target: "Dispatching to this target agent is not permitted.",
   controller_forbidden: "Controllers cannot perform this action.",
   controller_cannot_receive_tasks: "Controller entries cannot receive tasks.",
+  lease_expired: "Task lease has expired; confirmation or further commands were rejected.",
+  replay_confirmation_required: "Connection was interrupted and the original task may have already executed. Verify the result before confirming a manual retry.",
   not_found: "Requested resource was not found.",
   agent_not_found: "Agent not found.",
   device_not_found: "Device not found.",

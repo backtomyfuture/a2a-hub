@@ -38,7 +38,7 @@ import {
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
-import { buildProcEnv, DEFAULT_MAX_LINE_BYTES, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import { buildProcEnv, buildSpawnSpec, DEFAULT_MAX_LINE_BYTES, parseDirectPosixCommand, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
 import { parseImessageWakeTargets, validateImessageTarget } from "../core/wake-channels.mjs";
 import {
   formatScriptInputsPreview,
@@ -185,6 +185,368 @@ const DEFAULT_PROBE_BACKOFF_SCHEDULE_MS = [
   24 * 3600_000,
 ];
 const DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS = 60_000;
+const DEFAULT_REPLAY_GUARD_RETRY_DELAYS_MS = [500, 1500];
+const PRE_SPAWN_WARM_SKIP_REASONS = new Set([
+  "warm_pool_disabled",
+  "unsupported_warm_protocol",
+  "worktree_isolation_requires_cold",
+  "receipt_schema_requires_cold",
+  "missing_context_id_for_stateful_warm",
+  "empty_warm_command",
+  "warm_pool_saturated",
+]);
+const FORBIDDEN_REPAIR_PERMISSION_MODES = new Set([
+  "bypasspermissions",
+  "acceptedits",
+  "dontask",
+  "auto",
+]);
+const FORBIDDEN_REPAIR_WRAPPER_BASES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "cmd",
+  "powershell",
+  "pwsh",
+  "env",
+  "npx",
+  "bunx",
+  "npm",
+  "pnpm",
+  "yarn",
+  "pnpx",
+  "bun",
+  "deno",
+  "command",
+  "exec",
+  "eval",
+  "nohup",
+  "timeout",
+  "sudo",
+  "su",
+  "doas",
+  "xargs",
+  "nice",
+  "stdbuf",
+  "time",
+  "source",
+  ".",
+]);
+const REPAIR_SHELL_BUILTINS = new Set([
+  ".", ":", "[", "[[", "alias", "bg", "break", "builtin", "call", "case", "cd", "command",
+  "continue", "coproc", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit",
+  "export", "fg", "fi", "for", "function", "getopts", "goto", "hash", "if", "in", "jobs",
+  "local", "read", "readonly", "rem", "return", "select", "set", "shift", "source", "start",
+  "then", "time", "trap", "type", "typeset", "ulimit", "umask", "unalias", "unset", "until",
+  "wait", "while",
+]);
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const NODE_RUNTIME_NO_VALUE_OPTS = new Set([
+  "--no-warnings",
+  "--no-deprecation",
+]);
+const WIN_UNQUOTED_META_RE = /[|&;><$`*?(){}\[\]\n\r#~!%^]/;
+const WIN_DQUOTE_META_RE = /[$`!\n\r%^]/;
+const WIN_SQUOTE_META_RE = /[|&;><%^\n\r]/;
+const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:$/;
+const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WIN_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
+const REPAIR_PLACEHOLDER_TOKEN_RE = /(^|[\s='"])\{(bin|session|prompt_file|prompt|model|cwd)\}(?=$|[\s'"])/g;
+const FORBIDDEN_CODEX_CONFIG_RE = /(?:sandbox_mode|sandbox|approval_policy|ask_for_approval)/i;
+
+function normalizeRepairSpecBase(specKey) {
+  const lower = String(specKey || "").trim().toLowerCase();
+  return lower === "claude-code" ? "claude" : lower;
+}
+
+function stripRepairTargetExtLower(tok) {
+  const base = String(tok || "").split(/[\\/]/).pop() || "";
+  const lower = base.replace(/\.(?:exe|cmd|bat|ps1|mjs|cjs|js|ts|mts|cts)$/i, "").toLowerCase();
+  return lower === "claude-code" ? "claude" : lower;
+}
+
+function makeUniqueRepairSentinel(raw, label) {
+  let token = `__AH_REPAIR_TPL_${label}__`;
+  while (raw.includes(token)) token += "_X";
+  return token;
+}
+
+// Windows 单遍严格词法分词器：与 splitCommandLine/CommandLineToArgvW 保持零失步。
+// 单引号按字面保留（拒绝 cmd.exe 元字符及 \'、\"、\\ 转义失步）；双引号拒绝 $/`/!/%/^/换行、\" 与 \\；
+// 引号外拒绝非 ASCII 空白、壳元字符、裸 VAR=VAL、壳内建与非盘符路径的反斜杠（含 UNC \\）。
+function parseStrictWindowsCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return null;
+
+  const parts = [];
+  let current = "";
+  let hasToken = false;
+  let inQuotes = false;
+  let quoteChar = "";
+  let tokenInWinPath = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (!inQuotes) {
+      if (ch === " " || ch === "\t") {
+        if (hasToken || current.length > 0) {
+          parts.push(current);
+          current = "";
+          hasToken = false;
+        }
+        tokenInWinPath = false;
+        continue;
+      }
+      if (/\s/.test(ch)) return null;
+      if (ch === "'" || ch === '"') {
+        inQuotes = true;
+        quoteChar = ch;
+        hasToken = true;
+        continue;
+      }
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (!next || /\s/.test(next) || next === "'" || next === '"') return null;
+        if (tokenInWinPath) {
+          if (next === "\\") return null;
+          current += ch;
+          hasToken = true;
+          continue;
+        }
+        const seg = current.slice(current.lastIndexOf("=") + 1);
+        if (WIN_DRIVE_PREFIX_RE.test(seg)) {
+          if (next === "\\") return null;
+          tokenInWinPath = true;
+          current += ch;
+          hasToken = true;
+          continue;
+        }
+        return null;
+      }
+      if (WIN_UNQUOTED_META_RE.test(ch)) return null;
+      if (ch === "=") tokenInWinPath = false;
+      current += ch;
+      hasToken = true;
+    } else if (quoteChar === "'") {
+      if (ch === "'") {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (WIN_SQUOTE_META_RE.test(ch)) return null;
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (next === "'" || next === '"' || next === "\\") return null;
+      }
+      current += ch;
+    } else {
+      if (ch === '"') {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (WIN_DQUOTE_META_RE.test(ch)) return null;
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (next === '"' || next === "\\") return null;
+      }
+      current += ch;
+    }
+  }
+  if (inQuotes) return null;
+  if (hasToken || current.length > 0) parts.push(current);
+  if (!parts.length) return null;
+
+  const bin = parts[0];
+  if (!bin || bin.startsWith("~") || ENV_ASSIGN_RE.test(bin)) return null;
+  if (REPAIR_SHELL_BUILTINS.has(bin.toLowerCase())) return null;
+  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
+  return { file: bin, args: parts.slice(1) };
+}
+
+// 受保护轮次下的 repair_command 严格参数校验：
+// POSIX 复用 runDetachedCommand 唯一权威的 parseDirectPosixCommand 零壳分词器，彻底消除校验与执行词法分叉；
+// Windows 使用等价严格单遍分词器；渲染态禁止占位符替换，保证与实际直跑 argv 100% 一致。
+export function isSafeReplayGuardedRepairCommand(
+  command,
+  { specKey = "", platform = process.platform, isRendered = false } = {}
+) {
+  const raw = String(command || "").trim();
+  if (!raw) return false;
+
+  let binSentinel = "";
+  let argSentinel = "";
+  let parseInput = raw;
+  if (!isRendered) {
+    binSentinel = makeUniqueRepairSentinel(raw, "BIN");
+    argSentinel = makeUniqueRepairSentinel(raw, "ARG");
+    parseInput = raw.replace(REPAIR_PLACEHOLDER_TOKEN_RE, (_m, prefix, name) =>
+      `${prefix}${name === "bin" ? binSentinel : argSentinel}`
+    );
+  }
+
+  const parsed = platform === "win32"
+    ? parseStrictWindowsCommand(parseInput)
+    : parseDirectPosixCommand(parseInput);
+  if (!parsed) return false;
+
+  const exeTok = String(parsed.file || "");
+  const args = parsed.args;
+  if (!exeTok || (argSentinel && exeTok === argSentinel)) return false;
+
+  const canonicalSpecKey = normalizeRepairSpecBase(specKey);
+  const isBinPlaceholder = Boolean(binSentinel && exeTok === binSentinel);
+  let targetBase = isBinPlaceholder ? canonicalSpecKey : stripRepairTargetExtLower(exeTok);
+  if (FORBIDDEN_REPAIR_WRAPPER_BASES.has(targetBase)) return false;
+
+  let argsStartIdx = 0;
+  if (targetBase === "node") {
+    let scriptIdx = -1;
+    for (let j = 0; j < args.length; j += 1) {
+      const arg = String(args[j] ?? "");
+      if (arg.startsWith("-")) {
+        if (!NODE_RUNTIME_NO_VALUE_OPTS.has(arg)) return false;
+        continue;
+      }
+      scriptIdx = j;
+      break;
+    }
+    if (scriptIdx < 0) return false;
+    const scriptTok = String(args[scriptIdx] ?? "");
+    if (
+      !scriptTok ||
+      scriptTok.startsWith("-") ||
+      ENV_ASSIGN_RE.test(scriptTok) ||
+      (argSentinel && scriptTok === argSentinel) ||
+      scriptTok.includes("@")
+    ) {
+      return false;
+    }
+    const isScriptBinPlaceholder = Boolean(binSentinel && scriptTok === binSentinel);
+    const scriptBase = isScriptBinPlaceholder ? canonicalSpecKey : stripRepairTargetExtLower(scriptTok);
+    if (scriptBase === "node" || FORBIDDEN_REPAIR_WRAPPER_BASES.has(scriptBase)) return false;
+    if (scriptBase === "claude" || scriptBase === "codex") {
+      targetBase = scriptBase;
+    }
+    argsStartIdx = scriptIdx + 1;
+  }
+
+  let hasExplicitReadOnlySandbox = false;
+  let hasExplicitClaudeToolsDisabled = false;
+  for (let i = argsStartIdx; i < args.length; i += 1) {
+    const tok = String(args[i] ?? "");
+    const eqIdx = tok.indexOf("=");
+    const flag = eqIdx >= 0 ? tok.slice(0, eqIdx) : tok;
+    const flagLower = flag.toLowerCase();
+    const hasInlineVal = eqIdx >= 0;
+    const inlineVal = hasInlineVal ? tok.slice(eqIdx + 1) : "";
+
+    if ((flagLower.startsWith("--") && flagLower.includes("dangerously")) || flagLower === "--yolo" || flagLower === "--full-auto") {
+      return false;
+    }
+    if (flagLower === "--allowedtools" || flagLower === "--allowed-tools") {
+      return false;
+    }
+    if (
+      flagLower === "--config" ||
+      (targetBase !== "claude" && (flag === "-c" || (flag.startsWith("-c") && !flag.startsWith("--") && flag.length > 2)))
+    ) {
+      let val;
+      if (flag.startsWith("-c") && !flag.startsWith("--") && flag.length > 2) {
+        val = tok.slice(2);
+      } else if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (FORBIDDEN_CODEX_CONFIG_RE.test(val)) return false;
+      continue;
+    }
+    if (flagLower === "--sandbox" || flagLower === "-s") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (val.trim().toLowerCase() !== "read-only") return false;
+      hasExplicitReadOnlySandbox = true;
+      continue;
+    }
+    if (flagLower.startsWith("-s") && !flagLower.startsWith("--") && flagLower.length > 2) {
+      const shortVal = tok.slice(2).trim().toLowerCase();
+      if (shortVal !== "read-only") return false;
+      hasExplicitReadOnlySandbox = true;
+      continue;
+    }
+    if (flagLower === "--ask-for-approval" || flagLower === "-a") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (val.trim().toLowerCase() === "never") return false;
+      continue;
+    }
+    if (flagLower.startsWith("-a") && !flagLower.startsWith("--") && flagLower.length > 2) {
+      const shortVal = tok.slice(2).trim().toLowerCase();
+      if (shortVal === "never") return false;
+      continue;
+    }
+    if (flagLower === "--permission-mode") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (FORBIDDEN_REPAIR_PERMISSION_MODES.has(val.trim().toLowerCase())) return false;
+      continue;
+    }
+    if (flagLower === "--no-tools") {
+      hasExplicitClaudeToolsDisabled = true;
+      continue;
+    }
+    if (flagLower === "--tools") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        const nextTok = String(args[i + 1] ?? "");
+        if (nextTok.startsWith("-")) return false;
+        val = nextTok;
+        i += 1;
+      }
+      if (val.trim() === "") {
+        hasExplicitClaudeToolsDisabled = true;
+      } else if (targetBase === "claude") {
+        return false;
+      }
+      continue;
+    }
+  }
+
+  if (targetBase === "claude") {
+    return hasExplicitClaudeToolsDisabled;
+  }
+  if (targetBase === "codex") {
+    return hasExplicitReadOnlySandbox;
+  }
+  return true;
+}
 const RECOVERY_RING_MAX_BYTES = 64 * 1024;
 const GIT_STATUS_TIMEOUT_MS = 2000;
 const GIT_STATUS_MAX_LINES = 50;
@@ -792,6 +1154,7 @@ export class DeviceDaemon {
     probeDegradeThreshold = PROBE_DEGRADE_FAILURE_THRESHOLD,
     probeBackoffScheduleMs = DEFAULT_PROBE_BACKOFF_SCHEDULE_MS,
     reconnectSyncMinIntervalMs = DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS,
+    replayGuardRetryDelaysMs = undefined,
     probeModelsFn = probeCliModelCatalog,
     probeCliVersionFn = probeCliVersion,
     inspectT3ThreadFn = undefined,
@@ -916,6 +1279,9 @@ export class DeviceDaemon {
     this._codexCacheRetryCounts = new Map();
     this._hubSupportsCatalogMode = null;
     this._warnedOldHubCatalogMode = false;
+    this._hubSupportsReplayGuard = null;
+    this._warnedOldHubReplayGuard = false;
+    this._replayGuardRetryDelaysMs = Array.isArray(replayGuardRetryDelaysMs) ? replayGuardRetryDelaysMs : null;
     this._probeFailCounts = new Map();
     this._probeNextAllowedAt = new Map();
     this._probeDegradedKeys = new Set();
@@ -954,6 +1320,32 @@ export class DeviceDaemon {
     this._reportServerPromise = null;
     this._reportTokens = new Map(); // reportToken -> { taskId, agentId, claimToken, expiresAt }
     this._t3McpForcedInvalid = false;
+  }
+
+  _isReplayProtectedWorker(worker, commandTemplate = "", { cliSpec = null, specKey = "" } = {}) {
+    if (!worker || typeof worker !== "object") return false;
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    const key = String(specKey || spec?.key || worker.platform || worker.key || "").trim().toLowerCase();
+    if (key !== "claude" && key !== "codex") return false;
+    const match = isStandardBuiltinWorkerTemplate(worker, {
+      commandTemplate: commandTemplate || worker.command || "",
+      cliSpec: spec,
+      platform: this.platform,
+    });
+    return Boolean(match.matched && !match.isLegacy);
+  }
+
+  // PR 6/7 原生双向通道接点：仅在 Hub 显式声明 replay_guard 能力后才允许启用受保护的原生执行。
+  _canUseProtectedNativeExecution() {
+    return this._hubSupportsReplayGuard === true;
+  }
+
+  _warnOldHubReplayGuardOnce() {
+    if (this._warnedOldHubReplayGuard) return;
+    this._warnedOldHubReplayGuard = true;
+    this.logger.warn?.(
+      "[device-daemon] 当前 Hub 版本较旧，不支持断线防重放保护（hub_capabilities.replay_guard）。内置 Claude/Codex 将保持旧版兼容执行模式且不启用原生双向通道；网络中断或租约过期后仍可能触发自动重排，请先升级 Hub。"
+    );
   }
 
   _effectiveCliEnv() {
@@ -2163,7 +2555,7 @@ export class DeviceDaemon {
     return Boolean(this.imessageWakeReady);
   }
 
-  async syncNow({ onlyIfChanged = false } = {}) {
+  async syncNow({ onlyIfChanged = false, signal = null } = {}) {
     this._refreshAppEnvState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
@@ -2199,11 +2591,14 @@ export class DeviceDaemon {
     }
 
     const hasSuggestedCard = payload.some((w) => w?.metadata?.catalog_mode === CATALOG_MODES.SUGGESTED);
+    const syncSignal = signal
+      ? (this._pollAbort?.signal ? AbortSignal.any([this._pollAbort.signal, signal]) : signal)
+      : this._pollAbort.signal;
     const res = await this.client.syncDevice(
       this.deviceId,
       payload,
       deviceMeta,
-      { signal: this._pollAbort.signal }
+      { signal: syncSignal }
     );
     if (res && typeof res === "object") {
       const hubSupports = res.hub_capabilities?.catalog_mode === true;
@@ -2215,6 +2610,13 @@ export class DeviceDaemon {
         );
       } else if (hubSupports) {
         this._warnedOldHubCatalogMode = false;
+      }
+      const hubSupportsReplayGuard = res.hub_capabilities?.replay_guard === true;
+      this._hubSupportsReplayGuard = hubSupportsReplayGuard;
+      if (hubSupportsReplayGuard) {
+        this._warnedOldHubReplayGuard = false;
+      } else if (this.workers.some((w) => w && w.enabled !== false && this._isReplayProtectedWorker(w))) {
+        this._warnOldHubReplayGuardOnce();
       }
     }
     this._lastSyncedPayloadJson = nextJson;
@@ -2890,6 +3292,11 @@ export class DeviceDaemon {
     const resumeAfterReclaim = isT3 && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
 
     const activeTpl = canResume ? worker.resume_command : worker.command;
+    const requiresReplayGuard = this._isReplayProtectedWorker(worker, activeTpl, { cliSpec, specKey });
+    if (requiresReplayGuard && this._hubSupportsReplayGuard === false) {
+      this._warnOldHubReplayGuardOnce();
+    }
+    let replayGuardArmed = false;
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
@@ -3553,6 +3960,173 @@ export class DeviceDaemon {
       };
       return { isStrict: trackerIsStrict, onStdoutLine: handleStdoutLine, onStdoutLineOverflow, finish };
     };
+    const confirmReplayGuard = async ({ forceCheck = false } = {}) => {
+      if (!requiresReplayGuard || this._hubSupportsReplayGuard === false) {
+        return { ok: true, protected: false };
+      }
+      if (replayGuardArmed && !forceCheck) {
+        return { ok: true, protected: true };
+      }
+      const makeGuardBlockErr = (message, { code = "replay_guard_confirmation_missing", silent = false } = {}) => {
+        const err = new Error(message);
+        err.code = code;
+        err._replayGuardBlocked = true;
+        err._replayGuardSilent = Boolean(silent);
+        return err;
+      };
+      const delays = Array.isArray(this._replayGuardRetryDelaysMs)
+        ? this._replayGuardRetryDelaysMs
+        : (Array.isArray(this.client?.heartbeatRetryDelaysMs)
+            ? this.client.heartbeatRetryDelaysMs
+            : DEFAULT_REPLAY_GUARD_RETRY_DELAYS_MS);
+      // 严格区分 null（尚未成功同步确认能力）与 false（经 syncNow 确认的旧 Hub），绝不把 null 当作旧 Hub 裸跑 CLI。
+      if (this._hubSupportsReplayGuard === null) {
+        const isSyncAborted = () =>
+          Boolean(hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || this._pollAbort?.signal?.aborted);
+        const syncSleepSignal = this._pollAbort?.signal ? AbortSignal.any([hb.signal, this._pollAbort.signal]) : hb.signal;
+        for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+          if (isSyncAborted()) {
+            throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+          }
+          try {
+            await this.syncNow({ onlyIfChanged: false, signal: hb.signal });
+            if (isSyncAborted()) {
+              throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+            }
+            if (this._hubSupportsReplayGuard === false) {
+              this._warnOldHubReplayGuardOnce();
+              return { ok: true, protected: false };
+            }
+            if (this._hubSupportsReplayGuard === true) {
+              break;
+            }
+            throw makeGuardBlockErr(
+              "replay_guard_capability_unknown: Hub 未返回可确认的能力信息，已阻止启动业务进程",
+              { code: "replay_guard_capability_unknown" }
+            );
+          } catch (err) {
+            if (err?._replayGuardBlocked) throw err;
+            if (isSyncAborted()) {
+              throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+            }
+            const transient = isTransientGatewayError(err, hb.signal) || err?.name === "AbortError";
+            if (!transient) {
+              throw makeGuardBlockErr(
+                `replay_guard_sync_failed: ${err?.message || String(err)}`.slice(0, 1000),
+                { code: err?.code || "replay_guard_sync_failed" }
+              );
+            }
+            if (attempt >= delays.length) {
+              this.logger.warn?.(
+                `[device-daemon] 任务 ${task.id} 同步 Hub 防重放能力重试耗尽，已阻止启动业务进程并等待 Hub 租约收口: ${err?.message || err}`
+              );
+              throw makeGuardBlockErr(err?.message || "replay_guard_sync_timeout", {
+                code: "replay_guard_sync_timeout",
+                silent: true,
+              });
+            }
+            await sleepAbortable(delays[attempt], syncSleepSignal);
+          }
+        }
+        if (this._hubSupportsReplayGuard !== true) {
+          throw makeGuardBlockErr(
+            "replay_guard_capability_unknown: 无法确认 Hub 防重放能力，已阻止启动业务进程",
+            { code: "replay_guard_capability_unknown" }
+          );
+        }
+      }
+      if (!claimToken) {
+        throw makeGuardBlockErr("缺少 claim_token，无法启用断线防重放保护，已阻止启动业务进程");
+      }
+      for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+          throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+        }
+        try {
+          const res = await this.client.heartbeat(task.id, {
+            claimToken,
+            leaseSec: taskLivenessLeaseSec(),
+            replayGuardArm: true,
+            noRetry: true,
+            progress: {
+              stage: liveProgress.stage || "starting",
+              detail: liveProgress.detail || "",
+              updated_at: Date.now(),
+            },
+            signal: hb.signal,
+          });
+          if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+            throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+          }
+          const hasTaskId = res?.task && res.task.id !== undefined && res.task.id !== null && String(res.task.id) !== "";
+          const sameTask = Boolean(hasTaskId && String(res.task.id) === String(task.id));
+          if (res?.task?.state && res.task.state !== "working" && (!hasTaskId || sameTask)) {
+            hb.abort(`防重放确认发现任务状态已变为 ${res.task.state}`);
+            throw makeGuardBlockErr(`任务状态已变为 ${res.task.state}`, { code: "invalid_state", silent: true });
+          }
+          // 严禁凭 progress 原样回显或错配任务/过期租约认定保护已生效。
+          const updatedAtValid =
+            !(typeof res?.task?.updated_at === "number" && Number.isFinite(res.task.updated_at)) ||
+            res.task.lease_until > res.task.updated_at;
+          const confirmed = Boolean(
+            res?.ok === true &&
+            sameTask &&
+            res.task.state === "working" &&
+            typeof res.task.lease_until === "number" &&
+            Number.isFinite(res.task.lease_until) &&
+            res.task.lease_until > 0 &&
+            typeof res?.replay_guard?.armed === "boolean" &&
+            res.replay_guard.armed === true &&
+            typeof res?.replay_guard?.armed_at === "number" &&
+            Number.isFinite(res.replay_guard.armed_at) &&
+            res.replay_guard.armed_at > 0 &&
+            res.task.lease_until > res.replay_guard.armed_at &&
+            res.task.lease_until > Date.now() &&
+            updatedAtValid
+          );
+          if (!confirmed) {
+            throw makeGuardBlockErr(
+              "replay_guard_confirmation_missing: Hub 未返回有效的防重放确认响应，已阻止启动业务进程"
+            );
+          }
+          replayGuardArmed = true;
+          return { ok: true, protected: true };
+        } catch (err) {
+          if (err?._replayGuardBlocked) throw err;
+          if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+            throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+          }
+          if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
+            hb.abort(`防重放确认被拒绝 (${err?.status || err?.code})`);
+            throw makeGuardBlockErr(err?.message || "认领或租约已失效", {
+              code: err?.code || "stale_claim",
+              silent: true,
+            });
+          }
+          const transient = isTransientGatewayError(err, hb.signal) || err?.name === "AbortError";
+          if (!transient) {
+            throw makeGuardBlockErr(
+              `replay_guard_confirmation_failed: ${err?.message || String(err)}`.slice(0, 1000),
+              { code: err?.code || "replay_guard_confirmation_failed" }
+            );
+          }
+          if (attempt >= delays.length) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 发送前防重放确认重试耗尽，已阻止启动业务进程并等待 Hub 租约收口: ${err?.message || err}`
+            );
+            throw makeGuardBlockErr(err?.message || "replay_guard_confirmation_timeout", {
+              code: "replay_guard_confirmation_timeout",
+              silent: true,
+            });
+          }
+          await sleepAbortable(delays[attempt], hb.signal);
+        }
+      }
+      throw makeGuardBlockErr("replay_guard_confirmation_timeout", {
+        code: "replay_guard_confirmation_timeout",
+        silent: true,
+      });
+    };
     const runWorkerProcess = async (
       execCmd,
       useArgPrompt,
@@ -3560,8 +4134,19 @@ export class DeviceDaemon {
       curRunDir,
       resumeSessionId = "",
       runSignal = hb.signal,
-      { isRepair = false } = {}
+      { isRepair = false, isSteerRestart = false, skipReplayGuardConfirm = false } = {}
     ) => {
+      if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || runSignal?.aborted) {
+        return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      }
+      // 在启动可能有业务钩子的进程或发送任何业务帧之前，必须先向新 Hub 取得认领轮次级确认；
+      // 主动 restart 纠偏前再次幂等核验租约存活，租约失效时立刻阻止继续发指令。
+      if (requiresReplayGuard && this._hubSupportsReplayGuard !== false && !isRepair && !skipReplayGuardConfirm) {
+        await confirmReplayGuard({ forceCheck: replayGuardArmed && isSteerRestart });
+        if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || runSignal?.aborted) {
+          return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+        }
+      }
       streamedOutputRing.clear();
       lastRunStreamState = null;
       const echoInputs = isRepair
@@ -3623,6 +4208,23 @@ export class DeviceDaemon {
         });
         if (!warmRes?.fallbackToCold) {
           return warmTracker.finish(warmRes);
+        }
+        if (replayGuardArmed && !PRE_SPAWN_WARM_SKIP_REASONS.has(String(warmRes.reason || ""))) {
+          this.logger.warn?.(
+            `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止热池异常 (${warmRes.reason || "unknown"}) 后回退冷执行`
+          );
+          return warmTracker.finish({
+            fallbackToCold: false,
+            code: 1,
+            signal: null,
+            timedOut: false,
+            stdout: "",
+            stderr: warmRes.stderr || warmRes.reason || "warm_worker_failed_after_guard",
+            writeAttempted: true,
+            warm: true,
+            protocol: warmProtocol,
+            reason: warmRes.reason || "warm_worker_failed_after_guard",
+          });
         }
         streamedOutputRing.clear();
         this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
@@ -4156,6 +4758,13 @@ export class DeviceDaemon {
       const drainPendingRestartSteers = async () => {
         let ran = false;
         while (!hb.isAborted() && pendingRestartSteers.length > 0 && steerRestartCount < 5) {
+          // 先完成防重放与租约核验再记 steer_result=started 与 flush，避免失败时伪报已启动。
+          if (requiresReplayGuard && this._hubSupportsReplayGuard !== false) {
+            await confirmReplayGuard({ forceCheck: true });
+            if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+              break;
+            }
+          }
           const batch = pendingRestartSteers.splice(0, pendingRestartSteers.length);
           for (const s of batch) {
             pendingAckSteerIds.push(s.steer_id);
@@ -4215,7 +4824,8 @@ export class DeviceDaemon {
             steerPrompt,
             runDir,
             useResumeForSteer ? activeSess : "",
-            AbortSignal.any([hb.signal, attemptAbort.signal])
+            AbortSignal.any([hb.signal, attemptAbort.signal]),
+            { isSteerRestart: true, skipReplayGuardConfirm: true }
           );
           saveTaskRunLogs(runDir, res);
         }
@@ -4292,7 +4902,11 @@ export class DeviceDaemon {
                 sawStageOutput ||
                 (Boolean(firstParsed.stageText) && !firstIsLegacyClaudeStale) ||
                 (!firstParsed.isError && firstParsed.hasExtractedText && String(firstParsed.text || "").trim())));
-          if (isStaleSession && hasUncertainBeforeRetry) {
+          if (isStaleSession && replayGuardArmed) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止因 stale session 自动清除会话并重建重跑`
+            );
+          } else if (isStaleSession && hasUncertainBeforeRetry) {
             this.logger.warn?.(
               `[device-daemon] 任务 ${task.id} 已检测到工具、阶段输出、超长行溢出或协议异常迹象，禁止因 stale session 自动重建重跑`
             );
@@ -4548,10 +5162,21 @@ export class DeviceDaemon {
               Boolean(lastRunStreamState?.sawLineOverflow) ||
               Boolean(lastRunStreamState?.sawSoftLineOverflow) ||
               Boolean(finalParsed.lineOverflow));
+          const blockRepairForReplayGuard =
+            replayGuardArmed &&
+            (repairCfg.mode === "resume_opt_in" ||
+              (repairCfg.mode === "repair_command" &&
+                !isSafeReplayGuardedRepairCommand(repairCfg.template, { specKey, platform: this.platform })));
+          if (blockRepairForReplayGuard) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止使用带业务权限或未经只读声明的格式修复命令重跑`
+            );
+          }
           const canRunRepair =
             !localCheck.valid &&
             !hb.isAborted() &&
             repairCfg.mode !== "off" &&
+            !blockRepairForReplayGuard &&
             !blockResumeReplayForOverflow &&
             (!repairCfg.requiresSession || Boolean(finalActiveSessionId));
           if (canRunRepair) {
@@ -4574,7 +5199,6 @@ export class DeviceDaemon {
               );
             }
             const repairPrompt = repairPromptLines.join("\n");
-            fs.writeFileSync(promptPath, repairPrompt, { mode: 0o600 });
             const repairWorker = repairCfg.requiresSession
               ? { ...workerForRender, resume_command: repairCfg.template }
               : { ...workerForRender, command: repairCfg.template, resume_command: "" };
@@ -4595,50 +5219,73 @@ export class DeviceDaemon {
               ...repairSchemaArgs,
               onSchemaSkip: logSchemaSkip,
             });
-            attemptAbort = new AbortController();
-            activeStreamTurn?.close({ cancel: true, reason: "repair" });
-            const repairRes = await runWorkerProcess(
-              repairCmd,
-              repairUsesPromptArg,
-              repairPrompt,
-              runDir,
-              repairCfg.requiresSession ? finalActiveSessionId : "",
-              AbortSignal.any([hb.signal, attemptAbort.signal]),
-              { isRepair: true }
-            );
-            saveTaskRunLogs(runDir, repairRes);
-            if (!hb.isAborted()) {
-              const repairParsed = parseRunOutput(repairRes, repairCfg.template);
-              if (repairParsed.sawTool) sawToolExecution = true;
-              const repairStreamCompletion = validateCliStreamCompletion(repairParsed, {
-                outputMode: effectiveOutputModeFor(repairRes, repairCfg.template),
-                workerPlatform: cliSpec?.platform || worker.platform || "",
-                cliKey: specKey,
-              });
-              if (
-                repairRes.code === 0 &&
-                !repairRes.stdinError &&
-                !repairParsed.isError &&
-                !repairParsed.needsInput &&
-                !repairParsed.invalidJson &&
-                repairStreamCompletion.ok &&
-                repairParsed.text
-              ) {
-                text = repairParsed.text;
-                finalParsed = {
-                  ...finalParsed,
-                  ...repairParsed,
-                  actualModel: repairParsed.actualModel || finalParsed.actualModel,
-                  usage: mergeUsageRecord(finalParsed.usage, repairParsed.usage, undefined, { sumCost: true }),
-                };
-                extracted = extractStructuredReceiptFromText(text, declaredReceiptSchema);
-                localCheck = validateReceiptDataAgainstSchema(
-                  declaredReceiptSchema,
-                  extracted.found ? extracted.data : {}
+            const blockRenderedRepairForReplayGuard =
+              replayGuardArmed &&
+              repairCfg.mode === "repair_command" &&
+              (!isSafeReplayGuardedRepairCommand(repairCmd, { specKey, platform: this.platform, isRendered: true }) ||
+                (this.platform === "win32" &&
+                  buildSpawnSpec(repairCmd, {
+                    cwd: execCwd,
+                    env: cliEnv,
+                    platform: "win32",
+                    fsImpl: this.fsImpl,
+                  })?.options?.shell !== false));
+            if (blockRenderedRepairForReplayGuard) {
+              this.logger.warn?.(
+                `[device-daemon] 任务 ${task.id} 渲染后的格式修复命令未通过断线防重放只读零壳校验，已跳过执行`
+              );
+            } else {
+              if (replayGuardArmed && repairCfg.mode === "repair_command") {
+                await confirmReplayGuard({ forceCheck: true });
+              }
+              if (!hb.isAborted() && !hb.signal.aborted && !this._taskAbort?.signal?.aborted) {
+                fs.writeFileSync(promptPath, repairPrompt, { mode: 0o600 });
+                attemptAbort = new AbortController();
+                activeStreamTurn?.close({ cancel: true, reason: "repair" });
+                const repairRes = await runWorkerProcess(
+                  repairCmd,
+                  repairUsesPromptArg,
+                  repairPrompt,
+                  runDir,
+                  repairCfg.requiresSession ? finalActiveSessionId : "",
+                  AbortSignal.any([hb.signal, attemptAbort.signal]),
+                  { isRepair: true }
                 );
+                saveTaskRunLogs(runDir, repairRes);
+                if (!hb.isAborted()) {
+                  const repairParsed = parseRunOutput(repairRes, repairCfg.template);
+                  if (repairParsed.sawTool) sawToolExecution = true;
+                  const repairStreamCompletion = validateCliStreamCompletion(repairParsed, {
+                    outputMode: effectiveOutputModeFor(repairRes, repairCfg.template),
+                    workerPlatform: cliSpec?.platform || worker.platform || "",
+                    cliKey: specKey,
+                  });
+                  if (
+                    repairRes.code === 0 &&
+                    !repairRes.stdinError &&
+                    !repairParsed.isError &&
+                    !repairParsed.needsInput &&
+                    !repairParsed.invalidJson &&
+                    repairStreamCompletion.ok &&
+                    repairParsed.text
+                  ) {
+                    text = repairParsed.text;
+                    finalParsed = {
+                      ...finalParsed,
+                      ...repairParsed,
+                      actualModel: repairParsed.actualModel || finalParsed.actualModel,
+                      usage: mergeUsageRecord(finalParsed.usage, repairParsed.usage, undefined, { sumCost: true }),
+                    };
+                    extracted = extractStructuredReceiptFromText(text, declaredReceiptSchema);
+                    localCheck = validateReceiptDataAgainstSchema(
+                      declaredReceiptSchema,
+                      extracted.found ? extracted.data : {}
+                    );
+                  }
+                }
+                latestTextForCatch = text;
               }
             }
-            latestTextForCatch = text;
           }
 
           if (localCheck.valid) {
@@ -4895,6 +5542,7 @@ export class DeviceDaemon {
           workspace_changes: gitShortChanges.slice(0, GIT_STATUS_MAX_LINES),
           workspace_changes_status: gitStatusResult.status,
           side_effects_unconfirmed: true,
+          ...(replayGuardArmed ? { may_have_executed: true } : {}),
         };
         if (runDir) {
           try {
@@ -5071,7 +5719,7 @@ export class DeviceDaemon {
           finalParsed.lateFinalAnswer
         );
         const retryable =
-          hasPotentialSideEffects || hasCorruptOrNonRetryableProtocol || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
+          replayGuardArmed || hasPotentialSideEffects || hasCorruptOrNonRetryableProtocol || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
             ? false
             : isTransientCliFailure({
                 parsed: finalParsed,
@@ -5098,6 +5746,7 @@ export class DeviceDaemon {
           data: {
             code: res.code,
             signal: res.signal,
+            ...(replayGuardArmed ? { replay_guarded: true, may_have_executed: true } : {}),
             ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
             ...worktreeReceiptFields(),
             ...(finalActiveSessionId ? { session_id: finalActiveSessionId } : {}),
@@ -5138,6 +5787,28 @@ export class DeviceDaemon {
       unregisterControlHook();
       hb.settle();
       const receiptSignal = this._taskAbort?.signal || null;
+      if (err?._replayGuardBlocked) {
+        if (err._replayGuardSilent) {
+          if (hb.isAborted()) rememberReceipt();
+          return;
+        }
+        await releaseWorktreeOnce();
+        try {
+          await this.client.fail(task.id, {
+            error: String(err?.message || "replay_guard_confirmation_failed").slice(0, 2000),
+            retryable: false,
+            data: {
+              worker_key: worker.key,
+              reason: String(err?.code || "replay_guard_confirmation_failed"),
+              ...worktreeReceiptFields(),
+            },
+            signal: receiptSignal,
+            ...claimTokenOpt,
+          });
+          rememberReceipt();
+        } catch { /* 确认失败且上报失败，交由 Hub 租约收口 */ }
+        return;
+      }
       if (hb.isAborted() || receiptSignal?.aborted) {
         if (hb.isAborted()) rememberReceipt();
         return;
@@ -5361,11 +6032,12 @@ export class DeviceDaemon {
 
   async _applyControlSignals(pollRes) {
     if (!pollRes || typeof pollRes !== "object") {
-      return { progressed: false, hasSignals: false };
+      return { progressed: false, hasSignals: false, syncFailed: false };
     }
     if (pollRes.seq) this._seq = Math.max(this._seq, Number(pollRes.seq));
     let progressed = false;
     let hasSignals = false;
+    let syncFailed = false;
     // 远端刷新改为后台异步触发，优先立刻认领本轮任务或响应在途控制，防止探测超时阻塞心跳
     if (pollRes.refresh_capabilities) {
       hasSignals = true;
@@ -5385,8 +6057,12 @@ export class DeviceDaemon {
       hasSignals = true;
       progressed = true;
       try {
-        await this.syncNow();
+        await this.syncNow({ onlyIfChanged: false });
       } catch (err) {
+        this._hubSupportsReplayGuard = null;
+        this._pendingConfigSync = true;
+        this._pendingConfigForceSync = true;
+        syncFailed = true;
         this.logger.warn?.(`[device-daemon] 响应 Hub 补同步请求失败: ${err?.message || err}`);
       }
     }
@@ -5440,7 +6116,7 @@ export class DeviceDaemon {
         this.logger.warn?.(`[device-daemon] 执行门铃提醒异常: ${err?.message || err}`);
       });
     }
-    return { progressed, hasSignals };
+    return { progressed, hasSignals, ...(syncFailed ? { syncFailed: true } : {}) };
   }
 
   async _handlePendingWakes(wakes = []) {
@@ -5536,6 +6212,18 @@ export class DeviceDaemon {
     });
     const pollDurationMs = Date.now() - pollStartedAt;
     const applied = await this._applyControlSignals(pollRes);
+    if (applied.syncFailed === true) {
+      this._lastPollState = {
+        paused: Boolean(pollRes?.paused),
+        candidateCount: 0,
+        started: 0,
+        controlProgressed: applied.progressed,
+        hadSignals: applied.hasSignals,
+        syncFailed: true,
+        pollDurationMs,
+      };
+      return 0;
+    }
     if (pollRes?.paused) {
       this._lastPollState = {
         paused: true,

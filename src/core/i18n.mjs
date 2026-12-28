@@ -264,6 +264,8 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
     "执行失败（未返回具体错误详情）": "Execution failed (no error details returned).",
     "上游 AI 服务暂时不可用": "Upstream AI service is temporarily unavailable.",
     "CLI 执行超时": "CLI execution timed out.",
+    "连接中断，任务可能已执行。请先核对结果，再决定是否重试": "Connection interrupted; the task may have already executed. Check the result before deciding to retry.",
+    "task_lease_expired: 连接中断，任务可能已执行。请先核对结果，再决定是否重试": "task_lease_expired: Connection interrupted; the task may have already executed. Check the result before deciding to retry.",
   };
   if (EXACT_CLI_FAIL_EN[trimmed]) return EXACT_CLI_FAIL_EN[trimmed];
   m = /^上游 AI 服务暂时不可用（([^）]+)）$/.exec(trimmed);
@@ -652,6 +654,8 @@ const SERVER_ERROR_CODE_EN = {
   invalid_body: "Invalid request payload.",
   invalid_output_mode: "Invalid output_mode value.",
   terminal_task: "Completed or canceled tasks cannot be modified.",
+  lease_expired: "Task lease has expired; confirmation or further commands were rejected.",
+  replay_confirmation_required: "Connection was interrupted and the original task may have already executed. Verify the result and pass confirm_replay=true before retrying.",
 };
 
 export function localizeHttpError(err, locale = DEFAULT_LOCALE, fallbackEn = "Internal server error") {

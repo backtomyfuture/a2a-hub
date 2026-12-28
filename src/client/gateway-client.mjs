@@ -380,6 +380,8 @@ export class GatewayClient {
       ack_steer_ids,
       steerResults,
       steer_results,
+      replayGuardArm,
+      replay_guard_arm,
       timeoutMs,
       noRetry = false,
       retryDelaysMs,
@@ -391,13 +393,19 @@ export class GatewayClient {
     const effectiveDelays = noRetry
       ? []
       : (Array.isArray(retryDelaysMs) ? retryDelaysMs : this.heartbeatRetryDelaysMs);
+    const body = {
+      progress,
+      ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
+      ...(acks.length ? { ack_steer_ids: acks } : {}),
+      ...(results.length ? { steer_results: results } : {}),
+    };
+    if (replay_guard_arm !== undefined) {
+      body.replay_guard_arm = replay_guard_arm;
+    } else if (replayGuardArm !== undefined && replayGuardArm !== false) {
+      body.replay_guard_arm = replayGuardArm;
+    }
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
-      body: withClaimToken({
-        progress,
-        ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
-        ...(acks.length ? { ack_steer_ids: acks } : {}),
-        ...(results.length ? { steer_results: results } : {}),
-      }, claimToken, claim_token),
+      body: withClaimToken(body, claimToken, claim_token),
       retryDelaysMs: effectiveDelays,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       signal,
@@ -598,7 +606,11 @@ export class GatewayClient {
   }
 
   retryTask(taskId, payload = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, payload);
+    const body = payload && typeof payload === "object" ? { ...payload } : {};
+    if (body.confirmReplay === true && body.confirm_replay === undefined) {
+      body.confirm_replay = true;
+    }
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, body);
   }
 
   deleteTask(taskId) {
@@ -653,8 +665,12 @@ export class GatewayClient {
     return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/revise`, body);
   }
 
-  retryWorkflow(runId) {
-    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, {});
+  retryWorkflow(runId, opts = {}) {
+    const body =
+      opts && typeof opts === "object" && (opts.confirmReplay === true || opts.confirm_replay === true)
+        ? { confirm_replay: true }
+        : {};
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, body);
   }
 
   skipWorkflow(runId, noteOrOpts = "") {

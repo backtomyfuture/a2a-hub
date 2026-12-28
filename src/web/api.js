@@ -286,8 +286,11 @@ export const api = {
       body: { step_index: stepIndex, review_ref: reviewRef, feedback },
     });
   },
-  retryWorkflow: (runId) =>
-    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, { method: "POST", body: {} }),
+  retryWorkflow: (runId, payload = {}) =>
+    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, {
+      method: "POST",
+      body: payload && typeof payload === "object" ? payload : {},
+    }),
   skipWorkflow: (runId, noteOrOpts = "") => {
     const isObj = typeof noteOrOpts === "object" && noteOrOpts !== null;
     const note = isObj ? String(noteOrOpts.note ?? "") : String(noteOrOpts ?? "");

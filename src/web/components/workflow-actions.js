@@ -864,10 +864,23 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
     btn.addEventListener("click", () => {
       const id = btn.getAttribute(`data-${prefix}-retry`);
       void runLockedAction(btn, `run:${id}`, tr("重试中...", "Retrying..."), async () => {
-        await api.retryWorkflow(id);
+        try {
+          await api.retryWorkflow(id);
+        } catch (firstErr) {
+          if (firstErr?.code !== "replay_confirmation_required") throw firstErr;
+          const ok = confirm(
+            tr(
+              "连接中断，原任务可能已执行。系统无法保证外部操作仅执行一次。\n\n请先核对目标结果，再确认是否重新发起新一轮任务？",
+              "Connection was interrupted and the original task may have already executed. External exactly-once execution is not guaranteed.\n\nHave you verified the result and want to start a new retry round?"
+            )
+          );
+          if (!ok) return { cancelled: true };
+          await api.retryWorkflow(id, { confirm_replay: true });
+        }
         clearWorkflowActionDrafts(id);
         showToast(tr("已重新派发失败步骤", "Failed step re-dispatched"));
         await reloadFn?.();
+        return { cancelled: false };
       });
     });
   });
