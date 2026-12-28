@@ -169,7 +169,7 @@ export function leaderFlowLines({ baseUrl, agent }) {
   ];
 }
 
-// 通用定时检查双层模板（WorkBuddy / 豆包 / 千问 / 灵光 / AutoClaw / 通用 poll 共用骨架，各自保留实测差异）。
+// 通用定时检查双层模板（WorkBuddy / 千问 / 灵光 / 豆包定时回退 / 通用 poll 共用骨架，各自保留实测差异）。
 export function buildScheduledPrompt({
   baseUrl,
   agent,

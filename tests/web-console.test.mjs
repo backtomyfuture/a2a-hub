@@ -257,6 +257,7 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "chatgpt-dot" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "doubao" && t.transport === "webhook" && t.poll_interval_min === 60 && t.connect_mode === "http"));
   for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
@@ -379,6 +380,22 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   assert.ok(doubaoPrompt.includes("/home/user/.a2a/token 缺失"));
   assert.ok(doubaoPrompt.includes("404/409/422"));
   assert.ok(!doubaoPrompt.includes('state = "submitted"'));
+
+  const doubaoBellPrompt = buildAgentOnboardingPrompt({
+    hubUrl: "https://hub.example.test",
+    agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "webhook", poll_interval_min: 60 },
+    token: "ah_ag_db_tok",
+  });
+  assert.ok(doubaoBellPrompt.includes("飞书群"));
+  assert.ok(doubaoBellPrompt.includes("门铃"));
+  assert.ok(doubaoBellPrompt.includes("每 60 分钟"));
+  assert.ok(doubaoBellPrompt.includes("/home/user/.a2a/token"));
+  assert.ok(doubaoBellPrompt.includes("0600"));
+  assert.ok(doubaoBellPrompt.includes("/home/user/.a2a/token 缺失"));
+  assert.ok(doubaoBellPrompt.includes("404/409/422"));
+  assert.ok(doubaoBellPrompt.includes("不要把任务结果"));
+  assert.equal(doubaoBellPrompt.includes("HMAC-SHA256"), false);
+  assert.ok(!doubaoBellPrompt.includes('state = "submitted"'));
 
   const xiaodouPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
