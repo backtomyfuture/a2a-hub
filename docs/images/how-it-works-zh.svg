@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" role="img" aria-labelledby="t d">
+<title id="t">a2a-hub 怎么工作</title>
+<desc id="d">你把目标告诉总管 Muse，Muse 通过 a2a-hub 把任务分给云端助手和各台电脑上的 AI，结果汇总后交回给你，你要求把关的操作会先等你批准。</desc>
+<style>
+svg{--bg:#faf9f5;--ink:#1d1c19;--muted:#6e6b64;--line:#c9c5bb;--card:#fff;--accent:#4f46e5;--hi:#eef2ff;--ok:#0f8a5f}
+@media (prefers-color-scheme:dark){svg{--bg:#09090b;--ink:#fafafa;--muted:#a1a1aa;--line:#3f3f46;--card:#18181b;--accent:#818cf8;--hi:#1b1a33;--ok:#4ade80}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;text-anchor:middle}
+.h{font-size:20px;font-weight:700;fill:var(--ink)}.b{font-size:14px;fill:var(--muted)}.n{font-size:16px;font-weight:650;fill:var(--ink)}.l{font-size:14px;font-weight:600;fill:var(--accent)}.g{fill:var(--ok)}
+.card{fill:var(--card);stroke:var(--line);stroke-width:1.4}.main{fill:var(--hi);stroke:var(--accent);stroke-width:2}
+.f{fill:none;stroke:var(--accent);stroke-width:2.2;stroke-dasharray:7 7;animation:m 1s linear infinite}.r{stroke:var(--ok)}
+@keyframes m{to{stroke-dashoffset:-14}}
+@media (prefers-reduced-motion:reduce){.f{animation:none}}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--accent)"/></marker><marker id="k" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--ok)"/></marker></defs>
+<rect width="960" height="380" rx="16" fill="var(--bg)"/>
+<rect class="card" x="36" y="120" width="180" height="140" rx="16"/>
+<circle cx="126" cy="156" r="11" fill="var(--accent)"/><path d="M106 187a20 17 0 0 1 40 0z" fill="var(--accent)"/>
+<text x="126" y="215" class="h">你</text><text x="126" y="240" class="b">说一句想要什么</text>
+<path class="f" d="M218 168H376" marker-end="url(#a)"/><text x="297" y="155" class="l">1 说目标</text>
+<path class="f r" d="M380 214H222" marker-end="url(#k)"/><text x="299" y="240" class="l g">4 交结果</text>
+<rect class="main" x="382" y="92" width="210" height="196" rx="18"/>
+<text x="487" y="132" class="h">Muse</text><text x="487" y="156" class="b">你的 AI 总管</text>
+<rect x="404" y="176" width="166" height="88" rx="12" fill="var(--accent)" opacity=".12"/>
+<text x="487" y="210" class="n">a2a-hub</text><text x="487" y="234" class="b">派活、跟进、留记录</text>
+<path class="f" d="M594 190C650 190 640 68 696 68" marker-end="url(#a)"/>
+<rect class="card" x="702" y="36" width="222" height="64" rx="13"/><text x="813" y="64" class="n">Gemini</text><text x="813" y="85" class="b">查资料</text>
+<path class="f" d="M594 190C650 190 640 148 696 148" marker-end="url(#a)"/>
+<rect class="card" x="702" y="116" width="222" height="64" rx="13"/><text x="813" y="144" class="n">豆包</text><text x="813" y="165" class="b">找地点、写文案</text>
+<path class="f" d="M594 190C650 190 640 228 696 228" marker-end="url(#a)"/>
+<rect class="card" x="702" y="196" width="222" height="64" rx="13"/><text x="813" y="224" class="n">Claude Code</text><text x="813" y="245" class="b">家里的 Mac mini</text>
+<path class="f" d="M594 190C650 190 640 308 696 308" marker-end="url(#a)"/>
+<rect class="card" x="702" y="276" width="222" height="64" rx="13"/><text x="813" y="304" class="n">Qwen Code</text><text x="813" y="325" class="b">办公室电脑</text>
+<text x="640" y="52" class="l">2 分活</text>
+<text x="487" y="326" class="l">3 你交代过要把关的操作，先等你点头</text>
+</svg>

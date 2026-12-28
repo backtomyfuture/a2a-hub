@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="200" viewBox="0 0 840 200" role="img" aria-labelledby="banner-title banner-desc">
   <title id="banner-title">a2a-hub</title>
-  <desc id="banner-desc">Zero-dependency, self-hosted multi-agent orchestration hub</desc>
+  <desc id="banner-desc">Talk to one AI. It puts all your other AIs to work.</desc>
   <defs>
     <style>
       svg {
@@ -46,7 +46,7 @@
         fill: var(--subtitle);
       }
       .pill-text {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
         font-size: 11.5px;
         font-weight: 600;
         fill: var(--pill-text);
@@ -58,7 +58,7 @@
     </linearGradient>
     <radialGradient id="ambient-glow" cx="22%" cy="50%" r="55%">
       <stop offset="0" stop-color="var(--glow)"/>
-      <stop offset="1" stop-color="transparent"/>
+      <stop offset="1" stop-color="#6D5BFF" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="ah-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#6D5BFF"/>
@@ -110,20 +110,15 @@
 
   <!-- Title & subtitle -->
   <text x="178" y="95" class="title">a2a-hub</text>
-  <text x="180" y="125" class="subtitle">Zero-dependency, self-hosted multi-agent orchestration hub</text>
+  <text x="180" y="125" class="subtitle">Talk to one AI. It puts all your other AIs to work.</text>
 
   <!-- Minimal capability pills -->
   <g transform="translate(180, 141)">
-    <rect x="0" y="0" width="90" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
-    <text x="45" y="15.5" text-anchor="middle" class="pill-text">Zero Deps</text>
-
-    <rect x="98" y="0" width="102" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
-    <text x="149" y="15.5" text-anchor="middle" class="pill-text">SQLite WAL</text>
-
-    <rect x="208" y="0" width="84" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
-    <text x="250" y="15.5" text-anchor="middle" class="pill-text">28+ CLIs</text>
-
-    <rect x="300" y="0" width="122" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
-    <text x="361" y="15.5" text-anchor="middle" class="pill-text">MCP OAuth 2.1</text>
+    <rect x="0" y="0" width="112" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="56" y="16" text-anchor="middle" class="pill-text">One-line install</text>
+    <rect x="120" y="0" width="146" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="193" y="16" text-anchor="middle" class="pill-text">Can ask before acting</text>
+    <rect x="274" y="0" width="184" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="366" y="16" text-anchor="middle" class="pill-text">Records stay on your machine</text>
   </g>
 </svg>

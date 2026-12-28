@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" role="img" aria-labelledby="t d">
+<title id="t">How a2a-hub works</title>
+<desc id="d">You tell Muse your goal. Muse uses a2a-hub to hand jobs to cloud assistants and AI tools on your computers, then returns one result. Steps you asked to check wait for your approval.</desc>
+<style>
+svg{--bg:#faf9f5;--ink:#1d1c19;--muted:#6e6b64;--line:#c9c5bb;--card:#fff;--accent:#4f46e5;--hi:#eef2ff;--ok:#0f8a5f}
+@media (prefers-color-scheme:dark){svg{--bg:#09090b;--ink:#fafafa;--muted:#a1a1aa;--line:#3f3f46;--card:#18181b;--accent:#818cf8;--hi:#1b1a33;--ok:#4ade80}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;text-anchor:middle}
+.h{font-size:20px;font-weight:700;fill:var(--ink)}.b{font-size:14px;fill:var(--muted)}.n{font-size:16px;font-weight:650;fill:var(--ink)}.l{font-size:14px;font-weight:600;fill:var(--accent)}.g{fill:var(--ok)}
+.card{fill:var(--card);stroke:var(--line);stroke-width:1.4}.main{fill:var(--hi);stroke:var(--accent);stroke-width:2}
+.f{fill:none;stroke:var(--accent);stroke-width:2.2;stroke-dasharray:7 7;animation:m 1s linear infinite}.r{stroke:var(--ok)}
+@keyframes m{to{stroke-dashoffset:-14}}
+@media (prefers-reduced-motion:reduce){.f{animation:none}}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--accent)"/></marker><marker id="k" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--ok)"/></marker></defs>
+<rect width="960" height="380" rx="16" fill="var(--bg)"/>
+<rect class="card" x="36" y="120" width="180" height="140" rx="16"/>
+<circle cx="126" cy="156" r="11" fill="var(--accent)"/><path d="M106 187a20 17 0 0 1 40 0z" fill="var(--accent)"/>
+<text x="126" y="215" class="h">You</text><text x="126" y="240" class="b">Say what you want</text>
+<path class="f" d="M218 168H376" marker-end="url(#a)"/><text x="297" y="155" class="l">1 Your goal</text>
+<path class="f r" d="M380 214H222" marker-end="url(#k)"/><text x="299" y="240" class="l g">4 One result</text>
+<rect class="main" x="382" y="92" width="210" height="196" rx="18"/>
+<text x="487" y="132" class="h">Muse</text><text x="487" y="156" class="b">Your lead AI</text>
+<rect x="404" y="176" width="166" height="88" rx="12" fill="var(--accent)" opacity=".12"/>
+<text x="487" y="210" class="n">a2a-hub</text><text x="487" y="234" class="b">Assigns and tracks</text>
+<path class="f" d="M594 190C650 190 640 68 696 68" marker-end="url(#a)"/>
+<rect class="card" x="702" y="36" width="222" height="64" rx="13"/><text x="813" y="64" class="n">Gemini</text><text x="813" y="85" class="b">Research</text>
+<path class="f" d="M594 190C650 190 640 148 696 148" marker-end="url(#a)"/>
+<rect class="card" x="702" y="116" width="222" height="64" rx="13"/><text x="813" y="144" class="n">ChatGPT Dot</text><text x="813" y="165" class="b">Places and copy</text>
+<path class="f" d="M594 190C650 190 640 228 696 228" marker-end="url(#a)"/>
+<rect class="card" x="702" y="196" width="222" height="64" rx="13"/><text x="813" y="224" class="n">Claude Code</text><text x="813" y="245" class="b">Home Mac mini</text>
+<path class="f" d="M594 190C650 190 640 308 696 308" marker-end="url(#a)"/>
+<rect class="card" x="702" y="276" width="222" height="64" rx="13"/><text x="813" y="304" class="n">Qwen Code</text><text x="813" y="325" class="b">Office PC</text>
+<text x="640" y="52" class="l">2 Hand out</text>
+<text x="487" y="326" class="l">3 Steps you asked to check wait for your OK</text>
+</svg>
