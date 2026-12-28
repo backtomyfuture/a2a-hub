@@ -958,8 +958,17 @@ if (args.includes("--version")) {
   process.stdout.write("2.1.358 (Claude Code)\\n");
   process.exit(0);
 }
-const chunks = [];
-for await (const c of process.stdin) chunks.push(c);
+const isBidi = args.includes("--input-format") && args[args.indexOf("--input-format") + 1] === "stream-json";
+if (isBidi) {
+  let buf = "";
+  for await (const c of process.stdin) {
+    buf += c.toString("utf8");
+    if (buf.includes("\\n")) break;
+  }
+} else {
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+}
 const hasSchema = args.includes("--json-schema");
 fs.appendFileSync(${JSON.stringify(invLog)}, JSON.stringify({ cli: "claude", hasSchema, args }) + "\\n");
 process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "cl_real_1", claude_code_version: "2.1.358" }) + "\\n");

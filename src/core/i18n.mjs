@@ -250,6 +250,13 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
     return "Automatically denied after approval timeout";
   }
 
+  m = /^已中断上一轮，正在按补充要求继续（不代表助手已采纳）。(?:（方式：([a-z0-9_]+)）)?$/.exec(trimmed);
+  if (m) {
+    return m[1]
+      ? `Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet). (via: ${m[1]})`
+      : "Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet).";
+  }
+
   // PR 1 严格 Claude/Codex 失败安全双语文案（零自由文本外泄）
   const EXACT_CLI_FAIL_EN = {
     "CLI 输出不是合法的 JSONL 事件流，未交付任何内容。": "CLI output is not a valid JSONL event stream; no content was delivered.",

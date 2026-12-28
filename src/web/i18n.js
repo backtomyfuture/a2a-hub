@@ -588,6 +588,13 @@ export function localizeHubSystemText(raw) {
     return "Automatically denied after approval timeout";
   }
 
+  m = /^已中断上一轮，正在按补充要求继续（不代表助手已采纳）。(?:（方式：([a-z0-9_]+)）)?$/.exec(trimmed);
+  if (m) {
+    return m[1]
+      ? `Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet). (via: ${m[1]})`
+      : "Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet).";
+  }
+
   // 定时任务 / 事件触发派发失败、超时漏报与排队丢弃原因
   m = /^事件派发失败\(已放弃本条事件，共尝试(\d+)次\):\s*([\s\S]+)$/.exec(trimmed);
   if (m) return `Event dispatch failed (dropped after ${m[1]} attempts): ${localizeHubSystemText(m[2])}`;

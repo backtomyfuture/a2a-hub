@@ -342,6 +342,7 @@ export function startExecution(ctx = {}) {
     if (phase === EXECUTION_PHASES.STARTING) return null;
     draining = true;
 
+    let activeLoop = null;
     const runLoop = async () => {
       try {
         while (steerQueue.length > 0) {
@@ -376,11 +377,13 @@ export function startExecution(ctx = {}) {
             return res;
           });
           inFlightSteerPromises.add(p);
-          await p;
+          if (!(typeof adapter?.isCoalescingSteer === "function" && adapter.isCoalescingSteer())) {
+            await p;
+          }
         }
       } finally {
         draining = false;
-        if (steerDrainPromise === activeLoop) steerDrainPromise = null;
+        if (activeLoop && steerDrainPromise === activeLoop) steerDrainPromise = null;
         if (
           steerQueue.length > 0 &&
           (phase === EXECUTION_PHASES.RUNNING || interrupted || steerClosed || resultSettled)
@@ -390,9 +393,9 @@ export function startExecution(ctx = {}) {
       }
     };
 
-    const activeLoop = runLoop();
-    steerDrainPromise = activeLoop;
-    return activeLoop;
+    activeLoop = runLoop();
+    steerDrainPromise = draining ? activeLoop : null;
+    return steerDrainPromise;
   };
 
   const attachChild = (child, { owned = true } = {}) => {

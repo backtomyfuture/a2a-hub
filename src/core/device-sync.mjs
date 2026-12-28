@@ -12,7 +12,8 @@ import {
   resolveWorkerCliSpec,
 } from "./config.mjs";
 import { resolveCodexAppServerPolicy } from "./codex-app-server-transport.mjs";
-import { readNodeAppEnvState, resolveNativeCodexEnabled } from "./node-config.mjs";
+import { resolveClaudeStreamEligibility } from "./claude-stream-transport.mjs";
+import { readNodeAppEnvState, resolveNativeClaudeEnabled, resolveNativeCodexEnabled } from "./node-config.mjs";
 import { inspectT3McpStatus } from "./t3-mcp-auth.mjs";
 
 // 解析设备 sync 应落库的 Worker 列表；本机 Hub 设备严格只信磁盘 workers.json，远端设备直接采用上报清单。
@@ -35,10 +36,9 @@ export function resolveDeviceSyncWorkers({
   const diskWorkers = loadWorkersJsonCached(configDir);
   const hasAnyT3 = diskWorkers.some((w) => isT3Worker(w));
   const t3TrustedPresent = hasAnyT3 ? isT3TrustedFoldersPresent({ env }) : false;
-  const localNativeCodexEnabled = resolveNativeCodexEnabled(
-    readNodeAppEnvState(configDir, { processEnv: env }).mergedEnv,
-    true
-  );
+  const localAppEnv = readNodeAppEnvState(configDir, { processEnv: env }).mergedEnv;
+  const localNativeCodexEnabled = resolveNativeCodexEnabled(localAppEnv, true);
+  const localNativeClaudeEnabled = resolveNativeClaudeEnabled(localAppEnv, true);
 
   return diskWorkers.map((diskW) => {
     const inc = incomingByKey.get(String(diskW?.key || "").trim());
@@ -78,6 +78,13 @@ export function resolveDeviceSyncWorkers({
         return Boolean(policy.supported && policy.isStandardBuiltin);
       })();
     const codexOpt = codexNativeAllowed ? { codexAppServerReady: true } : {};
+    const claudeNativeAllowed =
+      !isT3Worker(diskW) &&
+      diskSpec?.key === "claude" &&
+      localNativeClaudeEnabled &&
+      inc?.metadata?.steer_mode === "native" &&
+      Boolean(resolveClaudeStreamEligibility(diskW, { cliSpec: diskSpec }).supported);
+    const claudeOpt = claudeNativeAllowed ? { claudeStreamReady: true } : {};
     const diskIsT3 = isT3Worker(diskW);
     const rawIncomingMode = normalizeCatalogMode(inc?.metadata?.catalog_mode ?? inc?.catalog_mode);
     // T3 始终忽略 suggested 标记，异常空建议卡不得清除旧权威目录。
@@ -95,10 +102,11 @@ export function resolveDeviceSyncWorkers({
         ...editOpt,
         ...t3Opt,
         ...codexOpt,
+        ...claudeOpt,
         capabilityCard: incomingCard,
       });
     }
-    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, ...codexOpt, omitCapabilityCard: true });
+    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, ...codexOpt, ...claudeOpt, omitCapabilityCard: true });
   });
 }
 
