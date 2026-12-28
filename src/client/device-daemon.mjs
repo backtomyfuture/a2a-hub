@@ -253,6 +253,7 @@ const WIN_DQUOTE_META_RE = /[$`!\n\r%^]/;
 const WIN_SQUOTE_META_RE = /[|&;><%^\n\r]/;
 const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:$/;
 const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WIN_POSIX_ABS_PATH_RE = /^\/(?!\/)[A-Za-z0-9._/+-]+$/;
 const WIN_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
 const REPAIR_PLACEHOLDER_TOKEN_RE = /(^|[\s='"])\{(bin|session|prompt_file|prompt|model|cwd)\}(?=$|[\s'"])/g;
 const FORBIDDEN_CODEX_CONFIG_RE = /(?:sandbox_mode|sandbox|approval_policy|ask_for_approval)/i;
@@ -363,7 +364,7 @@ function parseStrictWindowsCommand(command) {
   const bin = parts[0];
   if (!bin || bin.startsWith("~") || ENV_ASSIGN_RE.test(bin)) return null;
   if (REPAIR_SHELL_BUILTINS.has(bin.toLowerCase())) return null;
-  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
+  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_POSIX_ABS_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
   return { file: bin, args: parts.slice(1) };
 }
 

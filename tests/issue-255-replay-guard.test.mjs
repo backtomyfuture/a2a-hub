@@ -1642,9 +1642,10 @@ test("#255 PR5 审查修复：sync_requested 502、未同步直调 executeTask�
         await daemon.stop({ graceMs: 100 });
       }
 
-      // 放行专用非 claude/codex 格式化命令（且参数值含 full-auto 子串不误判；单引号内 $ 与 ; 保持字面）
+      // 放行专用非 claude/codex 格式化命令（且参数值含 full-auto 子串不误判；POSIX 下单引号内 $ 与 ; 保持字面）
       fs.rmSync(counter, { force: true });
-      saveWorkersJson(devDir, [makeBuiltinClaudeWorker(claudeBin, { repair_command: `${shellQuote(codexFmtBin)} --label '$HOME;my-full-auto-fmt' -` })]);
+      const allowFmtArg = process.platform === "win32" ? "--label 'my-full-auto-fmt'" : "--label '$HOME;my-full-auto-fmt'";
+      saveWorkersJson(devDir, [makeBuiltinClaudeWorker(claudeBin, { repair_command: `${shellQuote(codexFmtBin)} ${allowFmtArg} -` })]);
       const daemonAllow = new DeviceDaemon({
         configDir: devDir,
         deviceId: "mac-fix",
@@ -2077,6 +2078,7 @@ test("#255 PR5 isSafeReplayGuardedRepairCommand 零壳词法与包装器矩阵�
     ["C:\\nodejs\\node.exe C:\\scripts\\format.mjs", {}],
     ["codex-repair --label 'a\\b' -", {}],
     ['C:\\nodejs\\node.exe C:\\scripts\\format.mjs --prompt-file "{prompt_file}"', {}],
+    ["/mock/claude --resume {session} -p --output-format stream-json --verbose --tools ''", { specKey: "claude-code" }],
   ];
   for (const [cmd, opts] of winAllowed) {
     assert.equal(isSafeReplayGuardedRepairCommand(cmd, { platform: "win32", ...opts }), true, `Windows 应放行: ${cmd}`);
@@ -2096,11 +2098,13 @@ test("#255 PR5 isSafeReplayGuardedRepairCommand 零壳词法与包装器矩阵�
     ['claude.exe -p --tools "" x\u00A0--dangerously-skip-permissions', { specKey: "claude" }],
     ['C:\\bin\\claude.exe\u00A0-p\u00A0--dangerously-skip-permissions', { specKey: "claude" }],
     ["C:\\tools\\custom.cmd --label 'foo & calc.exe'", {}],
+    ["C:\\tools\\custom.cmd --label '$HOME;my-full-auto-fmt'", {}],
     ['claude.cmd -p --tools "" --permission-mode %MODE%', { specKey: "claude" }],
     ['claude.exe -p --tools "" ^& calc.exe', { specKey: "claude" }],
     ['\\\\server\\share\\claude.exe -p --tools ""', { specKey: "claude" }],
     ['"\\\\server\\share\\bin\\claude.exe" -p --tools "" --output-format stream-json --verbose', { specKey: "claude-code" }],
     ['\\\\server\\share\\bin\\claude.exe -p --tools ""', { specKey: "claude-code" }],
+    ['//server/share/claude.exe -p --tools ""', { specKey: "claude-code" }],
     ['C:\\nodejs\\node.exe "C:\\scripts\\"', {}],
     ['C:\\nodejs\\node.exe "C:\\a\\\\b\\format.mjs"', {}],
     ["C:\\nodejs\\node.exe C:\\a\\\\b\\format.mjs", {}],
