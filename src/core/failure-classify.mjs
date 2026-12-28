@@ -1173,6 +1173,15 @@ export function presentTaskFailure(task, { timezone = "" } = {}) {
     timezone: timezone || DEFAULT_DISPLAY_TIMEZONE,
   });
 
+  const replayGuarded = meta?.replay_guarded === true;
+  const mayHaveExecuted = meta?.may_have_executed === true;
+  const leaderHint =
+    replayGuarded &&
+    mayHaveExecuted &&
+    !NON_RETRYABLE_FAILURE_CLASSES.has(errorClass)
+      ? "该任务在失联或中断前可能已执行（不保证外部操作仅执行一次），请勿自动重派；先提示机主核对结果后再决定是否明确人工重试。"
+      : copy.leader_hint;
+
   return {
     error_class: errorClass,
     error_provider: classified.error_provider || "",
@@ -1181,6 +1190,8 @@ export function presentTaskFailure(task, { timezone = "" } = {}) {
     classified_by: classifiedBy,
     label: FAILURE_CLASS_LABELS[errorClass] || "执行失败",
     summary: copy.summary,
-    leader_hint: copy.leader_hint,
+    leader_hint: leaderHint,
+    ...(replayGuarded ? { replay_guarded: true } : {}),
+    ...(mayHaveExecuted ? { may_have_executed: true } : {}),
   };
 }

@@ -17,10 +17,14 @@ import {
   loadConfigJson,
   loadWorkersJson,
   planWorkerTemplateUpgrade,
-  resolveT3TranscriptExcerptsEnabled,
   saveConfigJson,
   writeLockedAppEnvVars,
 } from "../../core/config.mjs";
+import {
+  resolveTranscriptExcerptsEnabled,
+  resolveTranscriptExcerptsSource,
+  supportsTranscriptExcerpts,
+} from "../../core/cli-catalog.mjs";
 import { readDaemonLockState } from "../../core/daemon-lock.mjs";
 import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import {
@@ -237,8 +241,12 @@ function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.p
           item.template_upgrade = upPlan;
         }
       }
+      const transcriptSource = kind !== "script" ? resolveTranscriptExcerptsSource(w) : "";
+      if (transcriptSource) {
+        item.save_transcript_excerpts = resolveTranscriptExcerptsEnabled(w);
+        item.transcript_excerpts_source = transcriptSource;
+      }
       if (kind !== "script" && isT3) {
-        item.save_transcript_excerpts = resolveT3TranscriptExcerptsEnabled(w);
         item.t3_status = sanitizeT3Status(
           inspectT3McpStatus({ configDir, worker: w, command: w.command, homeDir, env })
         );
@@ -586,11 +594,11 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         return workers;
       }
       const existing = workers[idx];
-      if (String(existing.kind || "agent").toLowerCase() === "script" || !isT3Worker(existing)) {
+      if (!supportsTranscriptExcerpts(existing)) {
         outcome = {
           status: 400,
           error: "transcript_excerpts_unsupported",
-          message: "仅 T3 Agent Worker 支持设置执行过程摘要开关",
+          message: "仅 T3、Claude Code 与 Codex Agent Worker 支持设置执行过程摘要开关",
         };
         return workers;
       }
@@ -795,13 +803,13 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
           entry.output_mode = existingWorker.output_mode;
         }
       }
-      if (entryKind === "agent" && isT3Worker(entry)) {
+      if (entryKind === "agent" && supportsTranscriptExcerpts(entry)) {
         if (body.save_transcript_excerpts !== undefined) {
           entry.save_transcript_excerpts = body.save_transcript_excerpts;
         } else if (hasExistingTranscript) {
           entry.save_transcript_excerpts = existingWorker.save_transcript_excerpts;
         } else {
-          // 未传且原有未写时保持省略，由 resolveT3TranscriptExcerptsEnabled 默认开启而不物化 false。
+          // 未传且原有未写时保持省略，由 resolveTranscriptExcerptsEnabled 决定默认值（T3 默认开，Claude/Codex 默认关）。
           delete entry.save_transcript_excerpts;
         }
       } else {

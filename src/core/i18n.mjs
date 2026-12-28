@@ -250,6 +250,13 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
     return "Automatically denied after approval timeout";
   }
 
+  m = /^已中断上一轮，正在按补充要求继续（不代表助手已采纳）。(?:（方式：([a-z0-9_]+)）)?$/.exec(trimmed);
+  if (m) {
+    return m[1]
+      ? `Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet). (via: ${m[1]})`
+      : "Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet).";
+  }
+
   // PR 1 严格 Claude/Codex 失败安全双语文案（零自由文本外泄）
   const EXACT_CLI_FAIL_EN = {
     "CLI 输出不是合法的 JSONL 事件流，未交付任何内容。": "CLI output is not a valid JSONL event stream; no content was delivered.",
@@ -264,6 +271,8 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
     "执行失败（未返回具体错误详情）": "Execution failed (no error details returned).",
     "上游 AI 服务暂时不可用": "Upstream AI service is temporarily unavailable.",
     "CLI 执行超时": "CLI execution timed out.",
+    "连接中断，任务可能已执行。请先核对结果，再决定是否重试": "Connection interrupted; the task may have already executed. Check the result before deciding to retry.",
+    "task_lease_expired: 连接中断，任务可能已执行。请先核对结果，再决定是否重试": "task_lease_expired: Connection interrupted; the task may have already executed. Check the result before deciding to retry.",
   };
   if (EXACT_CLI_FAIL_EN[trimmed]) return EXACT_CLI_FAIL_EN[trimmed];
   m = /^上游 AI 服务暂时不可用（([^）]+)）$/.exec(trimmed);
@@ -286,6 +295,31 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
   if (m) return m[1] ? `Rate limited (${m[1]}), please try again later.` : "Rate limited; please try again later.";
   m = /^登录或授权已过期(?:（([^）]+)）)?，需重新登录$/.exec(trimmed);
   if (m) return m[1] ? `Authentication expired (${m[1]}); please sign in again.` : "Authentication expired; please sign in again.";
+
+  m = /^(Claude Code|Codex CLI|CLI)(?: \(#(\d+)\))? 登录状态：(已登录|需登录|暂无法确认)(?:[（；。][\s\S]*)?$/.exec(trimmed);
+  if (m) {
+    const [, rawLabel, rawSlot, zhStatus] = m;
+    const slotNum = rawSlot ? Number(rawSlot) : 0;
+    const slotSuffix = Number.isInteger(slotNum) && slotNum >= 2 && slotNum <= 50 ? ` (#${slotNum})` : "";
+    const label = `${rawLabel}${slotSuffix}`;
+    if (zhStatus === "已登录") {
+      return `${label} login status: Signed in (signed-in status does not guarantee available quota).`;
+    }
+    if (zhStatus === "需登录") {
+      const hint = rawLabel === "Claude Code"
+        ? "Run `claude auth login` in a local terminal"
+        : rawLabel === "Codex CLI"
+          ? "Run `codex login` in a local terminal"
+          : "Sign in again in a local terminal and retry";
+      return `${label} login status: Sign-in required. ${hint} (signed-in status does not guarantee available quota).`;
+    }
+    const hint = rawLabel === "Claude Code"
+      ? "Check that the local CLI supports `auth status` and retry in a local terminal"
+      : rawLabel === "Codex CLI"
+        ? "Check that the local CLI supports `login status` and retry in a local terminal"
+        : "Check login status in a local terminal";
+    return `${label} login status: Unable to confirm. ${hint} (signed-in status does not guarantee available quota).`;
+  }
 
   // 2) Hub 健康监控告警原因
   m = /^电脑设备「([^」]+)」已失联（上次心跳：([^）]+)）$/.exec(trimmed);
@@ -627,6 +661,8 @@ const SERVER_ERROR_CODE_EN = {
   invalid_body: "Invalid request payload.",
   invalid_output_mode: "Invalid output_mode value.",
   terminal_task: "Completed or canceled tasks cannot be modified.",
+  lease_expired: "Task lease has expired; confirmation or further commands were rejected.",
+  replay_confirmation_required: "Connection was interrupted and the original task may have already executed. Verify the result and pass confirm_replay=true before retrying.",
 };
 
 export function localizeHttpError(err, locale = DEFAULT_LOCALE, fallbackEn = "Internal server error") {

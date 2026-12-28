@@ -64,6 +64,18 @@ export const NODE_ENV_FIELD_SPECS = Object.freeze({
     sensitive: false,
     aliases: Object.freeze([]),
   }),
+  AH_NATIVE_CODEX: Object.freeze({
+    reload: "hot",
+    remoteEditable: false,
+    sensitive: false,
+    aliases: Object.freeze([]),
+  }),
+  AH_NATIVE_CLAUDE: Object.freeze({
+    reload: "hot",
+    remoteEditable: false,
+    sensitive: false,
+    aliases: Object.freeze([]),
+  }),
 });
 
 // 硬锁死远端可写环境变量白名单：禁止远程改写任何凭据或远程编辑总开关本身，防止远端提权扩大编辑面。
@@ -78,6 +90,39 @@ export const REMOTE_EDITABLE_WORKER_FIELDS = new Set([
   "workspace_root",
   "save_transcript_excerpts",
 ]);
+
+// 允许从本机 app.env 热加载到 CLI 配置探测、监听与子进程的白名单目录键。
+// 显式注入/进程环境始终优先，绝不把 AH_API_TOKEN 等其余 app.env 密钥混入子进程。
+export const CLI_DIR_ENV_KEYS = Object.freeze(["CODEX_HOME", "T3CODE_HOME"]);
+
+export function resolveEffectiveCliEnv(configDir, baseEnv = process.env) {
+  const rawBase = baseEnv && typeof baseEnv === "object" ? baseEnv : {};
+  if (!configDir) return rawBase;
+  const diskEnv = readEnvFileCached(path.join(configDir, "app.env"));
+  let next = null;
+  for (const key of CLI_DIR_ENV_KEYS) {
+    const hasExternal = Object.prototype.hasOwnProperty.call(rawBase, key) && rawBase[key] !== undefined;
+    if (hasExternal) continue;
+    const diskVal = diskEnv[key];
+    if (diskVal !== undefined && String(diskVal).trim() !== "") {
+      if (!next) next = { ...rawBase };
+      next[key] = diskVal;
+    }
+  }
+  return next || rawBase;
+}
+
+export function pickCliDirEnv(env = {}) {
+  const out = {};
+  if (!env || typeof env !== "object") return out;
+  for (const key of CLI_DIR_ENV_KEYS) {
+    const val = env[key];
+    if (val !== undefined && String(val).trim() !== "") {
+      out[key] = String(val);
+    }
+  }
+  return out;
+}
 
 const ALIAS_TO_CANONICAL_KEY = new Map();
 const KNOWN_NODE_ENV_KEYS = new Set();
@@ -137,6 +182,16 @@ export function parseBoolEnv(raw, defaultValue = false) {
 // 本机 Mac iMessage 提醒必须显式开启（默认关闭），防止未授权设备被远程触发系统自动化。
 export function resolveImessageWakeEnabled(env = {}, defaultValue = false) {
   return parseBoolEnv(env?.AH_IMESSAGE_WAKE, defaultValue);
+}
+
+// 本机 Codex 原生执行路径紧急开关（默认开启，仅本机可控热更新，不影响已运行任务）。
+export function resolveNativeCodexEnabled(env = {}, defaultValue = true) {
+  return parseBoolEnv(env?.AH_NATIVE_CODEX, defaultValue);
+}
+
+// 本机 Claude 原生双向流执行路径紧急开关（默认开启，仅本机可控热更新，不影响已运行任务）。
+export function resolveNativeClaudeEnabled(env = {}, defaultValue = true) {
+  return parseBoolEnv(env?.AH_NATIVE_CLAUDE, defaultValue);
 }
 
 // 远程设备设置开关解析：新键 AH_REMOTE_DEVICE_SETTINGS 优先于旧键 AH_REMOTE_WORKSPACE_EDIT，均未设则回退 defaultValue。
@@ -351,7 +406,12 @@ export function patchNodeAppEnv(
       continue;
     }
 
-    if (key === "AH_REMOTE_DEVICE_SETTINGS" || key === "AH_REMOTE_WORKSPACE_EDIT") {
+    if (
+      key === "AH_REMOTE_DEVICE_SETTINGS" ||
+      key === "AH_REMOTE_WORKSPACE_EDIT" ||
+      key === "AH_NATIVE_CODEX" ||
+      key === "AH_NATIVE_CLAUDE"
+    ) {
       const trimmed = strVal.trim();
       if (!trimmed) {
         normalizedUpdates[key] = null;

@@ -76,24 +76,183 @@ export function killEntryProcess(
   }
 }
 
-// 从 worker 命令模板提取安全的基础可执行文件与透传旗标，构造持久化进程启动命令。
-function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = "", sessionId = "", cwd = "", homeDir = os.homedir(), env = process.env }) {
-  const rawTpl = String(worker?.warm_command || worker?.command || "").trim();
+// Claude stream-json 双向帧编解码与命令构造（与 claude-stream-transport.mjs 共享，零副作用）。
+export function encodeClaudeUserFrame(text) {
+  return (
+    JSON.stringify({
+      type: "user",
+      message: { role: "user", content: String(text ?? "") },
+    }) + "\n"
+  );
+}
+
+export function encodeClaudeInterruptFrame(requestId) {
+  return (
+    JSON.stringify({
+      type: "control_request",
+      request_id: String(requestId ?? ""),
+      request: { subtype: "interrupt" },
+    }) + "\n"
+  );
+}
+
+export function parseClaudeControlResponse(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || obj.type !== "control_response") {
+    return null;
+  }
+  const resp =
+    obj.response && typeof obj.response === "object" && !Array.isArray(obj.response)
+      ? obj.response
+      : {};
+  const rawReqId = resp.request_id ?? obj.request_id ?? "";
+  const requestId =
+    typeof rawReqId === "string" || typeof rawReqId === "number" ? String(rawReqId).trim() : "";
+  const subtype = typeof resp.subtype === "string" ? resp.subtype.trim().toLowerCase() : "";
+  const ok = subtype === "success";
+  const rawErr = resp.error ?? obj.error;
+  let errorMessage = "";
+  if (typeof rawErr === "string") {
+    errorMessage = rawErr.trim();
+  } else if (rawErr && typeof rawErr === "object" && typeof rawErr.message === "string") {
+    errorMessage = rawErr.message.trim();
+  }
+  return { requestId, subtype, ok, errorMessage };
+}
+
+const CLAUDE_PLACEHOLDER_TOKEN_RE = /^\{(?:prompt|prompt_file|session|model_args|thinking_args|schema_args|model|cwd)\}$/;
+const WIN32_UNSAFE_STREAM_SCHEMA_RE = /[\\&|^<>%!\r\n]/;
+
+export function buildClaudeStreamCommand({
+  worker,
+  commandTemplate = "",
+  model = "",
+  thinkingLevel = "",
+  sessionId = "",
+  schemaJson = "",
+  cwd: _cwd = "",
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const rawTpl = String(commandTemplate || worker?.warm_command || worker?.command || "").trim();
   if (!rawTpl) return "";
 
   const spec = resolveWorkerCliSpec(worker);
   let expandedTpl = expandCommandHomeTokens(rawTpl, {
     homeDir,
+    platform,
     env,
     specKey: worker?.platform || worker?.key || "",
   });
   if (expandedTpl.includes("{bin}")) {
     const resolvedBin = (spec && resolveSpecBinary(spec)) || spec?.bin || worker?.key || "";
     if (!resolvedBin) return "";
-    expandedTpl = expandedTpl.replace(/\{bin\}/g, () => shellQuote(resolvedBin));
+    expandedTpl = expandedTpl.replace(/\{bin\}/g, () => shellQuote(resolvedBin, platform));
   }
 
+  const tokens = splitCommandLine(expandedTpl);
+  if (!tokens.length) return "";
+  const bin = tokens[0];
+  // 若启动器形如 `node /path/to/cli.mjs ...`（含测试替身与 Windows .cmd 解包），保留紧随的入口脚本，再追加流式参数
+  const hasEntryScript = tokens.length > 1 && /\.(?:[cm]?js)$/i.test(tokens[1]) && !tokens[1].startsWith("-");
+  const prefixTokens = hasEntryScript ? [bin, tokens[1]] : [bin];
+  const startIdx = hasEntryScript ? 2 : 1;
+  const cleanSchemaJson =
+    typeof schemaJson === "string"
+      ? schemaJson.trim()
+      : schemaJson && typeof schemaJson === "object" && !Array.isArray(schemaJson)
+        ? JSON.stringify(schemaJson)
+        : "";
+  const skipWithValue = new Set([
+    "--output-format",
+    "--input-format",
+    "--resume",
+    "-r",
+    "--model",
+    "-m",
+    "--effort",
+    "-p",
+    "--print",
+    ...(cleanSchemaJson ? ["--json-schema"] : []),
+  ]);
+  const safeArgs = [];
+  for (let i = startIdx; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok || CLAUDE_PLACEHOLDER_TOKEN_RE.test(tok)) {
+      continue;
+    }
+    if (tok === "-p" || tok === "--print" || tok === "--verbose") continue;
+    if (
+      tok.startsWith("--output-format=") ||
+      tok.startsWith("--input-format=") ||
+      tok.startsWith("--resume=") ||
+      tok.startsWith("--model=") ||
+      tok.startsWith("--effort=") ||
+      (cleanSchemaJson && tok.startsWith("--json-schema="))
+    ) {
+      continue;
+    }
+    if (skipWithValue.has(tok)) {
+      // -p/--print 可能是布尔旗标，仅当下一个不是占位符或无紧跟值时才判断
+      if (tok !== "-p" && tok !== "--print" && i + 1 < tokens.length) {
+        i += 1;
+      }
+      continue;
+    }
+    safeArgs.push(tok);
+  }
+  const finalArgs = [
+    ...prefixTokens,
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    ...safeArgs,
+  ];
+  if (model) {
+    const mf = String(worker?.model_flag || spec?.modelFlag || "--model").trim() || "--model";
+    finalArgs.push(mf, model);
+  }
+  if (thinkingLevel) {
+    // 严格透传思考等级校验异常，绝不静默吞掉不受支持的模型/档位配置
+    const built = buildWorkerThinkingCommand({ worker, model, thinkingLevel, resume: false });
+    if (built.args) {
+      for (const p of splitCommandLine(built.args)) finalArgs.push(p);
+    }
+  }
+  if (cleanSchemaJson) {
+    const maxBytes = platform === "win32" ? 2048 : 8192;
+    const byteLen = Buffer.byteLength(cleanSchemaJson, "utf8");
+    const win32Unsafe = platform === "win32" && WIN32_UNSAFE_STREAM_SCHEMA_RE.test(cleanSchemaJson);
+    if (byteLen <= maxBytes && !win32Unsafe) {
+      finalArgs.push("--json-schema", cleanSchemaJson);
+    }
+  }
+  if (sessionId) {
+    finalArgs.push("--resume", String(sessionId).trim());
+  }
+  return finalArgs.map((a) => shellQuote(a, platform)).join(" ");
+}
+
+// 从 worker 命令模板提取安全的基础可执行文件与透传旗标，构造持久化进程启动命令。
+function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = "", sessionId = "", cwd = "", homeDir = os.homedir(), env = process.env }) {
+  const rawTpl = String(worker?.warm_command || worker?.command || "").trim();
+  if (!rawTpl) return "";
+
   if (protocol === "ndjson-stdio") {
+    const spec = resolveWorkerCliSpec(worker);
+    let expandedTpl = expandCommandHomeTokens(rawTpl, {
+      homeDir,
+      env,
+      specKey: worker?.platform || worker?.key || "",
+    });
+    if (expandedTpl.includes("{bin}")) {
+      const resolvedBin = (spec && resolveSpecBinary(spec)) || spec?.bin || worker?.key || "";
+      if (!resolvedBin) return "";
+      expandedTpl = expandedTpl.replace(/\{bin\}/g, () => shellQuote(resolvedBin));
+    }
     // 剥离一次性运行占位符；保留 {model}/{cwd}（如模板显式使用了它们）。
     return expandedTpl
       .replace(/\{prompt_file\}|\{prompt\}|\{session\}|\{model_args\}|\{thinking_args\}|\{schema_args\}/g, "")
@@ -104,58 +263,7 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
   }
 
   if (protocol === "claude-stream-json") {
-    const tokens = splitCommandLine(expandedTpl);
-    if (!tokens.length) return "";
-    const bin = tokens[0];
-    // 若启动器形如 `node /path/to/cli.mjs ...`（含测试替身与 Windows .cmd 解包），保留紧随的入口脚本，再追加流式参数
-    const hasEntryScript = tokens.length > 1 && /\.(?:[cm]?js)$/i.test(tokens[1]) && !tokens[1].startsWith("-");
-    const prefixTokens = hasEntryScript ? [bin, tokens[1]] : [bin];
-    const startIdx = hasEntryScript ? 2 : 1;
-    const skipWithValue = new Set(["--output-format", "--input-format", "--resume", "-r", "--model", "-m", "--effort", "-p", "--print"]);
-    const safeArgs = [];
-    for (let i = startIdx; i < tokens.length; i++) {
-      const tok = tokens[i];
-      if (!tok || /^\{(?:prompt|prompt_file|session|model_args|thinking_args|schema_args|model|cwd)\}$/.test(tok)) {
-        continue;
-      }
-      if (tok === "-p" || tok === "--print" || tok === "--verbose") continue;
-      if (tok.startsWith("--output-format=") || tok.startsWith("--input-format=") || tok.startsWith("--resume=") || tok.startsWith("--model=") || tok.startsWith("--effort=")) {
-        continue;
-      }
-      if (skipWithValue.has(tok)) {
-        // -p/--print 可能是布尔旗标，仅当下一个不是占位符或无紧跟值时才判断
-        if (tok !== "-p" && tok !== "--print" && i + 1 < tokens.length) {
-          i += 1;
-        }
-        continue;
-      }
-      safeArgs.push(tok);
-    }
-    const finalArgs = [
-      ...prefixTokens,
-      "-p",
-      "--input-format",
-      "stream-json",
-      "--output-format",
-      "stream-json",
-      "--verbose",
-      ...safeArgs,
-    ];
-    if (model) {
-      const mf = String(worker?.model_flag || spec?.modelFlag || "--model").trim() || "--model";
-      finalArgs.push(mf, model);
-    }
-    if (thinkingLevel) {
-      // 严格透传思考等级校验异常，绝不静默吞掉不受支持的模型/档位配置
-      const built = buildWorkerThinkingCommand({ worker, model, thinkingLevel, resume: false });
-      if (built.args) {
-        for (const p of splitCommandLine(built.args)) finalArgs.push(p);
-      }
-    }
-    if (sessionId) {
-      finalArgs.push("--resume", sessionId);
-    }
-    return finalArgs.map((a) => shellQuote(a)).join(" ");
+    return buildClaudeStreamCommand({ worker, model, thinkingLevel, sessionId, cwd, homeDir, env });
   }
 
   return "";
@@ -601,10 +709,7 @@ export class WarmWorkerPool {
                   task_id: String(task?.id || ""),
                   text: String(text || ""),
                 }) + "\n"
-              : JSON.stringify({
-                  type: "user",
-                  message: { role: "user", content: String(text || "") },
-                }) + "\n";
+              : encodeClaudeUserFrame(text);
           try {
             entry.child.stdin.write(steerLine, "utf8");
             return { delivered: true, protocol };
@@ -726,11 +831,11 @@ export class WarmWorkerPool {
 
           if (protocol === "claude-stream-json") {
             const ev = claudeStreamState.pushLine(trimmed, meta);
-            if (!ev || ev.mixedProtocol) {
+            if (!ev || (ev.mixedProtocol && ev.resultKind !== "claude_result")) {
               if (ev?.mixedProtocol) sawBusinessProgress = true;
               return;
             }
-            pushTurnStdoutLine(trimmed);
+            if (!ev.latchedError) pushTurnStdoutLine(trimmed);
             if (ev.sawTool) {
               hadToolUse = true;
               sawBusinessProgress = true;
@@ -760,7 +865,7 @@ export class WarmWorkerPool {
                 snap.corruptJsonl ||
                 snap.mixedProtocol ||
                 snap.lateFinalAnswer ||
-                (snap.sawFatalError && !ev.isError)
+                (snap.sawFatalError && (!ev.isError || ev.latchedError))
               );
               const isError = Boolean(taintedStream || ev.isError || snap.isError || !snap.hasFinalResult);
               const resultProgress = isError ? { stage: "error", detail: "error" } : ev.progress;
@@ -891,10 +996,7 @@ export class WarmWorkerPool {
               model: model || "",
               thinking_level: thinkingLevel || "",
             }) + "\n"
-          : JSON.stringify({
-              type: "user",
-              message: { role: "user", content: prompt },
-            }) + "\n";
+          : encodeClaudeUserFrame(prompt);
 
       try {
         if (!entry.child.stdin || entry.child.stdin.destroyed || !entry.child.stdin.writable) {

@@ -2824,7 +2824,7 @@ export class WorkflowService {
     }
   }
 
-  retryStep(runId) {
+  retryStep(runId, { confirmReplay = false } = {}) {
     let preStaged = { byStep: new Map(), list: [] };
     if (this.fileStore && this.store._txDepth === 0) {
       const peekRun = this.store.getWorkflowRun(runId);
@@ -2878,7 +2878,11 @@ export class WorkflowService {
           throw makeHttpError("当前步骤没有失败的任务可重试", 409, "no_failed_tasks");
         }
         for (const ft of failed) {
-          const r = this.taskService.retryTask(ft.id, { fromNode: run.from_node || "owner", actor });
+          const r = this.taskService.retryTask(ft.id, {
+            fromNode: run.from_node || "owner",
+            actor,
+            confirmReplay: Boolean(confirmReplay),
+          });
           if (r.task) newTasks.push(r.task);
         }
         readAfterCommit = true;

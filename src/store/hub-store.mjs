@@ -1322,12 +1322,28 @@ export class HubStore {
         }
         delete meta.detected_thinking;
         if (prev) {
+          const wIsT3 =
+            String(w.platform || prev.platform || "").trim().toLowerCase() === "t3" ||
+            key.toLowerCase() === "t3";
           const cardFields = capabilityFieldsFromSync(w, {
             defaultModel: prev.default_model || "",
             defaultThinking: prev.default_thinking || "",
             platform: w.platform || prev.platform,
             key,
           });
+          // 目录模式与目录快照联动更新：省略卡保留原 mode；显式更新覆盖 mode；旧协议完整卡缺 mode 时清除旧标记恢复严格规则；
+          // T3 始终忽略 suggested 标记（即使旧库曾脏落盘）。
+          if (cardFields) {
+            if (cardFields.catalog_mode && !(wIsT3 && cardFields.catalog_mode === "suggested")) {
+              meta.catalog_mode = cardFields.catalog_mode;
+            } else {
+              delete meta.catalog_mode;
+            }
+          } else if (prevMeta.catalog_mode !== undefined && !(wIsT3 && prevMeta.catalog_mode === "suggested")) {
+            meta.catalog_mode = prevMeta.catalog_mode;
+          } else {
+            delete meta.catalog_mode;
+          }
           const models = cardFields ? cardFields.models : parseJson(prev.models_json, []);
           const wCapabilitiesReported = sqlBool(cardFields ? cardFields.capabilities_reported : prev.capabilities_reported);
           const wModelCatalog = cardFields ? cardFields.model_catalog : parseJson(prev.model_catalog_json, []);
@@ -1432,12 +1448,20 @@ export class HubStore {
           }
         } else {
           workersChanged = true;
+          const insIsT3 =
+            String(w.platform || "").trim().toLowerCase() === "t3" ||
+            key.toLowerCase() === "t3";
           const cardFields = capabilityFieldsFromSync(w, {
             defaultModel: "",
             defaultThinking: "",
             platform: w.platform,
             key,
           });
+          if (cardFields?.catalog_mode && !(insIsT3 && cardFields.catalog_mode === "suggested")) {
+            meta.catalog_mode = cardFields.catalog_mode;
+          } else {
+            delete meta.catalog_mode;
+          }
           const insCaps = cardFields || {
             models: [],
             capabilities_reported: false,

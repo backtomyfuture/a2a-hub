@@ -8,8 +8,8 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 
 | CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
 | --- | --- | --- | --- |
-| `claude` | Claude Code | `claude` | `-p --output-format stream-json --verbose --dangerously-skip-permissions`（stdin 单次传入，支持 `{schema_args}`、`--resume` 与防递归提示） |
-| `codex` | Codex CLI | `codex` | `exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {schema_args} -`（末尾 `-` stdin 传入；`exec resume` 将 `{schema_args}` 置于 `{session}` 前，原生 `--output-schema` 仅对已验证版本 `>=0.180.0` 且满足严格对象子集时注入，含防递归提示） |
+| `claude` | Claude Code | `claude` | `-p --output-format stream-json --verbose --dangerously-skip-permissions`（stdin 单次传入，支持 `{schema_args}`、`--resume` 与防递归提示；在 Hub 支持 `replay_guard`、本机 `AH_NATIVE_CLAUDE` 开启且为标准非旧版模板并验证 `>=2.1.358` 时自动走单任务双向流 `claude_stream`，纠偏按「已中断上一轮，正在按补充要求继续」合并续接，显式热池仍按原配置） |
+| `codex` | Codex CLI | `codex` | `exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {schema_args} -`（末尾 `-` stdin 传入；`exec resume` 将 `{schema_args}` 置于 `{session}` 前，原生 `--output-schema` 仅对已验证版本 `>=0.180.0` 且满足严格对象子集时注入，含防递归提示；在 Hub 支持 `replay_guard`、本机 `AH_NATIVE_CODEX` 开启且为标准非旧版模板并验证 `>=0.180.0` 时自动走 `codex app-server` 原生控制与 `turn/steer` / `turn/interrupt`，否则安全回退冷执行） |
 | `opencode` | OpenCode | `opencode` | `run --format json`，支持 `-s {session}` 续接 |
 | `gemini` | Gemini CLI | `gemini` | `-p {prompt} --yolo` |
 | `aider` | Aider | `aider` | `--yes --no-auto-commits --message` |
@@ -49,13 +49,13 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 ### 默认模型与 `thinking_level` 支持矩阵
 
 - **默认模型留空语义**：内置发现的 CLI 默认保持 `default_model: ""`（跟随工具自身配置与默认模型）；若本地配置文件探测到默认模型，则记录到 `detected_model` 供界面柔和展示（`自动 · <detected_model>`）与候选提示，不会强行附加 `-m/--model`。
-- **模型列表探测（`modelsCommand`）**：`opencode`（`models`）、`agy`（`models`）、`grok`（`models`）、`cursor`（`models`）、`pi`（`--list-models`）、企业版 `cli`（`--help` 里的当前账号模型 ID）支持通过 `ah workers scan --probe-models` 或控制台「探测模型」按钮动态探测可用模型；`claude`、`codex`、`gemini` 附带常用预设候选。企业版 `cli` 的思考档位与 T3 一样写在每个模型上：快照里的 `supportedEfforts` 优先，没有声明的模型用清单上的同一套档位。
+- **模型列表探测（`modelsCommand`）与建议/权威目录（`metadata.catalog_mode`）**：`opencode`（`models`）、`agy`（`models`）、`grok`（`models`）、`cursor`（`models`）、`pi`（`--list-models`）、企业版 `cli`（`--help` 里的当前账号模型 ID）支持通过 `ah workers scan --probe-models` 或控制台「刷新模型」动态探测可用模型；`claude` 静态别名与 `codex` 本机 `models_cache.json`（按 `CODEX_HOME` 解析配置、缓存与文件监听，默认 `~/.codex`，仅随文件变更限量读取、过滤隐藏/无效/重复项并逐模型保留 `thinking_values` 原词如 `ultra`/`persistent`，绝不周期启动 CLI）上报为 `metadata.catalog_mode: "suggested"`，允许合法手填模型与本 CLI 明确支持的安全思考原词并保留机主手填默认值；可信完整目录（如 `t3` 就绪缓存与成功实时探测）为 `"authoritative"`；旧节点无 `catalog_mode` 沿用原有严格规则；显式空建议卡可清除过期严格目录，省略或半写/损坏等暂时失败保留上次快照。企业版 `cli` 的思考档位与 T3 一样写在每个模型上：快照里的 `supportedEfforts` 优先，没有声明的模型用清单上的同一套档位。
 - **思考等级（`thinking_level`）支持矩阵**（统一使用 `off` / `low` / `medium` / `high` / `max` 原始档位名，留空跟随工具默认；不支持的 CLI 自动忽略不传参）：
 
 | CLI Key | 命令行参数形式 | 支持档位 | 映射说明 |
 | --- | --- | --- | --- |
 | `claude` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
-| `codex` | `-c model_reasoning_effort=<level>` | `low` / `medium` / `high` / `max` | `off`→`low`，`max`→`xhigh` |
+| `codex` | `-c model_reasoning_effort=<level>` | `low` / `medium` / `high` / `xhigh`（缓存逐模型原词如 `ultra` / `persistent` 原样透传） | 原词透传；未指定时不传参跟随终端默认 |
 | `opencode` | `--variant <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `aider` | `--reasoning-effort <level>` | `low` / `medium` / `high` | `off`→`low`，`max`→`high` |
 | `amp` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |

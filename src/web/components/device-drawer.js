@@ -1,5 +1,5 @@
 // 设备设置与健康自检抽屉：
-// - 管理对应设备的远程设置（iMessage 唤醒开关与联系人白名单、已有 Worker 启停、T3 Worker 执行过程留痕开关）
+// - 管理对应设备的远程设置（iMessage 唤醒开关与联系人白名单、已有 Worker 启停、T3 / Claude Code / Codex 执行过程留痕开关）
 // - 展示脱敏后的本机 Doctor 健康自检结果并触发重新自检
 // 安全边界：前端仅下发 imessage / worker_enabled / worker_transcript_excerpts 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
 import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
@@ -15,7 +15,8 @@ function settingsErrorText(code) {
         remote_settings_disabled: "Remote device settings are disabled on this computer (set AH_REMOTE_DEVICE_SETTINGS=1 in app.env)",
         invalid_payload: "Invalid settings format",
         worker_not_found: "Local worker not found",
-        not_t3_worker: "This tool is not a T3 Worker and does not support this setting",
+        not_t3_worker: "This tool does not support execution excerpts",
+        transcript_excerpts_unsupported: "This tool does not support execution excerpts",
         device_upgrade_required: "This device client is outdated and does not support toggling execution excerpts remotely; run `ah update` on that computer first",
         write_failed: "Failed to write local config",
         apply_failed: "Failed to apply device settings",
@@ -24,7 +25,8 @@ function settingsErrorText(code) {
         remote_settings_disabled: "该电脑未开启远程设备设置（请在 app.env 设置 AH_REMOTE_DEVICE_SETTINGS=1）",
         invalid_payload: "设置参数格式不合法",
         worker_not_found: "找不到指定的本机 Worker",
-        not_t3_worker: "该工具不是 T3 Worker，不支持此设置",
+        not_t3_worker: "该工具不支持执行过程留痕设置",
+        transcript_excerpts_unsupported: "该工具不支持执行过程留痕设置",
         device_upgrade_required: "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
         write_failed: "写入本机配置失败",
         apply_failed: "应用设备设置失败",
@@ -85,16 +87,45 @@ function isMacDevice(dev) {
   return dev?.platform === "darwin" || /darwin|mac/i.test(String(dev?.os_info || ""));
 }
 
-function isT3DeviceWorker(w, cap) {
-  if (!w || typeof w !== "object") return false;
-  if (w.metadata?.worker_kind === "script") return false;
-  if (typeof w.metadata?.save_transcript_excerpts === "boolean") return true;
-  // 已升级新设备以服务端上报布尔字段为唯一权威，避免对非标准 key 自定义工具渲染幽灵禁用行。
-  if (cap?.supports_worker_transcript_toggle === true || w.metadata?.worker_kind) return false;
+function resolveDeviceTranscriptSource(w) {
+  if (!w || typeof w !== "object") return "";
+  if (w.metadata?.worker_kind === "script") return "";
   const key = String(w.worker_key || "").trim().toLowerCase();
   const platform = String(w.platform || "").trim().toLowerCase();
   const preset = String(w.preset || "").trim().toLowerCase();
-  return key === "t3" || platform === "t3" || preset === "t3";
+  if (key === "t3" || platform === "t3" || preset === "t3") return "t3";
+  if (platform) {
+    if (platform === "claude-code" || platform === "claude") return "claude";
+    if (platform === "codex") return "codex";
+    return "";
+  }
+  if (key === "claude" || preset === "claude") return "claude";
+  if (key === "codex" || preset === "codex") return "codex";
+  return "";
+}
+
+function deviceSupportsTranscriptSource(cap, source) {
+  if (cap?.supports_worker_transcript_toggle !== true) return false;
+  if (source === "t3") return true;
+  if (!source) return true;
+  return Array.isArray(cap?.transcript_excerpts_sources) && cap.transcript_excerpts_sources.includes(source);
+}
+
+function supportsTranscriptDeviceWorker(w, cap) {
+  if (!w || typeof w !== "object") return false;
+  if (w.metadata?.worker_kind === "script") return false;
+  if (typeof w.metadata?.save_transcript_excerpts === "boolean") return true;
+  const source = resolveDeviceTranscriptSource(w);
+  // 已升级新设备以服务端上报布尔字段为唯一权威，避免对非标准 key 自定义工具渲染幽灵禁用行；
+  // 但对 PR3 老设备（无 transcript_excerpts_sources）上的 Claude/Codex 仍提示需升级。
+  if (cap?.supports_worker_transcript_toggle === true) {
+    if ((source === "claude" || source === "codex") && !deviceSupportsTranscriptSource(cap, source)) {
+      return true;
+    }
+    return false;
+  }
+  if (w.metadata?.worker_kind) return false;
+  return Boolean(source);
 }
 
 function isTemplateUpgradeLocalOnlyWorker(w) {
@@ -128,12 +159,14 @@ function renderLocalTemplateUpgradeNotice(w) {
   `;
 }
 
-function renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) {
+function renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) {
+  const source = resolveDeviceTranscriptSource(w);
+  const isT3Source = source === "t3" || (!source && typeof w.metadata?.save_transcript_excerpts === "boolean");
   const rawVal = w.metadata?.save_transcript_excerpts;
   const hasKnownBool = typeof rawVal === "boolean";
   const valueLabel = rawVal === true ? tr("已开启", "Enabled") : rawVal === false ? tr("已关闭", "Disabled") : "";
   const valueCls = rawVal === true ? "pill-success" : "";
-  const supportsToggle = cap?.supports_worker_transcript_toggle === true;
+  const supportsToggle = deviceSupportsTranscriptSource(cap, source);
 
   let stateLabel = "";
   let stateCls = "";
@@ -155,6 +188,15 @@ function renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) {
 
   const nextVal = rawVal === true ? "0" : "1";
   const toggleBtnText = rawVal === true ? tr("关闭留痕", "Disable Excerpts") : tr("开启留痕", "Enable Excerpts");
+  const privacyHint = isT3Source
+    ? tr(
+        "仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程/工具原文/子任务正文），已脱敏上传至 Hub",
+        "Saves only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted before upload to Hub"
+      )
+    : tr(
+        "默认关闭；开启后将保存阶段文字与结构化里程碑（不含隐藏推理/命令/输入回显/工具原文/子任务正文），阶段文字可能包含业务信息，脱敏后上传至 Hub。关闭仅保留基础心跳与安全计数，已存历史不会自动删除",
+        "Off by default. When enabled, saves phase notes and structured milestones (no hidden reasoning, commands, input echoes, raw tool output, or subtask bodies); phase notes may contain business information and are redacted before upload to Hub. Turning it off keeps only base heartbeat and safe counts without deleting saved history"
+      );
 
   return `
     <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)" data-device-transcript-row="${escapeHtml(w.worker_key || "")}">
@@ -175,10 +217,7 @@ function renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) {
         </button>
       </div>
       ${stateHint ? `<div class="muted" style="font-size:11px;margin-top:4px" data-transcript-state-hint>${escapeHtml(stateHint)}</div>` : ""}
-      <div class="muted" style="font-size:11px;margin-top:4px">${tr(
-        "仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程/工具原文/子任务正文），已脱敏上传至 Hub",
-        "Saves only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted before upload to Hub"
-      )}</div>
+      <div class="muted" style="font-size:11px;margin-top:4px">${privacyHint}</div>
     </div>
   `;
 }
@@ -212,7 +251,7 @@ function renderDoctorBody(report, { loading = false, error = "" } = {}) {
               .map((c) => {
                 const levelKey = String(c.level || "INFO").trim().toUpperCase();
                 const meta = doctorLevelMeta(levelKey);
-                return `<div class="row" style="align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">
+                return `<div class="row" style="align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"${c.category ? ` data-doctor-category="${escapeHtml(c.category)}"` : ""}${c.code ? ` data-doctor-code="${escapeHtml(c.code)}"` : ""}>
                   <span class="pill ${meta.cls}" style="flex-shrink:0">${escapeHtml(meta.label)}</span>
                   <span style="word-break:break-word">${escapeHtml(localizeHubSystemText(c.message || ""))}</span>
                 </div>`;
@@ -389,7 +428,7 @@ export function renderDeviceDrawer(root, refreshFn) {
                           ${w.enabled !== false ? tr("停用", "Disable") : tr("启用", "Enable")}
                         </button>
                       </div>
-                      ${isT3DeviceWorker(w, cap) ? renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
+                      ${supportsTranscriptDeviceWorker(w, cap) ? renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
                       ${isTemplateUpgradeLocalOnlyWorker(w) ? renderLocalTemplateUpgradeNotice(w) : ""}
                     </div>
                   `
@@ -531,7 +570,11 @@ export function renderDeviceDrawer(root, refreshFn) {
       } catch (err) {
         showToast(err.message || tr("下发过程留痕开关失败", "Failed to toggle execution excerpts"), true);
       } finally {
-        if (!confirmed) btn.disabled = !(canSubmitRemote && cap.supports_worker_transcript_toggle === true);
+        if (!confirmed) {
+          const wObj = devWorkers.find((x) => x.worker_key === workerKey);
+          const src = resolveDeviceTranscriptSource(wObj);
+          btn.disabled = !(canSubmitRemote && deviceSupportsTranscriptSource(cap, src));
+        }
       }
     });
   });

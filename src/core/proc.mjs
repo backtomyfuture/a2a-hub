@@ -128,7 +128,7 @@ export function createBoundedCapture(headLimit = OUTPUT_HEAD_BYTES, tailLimit = 
   };
 }
 
-function killProcessGroup(child, sig, { exited = false } = {}) {
+export function killProcessGroup(child, sig, { exited = false } = {}) {
   if (!child?.pid) return;
   if (process.platform === "win32") {
     // Windows 无 POSIX 进程组且 PID 复用积极；主进程已退出后不再按旧 PID 调 taskkill，

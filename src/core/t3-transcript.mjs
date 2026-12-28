@@ -1,54 +1,72 @@
-// 共享 T3 执行过程摘录纯函数模块（零依赖，供 T3McpTransport、DeviceDaemon、TaskService 与 task-present 共用）。
-// 安全边界：
-// 1. 严格按本次任务实际获得的运行 ID 集合归属（缺 runId 一律弃用，绝不凭 latestRunId/线程 ID/时间戳猜测）；
-// 2. 只收已完成的公开阶段性助手文本，排除隐藏思考、工具、用户、继承、旧轮、截断片段与最终答复；
-// 3. 先脱敏再截断，绝不腰斩 [REDACTED]，服务端会再次校验脱敏；
-// 4. 零新列区分原始时间与采集时间：通过服务端保留 dedupe_key 前缀编码顺序与时间来源标记。
+// 共享 T3 执行过程摘录纯函数模块（T3 专属历史读取与多轮因果归属；共用白名单/脱敏/裁剪/去重已抽至 runtime-transcript.mjs）。
+// 保持全部既有导出名 100% 兼容，供 T3McpTransport、DeviceDaemon、TaskService 与 task-present 共用。
 
-import crypto from "node:crypto";
-import { redactSensitiveText, safeDecodeRunId } from "./receipt.mjs";
+import { safeDecodeRunId } from "./receipt.mjs";
+import {
+  formatSubagentMilestoneText,
+  formatTodoMilestoneText,
+  isReservedTranscriptDedupeKey,
+  isRuntimeTranscriptActivity,
+  normalizeCompareText,
+  normalizeServerMilestoneItems,
+  normalizeServerTranscriptItems,
+  parseSubagentMilestone,
+  parseTranscriptDedupeIdentity,
+  parseTranscriptDedupeMeta,
+  parseValidIsoTime,
+  RUNTIME_TRANSCRIPT_BATCH_MAX_BYTES,
+  RUNTIME_TRANSCRIPT_DEDUPE_PREFIX,
+  RUNTIME_TRANSCRIPT_GRANT_MAX_ENTRIES,
+  RUNTIME_TRANSCRIPT_GRANT_TTL_MS,
+  RUNTIME_TRANSCRIPT_MAX_CHARS,
+  RUNTIME_TRANSCRIPT_MAX_ITEMS,
+  RUNTIME_TRANSCRIPT_PARTIAL_NOTICE_TEXT,
+  RUNTIME_TRANSCRIPT_WORKING_MAX_ITEMS,
+  sanitizeTranscriptText,
+  sha256Hex,
+  trimTranscriptBatchToBytes,
+  truncateWithoutSplittingRedacted,
+  buildTranscriptDedupeKey,
+  buildTranscriptPartialNoticeKey,
+} from "./runtime-transcript.mjs";
 
-export const T3_TRANSCRIPT_MAX_ITEMS = 30;
-export const T3_TRANSCRIPT_WORKING_MAX_ITEMS = 10;
-export const T3_TRANSCRIPT_MAX_CHARS = 500;
-export const T3_TRANSCRIPT_BATCH_MAX_BYTES = 64 * 1024;
+export const T3_TRANSCRIPT_MAX_ITEMS = RUNTIME_TRANSCRIPT_MAX_ITEMS;
+export const T3_TRANSCRIPT_WORKING_MAX_ITEMS = RUNTIME_TRANSCRIPT_WORKING_MAX_ITEMS;
+export const T3_TRANSCRIPT_MAX_CHARS = RUNTIME_TRANSCRIPT_MAX_CHARS;
+export const T3_TRANSCRIPT_BATCH_MAX_BYTES = RUNTIME_TRANSCRIPT_BATCH_MAX_BYTES;
 export const T3_ACTIVITY_SCAN_MAX_CHARS_PER_ITEM = 800;
 export const T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM = 4000;
 export const T3_TRANSCRIPT_BACKFILL_MAX_CHARS = 12_000;
-export const T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT = "部分过程记录因截断或数量上限未完整保存";
-export const T3_TRANSCRIPT_DEDUPE_PREFIX = "sys:runtime_transcript:";
-export const T3_TRANSCRIPT_GRANT_TTL_MS = 60_000;
-export const T3_TRANSCRIPT_GRANT_MAX_ENTRIES = 2000;
+export const T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT = RUNTIME_TRANSCRIPT_PARTIAL_NOTICE_TEXT;
+export const T3_TRANSCRIPT_DEDUPE_PREFIX = RUNTIME_TRANSCRIPT_DEDUPE_PREFIX;
+export const T3_TRANSCRIPT_GRANT_TTL_MS = RUNTIME_TRANSCRIPT_GRANT_TTL_MS;
+export const T3_TRANSCRIPT_GRANT_MAX_ENTRIES = RUNTIME_TRANSCRIPT_GRANT_MAX_ENTRIES;
 
-const RESERVED_DEDUPE_KEY_RE = /^sys:runtime_transcript:([a-f0-9]{8}):(\d{2}):([tc]):([a-f0-9]{16})(?::(m))?(?::(p))?$/;
-const SAFE_MSG_KEY_RE = /^[A-Za-z0-9:._-]{1,64}$/;
-const PARTIAL_NOTICE_IDENTITY = "__partial_notice__";
-const MILESTONE_TITLE_MAX_CHARS = 120;
-const SUBAGENT_STATUS_LABELS = Object.freeze({
-  started: "子任务启动",
-  completed: "子任务完成",
-  failed: "子任务失败",
-  interrupted: "子任务中断",
-});
+export {
+  buildTranscriptDedupeKey,
+  buildTranscriptPartialNoticeKey,
+  formatSubagentMilestoneText,
+  formatTodoMilestoneText,
+  isReservedTranscriptDedupeKey,
+  isRuntimeTranscriptActivity,
+  normalizeServerMilestoneItems,
+  normalizeServerTranscriptItems,
+  parseSubagentMilestone,
+  parseTranscriptDedupeIdentity,
+  parseTranscriptDedupeMeta,
+  parseValidIsoTime,
+  sanitizeTranscriptText,
+  trimTranscriptBatchToBytes,
+  truncateWithoutSplittingRedacted,
+};
+
 const TODO_BRACKET_RE = /^\s*(?:[-*+]|\d+[.)])?\s*\[(completed|done|finished|running|in_progress|in-progress|active|pending|todo|queued|open|cancelled|canceled|skipped)\]\s*(.+?)\s*$/i;
 const TODO_CHECKBOX_RE = /^\s*(?:[-*+]|\d+[.)])\s*\[([xX\s~>-])\]\s*(.+?)\s*$/;
 const INTERNAL_WAKE_TEXT_RE = /\bDelegated task\s+["“”']?(.+?)["“”']?\s+(?:finished|completed|failed|canceled|cancelled|interrupted|settled|has\s+finished)\b/i;
 const BACKGROUND_WAKE_TEXT_RE = /\bBackground activity updated\b/i;
-const THINKING_BLOCK_RE = /<(think|thinking|reasoning)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
-const ANY_THINK_TAG_RE = /<\/?\s*(?:think|thinking|reasoning)\b/i;
-const SPECIAL_TOKEN_RE = /<\|[^|\n]{1,64}\|>/;
-const CODE_FENCE_RE = /```|~~~/;
-// 保守纯文本策略：剥离简单非嵌套思考块后，残留任意类 XML/HTML 标签（含闭合、属性与命名空间）均整条丢弃，避免无穷维护黑名单；
-// 普通数学比较（a < b、a<b && c>d、x<=10、1<2）不匹配标签形态，保持原样。
-const RESIDUAL_TAG_RE = /<\/\s*[a-z][a-z0-9_.:-]*\s*>|<[a-z][a-z0-9_.:-]*(?:\s+[a-z_:][a-z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*\/?>/i;
-const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>|&lt;system-reminder&gt;[\s\S]*?&lt;\/system-reminder&gt;/gi;
-const FLOW_MARKER_RE = /\[A2A_FLOW:\s*(?:CONTINUE|STOP)\]/gi;
-const HEARTBEAT_NOISE_RE = /^(?:ok|okay|ack|ping|pong|heartbeat|working|running|submitted|done|completed|thinking|…|\.+)$/i;
 const DISALLOWED_CREATED_BY = new Set(["user", "system", "tool", "hub", "external"]);
 const DISALLOWED_CREATION_SOURCE_RE = /(?:inherit|import|copy|copied|system|tool|user|hidden|think|reason|prompt|summary_cache)/i;
 const ALLOWED_VISIBILITIES = new Set(["public", "local"]);
-const TOOL_OBJECT_KEYS = new Set(["tool", "tool_name", "toolname", "tool_call", "toolcall", "function_call", "functioncall", "arguments"]);
-const MIN_VALID_TIME_MS = Date.UTC(2020, 0, 1);
 
 export function normalizeRunIdSet(rawRunIds) {
   const out = new Set();
@@ -71,205 +89,6 @@ export function matchesAllowedRunId(candidateRunId, allowedSet) {
   if (allowedSet.has(s)) return true;
   const decoded = safeDecodeRunId(s);
   return Boolean(decoded && allowedSet.has(decoded));
-}
-
-export function isReservedTranscriptDedupeKey(dedupeKey) {
-  return String(dedupeKey ?? "").trim().toLowerCase().startsWith(T3_TRANSCRIPT_DEDUPE_PREFIX);
-}
-
-export function isRuntimeTranscriptActivity(activity) {
-  if (!activity || typeof activity !== "object") return false;
-  return activity.kind === "system" && isReservedTranscriptDedupeKey(activity.dedupe_key);
-}
-
-function sha256Hex(input, len = 16) {
-  return crypto.createHash("sha256").update(String(input ?? ""), "utf8").digest("hex").slice(0, len);
-}
-
-export function buildTranscriptDedupeKey({
-  taskId,
-  attemptId,
-  seq = 0,
-  hasSourceTime = false,
-  msgKey = "",
-  text = "",
-  partial = false,
-  milestone = false,
-} = {}) {
-  const attemptHash8 = sha256Hex(`${String(taskId ?? "")}\0${String(attemptId ?? "")}`, 8);
-  const seq2 = String(Math.min(99, Math.max(0, Math.trunc(Number(seq) || 0)))).padStart(2, "0");
-  const timeFlag = hasSourceTime ? "t" : "c";
-  // 去重身份严禁混入 seq 或 partial，确保批次重排或截断状态变化时仍能识别为同一条目。
-  const identity = String(msgKey || "").trim() || String(text ?? "");
-  const msgHash16 = sha256Hex(identity, 16);
-  return `${T3_TRANSCRIPT_DEDUPE_PREFIX}${attemptHash8}:${seq2}:${timeFlag}:${msgHash16}${milestone ? ":m" : ""}${partial ? ":p" : ""}`;
-}
-
-export function buildTranscriptPartialNoticeKey({ taskId, attemptId } = {}) {
-  return buildTranscriptDedupeKey({
-    taskId,
-    attemptId,
-    seq: 99,
-    hasSourceTime: false,
-    msgKey: PARTIAL_NOTICE_IDENTITY,
-    text: T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT,
-    partial: true,
-    milestone: false,
-  });
-}
-
-export function parseTranscriptDedupeIdentity(dedupeKey) {
-  const s = String(dedupeKey ?? "").trim();
-  const m = RESERVED_DEDUPE_KEY_RE.exec(s);
-  if (!m) return null;
-  const attemptHash8 = m[1];
-  const msgHash16 = m[4];
-  return {
-    attemptHash8,
-    seq: Number(m[2]),
-    time_source: m[3] === "t" ? "message" : "captured",
-    msgHash16,
-    milestone: m[5] === "m",
-    partial: m[6] === "p",
-    stable_key: `${attemptHash8}:${msgHash16}`,
-  };
-}
-
-export function parseTranscriptDedupeMeta(dedupeKey) {
-  const parsed = parseTranscriptDedupeIdentity(dedupeKey);
-  if (!parsed) return null;
-  return {
-    seq: parsed.seq,
-    time_source: parsed.time_source,
-    ...(parsed.milestone ? { kind: "milestone" } : {}),
-    ...(parsed.partial ? { partial: true } : {}),
-  };
-}
-
-export function parseValidIsoTime(raw, { nowMs = Date.now() } = {}) {
-  if (raw === undefined || raw === null || raw === "") return "";
-  let ms = NaN;
-  if (typeof raw === "number") {
-    ms = Number.isFinite(raw) ? raw : NaN;
-  } else if (typeof raw === "string") {
-    const s = raw.trim();
-    if (!s) return "";
-    if (/^\d+$/.test(s)) {
-      ms = Number(s);
-    } else if (/^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/.test(s)) {
-      ms = Date.parse(s);
-    } else {
-      return "";
-    }
-  } else {
-    return "";
-  }
-  const maxMs = Number(nowMs) + 24 * 3600 * 1000;
-  if (!Number.isFinite(ms) || ms < MIN_VALID_TIME_MS || ms > maxMs) return "";
-  try {
-    return new Date(ms).toISOString();
-  } catch {
-    return "";
-  }
-}
-
-function normalizeCompareText(raw) {
-  return String(raw ?? "")
-    .replace(SYSTEM_REMINDER_RE, "")
-    .replace(FLOW_MARKER_RE, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function isPureToolPayload(text) {
-  const s = String(text ?? "").trim();
-  if (!s.startsWith("{") || !s.endsWith("}")) return false;
-  try {
-    const obj = JSON.parse(s);
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
-    const keys = Object.keys(obj).map((k) => k.toLowerCase());
-    const hasToolKey = keys.some((k) => TOOL_OBJECT_KEYS.has(k));
-    const hasReplyKey = keys.includes("reply") || keys.includes("answer");
-    return hasToolKey && !hasReplyKey;
-  } catch {
-    return false;
-  }
-}
-
-// 截断时避开 [REDACTED] 内部，防止把占位符切碎成残缺字符。
-export function truncateWithoutSplittingRedacted(text, maxChars) {
-  const limit = Number.isFinite(Number(maxChars)) ? Math.trunc(Number(maxChars)) : T3_TRANSCRIPT_MAX_CHARS;
-  if (limit <= 0) return "";
-  if (text.length <= limit) return text;
-  if (limit === 1) return text.slice(0, 1);
-
-  let cut = limit - 1;
-  const marker = "[REDACTED]";
-  let searchFrom = 0;
-  while (searchFrom < text.length) {
-    const idx = text.indexOf(marker, searchFrom);
-    if (idx < 0 || idx >= cut) break;
-    const end = idx + marker.length;
-    if (end > cut) {
-      cut = idx;
-      break;
-    }
-    searchFrom = end;
-  }
-  const head = text.slice(0, cut).trimEnd();
-  if (!head) return "";
-  return `${head}…`;
-}
-
-function decodeAngleEntities(raw) {
-  let s = String(raw ?? "");
-  for (let i = 0; i < 2; i += 1) {
-    const next = s
-      .replace(/&amp;/gi, "&")
-      .replace(/&(lt|#0*60|#x0*3c);?/gi, "<")
-      .replace(/&(gt|#0*62|#x0*3e);?/gi, ">");
-    if (next === s) break;
-    s = next;
-  }
-  return s;
-}
-
-// 先剔除协议控制行 -> 检测特殊 token 与转义/命名空间/复数可疑标签 -> 仅允许非嵌套的成对思考块并检测残余/单闭合思考标签 -> 先脱敏 -> 单行化 -> 排除噪声/空内容 -> 再截断至 maxChars。
-export function sanitizeTranscriptText(raw, maxChars = T3_TRANSCRIPT_MAX_CHARS) {
-  if (typeof raw !== "string") return "";
-  const preStripped = raw
-    .replace(SYSTEM_REMINDER_RE, " ")
-    .replace(FLOW_MARKER_RE, " ");
-  // 先剥离简单非嵌套的原生 <think|thinking|reasoning>...</...> 块；转义形态（&lt;think&gt;）与命名空间形态不会被剥离，将在下一步被整条拦截。
-  let nestedThinkDetected = false;
-  const withoutBlocks = preStripped.replace(THINKING_BLOCK_RE, (_full, _tag, inner) => {
-    if (ANY_THINK_TAG_RE.test(decodeAngleEntities(String(inner || "")))) {
-      nestedThinkDetected = true;
-    }
-    return " ";
-  });
-  const decodedCheck = decodeAngleEntities(withoutBlocks);
-  // 嵌套/单闭合/转义思考标签、代码围栏（``` / ~~~）、特殊 <|...|> 控制 token 及任何残留类 XML 标签一律整条保守丢弃。
-  if (
-    nestedThinkDetected ||
-    CODE_FENCE_RE.test(decodedCheck) ||
-    SPECIAL_TOKEN_RE.test(decodedCheck) ||
-    ANY_THINK_TAG_RE.test(decodedCheck) ||
-    RESIDUAL_TAG_RE.test(decodedCheck)
-  ) {
-    return "";
-  }
-  const redacted = redactSensitiveText(withoutBlocks);
-  const singleLine = redacted.replace(/\s+/g, " ").trim();
-  if (!singleLine) return "";
-  if (HEARTBEAT_NOISE_RE.test(singleLine)) return "";
-  if (isPureToolPayload(singleLine)) return "";
-  // 若脱敏后除了占位符与标点外没有任何实质文本，说明整句仅为敏感凭据，直接丢弃。
-  const residual = singleLine
-    .replace(/\[REDACTED\]/g, "")
-    .replace(/[\s:='"`,;(){}\[\]_-]+/g, "");
-  if (!residual) return "";
-  return truncateWithoutSplittingRedacted(singleLine, maxChars);
 }
 
 function hasExplicitMessageId(entry) {
@@ -611,69 +430,6 @@ export function extractT3TranscriptExcerpts(
   return { items, totalCandidates, partial, skippedReasons };
 }
 
-// 服务端二次归一化与脱敏校验：只接受受限白名单字段，忽略客户端任何 kind/evidence/actor_id/dedupe_key/state。
-export function normalizeServerTranscriptItems(
-  rawItems,
-  { maxItems = T3_TRANSCRIPT_MAX_ITEMS, maxChars = T3_TRANSCRIPT_MAX_CHARS, nowMs = Date.now() } = {}
-) {
-  if (!Array.isArray(rawItems)) {
-    return { ok: false, code: "invalid_excerpts", error: "items 必须是数组", items: [] };
-  }
-  const safeMax = Math.max(1, Math.min(T3_TRANSCRIPT_MAX_ITEMS, Math.trunc(Number(maxItems) || T3_TRANSCRIPT_MAX_ITEMS)));
-  if (rawItems.length > safeMax) {
-    return { ok: false, code: "too_many_excerpts", error: `单批摘录不能超过 ${safeMax} 条`, items: [] };
-  }
-  const seenKeys = new Set();
-  const seenTexts = new Set();
-  const items = [];
-  for (let i = 0; i < rawItems.length; i += 1) {
-    const raw = rawItems[i];
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return { ok: false, code: "invalid_excerpts", error: "摘录条目必须是对象", items: [] };
-    }
-    if (typeof raw.text !== "string") {
-      return { ok: false, code: "invalid_excerpts", error: "摘录 text 必须为字符串", items: [] };
-    }
-    const safeText = sanitizeTranscriptText(raw.text, maxChars);
-    if (!safeText) continue;
-    const rawMsgKey = typeof raw.msg_key === "string" ? raw.msg_key.trim() : "";
-    const msgKey = SAFE_MSG_KEY_RE.test(rawMsgKey) ? rawMsgKey : `s:${sha256Hex(`${i}\0${safeText}`, 24)}`;
-    if (seenKeys.has(msgKey) || seenTexts.has(safeText)) continue;
-    seenKeys.add(msgKey);
-    seenTexts.add(safeText);
-    const rawSeq = raw.seq;
-    const seq = typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq >= 0 && rawSeq <= 99
-      ? Math.trunc(rawSeq)
-      : items.length;
-    const sourceTime = parseValidIsoTime(raw.source_time, { nowMs });
-    items.push({
-      text: safeText,
-      msg_key: msgKey,
-      seq,
-      has_source_time: Boolean(sourceTime),
-      ...(sourceTime ? { source_time: sourceTime } : {}),
-    });
-  }
-  return { ok: true, items };
-}
-
-// 按 UTF-8 JSON 序列化字节预算优雅裁剪批次（优先丢弃最早的条目，保留最新阶段进展）。
-export function trimTranscriptBatchToBytes(payload = {}, maxBytes = T3_TRANSCRIPT_BATCH_MAX_BYTES) {
-  const limit = Math.max(256, Math.trunc(Number(maxBytes) || T3_TRANSCRIPT_BATCH_MAX_BYTES));
-  const items = Array.isArray(payload.items) ? [...payload.items] : [];
-  let partial = Boolean(payload.partial);
-  let dropped = 0;
-  const measure = (curItems, curPartial) =>
-    Buffer.byteLength(JSON.stringify({ ...payload, items: curItems, partial: curPartial }), "utf8");
-  while (items.length > 0 && measure(items, partial) > limit) {
-    items.shift();
-    dropped += 1;
-    partial = true;
-  }
-  const bytes = measure(items, partial);
-  return { items, partial, dropped, bytes };
-}
-
 // 解析标准 todo_list 文本为紧凑结构快照；未识别到任何有效待办行时返回 null。
 export function parseTodoListSnapshot(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) return null;
@@ -714,148 +470,6 @@ export function parseTodoListSnapshot(rawText) {
   const structureSig = entries.map((e) => `${e.status[0]}:${e.title}`).join("\n");
   const signature = sha256Hex(`${completed}/${total}\0${activeTitle}\0${structureSig}`, 16);
   return { completed, total, activeTitle, signature };
-}
-
-export function formatTodoMilestoneText({ completed, total, activeTitle = "", maxChars = T3_TRANSCRIPT_MAX_CHARS } = {}) {
-  const safeTotal = Math.max(1, Math.min(999, Math.trunc(Number(total) || 1)));
-  const safeCompleted = Math.max(0, Math.min(safeTotal, Math.trunc(Number(completed) || 0)));
-  if (safeCompleted >= safeTotal) {
-    return truncateWithoutSplittingRedacted(`计划进度：已完成 ${safeCompleted}/${safeTotal} 项`, maxChars);
-  }
-  const rawTitle = typeof activeTitle === "string" ? activeTitle.trim() : "";
-  const safeTitle = rawTitle ? sanitizeTranscriptText(rawTitle, MILESTONE_TITLE_MAX_CHARS) : "";
-  if (safeTitle) {
-    return truncateWithoutSplittingRedacted(`计划进度（${safeCompleted}/${safeTotal}）：进行中「${safeTitle}」`, maxChars);
-  }
-  return truncateWithoutSplittingRedacted(`计划进度：已完成 ${safeCompleted}/${safeTotal} 项`, maxChars);
-}
-
-// 严格白名单投影 subagent：仅读取标题与状态，绝不触碰 text/output/prompt/content 正文。
-export function parseSubagentMilestone(entry) {
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-  const rawStatus = String(entry.status ?? entry.state ?? "").trim().toLowerCase();
-  let status = "";
-  if (["running", "working", "queued", "pending", "started", "in_progress", "submitted"].includes(rawStatus)) {
-    status = "started";
-  } else if (["completed", "done", "succeeded", "finished"].includes(rawStatus)) {
-    status = "completed";
-  } else if (["failed", "error"].includes(rawStatus)) {
-    status = "failed";
-  } else if (["interrupted", "canceled", "cancelled", "aborted"].includes(rawStatus)) {
-    status = "interrupted";
-  } else {
-    return null;
-  }
-  const rawTitle = entry.title ?? entry.label ?? entry.taskTitle ?? entry.task_title ?? entry.name ?? "";
-  const title = typeof rawTitle === "string" ? rawTitle.replace(/\s+/g, " ").trim().slice(0, MILESTONE_TITLE_MAX_CHARS) : "";
-  return {
-    status,
-    title,
-    terminal: status !== "started",
-  };
-}
-
-export function formatSubagentMilestoneText({ status, title = "", maxChars = T3_TRANSCRIPT_MAX_CHARS } = {}) {
-  const label = SUBAGENT_STATUS_LABELS[String(status || "").trim().toLowerCase()];
-  if (!label) return "";
-  const rawTitle = typeof title === "string" ? title.trim() : "";
-  const safeTitle = rawTitle ? sanitizeTranscriptText(rawTitle, MILESTONE_TITLE_MAX_CHARS) : "";
-  if (safeTitle) {
-    return truncateWithoutSplittingRedacted(`${label}：${safeTitle}`, maxChars);
-  }
-  return truncateWithoutSplittingRedacted(label, maxChars);
-}
-
-// 服务端工作态里程碑严格校验：忽略任何客户端传入的 text/body/kind/evidence，完全基于结构化白名单字段重建文本。
-export function normalizeServerMilestoneItems(
-  rawItems,
-  { maxItems = T3_TRANSCRIPT_WORKING_MAX_ITEMS, maxChars = T3_TRANSCRIPT_MAX_CHARS, nowMs = Date.now() } = {}
-) {
-  if (!Array.isArray(rawItems)) {
-    return { ok: false, code: "invalid_milestones", error: "items 必须是数组", items: [] };
-  }
-  const safeMax = Math.max(1, Math.min(T3_TRANSCRIPT_WORKING_MAX_ITEMS, Math.trunc(Number(maxItems) || T3_TRANSCRIPT_WORKING_MAX_ITEMS)));
-  if (rawItems.length > safeMax) {
-    return { ok: false, code: "too_many_excerpts", error: `单批工作态里程碑不能超过 ${safeMax} 条`, items: [] };
-  }
-  const seenKeys = new Set();
-  const seenTexts = new Set();
-  const items = [];
-  for (let i = 0; i < rawItems.length; i += 1) {
-    const raw = rawItems[i];
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return { ok: false, code: "invalid_milestones", error: "里程碑条目必须是对象", items: [] };
-    }
-    if (typeof raw.type !== "string") {
-      return { ok: false, code: "invalid_milestones", error: "工作态仅允许提交 todo_list 或 subagent 结构化里程碑", items: [] };
-    }
-    const type = raw.type.trim().toLowerCase();
-    let safeText = "";
-    if (type === "todo_list") {
-      if (
-        typeof raw.total !== "number" ||
-        typeof raw.completed !== "number" ||
-        !Number.isInteger(raw.total) ||
-        raw.total < 1 ||
-        raw.total > 999 ||
-        !Number.isInteger(raw.completed) ||
-        raw.completed < 0 ||
-        raw.completed > raw.total
-      ) {
-        return { ok: false, code: "invalid_milestones", error: "todo_list 计数无效", items: [] };
-      }
-      const total = raw.total;
-      const completed = raw.completed;
-      if (raw.active_title !== undefined && raw.active_title !== null && typeof raw.active_title !== "string") {
-        return { ok: false, code: "invalid_milestones", error: "todo_list active_title 必须为字符串", items: [] };
-      }
-      safeText = formatTodoMilestoneText({
-        completed,
-        total,
-        activeTitle: typeof raw.active_title === "string" ? raw.active_title : "",
-        maxChars,
-      });
-    } else if (type === "subagent") {
-      if (typeof raw.status !== "string") {
-        return { ok: false, code: "invalid_milestones", error: "subagent status 无效", items: [] };
-      }
-      const status = raw.status.trim().toLowerCase();
-      if (!SUBAGENT_STATUS_LABELS[status]) {
-        return { ok: false, code: "invalid_milestones", error: "subagent status 无效", items: [] };
-      }
-      if (raw.title !== undefined && raw.title !== null && typeof raw.title !== "string") {
-        return { ok: false, code: "invalid_milestones", error: "subagent title 必须为字符串", items: [] };
-      }
-      safeText = formatSubagentMilestoneText({
-        status,
-        title: typeof raw.title === "string" ? raw.title : "",
-        maxChars,
-      });
-    } else {
-      return { ok: false, code: "invalid_milestones", error: "工作态仅允许提交 todo_list 或 subagent 结构化里程碑", items: [] };
-    }
-    if (!safeText) continue;
-    const rawMsgKey = typeof raw.msg_key === "string" ? raw.msg_key.trim() : "";
-    const msgKey = SAFE_MSG_KEY_RE.test(rawMsgKey) ? rawMsgKey : `ms:${sha256Hex(`${type}\0${safeText}`, 24)}`;
-    if (seenKeys.has(msgKey) || seenTexts.has(safeText)) continue;
-    seenKeys.add(msgKey);
-    seenTexts.add(safeText);
-    const rawSeq = raw.seq;
-    const seq = typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq >= 0 && rawSeq <= 99
-      ? Math.trunc(rawSeq)
-      : items.length;
-    const sourceTime = parseValidIsoTime(raw.source_time, { nowMs });
-    items.push({
-      type,
-      text: safeText,
-      msg_key: msgKey,
-      seq,
-      milestone: true,
-      has_source_time: Boolean(sourceTime),
-      ...(sourceTime ? { source_time: sourceTime } : {}),
-    });
-  }
-  return { ok: true, items };
 }
 
 function normalizeWakeTitle(raw) {

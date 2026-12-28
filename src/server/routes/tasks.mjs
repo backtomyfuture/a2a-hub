@@ -282,6 +282,7 @@ export async function handleTaskRoutes(ctx) {
       model: body.model !== undefined ? body.model : undefined,
       thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : body.thinkingLevel,
       workspace: body.workspace !== undefined ? body.workspace : undefined,
+      confirmReplay: body.confirm_replay === true || body.confirmReplay === true,
     });
     return sendJson(res, 201, { ok: true, ...result });
   }
@@ -401,6 +402,8 @@ export async function handleTaskRoutes(ctx) {
         });
       }
       if (action === "heartbeat") {
+        const replayGuardArm =
+          body.replay_guard_arm !== undefined ? body.replay_guard_arm : body.replayGuardArm;
         const task = taskService.heartbeat(taskId, {
           actorId,
           claimToken,
@@ -410,6 +413,7 @@ export async function handleTaskRoutes(ctx) {
           steerResults: body.steer_results ?? body.steerResults ?? [],
           actor,
           requireClaimTokenOnRetry: true,
+          replayGuardArm,
         });
         const slimTask = {
           id: task.id,
@@ -418,7 +422,12 @@ export async function handleTaskRoutes(ctx) {
           updated_at: task.updated_at,
           progress: task.progress,
         };
-        return sendJson(res, 200, { ok: true, task: slimTask, pending_steers: task.pending_steers || [] });
+        return sendJson(res, 200, {
+          ok: true,
+          task: slimTask,
+          pending_steers: task.pending_steers || [],
+          ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
+        });
       }
       if (action === "complete") {
         let transcriptGrant = null;

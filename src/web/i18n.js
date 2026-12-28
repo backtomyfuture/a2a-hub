@@ -300,6 +300,8 @@ const ERROR_CODE_EN = {
   forbidden_target: "Dispatching to this target agent is not permitted.",
   controller_forbidden: "Controllers cannot perform this action.",
   controller_cannot_receive_tasks: "Controller entries cannot receive tasks.",
+  lease_expired: "Task lease has expired; confirmation or further commands were rejected.",
+  replay_confirmation_required: "Connection was interrupted and the original task may have already executed. Verify the result before confirming a manual retry.",
   not_found: "Requested resource was not found.",
   agent_not_found: "Agent not found.",
   device_not_found: "Device not found.",
@@ -415,7 +417,8 @@ const ERROR_CODE_EN = {
   device_paused: "This device is currently paused.",
   agent_paused: "This agent is currently paused.",
   device_settings_disabled: "Remote settings editing is disabled on this device.",
-  not_t3_worker: "This tool is not a T3 Worker and does not support this setting.",
+  not_t3_worker: "This tool does not support execution excerpts.",
+  transcript_excerpts_unsupported: "This tool does not support execution excerpts.",
   device_upgrade_required: "This device client is outdated; run `ah update` on that computer first.",
   invalid_save_transcript_excerpts: "Execution excerpts setting must be a boolean.",
   invalid_worker_transcript_excerpts: "Invalid execution excerpts toggle payload.",
@@ -585,6 +588,13 @@ export function localizeHubSystemText(raw) {
     return "Automatically denied after approval timeout";
   }
 
+  m = /^已中断上一轮，正在按补充要求继续（不代表助手已采纳）。(?:（方式：([a-z0-9_]+)）)?$/.exec(trimmed);
+  if (m) {
+    return m[1]
+      ? `Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet). (via: ${m[1]})`
+      : "Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet).";
+  }
+
   // 定时任务 / 事件触发派发失败、超时漏报与排队丢弃原因
   m = /^事件派发失败\(已放弃本条事件，共尝试(\d+)次\):\s*([\s\S]+)$/.exec(trimmed);
   if (m) return `Event dispatch failed (dropped after ${m[1]} attempts): ${localizeHubSystemText(m[2])}`;
@@ -724,9 +734,14 @@ export function localizeHubSystemText(raw) {
   if (m) {
     const hint = m[4] === "该模型不支持思考等级"
       ? "this model does not support thinking levels"
-      : m[4].replace(/^可选：/, "available: ").replace(/、/g, ", ");
+      : m[4] === "当前终端不支持传递思考等级"
+        ? "this CLI does not support passing thinking levels"
+        : m[4].replace(/^可选：/, "available: ").replace(/、/g, ", ");
     return `${stepPrefixEn}Target agent "${m[1]}" (${m[2]}) does not accept thinking level "${m[3]}"; ${hint}`;
   }
+
+  m = /^当前终端不支持传递思考等级「([^」]+)」$/.exec(bodyAfterPrefix);
+  if (m) return `${stepPrefixEn}This CLI does not support passing thinking level "${m[1]}"`;
 
   m = /^目标 Agent「([^」]+)」\(([^)]+)\) 未上报可用工作区（([^）]+)），不能指定工作区「([^」]+)」$/.exec(bodyAfterPrefix);
   if (m) return `${stepPrefixEn}Target agent "${m[1]}" (${m[2]}) reported no available workspaces; cannot select workspace "${m[4]}"`;
@@ -843,6 +858,9 @@ function localizeZhDoctorMessage(trimmed, original) {
   if (m) return `Mode: ${m[1]}  Device/Node ID: ${m[2]}`;
 
   if (trimmed === "app.env 权限符合 0600 安全要求") return "app.env permissions meet 0600 security requirement";
+  if (trimmed === "app.env 权限过宽，建议在本机执行 chmod 600 app.env") {
+    return "app.env permissions are too open; run `chmod 600 app.env` locally";
+  }
   m = /^app\.env 权限过宽，建议执行 chmod 600 ([\s\S]+)$/.exec(trimmed);
   if (m) return `app.env permissions are too open; run \`chmod 600 ${m[1]}\``;
 
@@ -860,6 +878,7 @@ function localizeZhDoctorMessage(trimmed, original) {
     return "Hub server.secret not generated yet (auto-created on first start)";
   }
   if (trimmed === "hub.db 存在且权限安全") return "hub.db exists with safe permissions";
+  if (trimmed === "建议限制 hub.db 权限为 0600") return "Recommend restricting hub.db permissions to 0600";
   m = /^建议限制 hub\.db 权限为 0600 \(([\s\S]+)\)$/.exec(trimmed);
   if (m) return `Recommend restricting hub.db permissions to 0600 (${m[1]})`;
   if (trimmed === "hub.db 尚未创建（将在首次启动 Hub 后初始化）") {
@@ -891,12 +910,18 @@ function localizeZhDoctorMessage(trimmed, original) {
   m = /^workers\.json 共配置 (\d+) 个本地 Agent（启用 (\d+) 个）$/.exec(trimmed);
   if (m) return `workers.json has ${m[1]} local agents configured (${m[2]} enabled)`;
 
-  m = /^Worker (\S+) CLI 可用:\s*([\s\S]+)$/.exec(trimmed);
-  if (m) return `Worker ${m[1]} CLI available: ${m[2]}`;
+  m = /^Worker (\S+) CLI 可用(?::\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[2] ? `Worker ${m[1]} CLI available: ${m[2]}` : `Worker ${m[1]} CLI available`;
 
-  m = /^Worker (\S+) CLI 不可用或缺失:\s*([\s\S]+)$/.exec(trimmed);
-  if (m) return `Worker ${m[1]} CLI unavailable or missing: ${m[2].replace("(未配置 command)", "(command not set)")}`;
+  m = /^Worker (\S+) CLI 不可用或缺失(?::\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) {
+    return m[2]
+      ? `Worker ${m[1]} CLI unavailable or missing: ${m[2].replace("(未配置 command)", "(command not set)")}`
+      : `Worker ${m[1]} CLI unavailable or missing`;
+  }
 
+  m = /^Worker (\S+) CLI 不可执行（请在本机运行 ah doctor 查看详情）$/.exec(trimmed);
+  if (m) return `Worker ${m[1]} CLI not executable (run \`ah doctor\` locally for details)`;
   m = /^Worker (\S+) CLI 不可执行:\s*([\s\S]+)$/.exec(trimmed);
   if (m) return `Worker ${m[1]} CLI not executable: ${m[2]}`;
 
@@ -912,11 +937,38 @@ function localizeZhDoctorMessage(trimmed, original) {
   m = /^Worker (\S+) 配置的工作区尚未在 T3 Code 中登记/.exec(trimmed);
   if (m) return `Workspace for worker ${m[1]} is not registered in T3 Code (open ~/.t3/scratch or run \`t3 project add <dir>\`)`;
 
+  m = /^Worker (\S+) T3 Code 服务探活未通过（请在本机运行 ah doctor 查看详情）$/.exec(trimmed);
+  if (m) return `T3 Code server probe failed for worker ${m[1]} (run \`ah doctor\` locally for details)`;
   m = /^Worker (\S+) T3 Code 服务探活未通过:\s*([\s\S]+)$/.exec(trimmed);
   if (m) return `T3 Code server probe failed for worker ${m[1]}: ${m[2] === "未知错误" ? "unknown error" : m[2]}`;
 
   m = /^Worker (\S+) 依赖本机 T3 Code 桌面端或后台服务在线/.exec(trimmed);
   if (m) return `Worker ${m[1]} requires local T3 Code desktop or background server to be online`;
+
+  m = /^(Claude Code|Codex CLI|CLI)(?: \(#(\d+)\))? 登录状态：(已登录|需登录|暂无法确认)(?:[（；。][\s\S]*)?$/.exec(trimmed);
+  if (m) {
+    const [, rawLabel, rawSlot, zhStatus] = m;
+    const slotNum = rawSlot ? Number(rawSlot) : 0;
+    const slotSuffix = Number.isInteger(slotNum) && slotNum >= 2 && slotNum <= 50 ? ` (#${slotNum})` : "";
+    const label = `${rawLabel}${slotSuffix}`;
+    if (zhStatus === "已登录") {
+      return `${label} login status: Signed in (signed-in status does not guarantee available quota).`;
+    }
+    if (zhStatus === "需登录") {
+      const hint = rawLabel === "Claude Code"
+        ? "Run `claude auth login` in a local terminal"
+        : rawLabel === "Codex CLI"
+          ? "Run `codex login` in a local terminal"
+          : "Sign in again in a local terminal and retry";
+      return `${label} login status: Sign-in required. ${hint} (signed-in status does not guarantee available quota).`;
+    }
+    const hint = rawLabel === "Claude Code"
+      ? "Check that the local CLI supports `auth status` and retry in a local terminal"
+      : rawLabel === "Codex CLI"
+        ? "Check that the local CLI supports `login status` and retry in a local terminal"
+        : "Check login status in a local terminal";
+    return `${label} login status: Unable to confirm. ${hint} (signed-in status does not guarantee available quota).`;
+  }
 
   m = /^T3 原生控制已启用，凭据剩余约 ([0-9.]+) 天$/.exec(trimmed);
   if (m) return `T3 native control enabled (credentials valid for ~${m[1]} days)`;
@@ -933,19 +985,27 @@ function localizeZhDoctorMessage(trimmed, original) {
     return "Running in basic CLI mode (no live steer/abort); run `ah workers auth t3` to enable native control";
   }
 
-  m = /^T3 可信文件夹清单未配置 \(([^)]+)\)/.exec(trimmed);
-  if (m) return `T3 trusted folders list not configured (${m[1]}); falling back to workspace_root scan mode`;
-  m = /^T3 可信文件夹清单已显式配置为空 \(([^)]+)\)/.exec(trimmed);
-  if (m) return `T3 trusted folders list is explicitly empty (${m[1]}); workspace exposure disabled`;
-  m = /^T3 可信文件夹清单正常 \(([^)]+)\): 已加载 (\d+) 个工作区$/.exec(trimmed);
-  if (m) return `T3 trusted folders list healthy (${m[1]}): loaded ${m[2]} workspace(s)`;
-  m = /^T3 可信文件夹清单生效 \(([^)]+)\): 已加载 (\d+) 个工作区（跳过 (\d+) 条异常\/冲突项）$/.exec(trimmed);
-  if (m) return `T3 trusted folders list active (${m[1]}): loaded ${m[2]} workspace(s) (${m[3]} skipped)`;
-  m = /^T3 可信文件夹项已跳过 \[([^\]]+)\]:\s*([\s\S]+)$/.exec(trimmed);
-  if (m) return `Skipped T3 trusted folder entry [${m[1]}]: ${localizeHubSystemText(m[2])}`;
+  m = /^T3 可信文件夹清单未配置(?: \(([^)]+)\))?/.exec(trimmed);
+  if (m) return m[1] ? `T3 trusted folders list not configured (${m[1]}); falling back to workspace_root scan mode` : "T3 trusted folders list not configured; falling back to workspace_root scan mode";
+  m = /^T3 可信文件夹清单已显式配置为空(?: \(([^)]+)\))?/.exec(trimmed);
+  if (m) return m[1] ? `T3 trusted folders list is explicitly empty (${m[1]}); workspace exposure disabled` : "T3 trusted folders list is explicitly empty; workspace exposure disabled (no fallback to workspace_root)";
+  m = /^T3 可信文件夹清单正常(?: \(([^)]+)\))?:\s*已加载 (\d+) 个工作区$/.exec(trimmed);
+  if (m) return m[1] ? `T3 trusted folders list healthy (${m[1]}): loaded ${m[2]} workspace(s)` : `T3 trusted folders list healthy: loaded ${m[2]} workspace(s)`;
+  m = /^T3 可信文件夹清单生效(?: \(([^)]+)\))?:\s*已加载 (\d+) 个工作区（跳过 (\d+) 条异常\/冲突项）$/.exec(trimmed);
+  if (m) return m[1] ? `T3 trusted folders list active (${m[1]}): loaded ${m[2]} workspace(s) (${m[3]} skipped)` : `T3 trusted folders list active: loaded ${m[2]} workspace(s) (${m[3]} invalid/conflicting skipped)`;
+  m = /^T3 可信文件夹项已跳过 \[([^\]]+)\](?::\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[2] ? `Skipped T3 trusted folder entry [${m[1]}]: ${localizeHubSystemText(m[2])}` : `Skipped T3 trusted folder entry [${m[1]}]`;
   if (trimmed.startsWith("T3 可信文件夹清单异常")) {
     const colonIdx = trimmed.indexOf("：");
-    return `T3 trusted folders list error (fail-closed): ${colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : ""}`;
+    const detail = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : "";
+    if (detail === "请在本机运行 ah doctor 查看详情") {
+      return "T3 trusted folders list error (fail-closed, exposing [] without fallback): run `ah doctor` locally for details";
+    }
+    const allFiltered = /^共 (\d+) 项但全部被过滤，请在本机修复后重试$/.exec(detail);
+    if (allFiltered) {
+      return `T3 trusted folders list invalid (fail-closed, exposing [] without fallback): all ${allFiltered[1]} entries were filtered out; fix locally and retry`;
+    }
+    return `T3 trusted folders list error (fail-closed): ${detail}`;
   }
   m = /^Worker ([\s\S]+?) 的 workspace_root 配置已被 T3 可信文件夹清单覆盖忽略/.exec(trimmed);
   if (m) return `workspace_root for worker ${m[1].replace(/、/g, ", ")} is overridden by T3 trusted folders list`;
@@ -958,12 +1018,20 @@ function localizeZhDoctorMessage(trimmed, original) {
     return "Local daemon is not running (run `ah service` or `ah daemon` to run in background)";
   }
 
+  m = /^自启服务（([^）]+)）指向的 Node 二进制已不存在；请在本机运行 ah service 刷新$/.exec(trimmed);
+  if (m) return `Autostart service (${m[1]}) points to missing Node binary; re-run \`ah service\` locally to refresh`;
   m = /^自启服务（([^）]+)）指向的 Node 二进制已不存在:\s*([^；]+)/.exec(trimmed);
   if (m) return `Autostart service (${m[1]}) points to missing Node binary: ${m[2].replace("(未解析)", "(unresolved)")}; re-run \`ah service\``;
+  m = /^自启服务（([^）]+)）仍使用易失的版本化 Node 路径；建议在本机运行 ah service 刷新为稳定路径$/.exec(trimmed);
+  if (m) return `Autostart service (${m[1]}) uses a versioned Node path; re-run \`ah service\` locally to switch to a stable path`;
   m = /^自启服务（([^）]+)）仍使用易失的版本化 Node 路径:\s*([^；]+)/.exec(trimmed);
   if (m) return `Autostart service (${m[1]}) uses a versioned Node path: ${m[2]}; re-run \`ah service\` to switch to a stable path`;
+  m = /^自启服务（([^）]+)）使用版本管理器 Node 路径（当前未找到稳定软链入口）；切换或清理该 Node 版本后请在本机重新运行 ah service$/.exec(trimmed);
+  if (m) return `Autostart service (${m[1]}) uses a version-manager Node path (no stable symlink found); re-run \`ah service\` locally after switching Node versions`;
   m = /^自启服务（([^）]+)）使用版本管理器 Node 路径:\s*([^（]+)/.exec(trimmed);
   if (m) return `Autostart service (${m[1]}) uses a version-manager Node path: ${m[2]} (no stable symlink found)`;
+  m = /^自启服务（([^）]+)）Node 路径稳定$/.exec(trimmed);
+  if (m) return `Autostart service (${m[1]}) Node path is stable`;
   m = /^自启服务（([^）]+)）Node 路径稳定:\s*([\s\S]+)$/.exec(trimmed);
   if (m) return `Autostart service (${m[1]}) Node path is stable: ${m[2]}`;
 
@@ -971,8 +1039,8 @@ function localizeZhDoctorMessage(trimmed, original) {
   if (m) return `Hub health probe reachable: ${m[1]}`;
   m = /^Hub 探针返回 HTTP (\d+):\s*([\s\S]+)$/.exec(trimmed);
   if (m) return `Hub probe returned HTTP ${m[1]}: ${m[2]}`;
-  m = /^Hub 暂不可达 \(([^)]+)\):\s*([\s\S]+)$/.exec(trimmed);
-  if (m) return `Hub currently unreachable (${m[1]}): ${m[2]}`;
+  m = /^Hub 暂不可达 \(([^)]+)\)(?::\s*([\s\S]+))?$/.exec(trimmed);
+  if (m) return m[2] ? `Hub currently unreachable (${m[1]}): ${m[2]}` : `Hub currently unreachable (${m[1]})`;
 
   return original;
 }

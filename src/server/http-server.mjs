@@ -121,6 +121,7 @@ export function startHubHttpServer({
   env = process.env,
   processEnv = process.env,
   envResolver = null,
+  refreshLocalCapabilities = null,
   localNodeOpts = null,
   logger = console,
 } = {}) {
@@ -216,6 +217,7 @@ export function startHubHttpServer({
       env,
       processEnv,
       envResolver,
+      refreshLocalCapabilities,
       issueLoopbackLoginCode: loopbackLogin.issue,
       getListeningPort,
     };

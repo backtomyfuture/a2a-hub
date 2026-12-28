@@ -161,9 +161,20 @@ export function serializeController(row, extra = {}) {
   };
 }
 
+export const REPLAY_GUARD_PROGRESS_KEY = "_replay_guard";
+
+// 剥离仅限服务端内部持久化使用的 progress_json 私有字段，防止任何读接口或心跳响应泄露。
+export function stripPrivateProgressKeys(progress) {
+  if (!progress || typeof progress !== "object" || Array.isArray(progress)) return progress;
+  if (!Object.prototype.hasOwnProperty.call(progress, REPLAY_GUARD_PROGRESS_KEY)) return progress;
+  const copy = { ...progress };
+  delete copy[REPLAY_GUARD_PROGRESS_KEY];
+  return copy;
+}
+
 export function serializeTask(row) {
   if (!row) return null;
-  const progress = parseJson(row.progress_json, {});
+  const progress = stripPrivateProgressKeys(parseJson(row.progress_json, {}));
   const receipt = row.receipt_json ? parseJson(row.receipt_json, null) : null;
   const schemaValidation =
     (receipt?.schema_validation && typeof receipt.schema_validation === "object" ? receipt.schema_validation : null) ||
@@ -234,6 +245,8 @@ export const TASK_SUMMARY_SELECT_COLS = `
   CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_class') ELSE NULL END AS receipt_error_class,
   CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_provider') ELSE NULL END AS receipt_error_provider,
   CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.reset_at') ELSE NULL END AS receipt_reset_at,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.replay_guarded') ELSE NULL END AS receipt_replay_guarded,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.may_have_executed') ELSE NULL END AS receipt_may_have_executed,
   CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.stage') ELSE NULL END AS progress_stage,
   CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.detail') ELSE NULL END AS progress_detail,
   CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.message') ELSE NULL END AS progress_message,
@@ -257,13 +270,19 @@ export function serializeTaskSummary(row) {
       receipt = { summary: String(parsedReceipt?.summary || "") };
     }
     const errClass = String(row.receipt_error_class ?? parsedReceipt?.meta?.error_class ?? "").trim();
-    if (errClass) {
+    const rawReplayGuarded = row.receipt_replay_guarded ?? parsedReceipt?.meta?.replay_guarded;
+    const rawMayHaveExecuted = row.receipt_may_have_executed ?? parsedReceipt?.meta?.may_have_executed;
+    const replayGuarded = rawReplayGuarded === true || rawReplayGuarded === 1;
+    const mayHaveExecuted = rawMayHaveExecuted === true || rawMayHaveExecuted === 1;
+    if (errClass || replayGuarded || mayHaveExecuted) {
       const errProvider = String(row.receipt_error_provider ?? parsedReceipt?.meta?.error_provider ?? "").trim();
       const resetAt = String(row.receipt_reset_at ?? parsedReceipt?.meta?.reset_at ?? "").trim();
       receipt.meta = {
-        error_class: errClass,
-        ...(errProvider ? { error_provider: errProvider } : {}),
-        ...(resetAt ? { reset_at: resetAt } : {}),
+        ...(errClass ? { error_class: errClass } : {}),
+        ...(errClass && errProvider ? { error_provider: errProvider } : {}),
+        ...(errClass && resetAt ? { reset_at: resetAt } : {}),
+        ...(replayGuarded ? { replay_guarded: true } : {}),
+        ...(mayHaveExecuted ? { may_have_executed: true } : {}),
       };
     }
   }

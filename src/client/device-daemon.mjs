@@ -26,7 +26,6 @@ import {
   readEnvFileCached,
   resolveClientToken,
   resolveSpecBinary,
-  resolveT3TranscriptExcerptsEnabled,
   resolveWorkerOutputMode,
   resolveWorkerSchemaRepairConfig,
   resolveWorkerSteerMode,
@@ -39,7 +38,7 @@ import {
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
-import { buildProcEnv, DEFAULT_MAX_LINE_BYTES, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import { buildProcEnv, buildSpawnSpec, DEFAULT_MAX_LINE_BYTES, parseDirectPosixCommand, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
 import { parseImessageWakeTargets, validateImessageTarget } from "../core/wake-channels.mjs";
 import {
   formatScriptInputsPreview,
@@ -50,10 +49,19 @@ import {
   scriptRequiresApproval,
 } from "../core/script-worker.mjs";
 import {
+  CATALOG_MODES,
+  capabilityCardFromFiles,
   capabilityCardFromProbe,
-  isNonEmptyCapabilityCard,
+  isExplicitCapabilityCard,
+  normalizeCatalogMode,
 } from "../core/capability-card.mjs";
-import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
+import {
+  readT3CapabilityCard,
+  resolveTranscriptExcerptsEnabled,
+  resolveTranscriptExcerptsSource,
+  supportsTranscriptExcerpts,
+  TRANSCRIPT_EXCERPTS_SOURCES,
+} from "../core/cli-catalog.mjs";
 import {
   inspectT3McpStatus,
   invalidateT3McpCredential,
@@ -62,6 +70,29 @@ import {
   t3ServerRuntimePath,
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
+import {
+  CODEX_APP_SERVER_PROTOCOL,
+  createCodexAppServerAdapter,
+  probeCodexAppServerModels,
+  resolveCodexAppServerPolicy,
+} from "../core/codex-app-server-transport.mjs";
+import {
+  CLAUDE_STREAM_PROTOCOL,
+  createClaudeStreamAdapter,
+  resolveClaudeStreamEligibility,
+} from "../core/claude-stream-transport.mjs";
+import {
+  addFinalCompareKeys,
+  createEchoExclusionMatcher,
+  createStreamTranscriptCollector,
+  normalizeServerMilestoneItems,
+  RUNTIME_TRANSCRIPT_WORKING_MAX_ITEMS,
+  sanitizeMilestoneForWire,
+  sanitizeSafeProgressCounts,
+  sanitizeTranscriptText,
+  sha256Hex,
+  truncateWithoutSplittingRedacted,
+} from "../core/runtime-transcript.mjs";
 import {
   extractT3TranscriptExcerpts,
   T3_TRANSCRIPT_BATCH_MAX_BYTES,
@@ -78,6 +109,9 @@ import {
 } from "../core/failure-classify.mjs";
 import {
   checkNativeReceiptSchemaCompatibility,
+  checkVerifiedCliVersion,
+  CLAUDE_VERIFIED_MIN_VERSION,
+  CODEX_VERIFIED_MIN_VERSION,
   extractStructuredReceiptFromText,
   isNativeSchemaDisabled,
   normalizeReceiptSchema,
@@ -119,10 +153,22 @@ import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
 import {
   mutateWorkersJson,
   patchNodeAppEnv,
+  pickCliDirEnv,
   readNodeAppEnvState,
+  resolveEffectiveCliEnv,
   resolveImessageWakeEnabled,
+  resolveNativeClaudeEnabled,
+  resolveNativeCodexEnabled,
   resolveRemoteDeviceSettingsWithSource,
 } from "../core/node-config.mjs";
+import {
+  createOneShotCliAdapter,
+  createT3McpAdapter,
+  createWarmPoolAdapter,
+  normalizeActualExecutionMode,
+  normalizeActualSteerMode,
+  startExecution,
+} from "../core/runtime-execution.mjs";
 import {
   acquireGitWorktree,
   isT3Worker,
@@ -164,6 +210,369 @@ const DEFAULT_PROBE_BACKOFF_SCHEDULE_MS = [
   24 * 3600_000,
 ];
 const DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS = 60_000;
+const DEFAULT_REPLAY_GUARD_RETRY_DELAYS_MS = [500, 1500];
+const PRE_SPAWN_WARM_SKIP_REASONS = new Set([
+  "warm_pool_disabled",
+  "unsupported_warm_protocol",
+  "worktree_isolation_requires_cold",
+  "receipt_schema_requires_cold",
+  "missing_context_id_for_stateful_warm",
+  "empty_warm_command",
+  "warm_pool_saturated",
+]);
+const FORBIDDEN_REPAIR_PERMISSION_MODES = new Set([
+  "bypasspermissions",
+  "acceptedits",
+  "dontask",
+  "auto",
+]);
+const FORBIDDEN_REPAIR_WRAPPER_BASES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "cmd",
+  "powershell",
+  "pwsh",
+  "env",
+  "npx",
+  "bunx",
+  "npm",
+  "pnpm",
+  "yarn",
+  "pnpx",
+  "bun",
+  "deno",
+  "command",
+  "exec",
+  "eval",
+  "nohup",
+  "timeout",
+  "sudo",
+  "su",
+  "doas",
+  "xargs",
+  "nice",
+  "stdbuf",
+  "time",
+  "source",
+  ".",
+]);
+const REPAIR_SHELL_BUILTINS = new Set([
+  ".", ":", "[", "[[", "alias", "bg", "break", "builtin", "call", "case", "cd", "command",
+  "continue", "coproc", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit",
+  "export", "fg", "fi", "for", "function", "getopts", "goto", "hash", "if", "in", "jobs",
+  "local", "read", "readonly", "rem", "return", "select", "set", "shift", "source", "start",
+  "then", "time", "trap", "type", "typeset", "ulimit", "umask", "unalias", "unset", "until",
+  "wait", "while",
+]);
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const NODE_RUNTIME_NO_VALUE_OPTS = new Set([
+  "--no-warnings",
+  "--no-deprecation",
+]);
+const WIN_UNQUOTED_META_RE = /[|&;><$`*?(){}\[\]\n\r#~!%^]/;
+const WIN_DQUOTE_META_RE = /[$`!\n\r%^]/;
+const WIN_SQUOTE_META_RE = /[|&;><%^\n\r]/;
+const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:$/;
+const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WIN_POSIX_ABS_PATH_RE = /^\/(?!\/)[A-Za-z0-9._/+-]+$/;
+const WIN_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
+const REPAIR_PLACEHOLDER_TOKEN_RE = /(^|[\s='"])\{(bin|session|prompt_file|prompt|model|cwd)\}(?=$|[\s'"])/g;
+const FORBIDDEN_CODEX_CONFIG_RE = /(?:sandbox_mode|sandbox|approval_policy|ask_for_approval)/i;
+
+function normalizeRepairSpecBase(specKey) {
+  const lower = String(specKey || "").trim().toLowerCase();
+  return lower === "claude-code" ? "claude" : lower;
+}
+
+function stripRepairTargetExtLower(tok) {
+  const base = String(tok || "").split(/[\\/]/).pop() || "";
+  const lower = base.replace(/\.(?:exe|cmd|bat|ps1|mjs|cjs|js|ts|mts|cts)$/i, "").toLowerCase();
+  return lower === "claude-code" ? "claude" : lower;
+}
+
+function makeUniqueRepairSentinel(raw, label) {
+  let token = `__AH_REPAIR_TPL_${label}__`;
+  while (raw.includes(token)) token += "_X";
+  return token;
+}
+
+// Windows 单遍严格词法分词器：与 splitCommandLine/CommandLineToArgvW 保持零失步。
+// 单引号按字面保留（拒绝 cmd.exe 元字符及 \'、\"、\\ 转义失步）；双引号拒绝 $/`/!/%/^/换行、\" 与 \\；
+// 引号外拒绝非 ASCII 空白、壳元字符、裸 VAR=VAL、壳内建与非盘符路径的反斜杠（含 UNC \\）。
+function parseStrictWindowsCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return null;
+
+  const parts = [];
+  let current = "";
+  let hasToken = false;
+  let inQuotes = false;
+  let quoteChar = "";
+  let tokenInWinPath = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (!inQuotes) {
+      if (ch === " " || ch === "\t") {
+        if (hasToken || current.length > 0) {
+          parts.push(current);
+          current = "";
+          hasToken = false;
+        }
+        tokenInWinPath = false;
+        continue;
+      }
+      if (/\s/.test(ch)) return null;
+      if (ch === "'" || ch === '"') {
+        inQuotes = true;
+        quoteChar = ch;
+        hasToken = true;
+        continue;
+      }
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (!next || /\s/.test(next) || next === "'" || next === '"') return null;
+        if (tokenInWinPath) {
+          if (next === "\\") return null;
+          current += ch;
+          hasToken = true;
+          continue;
+        }
+        const seg = current.slice(current.lastIndexOf("=") + 1);
+        if (WIN_DRIVE_PREFIX_RE.test(seg)) {
+          if (next === "\\") return null;
+          tokenInWinPath = true;
+          current += ch;
+          hasToken = true;
+          continue;
+        }
+        return null;
+      }
+      if (WIN_UNQUOTED_META_RE.test(ch)) return null;
+      if (ch === "=") tokenInWinPath = false;
+      current += ch;
+      hasToken = true;
+    } else if (quoteChar === "'") {
+      if (ch === "'") {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (WIN_SQUOTE_META_RE.test(ch)) return null;
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (next === "'" || next === '"' || next === "\\") return null;
+      }
+      current += ch;
+    } else {
+      if (ch === '"') {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (WIN_DQUOTE_META_RE.test(ch)) return null;
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (next === '"' || next === "\\") return null;
+      }
+      current += ch;
+    }
+  }
+  if (inQuotes) return null;
+  if (hasToken || current.length > 0) parts.push(current);
+  if (!parts.length) return null;
+
+  const bin = parts[0];
+  if (!bin || bin.startsWith("~") || ENV_ASSIGN_RE.test(bin)) return null;
+  if (REPAIR_SHELL_BUILTINS.has(bin.toLowerCase())) return null;
+  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_POSIX_ABS_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
+  return { file: bin, args: parts.slice(1) };
+}
+
+// 受保护轮次下的 repair_command 严格参数校验：
+// POSIX 复用 runDetachedCommand 唯一权威的 parseDirectPosixCommand 零壳分词器，彻底消除校验与执行词法分叉；
+// Windows 使用等价严格单遍分词器；渲染态禁止占位符替换，保证与实际直跑 argv 100% 一致。
+export function isSafeReplayGuardedRepairCommand(
+  command,
+  { specKey = "", platform = process.platform, isRendered = false } = {}
+) {
+  const raw = String(command || "").trim();
+  if (!raw) return false;
+
+  let binSentinel = "";
+  let argSentinel = "";
+  let parseInput = raw;
+  if (!isRendered) {
+    binSentinel = makeUniqueRepairSentinel(raw, "BIN");
+    argSentinel = makeUniqueRepairSentinel(raw, "ARG");
+    parseInput = raw.replace(REPAIR_PLACEHOLDER_TOKEN_RE, (_m, prefix, name) =>
+      `${prefix}${name === "bin" ? binSentinel : argSentinel}`
+    );
+  }
+
+  const parsed = platform === "win32"
+    ? parseStrictWindowsCommand(parseInput)
+    : parseDirectPosixCommand(parseInput);
+  if (!parsed) return false;
+
+  const exeTok = String(parsed.file || "");
+  const args = parsed.args;
+  if (!exeTok || (argSentinel && exeTok === argSentinel)) return false;
+
+  const canonicalSpecKey = normalizeRepairSpecBase(specKey);
+  const isBinPlaceholder = Boolean(binSentinel && exeTok === binSentinel);
+  let targetBase = isBinPlaceholder ? canonicalSpecKey : stripRepairTargetExtLower(exeTok);
+  if (FORBIDDEN_REPAIR_WRAPPER_BASES.has(targetBase)) return false;
+
+  let argsStartIdx = 0;
+  if (targetBase === "node") {
+    let scriptIdx = -1;
+    for (let j = 0; j < args.length; j += 1) {
+      const arg = String(args[j] ?? "");
+      if (arg.startsWith("-")) {
+        if (!NODE_RUNTIME_NO_VALUE_OPTS.has(arg)) return false;
+        continue;
+      }
+      scriptIdx = j;
+      break;
+    }
+    if (scriptIdx < 0) return false;
+    const scriptTok = String(args[scriptIdx] ?? "");
+    if (
+      !scriptTok ||
+      scriptTok.startsWith("-") ||
+      ENV_ASSIGN_RE.test(scriptTok) ||
+      (argSentinel && scriptTok === argSentinel) ||
+      scriptTok.includes("@")
+    ) {
+      return false;
+    }
+    const isScriptBinPlaceholder = Boolean(binSentinel && scriptTok === binSentinel);
+    const scriptBase = isScriptBinPlaceholder ? canonicalSpecKey : stripRepairTargetExtLower(scriptTok);
+    if (scriptBase === "node" || FORBIDDEN_REPAIR_WRAPPER_BASES.has(scriptBase)) return false;
+    if (scriptBase === "claude" || scriptBase === "codex") {
+      targetBase = scriptBase;
+    }
+    argsStartIdx = scriptIdx + 1;
+  }
+
+  let hasExplicitReadOnlySandbox = false;
+  let hasExplicitClaudeToolsDisabled = false;
+  for (let i = argsStartIdx; i < args.length; i += 1) {
+    const tok = String(args[i] ?? "");
+    const eqIdx = tok.indexOf("=");
+    const flag = eqIdx >= 0 ? tok.slice(0, eqIdx) : tok;
+    const flagLower = flag.toLowerCase();
+    const hasInlineVal = eqIdx >= 0;
+    const inlineVal = hasInlineVal ? tok.slice(eqIdx + 1) : "";
+
+    if ((flagLower.startsWith("--") && flagLower.includes("dangerously")) || flagLower === "--yolo" || flagLower === "--full-auto") {
+      return false;
+    }
+    if (flagLower === "--allowedtools" || flagLower === "--allowed-tools") {
+      return false;
+    }
+    if (
+      flagLower === "--config" ||
+      (targetBase !== "claude" && (flag === "-c" || (flag.startsWith("-c") && !flag.startsWith("--") && flag.length > 2)))
+    ) {
+      let val;
+      if (flag.startsWith("-c") && !flag.startsWith("--") && flag.length > 2) {
+        val = tok.slice(2);
+      } else if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (FORBIDDEN_CODEX_CONFIG_RE.test(val)) return false;
+      continue;
+    }
+    if (flagLower === "--sandbox" || flagLower === "-s") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (val.trim().toLowerCase() !== "read-only") return false;
+      hasExplicitReadOnlySandbox = true;
+      continue;
+    }
+    if (flagLower.startsWith("-s") && !flagLower.startsWith("--") && flagLower.length > 2) {
+      const shortVal = tok.slice(2).trim().toLowerCase();
+      if (shortVal !== "read-only") return false;
+      hasExplicitReadOnlySandbox = true;
+      continue;
+    }
+    if (flagLower === "--ask-for-approval" || flagLower === "-a") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (val.trim().toLowerCase() === "never") return false;
+      continue;
+    }
+    if (flagLower.startsWith("-a") && !flagLower.startsWith("--") && flagLower.length > 2) {
+      const shortVal = tok.slice(2).trim().toLowerCase();
+      if (shortVal === "never") return false;
+      continue;
+    }
+    if (flagLower === "--permission-mode") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        val = String(args[i + 1] ?? "");
+        i += 1;
+      }
+      if (FORBIDDEN_REPAIR_PERMISSION_MODES.has(val.trim().toLowerCase())) return false;
+      continue;
+    }
+    if (flagLower === "--no-tools") {
+      hasExplicitClaudeToolsDisabled = true;
+      continue;
+    }
+    if (flagLower === "--tools") {
+      let val;
+      if (hasInlineVal) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return false;
+        const nextTok = String(args[i + 1] ?? "");
+        if (nextTok.startsWith("-")) return false;
+        val = nextTok;
+        i += 1;
+      }
+      if (val.trim() === "") {
+        hasExplicitClaudeToolsDisabled = true;
+      } else if (targetBase === "claude") {
+        return false;
+      }
+      continue;
+    }
+  }
+
+  if (targetBase === "claude") {
+    return hasExplicitClaudeToolsDisabled;
+  }
+  if (targetBase === "codex") {
+    return hasExplicitReadOnlySandbox;
+  }
+  return true;
+}
 const RECOVERY_RING_MAX_BYTES = 64 * 1024;
 const GIT_STATUS_TIMEOUT_MS = 2000;
 const GIT_STATUS_MAX_LINES = 50;
@@ -634,6 +1043,16 @@ function createT3PulseController({
   };
 }
 
+// 原生适配器接收完整的子进程环境。保留本机 CLI 的登录目录、代理与 PATH，
+// Hub 私有变量不继承，任务标识只能来自本轮装配。
+function nativeTaskEnv(cliEnv, taskEnv) {
+  const env = { ...cliEnv };
+  for (const key of Object.keys(env)) {
+    if (/^AH_/i.test(key)) delete env[key];
+  }
+  return Object.assign(env, taskEnv);
+}
+
 function extractBinFromCommand(command) {
   return extractLeadingCommandToken(command)?.value || "";
 }
@@ -660,11 +1079,14 @@ function normalizeProbeResult(raw) {
     const authoritative = raw.authoritative !== undefined
       ? Boolean(raw.authoritative && (models.length > 0 || catalog.length > 0))
       : models.length > 0 || catalog.length > 0;
+    const explicitMode = normalizeCatalogMode(raw.catalog_mode);
+    const catalogMode = explicitMode || (authoritative ? "authoritative" : "");
     return {
       models,
       model_catalog: catalog,
       detected_model: String(raw.detected_model || "").trim(),
       authoritative,
+      ...(catalogMode ? { catalog_mode: catalogMode } : {}),
     };
   }
   return { models: [], model_catalog: [], detected_model: "", authoritative: false };
@@ -768,8 +1190,9 @@ export class DeviceDaemon {
     probeDegradeThreshold = PROBE_DEGRADE_FAILURE_THRESHOLD,
     probeBackoffScheduleMs = DEFAULT_PROBE_BACKOFF_SCHEDULE_MS,
     reconnectSyncMinIntervalMs = DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS,
+    replayGuardRetryDelaysMs = undefined,
     probeModelsFn = probeCliModelCatalog,
-    probeCliVersionFn = probeCliVersion,
+    probeCliVersionFn = undefined,
     inspectT3ThreadFn = undefined,
     t3PulseIntervalMs = undefined,
     ensureT3ProjectFn = undefined,
@@ -784,11 +1207,15 @@ export class DeviceDaemon {
     imessageWakeEnabled = undefined,
     imessageSenderFn = sendMacImessage,
     collectDoctorReportFn = undefined,
+    probeLoginFn = undefined,
     warmPool = null,
     maxWarmWorkers = 4,
     warmIdleTtlMs = 5 * 60_000,
     fetchImpl = globalThis.fetch,
     t3McpTransportFactory = createT3McpTransport,
+    codexAppServerTransportFactory = createCodexAppServerAdapter,
+    claudeStreamTransportFactory = createClaudeStreamAdapter,
+    probeCodexAppServerModelsFn = undefined,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -832,7 +1259,11 @@ export class DeviceDaemon {
         : DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS;
     this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
     this.probeCliVersionFn = typeof probeCliVersionFn === "function" ? probeCliVersionFn : probeCliVersion;
+    this._hasCustomProbeCliVersionFn = typeof probeCliVersionFn === "function";
     this._cliVersionCache = new Map();
+    this.probeCodexAppServerModelsFn =
+      typeof probeCodexAppServerModelsFn === "function" ? probeCodexAppServerModelsFn : probeCodexAppServerModels;
+    this._hasCustomProbeCodexModelsFn = typeof probeCodexAppServerModelsFn === "function";
     this.collectGitChangesFn = typeof collectGitChangesFn === "function" ? collectGitChangesFn : null;
     this.inspectT3ThreadFn =
       inspectT3ThreadFn !== undefined
@@ -848,6 +1279,10 @@ export class DeviceDaemon {
     this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
     this.t3McpTransportFactory =
       typeof t3McpTransportFactory === "function" ? t3McpTransportFactory : createT3McpTransport;
+    this.codexAppServerTransportFactory =
+      typeof codexAppServerTransportFactory === "function" ? codexAppServerTransportFactory : createCodexAppServerAdapter;
+    this.claudeStreamTransportFactory =
+      typeof claudeStreamTransportFactory === "function" ? claudeStreamTransportFactory : createClaudeStreamAdapter;
     this.logger = logger;
     // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
     // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
@@ -855,7 +1290,10 @@ export class DeviceDaemon {
     this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
     this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
+    // 未显式注入时，仅真实 runner 默认执行内置 CLI 登录探测，避免单测误调本机真实 CLI。
+    this.probeLoginFn = probeLoginFn;
     this._appEnvInitialized = false;
+    this._lastCliDirEnvSig = "";
     this._refreshAppEnvState();
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
     this._lastSettingsApply = null;
@@ -884,6 +1322,13 @@ export class DeviceDaemon {
     this._lastSyncedPayloadJson = "";
     this._probedCapabilities = new Map();
     this._capabilityCards = new Map();
+    this._transientCardErrorKeys = new Set();
+    this._codexCacheRetryCounts = new Map();
+    this._hubSupportsCatalogMode = null;
+    this._warnedOldHubCatalogMode = false;
+    this._hubSupportsReplayGuard = null;
+    this._warnedOldHubReplayGuard = false;
+    this._replayGuardRetryDelaysMs = Array.isArray(replayGuardRetryDelaysMs) ? replayGuardRetryDelaysMs : null;
     this._probeFailCounts = new Map();
     this._probeNextAllowedAt = new Map();
     this._probeDegradedKeys = new Set();
@@ -900,6 +1345,13 @@ export class DeviceDaemon {
     this._taskAbort = new AbortController();
     this._transcriptAbort = new AbortController();
     this._transcriptUploads = new Set();
+    this._streamTranscriptUploadChain = Promise.resolve();
+    this._pendingStreamTranscriptUploads = 0;
+    this._workerTranscriptStoppers = new Map(); // workerKey -> Set<() => void>
+    this._lastTranscriptEnabledByKey = new Map();
+    for (const w of this.workers) {
+      if (w?.key) this._lastTranscriptEnabledByKey.set(w.key, resolveTranscriptExcerptsEnabled(w));
+    }
     this._maintenanceTimer = null;
     this._modelProbeTimer = null;
     this._configWatchTimer = null;
@@ -909,6 +1361,8 @@ export class DeviceDaemon {
     this._pendingConfigForceSync = false;
     this._pendingConfigProbeReason = "";
     this._pendingConfigWorkerKeys = new Set();
+    this._pendingCodexVersionProbe = false;
+    this._pendingClaudeVersionProbe = false;
     // 单实例本机 Loopback 上报代理：仅向冷执行 CLI 子进程下发降权短效 token，绝不暴露 claim_token。
     this._reportServer = null;
     this._reportUrl = "";
@@ -917,11 +1371,57 @@ export class DeviceDaemon {
     this._t3McpForcedInvalid = false;
   }
 
+  _isReplayProtectedWorker(worker, commandTemplate = "", { cliSpec = null, specKey = "" } = {}) {
+    if (!worker || typeof worker !== "object") return false;
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    const key = String(specKey || spec?.key || worker.platform || worker.key || "").trim().toLowerCase();
+    if (key !== "claude" && key !== "codex") return false;
+    const match = isStandardBuiltinWorkerTemplate(worker, {
+      commandTemplate: commandTemplate || worker.command || "",
+      cliSpec: spec,
+      platform: this.platform,
+    });
+    return Boolean(match.matched && !match.isLegacy);
+  }
+
+  // PR 6/7 原生双向通道接点：仅在 Hub 显式声明 replay_guard 能力后才允许启用受保护的原生执行。
+  _canUseProtectedNativeExecution() {
+    return this._hubSupportsReplayGuard === true;
+  }
+
+  _warnOldHubReplayGuardOnce() {
+    if (this._warnedOldHubReplayGuard) return;
+    this._warnedOldHubReplayGuard = true;
+    this.logger.warn?.(
+      "[device-daemon] 当前 Hub 版本较旧，不支持断线防重放保护（hub_capabilities.replay_guard）。内置 Claude/Codex 将保持旧版兼容执行模式且不启用原生双向通道；网络中断或租约过期后仍可能触发自动重排，请先升级 Hub。"
+    );
+  }
+
+  _effectiveCliEnv() {
+    return resolveEffectiveCliEnv(this.configDir, this.env);
+  }
+
+  getCapabilityCardSnapshot() {
+    const out = new Map();
+    for (const w of this.workers) {
+      if (!w || !w.key) continue;
+      const card = this._capabilityCards.get(w.key);
+      const isT3 = isT3Worker(w);
+      const transient = this._transientCardErrorKeys.has(w.key);
+      const included = !transient && isExplicitCapabilityCard(card, { isT3 });
+      out.set(w.key, {
+        included,
+        count: included && Array.isArray(card?.models) ? card.models.length : 0,
+      });
+    }
+    return out;
+  }
+
   _inspectT3Mcp(worker = null) {
     return inspectT3McpStatus({
       configDir: this.configDir,
       homeDir: this.homeDir,
-      env: this.env,
+      env: this._effectiveCliEnv(),
       worker,
       fsImpl: this.fsImpl,
     });
@@ -932,22 +1432,206 @@ export class DeviceDaemon {
     try {
       // 只作废被拒实例的凭据；无法确定实例时作废全部，宁可降级也不误报 native。
       const baseDir = worker
-        ? resolveT3BaseDir({ worker, homeDir: this.homeDir, env: this.env })
+        ? resolveT3BaseDir({ worker, homeDir: this.homeDir, env: this._effectiveCliEnv() })
         : "";
       invalidateT3McpCredential(this.configDir, { fsImpl: this.fsImpl, baseDir });
     } catch {}
+  }
+
+  _resolveCodexBinary(worker, cliSpec = null, cliEnv = null) {
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const cmdParts = extractLeadingCommandToken(worker?.command || "");
+    const rawBinTok = cmdParts?.value || "";
+    let resolvedBin = rawBinTok === "{bin}" || !rawBinTok
+      ? ((spec && resolveSpecBinary(spec, (name) => whichBinary(name, { env: effEnv, homeDir: this.homeDir, platform: this.platform, fsImpl: this.fsImpl }))) || "")
+      : rawBinTok;
+    if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
+      resolvedBin =
+        whichBinary(resolvedBin, {
+          env: effEnv,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+        }) || resolvedBin;
+    }
+    return resolvedBin || "";
+  }
+
+  _resolveWorkerProbeCwd(worker, cliEnv = null) {
+    const spec = resolveWorkerCliSpec(worker);
+    const expandedCwd = worker?.cwd
+      ? expandWorkerCwdPath(worker.cwd, { homeDir: this.homeDir, specKey: spec?.key || worker?.platform || worker?.key || "" })
+      : "";
+    try {
+      if (expandedCwd && this.fsImpl.existsSync(expandedCwd)) return expandedCwd;
+    } catch {}
+    return this.homeDir || os.homedir();
+  }
+
+  _cliVersionCacheKey(resolvedBin) {
+    if (!resolvedBin) return "";
+    try {
+      const st = this.fsImpl.statSync(resolvedBin);
+      return `${resolvedBin}\0${st.mtimeMs}\0${st.size}`;
+    } catch {
+      return resolvedBin;
+    }
+  }
+
+  _getCachedCliVersion(resolvedBin) {
+    const cached = this._cliVersionCache.get(resolvedBin);
+    return cached && cached.key === this._cliVersionCacheKey(resolvedBin) ? cached.version : "";
+  }
+
+  async _probeAndCacheCliVersion(resolvedBin, { cliEnv = null, signal = null } = {}) {
+    if (!resolvedBin) return "";
+    const cacheKey = this._cliVersionCacheKey(resolvedBin);
+    const cached = this._cliVersionCache.get(resolvedBin);
+    if (cached?.key === cacheKey) return cached.version || cached.pending;
+    // 启动探测与首单可能并发，只启动一次 --version。同步读取方只看已完成的版本。
+    const pending = Promise.resolve()
+      .then(() => this.probeCliVersionFn(resolvedBin, { env: cliEnv || this._effectiveCliEnv(), signal }))
+      .then(value => String(value || "").trim())
+      .catch(() => "");
+    const entry = { key: cacheKey, version: "", pending };
+    this._cliVersionCache.set(resolvedBin, entry);
+    const probed = await pending;
+    if (this._cliVersionCache.get(resolvedBin) !== entry) return "";
+    if (probed && !signal?.aborted) {
+      entry.version = probed;
+      entry.pending = null;
+    } else {
+      this._cliVersionCache.delete(resolvedBin);
+    }
+    return probed;
+  }
+
+  _evaluateCodexAppServerSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
+    const deny = (reason, policy = null, binPath = "", version = "") => ({
+      ready: false,
+      reason,
+      policy,
+      binPath,
+      version,
+    });
+    if (!worker || typeof worker !== "object") return deny("invalid_worker");
+    if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
+    if (!this.nativeCodexEnabled) return deny("native_codex_disabled");
+    const explicitSteer = String(worker.steer_mode || "").trim().toLowerCase();
+    if (explicitSteer && explicitSteer !== "native") return deny("explicit_steer_override");
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    if (!spec || spec.key !== "codex") return deny("not_codex");
+    const builtinMatch = isStandardBuiltinWorkerTemplate(worker, {
+      commandTemplate: activeTpl || worker.command || "",
+      cliSpec: spec,
+      platform: this.platform,
+    });
+    if (!builtinMatch.matched || builtinMatch.isLegacy) {
+      return deny(builtinMatch.isLegacy ? "legacy_template" : "nonstandard_template");
+    }
+    const policy = resolveCodexAppServerPolicy(worker, { cliSpec: spec, platform: this.platform });
+    if (!policy.supported || !policy.isStandardBuiltin) {
+      return deny(policy.reason || "unsupported_policy", policy);
+    }
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const binPath = this._resolveCodexBinary(worker, spec, effEnv);
+    if (!binPath) return deny("missing_bin", policy);
+    const version = this._getCachedCliVersion(binPath);
+    const verCheck = checkVerifiedCliVersion("codex", version, CODEX_VERIFIED_MIN_VERSION);
+    if (!verCheck.ok) {
+      return deny(verCheck.reason, policy, binPath, version);
+    }
+    return {
+      ready: true,
+      reason: "ok",
+      policy,
+      binPath,
+      version: verCheck.cliVersion || version,
+    };
+  }
+
+  _evaluateClaudeStreamSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
+    const deny = (reason, eligibility = null, binPath = "", version = "") => ({
+      ready: false,
+      reason,
+      eligibility,
+      binPath,
+      version,
+    });
+    if (!worker || typeof worker !== "object") return deny("invalid_worker");
+    if (this.runner !== runDetachedCommand && this.claudeStreamTransportFactory === createClaudeStreamAdapter) {
+      return deny("custom_runner");
+    }
+    if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
+    if (!this.nativeClaudeEnabled) return deny("native_claude_disabled");
+    const explicitSteer = String(worker.steer_mode || "").trim().toLowerCase();
+    if (explicitSteer && explicitSteer !== "native") return deny("explicit_steer_override");
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    if (!spec || spec.key !== "claude") return deny("not_claude");
+    const eligibility = resolveClaudeStreamEligibility(
+      activeTpl ? { ...worker, command: activeTpl } : worker,
+      { cliSpec: spec, platform: this.platform }
+    );
+    if (!eligibility.supported) {
+      return deny(eligibility.reason || "unsupported_policy", eligibility);
+    }
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const binPath = this._resolveCodexBinary(worker, spec, effEnv);
+    if (!binPath) return deny("missing_bin", eligibility);
+    const version = this._getCachedCliVersion(binPath);
+    const verCheck = checkVerifiedCliVersion("claude", version, CLAUDE_VERIFIED_MIN_VERSION);
+    if (!verCheck.ok) {
+      return deny(verCheck.reason, eligibility, binPath, version);
+    }
+    return {
+      ready: true,
+      reason: "ok",
+      eligibility,
+      binPath,
+      version: verCheck.cliVersion || version,
+    };
   }
 
   getActiveTaskIds() {
     return [...this._activeTasks.keys()];
   }
 
+  _registerWorkerTranscriptStopper(workerKey, fn) {
+    const key = String(workerKey || "").trim();
+    if (!key || typeof fn !== "function") return () => {};
+    let bucket = this._workerTranscriptStoppers.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this._workerTranscriptStoppers.set(key, bucket);
+    }
+    bucket.add(fn);
+    return () => {
+      const cur = this._workerTranscriptStoppers.get(key);
+      if (!cur) return;
+      cur.delete(fn);
+      if (cur.size === 0) this._workerTranscriptStoppers.delete(key);
+    };
+  }
+
+  _stopTranscriptsForWorker(workerKey) {
+    const key = String(workerKey || "").trim();
+    if (!key) return;
+    const bucket = this._workerTranscriptStoppers.get(key);
+    if (!bucket || bucket.size === 0) return;
+    for (const stopFn of [...bucket]) {
+      try { stopFn(); } catch {}
+    }
+  }
+
   _isTranscriptEnabledForWorker(workerKey, fallbackWorker = null) {
     try {
-      this._loadWorkersIfChanged();
+      if (this._workersMtime > 0 || fs.existsSync(path.join(this.configDir, "workers.json"))) {
+        this._loadWorkersIfChanged();
+      }
     } catch {}
     const current = this.workers.find((w) => w && w.key === workerKey);
-    return resolveT3TranscriptExcerptsEnabled(current || fallbackWorker);
+    return resolveTranscriptExcerptsEnabled(current || fallbackWorker);
   }
 
   async flushTranscriptUploads() {
@@ -956,36 +1640,194 @@ export class DeviceDaemon {
   }
 
   // 终态回执确认后独立异步补写受限过程摘录：
-  // T3 Worker 默认开启（可显式设 save_transcript_excerpts: false 关闭）；MCP 复用已读/增量缓存结果，CLI 最多补 1 次 30 条只读查询（<=5s），
-  // 全程不延迟正式回执、续租或后续领单，任何异常仅记录不含凭据/正文的脱敏诊断。
+  // T3 Worker 默认开启（可显式设 save_transcript_excerpts: false 关闭），Claude Code / Codex 默认关闭；
+  // T3 MCP 复用已读/增量缓存结果、CLI 最多补 1 次 30 条只读查询（<=5s），Claude/Codex 直接消费本轮有界流快照；
+  // 全程不延迟正式回执、续租或后续领单，热关闭立即取消在途请求，任何异常仅记录不含凭据/正文的脱敏诊断。
   _scheduleTranscriptUpload({
     task,
     worker,
     grant,
     sessionId = "",
     mcpTranscriptRead = null,
+    streamTranscript = null,
+    unconfirmedMilestones = [],
+    abortedByToggle = false,
     allowedRunIds = [],
     finalReplyTexts = [],
     isCompleted = true,
     resumeAfterQuestion = false,
   } = {}) {
-    if (!task?.id || !worker || !isT3Worker(worker)) return;
+    if (!task?.id || !worker || !supportsTranscriptExcerpts(worker)) return;
+    if (abortedByToggle) return;
     if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
     if (!grant || typeof grant.token !== "string" || !grant.token.startsWith("ah_tr_")) return;
     if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
     if (this._transcriptAbort?.signal?.aborted) return;
 
+    const source = resolveTranscriptExcerptsSource(worker);
+    const isStreamSource = source === "claude" || source === "codex";
+    const uploadAbort = new AbortController();
+    const unregisterStopper = this._registerWorkerTranscriptStopper(worker.key, () => {
+      try { uploadAbort.abort(new Error("transcript_disabled")); } catch {}
+    });
+    const makeUploadSignal = () =>
+      this._transcriptAbort?.signal
+        ? AbortSignal.any([this._transcriptAbort.signal, uploadAbort.signal])
+        : uploadAbort.signal;
+
+    if (isStreamSource) {
+      if (!streamTranscript || streamTranscript.tainted) {
+        unregisterStopper();
+        return;
+      }
+      // 终态补写严格有界串行，防止慢网络堆积挂起请求或内存。
+      if (this._pendingStreamTranscriptUploads >= 16) {
+        unregisterStopper();
+        this.logger.warn?.(`[device-daemon] 过程摘录队列已满，跳过 (${task.id})`);
+        return;
+      }
+      this._pendingStreamTranscriptUploads += 1;
+      const runStreamJob = async () => {
+        try {
+          if (uploadAbort.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+          const maxItems = Math.min(T3_TRANSCRIPT_MAX_ITEMS, Math.max(1, Number(grant.max_items) || T3_TRANSCRIPT_MAX_ITEMS));
+          const maxChars = Math.min(T3_TRANSCRIPT_MAX_CHARS, Math.max(16, Number(grant.max_chars) || T3_TRANSCRIPT_MAX_CHARS));
+          const finalHashes = new Set();
+          for (const rawFinal of Array.isArray(finalReplyTexts) ? finalReplyTexts : []) {
+            addFinalCompareKeys(finalHashes, rawFinal, maxChars, 0);
+            if (maxChars !== T3_TRANSCRIPT_MAX_CHARS) {
+              addFinalCompareKeys(finalHashes, rawFinal, T3_TRANSCRIPT_MAX_CHARS, 0);
+            }
+          }
+          // 复用 normalizeServerMilestoneItems 将未确认安全里程碑转为与工作态相同 msg_key 的终态条目，
+          // 交由 Hub 依据 stable_key 与工作态行去重，零丢弃、零重复。
+          let milestonePartial = false;
+          const milestoneItems = [];
+          if (Array.isArray(unconfirmedMilestones) && unconfirmedMilestones.length > 0) {
+            const cappedMilestones = unconfirmedMilestones.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS);
+            if (unconfirmedMilestones.length > cappedMilestones.length) milestonePartial = true;
+            const normMs = normalizeServerMilestoneItems(cappedMilestones, {
+              maxItems: T3_TRANSCRIPT_WORKING_MAX_ITEMS,
+              maxChars,
+            });
+            if (normMs.ok) {
+              for (const ms of normMs.items) {
+                milestoneItems.push({
+                  text: ms.text,
+                  msg_key: ms.msg_key,
+                  has_source_time: Boolean(ms.has_source_time),
+                  ...(ms.source_time ? { source_time: ms.source_time } : {}),
+                });
+              }
+            }
+          }
+          const rawItems = Array.isArray(streamTranscript.items) ? streamTranscript.items : [];
+          const excerptItems = [];
+          for (const it of rawItems) {
+            if (!it || typeof it.text !== "string") continue;
+            const rawText = String(it.text);
+            const safeText = sanitizeTranscriptText(rawText, maxChars);
+            if (!safeText) continue;
+            if (
+              finalHashes.has(sha256Hex(rawText, 24)) ||
+              finalHashes.has(sha256Hex(safeText, 24))
+            ) {
+              continue;
+            }
+            const rawMsgKey = typeof it.msg_key === "string" ? it.msg_key.trim() : "";
+            const msgKey = rawMsgKey && /^[A-Za-z0-9:._-]{1,64}$/.test(rawMsgKey) && redactSensitiveText(rawMsgKey) === rawMsgKey
+              ? rawMsgKey
+              : `h:${sha256Hex(rawMsgKey || safeText, 24)}`;
+            excerptItems.push({
+              text: truncateWithoutSplittingRedacted(safeText, maxChars),
+              msg_key: msgKey,
+              has_source_time: Boolean(it.has_source_time),
+              ...(it.source_time ? { source_time: it.source_time } : {}),
+            });
+          }
+          const dedupedMilestones = [];
+          const dedupedExcerpts = [];
+          const seenKeys = new Set();
+          const seenTexts = new Set();
+          for (const it of milestoneItems) {
+            if (seenKeys.has(it.msg_key) || seenTexts.has(it.text)) continue;
+            seenKeys.add(it.msg_key);
+            seenTexts.add(it.text);
+            dedupedMilestones.push(it);
+          }
+          for (const it of excerptItems) {
+            if (seenKeys.has(it.msg_key) || seenTexts.has(it.text)) continue;
+            seenKeys.add(it.msg_key);
+            seenTexts.add(it.text);
+            dedupedExcerpts.push(it);
+          }
+          const keepMilestones = dedupedMilestones.slice(-maxItems);
+          const excerptBudget = Math.max(0, maxItems - keepMilestones.length);
+          const keepExcerpts = excerptBudget > 0 ? dedupedExcerpts.slice(-excerptBudget) : [];
+          const merged = [...keepMilestones, ...keepExcerpts].map((it, idx) => ({
+            ...it,
+            seq: idx,
+          }));
+          const isPartial = Boolean(
+            streamTranscript.partial ||
+            milestonePartial ||
+            dedupedMilestones.length > keepMilestones.length ||
+            dedupedExcerpts.length > keepExcerpts.length
+          );
+          if (!merged.length && !isPartial) return;
+          const trimmed = trimTranscriptBatchToBytes(
+            {
+              grant_token: grant.token,
+              items: merged,
+              partial: isPartial,
+            },
+            T3_TRANSCRIPT_BATCH_MAX_BYTES
+          );
+          if (!trimmed.items.length && !trimmed.partial) return;
+          await this.client.submitTranscriptExcerpts(task.id, {
+            grantToken: grant.token,
+            items: trimmed.items,
+            partial: trimmed.partial,
+            timeoutMs: 5000,
+            signal: makeUploadSignal(),
+          });
+        } catch (err) {
+          if (uploadAbort.signal.aborted) return;
+          const code = String(err?.code || err?.name || "upload_failed").slice(0, 64);
+          this.logger.warn?.(`[device-daemon] 过程摘录补写已跳过 (${task.id}): ${code}`);
+        } finally {
+          this._pendingStreamTranscriptUploads = Math.max(0, this._pendingStreamTranscriptUploads - 1);
+          unregisterStopper();
+        }
+      };
+      const job = this._streamTranscriptUploadChain.then(runStreamJob, runStreamJob);
+      this._streamTranscriptUploadChain = job;
+      this._transcriptUploads.add(job);
+      void job.finally(() => {
+        this._transcriptUploads.delete(job);
+      });
+      return;
+    }
+
     const cleanThreadId = String(mcpTranscriptRead?.threadId || sessionId || "").trim();
     const effectiveRunIds = Array.isArray(mcpTranscriptRead?.allowedRunIds)
       ? mcpTranscriptRead.allowedRunIds
       : (Array.isArray(allowedRunIds) ? allowedRunIds : []);
-    if (!effectiveRunIds.length) return;
+    if (!effectiveRunIds.length) {
+      unregisterStopper();
+      return;
+    }
     const effectiveCompleted = mcpTranscriptRead?.isCompleted !== undefined
       ? Boolean(mcpTranscriptRead.isCompleted)
       : Boolean(isCompleted);
     // CLI messages[] 无完成状态字段与可靠回答前边界：失败/中断或回答追问同 run 时跳过补读与上传。
-    if (!mcpTranscriptRead && (!effectiveCompleted || resumeAfterQuestion)) return;
+    if (!mcpTranscriptRead && (!effectiveCompleted || resumeAfterQuestion)) {
+      unregisterStopper();
+      return;
+    }
     if (!mcpTranscriptRead && (!cleanThreadId || !T3_SAFE_THREAD_ID_RE.test(cleanThreadId) || typeof this.inspectT3ThreadFn !== "function")) {
+      unregisterStopper();
       return;
     }
 
@@ -999,9 +1841,7 @@ export class DeviceDaemon {
             try { cliAbort.abort(new Error("transcript_cli_timeout")); } catch {}
           }, Math.min(T3_SHOW_TIMEOUT_MS, 5000));
           if (typeof cliTimer.unref === "function") cliTimer.unref();
-          const cliSignal = this._transcriptAbort?.signal
-            ? AbortSignal.any([this._transcriptAbort.signal, cliAbort.signal])
-            : cliAbort.signal;
+          const cliSignal = AbortSignal.any([makeUploadSignal(), cliAbort.signal]);
           try {
             const inspected = await this.inspectT3ThreadFn(worker, cleanThreadId, {
               signal: cliSignal,
@@ -1015,7 +1855,7 @@ export class DeviceDaemon {
             clearTimeout(cliTimer);
           }
         }
-        if (!readRes || this._transcriptAbort?.signal?.aborted) return;
+        if (!readRes || uploadAbort.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
         if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
 
         // 预算协商：兼容旧 Hub 返回的 10/240 grant，新 Hub 使用 30/500。
@@ -1037,7 +1877,7 @@ export class DeviceDaemon {
           maxItems,
           maxChars,
         });
-        if (this._transcriptAbort?.signal?.aborted || !this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+        if (uploadAbort.signal.aborted || this._transcriptAbort?.signal?.aborted || !this._isTranscriptEnabledForWorker(worker.key, worker)) return;
         const allowEmptyPartialNotice =
           extracted.items.length === 0 &&
           extracted.partial &&
@@ -1060,11 +1900,14 @@ export class DeviceDaemon {
           items: trimmed.items,
           partial: trimmed.partial,
           timeoutMs: 5000,
-          signal: this._transcriptAbort?.signal || null,
+          signal: makeUploadSignal(),
         });
       } catch (err) {
+        if (uploadAbort.signal.aborted) return;
         const code = String(err?.code || err?.name || "upload_failed").slice(0, 64);
         this.logger.warn?.(`[device-daemon] 过程摘录补写已跳过 (${task.id}): ${code}`);
+      } finally {
+        unregisterStopper();
       }
     })();
 
@@ -1262,7 +2105,21 @@ export class DeviceDaemon {
     // workers 为空时也要比较 mtime，否则每轮都判定“已变更”并重复同步，形成热循环
     if (mtime === this._workersMtime) return false;
     this._workersMtime = mtime;
-    this.workers = loadWorkersJson(this.configDir);
+    const prevEnabled = this._lastTranscriptEnabledByKey;
+    const nextWorkers = loadWorkersJson(this.configDir);
+    const nextEnabled = new Map();
+    for (const w of nextWorkers) {
+      if (w?.key) nextEnabled.set(w.key, resolveTranscriptExcerptsEnabled(w));
+    }
+    this.workers = nextWorkers;
+    this._lastTranscriptEnabledByKey = nextEnabled;
+    if (prevEnabled) {
+      for (const [wk, wasOn] of prevEnabled.entries()) {
+        if (wasOn && nextEnabled.get(wk) !== true) {
+          this._stopTranscriptsForWorker(wk);
+        }
+      }
+    }
     return true;
   }
 
@@ -1287,6 +2144,7 @@ export class DeviceDaemon {
   }
 
   _computeCliConfigSignature() {
+    const cliEnv = this._effectiveCliEnv();
     const paths = new Set();
     const nextCliMap = new Map();
     const nextWsMap = new Map();
@@ -1300,7 +2158,7 @@ export class DeviceDaemon {
     };
     for (const w of this.workers) {
       if (!w || !w.key) continue;
-      const wPaths = getCliConfigPathsForWorker(w, this.homeDir, this.env);
+      const wPaths = getCliConfigPathsForWorker(w, this.homeDir, cliEnv);
       const wSigs = [];
       for (const p of [...new Set(wPaths)].sort()) {
         paths.add(p);
@@ -1312,7 +2170,7 @@ export class DeviceDaemon {
       const wsRoot = resolveWorkerWorkspaceRoot(w, {
         platform: this.platform,
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
         fsImpl,
         ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
       });
@@ -1352,7 +2210,7 @@ export class DeviceDaemon {
       const baseDir = resolveT3BaseDir({
         worker: w,
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
       });
       allParts.push(`t3mcp-rt:${w.key}=${getStatSig(t3ServerRuntimePath(baseDir))}`);
     }
@@ -1446,16 +2304,23 @@ export class DeviceDaemon {
   }
 
   _buildSyncPayload() {
+    const cliEnv = this._effectiveCliEnv();
     const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
     for (const k of this._capabilityCards.keys()) {
       if (!activeKeys.has(k)) this._capabilityCards.delete(k);
+    }
+    for (const k of this._transientCardErrorKeys) {
+      if (!activeKeys.has(k)) this._transientCardErrorKeys.delete(k);
+    }
+    for (const k of this._codexCacheRetryCounts.keys()) {
+      if (!activeKeys.has(k)) this._codexCacheRetryCounts.delete(k);
     }
     const hasEnabledT3 = this.workers.some((w) => w && w.enabled !== false && isT3Worker(w));
     let t3TrustedResult = null;
     if (hasEnabledT3) {
       t3TrustedResult = loadT3TrustedFolders({
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
         platform: this.platform,
         fsImpl: this.fsImpl,
       });
@@ -1478,17 +2343,18 @@ export class DeviceDaemon {
           }
         }
         const spec = resolveWorkerCliSpec(w);
+        const wIsT3 = isT3Worker(w);
         const card = this._capabilityCards.get(w.key);
         const wsOpts = {
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
-          ...(t3TrustedResult && isT3Worker(w) ? { trustedFoldersResult: t3TrustedResult } : {}),
+          ...(t3TrustedResult && wIsT3 ? { trustedFoldersResult: t3TrustedResult } : {}),
           workspaceEdit: { remote_edit: this.remoteWorkspaceEdit, applied: this._lastWorkspaceApply.get(w.key) },
         };
-        const t3McpStatus = isT3Worker(w)
+        const t3McpStatus = wIsT3
           ? (() => {
               const st = this._inspectT3Mcp(w);
               if (this._t3McpForcedInvalid) {
@@ -1497,12 +2363,55 @@ export class DeviceDaemon {
               return st;
             })()
           : null;
-        if (isNonEmptyCapabilityCard(card)) {
+        const codexAppServerReady = !wIsT3 && spec?.key === "codex"
+          ? this._evaluateCodexAppServerSupport(w, { cliSpec: spec, cliEnv }).ready
+          : false;
+        const claudeStreamReady = !wIsT3 && spec?.key === "claude"
+          ? this._evaluateClaudeStreamSupport(w, { cliSpec: spec, cliEnv }).ready
+          : false;
+        const nativeSyncOpts = {
+          ...(t3McpStatus ? { t3McpStatus } : {}),
+          ...(codexAppServerReady ? { codexAppServerReady: true } : {}),
+          ...(claudeStreamReady ? { claudeStreamReady: true } : {}),
+        };
+        if (this._transientCardErrorKeys.has(w.key)) {
+          return enrichWorkerSyncEntry(w, {
+            ...wsOpts,
+            commandError,
+            omitCapabilityCard: true,
+            ...nativeSyncOpts,
+          });
+        }
+        if (isExplicitCapabilityCard(card, { isT3: wIsT3 })) {
           return enrichWorkerSyncEntry(w, {
             ...wsOpts,
             commandError,
             capabilityCard: card,
-            ...(t3McpStatus ? { t3McpStatus } : {}),
+            ...nativeSyncOpts,
+          });
+        }
+        if (spec?.key === "codex") {
+          const freshCodex = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (freshCodex && isExplicitCapabilityCard(freshCodex)) {
+            this._capabilityCards.set(w.key, freshCodex);
+            this._transientCardErrorKeys.delete(w.key);
+            this._codexCacheRetryCounts.delete(w.key);
+            return enrichWorkerSyncEntry(w, {
+              ...wsOpts,
+              commandError,
+              capabilityCard: freshCodex,
+              ...nativeSyncOpts,
+            });
+          }
+          if (freshCodex === null) {
+            this._transientCardErrorKeys.add(w.key);
+            if (!this._codexCacheRetryCounts.has(w.key)) this._codexCacheRetryCounts.set(w.key, 2);
+          }
+          return enrichWorkerSyncEntry(w, {
+            ...wsOpts,
+            commandError,
+            omitCapabilityCard: true,
+            ...nativeSyncOpts,
           });
         }
         // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡。
@@ -1511,13 +2420,13 @@ export class DeviceDaemon {
             ...wsOpts,
             commandError,
             omitCapabilityCard: true,
-            ...(t3McpStatus ? { t3McpStatus } : {}),
+            ...nativeSyncOpts,
           });
         }
         return enrichWorkerSyncEntry(w, {
           ...wsOpts,
           commandError,
-          ...(t3McpStatus ? { t3McpStatus } : {}),
+          ...nativeSyncOpts,
         });
       });
   }
@@ -1533,7 +2442,7 @@ export class DeviceDaemon {
       else {
         res = applyWorkspaceRoot(this.configDir, workerKey, root, {
           homeDir: this.homeDir,
-          env: this.env,
+          env: this._effectiveCliEnv(),
           platform: this.platform,
           fsImpl: this.fsImpl,
         });
@@ -1667,10 +2576,7 @@ export class DeviceDaemon {
                     missing = true;
                     return { abort: true };
                   }
-                  const isScript =
-                    String(target.kind || "agent").trim().toLowerCase() === "script" ||
-                    String(target.type || "").trim().toLowerCase() === "script";
-                  if (isScript || !isT3Worker(target)) {
+                  if (!supportsTranscriptExcerpts(target)) {
                     notT3 = true;
                     return { abort: true };
                   }
@@ -1698,11 +2604,12 @@ export class DeviceDaemon {
                   at: Date.now(),
                   ok: false,
                   code: "not_t3_worker",
-                  message: "仅支持修改 T3 Worker 的执行过程留痕开关",
+                  message: "仅支持修改 T3、Claude Code 与 Codex Worker 的执行过程留痕开关",
                   operator,
                 };
               } else {
                 this._workersMtime = null;
+                if (!enabled) this._stopTranscriptsForWorker(wk);
                 if (workerChanged) changedKeys.push(`worker_transcript_excerpts:${wk}`);
                 appliedParts.push(`worker_transcript_excerpts(${wk}=${enabled})`);
               }
@@ -1760,14 +2667,19 @@ export class DeviceDaemon {
     if (this._doctorInFlight) return await this._doctorInFlight;
     const run = (async () => {
       try {
+        const effectiveProbeLoginFn =
+          this.probeLoginFn !== undefined
+            ? this.probeLoginFn
+            : (this.runner !== runDetachedCommand ? null : undefined);
         const raw = await this.collectDoctorReportFn({
           configDir: this.configDir,
-          env: this.env,
+          env: this._effectiveCliEnv(),
           homeDir: this.homeDir,
           platform: this.platform,
           fsImpl: this.fsImpl,
           skipHubProbe: true,
           requestId,
+          ...(effectiveProbeLoginFn !== undefined ? { probeLoginFn: effectiveProbeLoginFn } : {}),
         });
         const sanitized = sanitizeDoctorReport({ ...(raw || {}), request_id: requestId });
         if (typeof this.client?.reportDoctorReport === "function") {
@@ -1807,6 +2719,8 @@ export class DeviceDaemon {
     const prevRemoteEdit = this.remoteWorkspaceEdit;
     const prevRemoteSource = this.remoteSettingsSource || "";
     const prevOverridesSig = Array.isArray(this.imessageOverriddenByEnv) ? this.imessageOverriddenByEnv.join(",") : "";
+    const prevNativeCodex = this.nativeCodexEnabled;
+    const prevNativeClaude = this.nativeClaudeEnabled;
 
     const envState = this.configDir
       ? readNodeAppEnvState(this.configDir, { processEnv: this.env, fsImpl: this.fsImpl })
@@ -1815,6 +2729,8 @@ export class DeviceDaemon {
     const remoteRes = resolveRemoteDeviceSettingsWithSource(mergedEnv, this._allowRemoteWorkspaceEditDefault);
     this.remoteWorkspaceEdit = Boolean(remoteRes.enabled);
     this.remoteSettingsSource = remoteRes.source || "default";
+    this.nativeCodexEnabled = resolveNativeCodexEnabled(mergedEnv, true);
+    this.nativeClaudeEnabled = resolveNativeClaudeEnabled(mergedEnv, true);
     this.imessageOverriddenByEnv = (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
       (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
     );
@@ -1830,6 +2746,9 @@ export class DeviceDaemon {
 
     const nextTargetsSig = this.imessageWakeTargets.join(",");
     const nextOverridesSig = this.imessageOverriddenByEnv.join(",");
+    const nextCliDirEnvSig = JSON.stringify(pickCliDirEnv(this._effectiveCliEnv()));
+    const prevCliDirEnvSig = this._lastCliDirEnvSig || "";
+    this._lastCliDirEnvSig = nextCliDirEnvSig;
     const changed =
       this._appEnvInitialized === true &&
       (prevImessageEnabled !== this.imessageWakeEnabled ||
@@ -1837,7 +2756,16 @@ export class DeviceDaemon {
         prevTargetsSig !== nextTargetsSig ||
         prevRemoteEdit !== this.remoteWorkspaceEdit ||
         prevRemoteSource !== this.remoteSettingsSource ||
-        prevOverridesSig !== nextOverridesSig);
+        prevOverridesSig !== nextOverridesSig ||
+        prevNativeCodex !== this.nativeCodexEnabled ||
+        prevNativeClaude !== this.nativeClaudeEnabled ||
+        prevCliDirEnvSig !== nextCliDirEnvSig);
+    if (this._appEnvInitialized === true && prevNativeCodex === false && this.nativeCodexEnabled === true) {
+      this._pendingCodexVersionProbe = true;
+    }
+    if (this._appEnvInitialized === true && prevNativeClaude === false && this.nativeClaudeEnabled === true) {
+      this._pendingClaudeVersionProbe = true;
+    }
     this._appEnvInitialized = true;
     if (changed) {
       this._pendingConfigSync = true;
@@ -1854,7 +2782,7 @@ export class DeviceDaemon {
     return Boolean(this.imessageWakeReady);
   }
 
-  async syncNow({ onlyIfChanged = false } = {}) {
+  async syncNow({ onlyIfChanged = false, signal = null } = {}) {
     this._refreshAppEnvState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
@@ -1873,6 +2801,7 @@ export class DeviceDaemon {
         remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.remoteSettingsSource || "default",
         supports_worker_transcript_toggle: true,
+        transcript_excerpts_sources: [...TRANSCRIPT_EXCERPTS_SOURCES],
         imessage_config: {
           supported: this.platform === "darwin",
           enabled: Boolean(this.imessageWakeEnabled),
@@ -1888,12 +2817,35 @@ export class DeviceDaemon {
       return null;
     }
 
+    const hasSuggestedCard = payload.some((w) => w?.metadata?.catalog_mode === CATALOG_MODES.SUGGESTED);
+    const syncSignal = signal
+      ? (this._pollAbort?.signal ? AbortSignal.any([this._pollAbort.signal, signal]) : signal)
+      : this._pollAbort.signal;
     const res = await this.client.syncDevice(
       this.deviceId,
       payload,
       deviceMeta,
-      { signal: this._pollAbort.signal }
+      { signal: syncSignal }
     );
+    if (res && typeof res === "object") {
+      const hubSupports = res.hub_capabilities?.catalog_mode === true;
+      this._hubSupportsCatalogMode = hubSupports;
+      if (hasSuggestedCard && !hubSupports && !this._warnedOldHubCatalogMode) {
+        this._warnedOldHubCatalogMode = true;
+        this.logger.warn?.(
+          "[device-daemon] 当前 Hub 版本较旧，不支持建议能力卡（catalog_mode=suggested），自定义模型或思考档位可能被旧版严格校验拦截，请先升级 Hub。"
+        );
+      } else if (hubSupports) {
+        this._warnedOldHubCatalogMode = false;
+      }
+      const hubSupportsReplayGuard = res.hub_capabilities?.replay_guard === true;
+      this._hubSupportsReplayGuard = hubSupportsReplayGuard;
+      if (hubSupportsReplayGuard) {
+        this._warnedOldHubReplayGuard = false;
+      } else if (this.workers.some((w) => w && w.enabled !== false && this._isReplayProtectedWorker(w))) {
+        this._warnOldHubReplayGuardOnce();
+      }
+    }
     this._lastSyncedPayloadJson = nextJson;
     this._lastSyncSuccessAt = Date.now();
     return res;
@@ -1924,6 +2876,61 @@ export class DeviceDaemon {
           this._pendingConfigWorkerKeys.add(k);
         }
       }
+    } else if (this._codexCacheRetryCounts.size > 0) {
+      // 半写/损坏文件在同 mtimeMs/size 下有限次重读（仅读本地文件，绝不启动 CLI）。
+      for (const [k, remaining] of [...this._codexCacheRetryCounts.entries()]) {
+        if (remaining <= 0) {
+          this._codexCacheRetryCounts.delete(k);
+          continue;
+        }
+        this._codexCacheRetryCounts.set(k, remaining - 1);
+        this._pendingConfigWorkerKeys.add(k);
+        if (!this._pendingConfigProbeReason) this._pendingConfigProbeReason = "cli_config_changed";
+      }
+    }
+    if (this._pendingCodexVersionProbe) {
+      this._pendingCodexVersionProbe = false;
+      const codexKeys = this.workers
+        .filter((w) => {
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          const spec = resolveWorkerCliSpec(w);
+          if (spec?.key !== "codex") return false;
+          const bm = isStandardBuiltinWorkerTemplate(w, {
+            commandTemplate: w.command,
+            cliSpec: spec,
+            platform: this.platform,
+          });
+          return bm.matched && !bm.isLegacy;
+        })
+        .map((w) => w.key);
+      if (
+        codexKeys.length > 0 &&
+        (!this._pendingConfigProbeReason ||
+          this._pendingConfigProbeReason === "cli_config_changed" ||
+          this._pendingConfigProbeReason === "codex_native_enabled")
+      ) {
+        this._pendingConfigProbeReason = "codex_native_enabled";
+        for (const k of codexKeys) this._pendingConfigWorkerKeys.add(k);
+      }
+    }
+    if (this._pendingClaudeVersionProbe) {
+      this._pendingClaudeVersionProbe = false;
+      const claudeKeys = this.workers
+        .filter((w) => {
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          const spec = resolveWorkerCliSpec(w);
+          if (spec?.key !== "claude") return false;
+          return resolveClaudeStreamEligibility(w, { cliSpec: spec, platform: this.platform }).supported;
+        })
+        .map((w) => w.key);
+      if (claudeKeys.length > 0) {
+        if (!this._pendingConfigProbeReason || this._pendingConfigProbeReason === "cli_config_changed") {
+          this._pendingConfigProbeReason = "claude_native_enabled";
+        } else if (this._pendingConfigProbeReason === "codex_native_enabled") {
+          this._pendingConfigProbeReason = "native_enabled";
+        }
+        for (const k of claudeKeys) this._pendingConfigWorkerKeys.add(k);
+      }
     }
     if (!this._pendingConfigSync && !this._pendingConfigProbeReason) return false;
 
@@ -1942,7 +2949,11 @@ export class DeviceDaemon {
       this._pendingConfigProbeReason = "";
       this._pendingConfigWorkerKeys.clear();
       const targetOpts =
-        probeReason === "cli_config_changed" && changedKeys.length > 0
+        (probeReason === "cli_config_changed" ||
+          probeReason === "codex_native_enabled" ||
+          probeReason === "claude_native_enabled" ||
+          probeReason === "native_enabled") &&
+        changedKeys.length > 0
           ? (changedKeys.length === 1 ? { workerKey: changedKeys[0] } : { workerKeys: changedKeys })
           : { workerKey: "" };
       void this.refreshCapabilities({ reason: probeReason, ...targetOpts }).catch(() => {});
@@ -1971,6 +2982,12 @@ export class DeviceDaemon {
     for (const k of this._capabilityCards.keys()) {
       if (!activeKeys.has(k)) this._capabilityCards.delete(k);
     }
+    for (const k of this._transientCardErrorKeys) {
+      if (!activeKeys.has(k)) this._transientCardErrorKeys.delete(k);
+    }
+    for (const k of this._codexCacheRetryCounts.keys()) {
+      if (!activeKeys.has(k)) this._codexCacheRetryCounts.delete(k);
+    }
     for (const k of this._probeFailCounts.keys()) {
       if (!activeKeys.has(k)) this._probeFailCounts.delete(k);
     }
@@ -1991,14 +3008,15 @@ export class DeviceDaemon {
         !isScriptWorker(w) &&
         (filterSet ? filterSet.has(w.key) : (!workerKey || w.key === workerKey))
     );
+    const cliEnv = this._effectiveCliEnv();
     await Promise.allSettled(
       targets.map(async (w) => {
         const spec = resolveWorkerCliSpec(w);
         if (!spec) return;
         if (spec.key === "t3") {
           try {
-            const card = readT3CapabilityCard(this.homeDir, this.env);
-            if (isNonEmptyCapabilityCard(card)) {
+            const card = readT3CapabilityCard(this.homeDir, cliEnv);
+            if (isExplicitCapabilityCard(card, { isT3: true })) {
               this._capabilityCards.set(w.key, card);
               this._probeFailCounts.delete(w.key);
               this._probeNextAllowedAt.delete(w.key);
@@ -2009,7 +3027,136 @@ export class DeviceDaemon {
           }
           return;
         }
-        if (!spec.modelsCommand?.length) return;
+        if (spec.key === "codex") {
+          const isExplicitRefresh = reason === "remote" || reason === "manual";
+          const shouldProbeVersion =
+            isExplicitRefresh ||
+            reason === "startup" ||
+            reason === "workers_changed" ||
+            reason === "codex_native_enabled" ||
+            reason === "native_enabled";
+          const builtinMatch = isStandardBuiltinWorkerTemplate(w, {
+            commandTemplate: w.command,
+            cliSpec: spec,
+            platform: this.platform,
+          });
+          const codexPolicy = builtinMatch.matched && !builtinMatch.isLegacy
+            ? resolveCodexAppServerPolicy(w, { cliSpec: spec, platform: this.platform })
+            : { supported: false, isStandardBuiltin: false };
+          const canUseAppServerForWorker = Boolean(
+            builtinMatch.matched &&
+            !builtinMatch.isLegacy &&
+            codexPolicy.supported &&
+            codexPolicy.isStandardBuiltin &&
+            this.nativeCodexEnabled &&
+            this._canUseProtectedNativeExecution()
+          );
+          const binPath = canUseAppServerForWorker ? this._resolveCodexBinary(w, spec, cliEnv) : "";
+          // 仅对标准内置非旧版模板且允许原生路径时探测版本与 model/list，严禁对自定义/手改模板或 5 秒/周期巡检启动 CLI。
+          if (
+            canUseAppServerForWorker &&
+            shouldProbeVersion &&
+            binPath &&
+            (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)
+          ) {
+            await this._probeAndCacheCliVersion(binPath, { cliEnv, signal: this._pollAbort.signal });
+          }
+          const codexVersionOk =
+            canUseAppServerForWorker &&
+            Boolean(binPath) &&
+            checkVerifiedCliVersion("codex", this._getCachedCliVersion(binPath), CODEX_VERIFIED_MIN_VERSION).ok;
+          if (
+            canUseAppServerForWorker &&
+            codexVersionOk &&
+            isExplicitRefresh &&
+            binPath &&
+            (this.runner === runDetachedCommand || this._hasCustomProbeCodexModelsFn)
+          ) {
+            try {
+              const probeRes = await this.probeCodexAppServerModelsFn({
+                bin: binPath,
+                cwd: this._resolveWorkerProbeCwd(w, cliEnv),
+                env: cliEnv,
+                homeDir: this.homeDir,
+                platform: this.platform,
+                fsImpl: this.fsImpl,
+                signal: this._pollAbort.signal,
+              });
+              if (probeRes?.ok === true && Array.isArray(probeRes.model_catalog)) {
+                const card = capabilityCardFromProbe(spec, probeRes);
+                if (isExplicitCapabilityCard(card)) {
+                  this._capabilityCards.set(w.key, card);
+                  this._probedCapabilities.set(w.key, probeRes);
+                  this._transientCardErrorKeys.delete(w.key);
+                  this._codexCacheRetryCounts.delete(w.key);
+                  this._probeFailCounts.delete(w.key);
+                  this._probeNextAllowedAt.delete(w.key);
+                  this._probeDegradedKeys.delete(w.key);
+                  return;
+                }
+              }
+            } catch {
+              // 显式 model/list 探测异常时优雅回退文件缓存。
+            }
+          }
+          // Codex 在周期巡检且已有缓存卡时跳过重复读盘也不启动 CLI。
+          if (isPeriodicProbe && !bypassBackoff && this._capabilityCards.has(w.key) && !this._transientCardErrorKeys.has(w.key)) {
+            return;
+          }
+          const card = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (card && isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+            this._transientCardErrorKeys.delete(w.key);
+            this._codexCacheRetryCounts.delete(w.key);
+            this._probeFailCounts.delete(w.key);
+            this._probeNextAllowedAt.delete(w.key);
+            this._probeDegradedKeys.delete(w.key);
+          } else {
+            // 半写/损坏等暂时失败：保留上次快照，不在本轮同步覆盖。
+            this._transientCardErrorKeys.add(w.key);
+            if (reason === "cli_config_changed" && !this._codexCacheRetryCounts.has(w.key)) {
+              this._codexCacheRetryCounts.set(w.key, 2);
+            }
+          }
+          return;
+        }
+        if (spec.key === "claude") {
+          const isExplicitRefresh = reason === "remote" || reason === "manual";
+          const shouldProbeVersion =
+            isExplicitRefresh ||
+            reason === "startup" ||
+            reason === "workers_changed" ||
+            reason === "claude_native_enabled" ||
+            reason === "native_enabled";
+          const eligibility = resolveClaudeStreamEligibility(w, { cliSpec: spec, platform: this.platform });
+          const canUseClaudeStreamForWorker = Boolean(
+            eligibility.supported &&
+            this.nativeClaudeEnabled &&
+            this._canUseProtectedNativeExecution()
+          );
+          const binPath = canUseClaudeStreamForWorker ? this._resolveCodexBinary(w, spec, cliEnv) : "";
+          // 仅对标准内置非旧版模板且允许原生双向流时探测版本，严禁在 5 秒/周期巡检或未注入 probe 的 mock runner 下调用真实 CLI。
+          if (
+            canUseClaudeStreamForWorker &&
+            shouldProbeVersion &&
+            binPath &&
+            (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)
+          ) {
+            await this._probeAndCacheCliVersion(binPath, { cliEnv, signal: this._pollAbort.signal });
+          }
+          const card = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (card && isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+          }
+          return;
+        }
+        if (!spec.modelsCommand?.length) {
+          const card = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (card && isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+          }
+          return;
+        }
         const nextAllowedAt = this._probeNextAllowedAt.get(w.key) || 0;
         if (isPeriodicProbe && !bypassBackoff && Date.now() < nextAllowedAt) {
           return;
@@ -2017,7 +3164,7 @@ export class DeviceDaemon {
         const cmdBin = extractBinFromCommand(w.command);
         const binPath =
           (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
-          resolveSpecBinary(spec) ||
+          resolveSpecBinary(spec, (name) => whichBinary(name, { env: cliEnv, homeDir: this.homeDir, platform: this.platform, fsImpl: this.fsImpl })) ||
           cmdBin ||
           "";
         let normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
@@ -2026,7 +3173,7 @@ export class DeviceDaemon {
             reason,
             worker: w,
             signal: this._pollAbort.signal,
-            env: this.env,
+            env: cliEnv,
             homeDir: this.homeDir,
             fsImpl: this.fsImpl,
           });
@@ -2034,9 +3181,15 @@ export class DeviceDaemon {
         } catch {
           normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
         }
-        if (normalized.authoritative && (normalized.models.length > 0 || normalized.model_catalog.length > 0)) {
+        const canAcceptProbe =
+          (normalized.authoritative || normalized.catalog_mode === CATALOG_MODES.SUGGESTED) &&
+          (normalized.models.length > 0 || normalized.model_catalog.length > 0);
+        if (canAcceptProbe) {
           const card = capabilityCardFromProbe(spec, normalized);
-          if (isNonEmptyCapabilityCard(card)) this._capabilityCards.set(w.key, card);
+          if (isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
+            this._transientCardErrorKeys.delete(w.key);
+          }
           this._probedCapabilities.set(w.key, normalized);
           this._probeFailCounts.delete(w.key);
           this._probeNextAllowedAt.delete(w.key);
@@ -2149,13 +3302,14 @@ export class DeviceDaemon {
   }
 
   async _executeScriptTask(task, worker, { claimToken, claimTokenOpt } = {}) {
+    const cliEnv = this._effectiveCliEnv();
     const requestedWorkspace = String(task.workspace || "").trim();
     let resolvedWorkspaceDir = "";
     if (requestedWorkspace) {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
@@ -2255,6 +3409,7 @@ export class DeviceDaemon {
       } catch {}
 
       const taskEnv = {
+        ...pickCliDirEnv(cliEnv),
         AH_AGENT_ID: task.to_agent_id,
         AH_DEVICE_ID: this.deviceId,
         AH_WORKER_KEY: worker.key,
@@ -2366,6 +3521,8 @@ export class DeviceDaemon {
   }
 
   async executeTask(task) {
+    // 每次启动新任务前热刷新本机开关（如 AH_NATIVE_CODEX / AH_NATIVE_CLAUDE），已运行任务保持原通道收尾。
+    this._refreshAppEnvState();
     const claimToken = task.claim_token || undefined;
     const claimTokenOpt = claimToken ? { claimToken } : {};
     const worker = this._findWorkerByAgentId(task.to_agent_id);
@@ -2454,6 +3611,7 @@ export class DeviceDaemon {
     }
 
     // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
+    const cliEnv = this._effectiveCliEnv();
     const requestedModel = String(task.model || "").trim();
     const requestedWorkspace = String(task.workspace || "").trim();
     const requestedIsolation = String(task.params?.isolation || "").trim().toLowerCase() === "worktree" ? "worktree" : "shared";
@@ -2463,7 +3621,7 @@ export class DeviceDaemon {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
@@ -2497,6 +3655,9 @@ export class DeviceDaemon {
           (prevWorkspaceDir && resolvedWorkspaceDir && prevWorkspaceDir !== resolvedWorkspaceDir))
     );
     const isT3 = isT3Worker(worker);
+    const transcriptSource = resolveTranscriptExcerptsSource(worker);
+    const isStreamTranscriptSource = transcriptSource === "claude" || transcriptSource === "codex";
+    const supportsTranscript = transcriptSource !== "";
     const cliSpec = resolveWorkerCliSpec(worker);
     const specKey = String(cliSpec?.key || worker.platform || worker.key || "").trim().toLowerCase();
     const executionHint = String(
@@ -2509,11 +3670,16 @@ export class DeviceDaemon {
     const resumeAfterReclaim = isT3 && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
 
     const activeTpl = canResume ? worker.resume_command : worker.command;
+    const requiresReplayGuard = this._isReplayProtectedWorker(worker, activeTpl, { cliSpec, specKey });
+    if (requiresReplayGuard && this._hubSupportsReplayGuard === false) {
+      this._warnOldHubReplayGuardOnce();
+    }
+    let replayGuardArmed = false;
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
     const card = this._capabilityCards.get(worker.key);
-    const workerForRender = isNonEmptyCapabilityCard(card)
+    const workerForRender = isExplicitCapabilityCard(card)
       ? { ...worker, model_catalog: card.models }
       : worker;
     // 仅当派单方显式传入 timeout_sec（params._timeout_explicit=true）时才覆盖 worker.timeout_sec，
@@ -2573,11 +3739,58 @@ export class DeviceDaemon {
     const effectiveResumeCmd = worker.resume_command || cliSpec?.resumeCommand || "";
     const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
     const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
-    let workerSteerMode = resolveWorkerSteerMode({
+    const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };
+    let codexSupport = !isT3 && specKey === "codex"
+      ? this._evaluateCodexAppServerSupport(worker, supportOpts)
+      : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
+    let claudeSupport = !isT3 && specKey === "claude"
+      ? this._evaluateClaudeStreamSupport(worker, supportOpts)
+      : { ready: false, reason: "not_claude", eligibility: null, binPath: "", version: "" };
+    // 只在派单时补齐启动中或本机升级失效的版本，周期巡检不启动 CLI。
+    const support = specKey === "codex" ? codexSupport : claudeSupport;
+    if (support.reason === "cli_version_unknown" && !support.version && support.binPath &&
+        (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn) &&
+        (this._running || this._cliVersionCache.has(support.binPath))) {
+      await this._probeAndCacheCliVersion(support.binPath, { cliEnv, signal: this._taskAbort.signal });
+      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(worker, supportOpts);
+      else claudeSupport = this._evaluateClaudeStreamSupport(worker, supportOpts);
+    }
+    const codexAppServerReady = Boolean(codexSupport.ready);
+    const claudeStreamReady = Boolean(claudeSupport.ready);
+    let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady || claudeStreamReady);
+    const coldBaseSteerMode = resolveWorkerSteerMode({
       ...worker,
+      warm_protocol: "",
+      transport_mode: "",
+      native_transport: "",
+      native_steer: false,
       ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
-      ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
     });
+    const initWarmProtocol = String(
+      worker.warm_protocol || (worker.transport_mode === "ndjson-stdio" ? "ndjson-stdio" : "")
+    ).trim();
+    const initWarmWillSkip = Boolean(
+      !t3McpReady &&
+      !codexAppServerReady &&
+      !claudeStreamReady &&
+      initWarmProtocol &&
+      (!this.warmPool?.enabled ||
+        this.runner !== runDetachedCommand ||
+        requestedIsolation === "worktree" ||
+        Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)))
+    );
+    let workerSteerMode = (codexAppServerReady || claudeStreamReady)
+      ? "native"
+      : (initWarmWillSkip
+          ? coldBaseSteerMode
+          : resolveWorkerSteerMode({
+              ...worker,
+              ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
+              ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
+            }));
+    if (initWarmWillSkip) {
+      expectingNativeExecution = false;
+    }
     const seenSteerIds = new Set();
     // 记录因超上限或无续跑能力而本机无法消费的 steer_id：不上报 ack（不谎称已执行），但随 poll seen_steer_ids 上报防止 0ms 空转
     const suppressedSteerIds = new Set();
@@ -2590,28 +3803,43 @@ export class DeviceDaemon {
     let steeredVia = "";
     let attemptAbort = null;
     let t3Transport = null;
+    let currentExecution = null;
     let usedT3Mcp = false;
+    let usedCodexAppServer = false;
+    let usedClaudeStream = false;
     let steerDrainOpen = true;
     const inflightSteerIds = new Set();
-    const nativeSteerQueue = [];
-    let nativeSteerDraining = false;
+    const preExecSteerQueue = [];
+    const inFlightNativeSteers = new Set();
     const activeExec = {
       steer: async (text, { steerId } = {}) => {
-        if (t3Transport) return await t3Transport.steer(text, { steerId });
-        const warm = this.warmPool?.steerActiveTask?.(task.id, { steerId, text });
-        return {
-          delivered: Boolean(warm?.delivered),
-          status: warm?.delivered ? "steered" : (warm?.reason === "too_late" ? "too_late" : "failed"),
-          ...(warm?.delivered ? { via: "native" } : {}),
-          ...(warm?.reason ? { reason: warm.reason } : {}),
-        };
+        if (currentExecution) return await currentExecution.steer(text, { steerId });
+        return { delivered: false, status: "failed", reason: "no_active_thread" };
       },
       interrupt: async (reason) => {
+        if (currentExecution) {
+          await currentExecution.interrupt(reason);
+          return;
+        }
         if (t3Transport) await t3Transport.interrupt(reason);
       },
     };
 
-    const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
+    const liveProgress = {
+      stage: "running",
+      detail: "",
+      execution_mode: normalizeActualExecutionMode(
+        t3McpReady ? "t3_mcp" : (codexAppServerReady ? "codex_app_server" : (claudeStreamReady ? "claude_stream" : "cold_cli")),
+        "cold_cli"
+      ),
+      actual_steer_mode: normalizeActualSteerMode(workerSteerMode, "none"),
+      updated_at: Date.now(),
+    };
+    const setExecutionModeProgress = (mode, steerMode) => {
+      liveProgress.execution_mode = normalizeActualExecutionMode(mode, "cold_cli");
+      liveProgress.actual_steer_mode = normalizeActualSteerMode(steerMode, "none");
+    };
+    let sentProgressCounts = false;
     let streamedSessionId = "";
     const cliObservedRunIds = new Set();
     const recordCliRunId = (rawRid) => {
@@ -2672,7 +3900,21 @@ export class DeviceDaemon {
         const baseProgress = liveProgress.detail
           ? { stage: liveProgress.stage || "running", detail: liveProgress.detail, updated_at: liveProgress.updated_at }
           : (payload.progress && typeof payload.progress === "object" ? payload.progress : { stage: "running" });
-        const mergedProgress = pulseSnap ? { ...baseProgress, t3_pulse: pulseSnap } : baseProgress;
+        const safeCounts = liveProgress.counts ? sanitizeSafeProgressCounts(liveProgress.counts) : null;
+        if (safeCounts) sentProgressCounts = true;
+        const safeExecutionMode = liveProgress.execution_mode
+          ? normalizeActualExecutionMode(liveProgress.execution_mode, "cold_cli")
+          : "";
+        const safeActualSteerMode = liveProgress.actual_steer_mode
+          ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
+          : "";
+        const mergedProgress = {
+          ...baseProgress,
+          ...(safeExecutionMode ? { execution_mode: safeExecutionMode } : {}),
+          ...(safeActualSteerMode ? { actual_steer_mode: safeActualSteerMode } : {}),
+          ...(pulseSnap ? { t3_pulse: pulseSnap } : {}),
+          ...(safeCounts ? { counts: safeCounts } : (sentProgressCounts ? { counts: null } : {})),
+        };
         const acks = pendingAckSteerIds.splice(0, pendingAckSteerIds.length);
         const results = pendingSteerResults.splice(0, pendingSteerResults.length);
         const reqPromise = Promise.resolve(this.client.heartbeat(id, {
@@ -2738,65 +3980,107 @@ export class DeviceDaemon {
         }).catch(() => {});
       }
     };
-    const drainNativeSteers = async () => {
-      if (nativeSteerDraining) return;
-      nativeSteerDraining = true;
+    const isProtectedNativeExecution = (exec) => {
+      if (exec) {
+        const m = exec.getActualMode();
+        if (m === "codex_app_server" || m === "claude_stream" || m === "t3_mcp") return true;
+      }
+      return Boolean(t3McpReady || usedT3Mcp || usedCodexAppServer || usedClaudeStream);
+    };
+    const handleNativeSteerResult = (sid, stext, deliveredRes, { allowRestart = false } = {}) => {
+      inflightSteerIds.delete(sid);
+      if (deliveredRes?.reason === "t3_mcp_unauthorized") {
+        this._markT3McpUnauthorized(worker);
+        void this.syncNow().catch(() => {});
+      }
+      if (deliveredRes?.delivered) {
+        seenSteerIds.add(sid);
+        pendingAckSteerIds.push(sid);
+        appliedSteerTexts.push(stext);
+        steeredVia = deliveredRes.via || "native";
+        const okStatus = STEER_RESULT_STATUSES.has(deliveredRes.status)
+          ? deliveredRes.status
+          : (steeredVia === "queued" ? "queued" : (steeredVia === "started" || steeredVia === "restart" ? "started" : "steered"));
+        recordSteerResult(sid, okStatus, { via: steeredVia });
+        if (!hb.isAborted()) void hb.flush?.();
+        return;
+      }
+      // 仅允许非 T3/Codex 原生通道（如 WarmWorkerPool）在非 fallback_to_cold 的显式 failed 下回退 restart；
+      // preSendFallback 结算为 fallback_to_cold、未知与迟到一律不得转为重启。
+      if (
+        allowRestart &&
+        effectiveResumeCmd &&
+        steerRestartCount < 5 &&
+        deliveredRes?.status === "failed" &&
+        deliveredRes?.reason !== "fallback_to_cold"
+      ) {
+        seenSteerIds.add(sid);
+        pendingRestartSteers.push({ steer_id: sid, text: stext });
+        abortCurrentAttempt("steer_restart");
+      } else {
+        suppressedSteerIds.add(sid);
+        const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
+          ? deliveredRes.status
+          : (deliveredRes?.reason === "too_late" || deliveredRes?.reason === "task_finished" ? "too_late" : "failed");
+        recordSteerResult(sid, failStatus, {
+          reason: deliveredRes?.reason || (failStatus === "unknown" ? "unknown" : "steer_failed"),
+        });
+        if (!hb.isAborted()) void hb.flush?.();
+      }
+    };
+    const submitSteerToExecution = (exec, sid, stext) => {
+      const allowRestart = !isProtectedNativeExecution(exec);
+      let steerPromise;
       try {
-        while (nativeSteerQueue.length > 0) {
-          const item = nativeSteerQueue[0];
-          if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !t3Transport?.activeThreadId && !hb.isAborted()) {
-            await sleepAbortable(40, hb.signal);
-            if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !t3Transport?.activeThreadId && !hb.isAborted()) continue;
-          }
-          nativeSteerQueue.shift();
-          const sid = item.steer_id;
-          const stext = item.text;
-          let deliveredRes = { delivered: false, status: "failed", reason: "steer_failed" };
-          try {
-            deliveredRes = await activeExec.steer(stext, { steerId: sid });
-          } catch (err) {
-            deliveredRes = { delivered: false, status: "unknown", reason: normalizeSteerResultReason(err?.code, "unknown") };
-          }
-          inflightSteerIds.delete(sid);
-          if (deliveredRes?.reason === "t3_mcp_unauthorized") {
-            this._markT3McpUnauthorized(worker);
-            void this.syncNow().catch(() => {});
-          }
-          if (deliveredRes?.delivered) {
-            seenSteerIds.add(sid);
-            pendingAckSteerIds.push(sid);
-            appliedSteerTexts.push(stext);
-            steeredVia = deliveredRes.via || "native";
-            const okStatus = STEER_RESULT_STATUSES.has(deliveredRes.status)
-              ? deliveredRes.status
-              : (steeredVia === "queued" ? "queued" : (steeredVia === "started" || steeredVia === "restart" ? "started" : "steered"));
-            recordSteerResult(sid, okStatus, { via: steeredVia });
-            if (!hb.isAborted()) void hb.flush?.();
-            continue;
-          }
-          // 本任务按 T3 MCP 原生通道启动过（含 401 降级回 CLI 的情形）就不得把纠偏转成 CLI 冷重跑，避免再开第二个 thread。
-          if (!t3McpReady && effectiveResumeCmd && steerRestartCount < 5) {
-            seenSteerIds.add(sid);
-            pendingRestartSteers.push({ steer_id: sid, text: stext });
-            attemptAbort?.abort(new Error("steer_restart"));
-          } else {
-            suppressedSteerIds.add(sid);
-            const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
-              ? deliveredRes.status
-              : (deliveredRes?.reason === "too_late" || deliveredRes?.reason === "task_finished" ? "too_late" : "failed");
-            recordSteerResult(sid, failStatus, {
-              reason: deliveredRes?.reason || (failStatus === "unknown" ? "unknown" : "steer_failed"),
-            });
-            if (!hb.isAborted()) void hb.flush?.();
-          }
-        }
-      } finally {
-        nativeSteerDraining = false;
-        if (nativeSteerQueue.length > 0) void drainNativeSteers();
+        // 同步递交到 startExecution 单一 FIFO 队列，确保同批多条纠偏与 transitionModeBeforeSend 同 tick 统一结算。
+        steerPromise = Promise.resolve(exec.steer(stext, { steerId: sid }));
+      } catch (err) {
+        steerPromise = Promise.resolve({
+          delivered: false,
+          status: "unknown",
+          reason: normalizeSteerResultReason(err?.code, "unknown"),
+        });
+      }
+      const tracked = steerPromise
+        .catch((err) => ({
+          delivered: false,
+          status: "unknown",
+          reason: normalizeSteerResultReason(err?.code, "unknown"),
+        }))
+        .then((res) => handleNativeSteerResult(sid, stext, res, { allowRestart }))
+        .finally(() => {
+          inFlightNativeSteers.delete(tracked);
+        });
+      inFlightNativeSteers.add(tracked);
+      return tracked;
+    };
+    const settlePreExecSteers = (status = "failed", reason = "fallback_to_cold") => {
+      if (preExecSteerQueue.length === 0) return 0;
+      const items = preExecSteerQueue.splice(0, preExecSteerQueue.length);
+      for (const item of items) {
+        handleNativeSteerResult(
+          item.steer_id,
+          item.text,
+          { delivered: false, status, reason },
+          { allowRestart: false }
+        );
+      }
+      return items.length;
+    };
+    const flushPreExecSteersToExecution = (exec) => {
+      if (!exec || preExecSteerQueue.length === 0) return;
+      // 若 startExecution 内同步触发了启动前降级，直接按 fallback_to_cold 结算，严禁误入 cold_cli 报 too_late。
+      if (exec.getActualMode() === "cold_cli" || exec.getActualSteerMode() === "none") {
+        settlePreExecSteers("failed", "fallback_to_cold");
+        return;
+      }
+      const items = preExecSteerQueue.splice(0, preExecSteerQueue.length);
+      for (const item of items) {
+        submitSteerToExecution(exec, item.steer_id, item.text);
       }
     };
     const applySteers = (steers, { flushAck = false } = {}) => {
-      if (!Array.isArray(steers) || steers.length === 0) return false;
+      if (!Array.isArray(steers) || steers.length === 0 || !hb.checkLease()) return false;
       let handledAny = false;
       for (const s of steers) {
         const sid = String(s?.steer_id || "").trim();
@@ -2804,15 +4088,25 @@ export class DeviceDaemon {
         if (!sid || !stext || seenSteerIds.has(sid) || suppressedSteerIds.has(sid) || inflightSteerIds.has(sid)) continue;
         // 仅在真正投递成功后才登记 seen/ack；无法消费的 steer 登记 suppressed 防长轮询空转
         if (workerSteerMode === "native") {
-          inflightSteerIds.add(sid);
-          nativeSteerQueue.push({ steer_id: sid, text: stext });
-          handledAny = true;
+          if (currentExecution) {
+            inflightSteerIds.add(sid);
+            submitSteerToExecution(currentExecution, sid, stext);
+            handledAny = true;
+          } else if (steerDrainOpen && expectingNativeExecution) {
+            inflightSteerIds.add(sid);
+            preExecSteerQueue.push({ steer_id: sid, text: stext });
+            handledAny = true;
+          } else {
+            suppressedSteerIds.add(sid);
+            recordSteerResult(sid, "too_late", { reason: hb.isAborted() ? "interrupted" : "too_late" });
+            handledAny = true;
+          }
         } else if (workerSteerMode === "restart") {
           // restart 分档仅在未超上限时中止当前尝试，保持 hb.signal 与 claim_token 租约存活并续跑
           if (steerRestartCount < 5) {
             seenSteerIds.add(sid);
             pendingRestartSteers.push({ steer_id: sid, text: stext });
-            attemptAbort?.abort(new Error("steer_restart"));
+            abortCurrentAttempt("steer_restart");
             handledAny = true;
           } else {
             suppressedSteerIds.add(sid);
@@ -2824,9 +4118,6 @@ export class DeviceDaemon {
           recordSteerResult(sid, "failed", { reason: "unsupported" });
           handledAny = true;
         }
-      }
-      if (workerSteerMode === "native" && nativeSteerQueue.length > 0) {
-        void drainNativeSteers();
       }
       if (flushAck && (pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
         void hb.flush?.();
@@ -2871,7 +4162,9 @@ export class DeviceDaemon {
     let lastExecutedTpl = activeTpl;
     const runParsedCache = new WeakMap();
     const effectiveOutputModeFor = (runRes, tpl = lastExecutedTpl) =>
-      runRes?.warm && runRes?.protocol === "claude-stream-json"
+      (runRes?.warm && runRes?.protocol === "claude-stream-json") ||
+      runRes?.protocol === CODEX_APP_SERVER_PROTOCOL ||
+      runRes?.protocol === CLAUDE_STREAM_PROTOCOL
         ? "jsonl"
         : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
     const buildParseOpts = (runRes, tpl = lastExecutedTpl) => ({
@@ -2883,18 +4176,215 @@ export class DeviceDaemon {
       ...(runRes.stdoutTruncation ? { stdoutTruncation: runRes.stdoutTruncation } : {}),
     });
     const parseRunOutput = (runRes, tpl = lastExecutedTpl) => {
+      if (
+        (runRes?.protocol === CODEX_APP_SERVER_PROTOCOL || runRes?.protocol === CLAUDE_STREAM_PROTOCOL) &&
+        runRes.parsed
+      ) {
+        return runRes.parsed;
+      }
       if (runRes && runParsedCache.has(runRes)) {
         return runParsedCache.get(runRes);
       }
       return parseCliOutput(runRes.stdout, runRes.stderr, buildParseOpts(runRes, tpl));
     };
-    const createRunStreamTracker = ({ warmMode = false, resumeSessionId = "", tpl = lastExecutedTpl } = {}) => {
+    let activeStreamCollector = null;
+    let activeStreamTurn = null;
+    let lastRunTranscriptSnap = null;
+    let milestoneSeq = 0;
+    let milestoneUploadChain = Promise.resolve();
+    let milestoneStopped = false;
+    let transcriptDisabledByToggle = false;
+    let t3EchoMatcher = createEchoExclusionMatcher({
+      primaryInputs: [task.input_text],
+      promptInputs: [],
+    });
+    const transcriptAttemptAbort = new AbortController();
+    let enqueueWorkingMilestones = () => {};
+    const abortCurrentAttempt = (reason = "steer_restart") => {
+      activeStreamTurn?.close({ cancel: true, reason });
+      activeStreamTurn?.clearUnconfirmed?.();
+      activeStreamCollector?.stopAndClear?.();
+      attemptAbort?.abort(new Error(reason));
+    };
+    const createStreamMilestoneTurn = (echoMatcher) => {
+      const turnAbort = new AbortController();
+      let closed = false;
+      let chain = Promise.resolve();
+      let turnSeq = 0;
+      let turnPartial = false;
+      const unconfirmed = new Map();
+      const confirmedKeys = new Set();
+
+      const close = ({ cancel = true, reason = "turn_closed" } = {}) => {
+        closed = true;
+        if (cancel && !turnAbort.signal.aborted) {
+          try { turnAbort.abort(new Error(reason)); } catch {}
+        }
+      };
+      const clearUnconfirmed = () => {
+        unconfirmed.clear();
+        confirmedKeys.clear();
+      };
+      const getUnconfirmed = () => [...unconfirmed.values()];
+      const enqueue = (batch) => {
+        if (!supportsTranscript || !claimToken || closed || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
+        if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted || turnAbort.signal.aborted) {
+          close({ cancel: true, reason: "transcript_stopped" });
+          return;
+        }
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+          stopWorkingMilestones({ byToggle: true });
+          return;
+        }
+        const safeBatch = [];
+        for (const rawItem of batch) {
+          const sanitized = sanitizeMilestoneForWire(rawItem, { isExcludedEcho: echoMatcher?.isEcho });
+          if (sanitized) safeBatch.push(sanitized);
+        }
+        if (!safeBatch.length) return;
+        const batchOverflow = safeBatch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? safeBatch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : safeBatch;
+        if (batchOverflow) turnPartial = true;
+        const chunk = selected.map((m) => ({
+          ...m,
+          seq: turnSeq++,
+        }));
+        for (const item of chunk) {
+          if (confirmedKeys.has(item.msg_key)) continue;
+          if (unconfirmed.has(item.msg_key)) unconfirmed.delete(item.msg_key);
+          unconfirmed.set(item.msg_key, item);
+          while (unconfirmed.size > T3_TRANSCRIPT_WORKING_MAX_ITEMS) {
+            const oldestKey = unconfirmed.keys().next().value;
+            if (oldestKey === undefined) break;
+            unconfirmed.delete(oldestKey);
+            turnPartial = true;
+          }
+        }
+        // 每轮独立串行队列，旧轮慢请求被 abort 后绝不阻塞或污染新轮。
+        const uploadJob = chain.then(async () => {
+          if (closed || milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted || turnAbort.signal.aborted) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+            stopWorkingMilestones({ byToggle: true });
+            return;
+          }
+          const trimmed = trimTranscriptBatchToBytes(
+            {
+              phase: "working",
+              claim_token: claimToken,
+              items: chunk,
+              partial: turnPartial || batchOverflow,
+            },
+            T3_TRANSCRIPT_BATCH_MAX_BYTES
+          );
+          if (!trimmed.items.length) return;
+          const sig = this._transcriptAbort?.signal
+            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal, turnAbort.signal])
+            : AbortSignal.any([hb.signal, turnAbort.signal]);
+          try {
+            await this.client.submitTranscriptExcerpts(task.id, {
+              phase: "working",
+              claimToken,
+              items: trimmed.items,
+              partial: trimmed.partial,
+              timeoutMs: 5000,
+              signal: sig,
+            });
+            if (!closed && !turnAbort.signal.aborted) {
+              for (const item of trimmed.items) {
+                confirmedKeys.add(item.msg_key);
+                unconfirmed.delete(item.msg_key);
+              }
+            }
+          } catch (err) {
+            if (closed || turnAbort.signal.aborted) return;
+            const code = String(err?.code || err?.name || "milestone_upload_failed").slice(0, 64);
+            if (code === "transcript_excerpts_disabled") {
+              stopWorkingMilestones({ byToggle: true });
+              return;
+            }
+            if (code === "task_not_working" || code === "stale_claim") {
+              close({ cancel: true, reason: code });
+              return;
+            }
+            this.logger.warn?.(`[device-daemon] 工作态里程碑上报已跳过 (${task.id}): ${code}`);
+          }
+        });
+        chain = uploadJob;
+        this._transcriptUploads.add(uploadJob);
+        void uploadJob.finally(() => {
+          this._transcriptUploads.delete(uploadJob);
+        });
+      };
+
+      return { close, clearUnconfirmed, getUnconfirmed, enqueue };
+    };
+    let stopWorkingMilestones = ({ byToggle = false } = {}) => {
+      milestoneStopped = true;
+      if (byToggle) transcriptDisabledByToggle = true;
+      t3Transport?.stopTranscriptCollection?.();
+      activeStreamTurn?.close({ cancel: true, reason: byToggle ? "transcript_disabled" : "transcript_stopped" });
+      activeStreamTurn?.clearUnconfirmed?.();
+      activeStreamCollector?.stopAndClear?.();
+      try { transcriptAttemptAbort.abort(new Error(byToggle ? "transcript_disabled" : "transcript_stopped")); } catch {}
+    };
+    const unregisterTranscriptStopper = supportsTranscript
+      ? this._registerWorkerTranscriptStopper(worker.key, () => stopWorkingMilestones({ byToggle: true }))
+      : () => {};
+    const createRunStreamTracker = ({ warmMode = false, resumeSessionId = "", tpl = lastExecutedTpl, disableTranscript = false, echoInputs = null } = {}) => {
       const trackerOutputMode = warmMode ? "jsonl" : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
       const trackerIsStrict = isStrictCliStream({
         outputMode: trackerOutputMode,
         workerPlatform: cliSpec?.platform || worker.platform || "",
         cliKey: specKey,
       });
+      // 格式修复过程严禁覆盖业务轮摘录/计数或产生新业务里程碑，仅保留独立严格流状态机做输出校验。
+      let streamCollector = null;
+      let curTurn = null;
+      const shouldCollect = !disableTranscript && trackerIsStrict && isStreamTranscriptSource;
+      if (!disableTranscript) {
+        activeStreamTurn?.close({ cancel: true, reason: "turn_replaced" });
+        activeStreamTurn?.clearUnconfirmed?.();
+        activeStreamCollector?.stopAndClear?.();
+        activeStreamTurn = null;
+        lastRunTranscriptSnap = null;
+        delete liveProgress.counts;
+      }
+      if (shouldCollect) {
+        const effEchoInputs = echoInputs || {
+          primaryInputs: [task.input_text, ...appliedSteerTexts],
+          promptInputs: [],
+        };
+        const echoMatcher = createEchoExclusionMatcher(effEchoInputs);
+        curTurn = createStreamMilestoneTurn(echoMatcher);
+        activeStreamTurn = curTurn;
+        streamCollector = createStreamTranscriptCollector({
+          source: transcriptSource,
+          enabled: !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+          maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+          maxChars: T3_TRANSCRIPT_MAX_CHARS,
+          excludedInputs: effEchoInputs,
+          onMilestones: (batch) => curTurn?.enqueue(batch),
+          onTurnReset: () => {
+            curTurn?.close({ cancel: true, reason: "turn_started" });
+            curTurn?.clearUnconfirmed?.();
+            if (activeStreamCollector === streamCollector && !milestoneStopped) {
+              const nextTurn = createStreamMilestoneTurn(echoMatcher);
+              curTurn = nextTurn;
+              activeStreamTurn = nextTurn;
+            } else {
+              curTurn = null;
+            }
+          },
+        });
+        activeStreamCollector = streamCollector;
+      }
+      const refreshCounts = () => {
+        if (!streamCollector || activeStreamCollector !== streamCollector) return;
+        const nextCounts = streamCollector.getSafeCounts();
+        if (nextCounts) liveProgress.counts = nextCounts;
+        else delete liveProgress.counts;
+      };
       const streamState = createEventStreamState({
         outputMode: trackerOutputMode,
         hasReceiptSchema: Boolean(rawReceiptSchema),
@@ -2903,6 +4393,27 @@ export class DeviceDaemon {
         expectedSessionId: resumeSessionId,
         retainDetails: false,
         ...(trackerIsStrict ? { maxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
+        ...(!disableTranscript && (streamCollector || trackerIsStrict)
+          ? {
+              ...(streamCollector
+                ? {
+                    onParsedEvent: (ev, classified, meta) => {
+                      streamCollector.pushEvent(ev, classified, meta);
+                      refreshCounts();
+                    },
+                  }
+                : {}),
+              onStreamTaint: (reason) => {
+                curTurn?.close({ cancel: true, reason: reason || "stream_taint" });
+                curTurn?.clearUnconfirmed?.();
+                streamCollector?.markTainted(reason);
+                refreshCounts();
+                if (trackerIsStrict) {
+                  updateLiveProgress({ stage: "error", detail: "error" }, { strictStream: true });
+                }
+              },
+            }
+          : {}),
       });
       const handleStdoutLine = (line, meta = null) => {
         const rawLine = String(line ?? "");
@@ -2932,17 +4443,236 @@ export class DeviceDaemon {
         if (snap.sawLineOverflow) sawLineOverflow = true;
         if (snap.sawSoftLineOverflow) sawSoftLineOverflow = true;
         lastRunStreamState = snap;
+        let parsedFinal = null;
         if (streamState.isStrict && runRes && typeof runRes === "object") {
-          runParsedCache.set(runRes, resolveStrictStreamResult(streamState, runRes, buildParseOpts(runRes, tpl)));
+          parsedFinal = resolveStrictStreamResult(streamState, runRes, buildParseOpts(runRes, tpl));
+          runParsedCache.set(runRes, parsedFinal);
+        }
+        if (streamCollector) {
+          const finishedSnap = streamCollector.finish({
+            finalReplyTexts: parsedFinal?.text ? [parsedFinal.text] : [],
+            streamSnapshot: snap,
+          });
+          if (activeStreamCollector === streamCollector) {
+            lastRunTranscriptSnap = finishedSnap;
+            if (finishedSnap?.counts) liveProgress.counts = finishedSnap.counts;
+            else delete liveProgress.counts;
+            activeStreamCollector = null;
+          }
         }
         return runRes;
       };
       return { isStrict: trackerIsStrict, onStdoutLine: handleStdoutLine, onStdoutLineOverflow, finish };
     };
-    const runWorkerProcess = async (execCmd, useArgPrompt, stdinBody, curRunDir, resumeSessionId = "", runSignal = hb.signal) => {
+    const confirmReplayGuard = async ({ forceCheck = false } = {}) => {
+      if (!requiresReplayGuard || this._hubSupportsReplayGuard === false) {
+        return { ok: true, protected: false };
+      }
+      if (replayGuardArmed && !forceCheck) {
+        return { ok: true, protected: true };
+      }
+      const makeGuardBlockErr = (message, { code = "replay_guard_confirmation_missing", silent = false } = {}) => {
+        const err = new Error(message);
+        err.code = code;
+        err._replayGuardBlocked = true;
+        err._replayGuardSilent = Boolean(silent);
+        return err;
+      };
+      const delays = Array.isArray(this._replayGuardRetryDelaysMs)
+        ? this._replayGuardRetryDelaysMs
+        : (Array.isArray(this.client?.heartbeatRetryDelaysMs)
+            ? this.client.heartbeatRetryDelaysMs
+            : DEFAULT_REPLAY_GUARD_RETRY_DELAYS_MS);
+      // 严格区分 null（尚未成功同步确认能力）与 false（经 syncNow 确认的旧 Hub），绝不把 null 当作旧 Hub 裸跑 CLI。
+      if (this._hubSupportsReplayGuard === null) {
+        const isSyncAborted = () =>
+          Boolean(hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || this._pollAbort?.signal?.aborted);
+        const syncSleepSignal = this._pollAbort?.signal ? AbortSignal.any([hb.signal, this._pollAbort.signal]) : hb.signal;
+        for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+          if (isSyncAborted()) {
+            throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+          }
+          try {
+            await this.syncNow({ onlyIfChanged: false, signal: hb.signal });
+            if (isSyncAborted()) {
+              throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+            }
+            if (this._hubSupportsReplayGuard === false) {
+              this._warnOldHubReplayGuardOnce();
+              return { ok: true, protected: false };
+            }
+            if (this._hubSupportsReplayGuard === true) {
+              break;
+            }
+            throw makeGuardBlockErr(
+              "replay_guard_capability_unknown: Hub 未返回可确认的能力信息，已阻止启动业务进程",
+              { code: "replay_guard_capability_unknown" }
+            );
+          } catch (err) {
+            if (err?._replayGuardBlocked) throw err;
+            if (isSyncAborted()) {
+              throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+            }
+            const transient = isTransientGatewayError(err, hb.signal) || err?.name === "AbortError";
+            if (!transient) {
+              throw makeGuardBlockErr(
+                `replay_guard_sync_failed: ${err?.message || String(err)}`.slice(0, 1000),
+                { code: err?.code || "replay_guard_sync_failed" }
+              );
+            }
+            if (attempt >= delays.length) {
+              this.logger.warn?.(
+                `[device-daemon] 任务 ${task.id} 同步 Hub 防重放能力重试耗尽，已阻止启动业务进程并等待 Hub 租约收口: ${err?.message || err}`
+              );
+              throw makeGuardBlockErr(err?.message || "replay_guard_sync_timeout", {
+                code: "replay_guard_sync_timeout",
+                silent: true,
+              });
+            }
+            await sleepAbortable(delays[attempt], syncSleepSignal);
+          }
+        }
+        if (this._hubSupportsReplayGuard !== true) {
+          throw makeGuardBlockErr(
+            "replay_guard_capability_unknown: 无法确认 Hub 防重放能力，已阻止启动业务进程",
+            { code: "replay_guard_capability_unknown" }
+          );
+        }
+      }
+      if (!claimToken) {
+        throw makeGuardBlockErr("缺少 claim_token，无法启用断线防重放保护，已阻止启动业务进程");
+      }
+      for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+          throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+        }
+        try {
+          const safeExecutionMode = liveProgress.execution_mode
+            ? normalizeActualExecutionMode(liveProgress.execution_mode, "cold_cli")
+            : "";
+          const safeActualSteerMode = liveProgress.actual_steer_mode
+            ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
+            : "";
+          const sentAt = Date.now();
+          const res = await this.client.heartbeat(task.id, {
+            claimToken,
+            leaseSec: taskLivenessLeaseSec(),
+            replayGuardArm: true,
+            noRetry: true,
+            progress: {
+              stage: liveProgress.stage || "starting",
+              detail: liveProgress.detail || "",
+              ...(safeExecutionMode ? { execution_mode: safeExecutionMode } : {}),
+              ...(safeActualSteerMode ? { actual_steer_mode: safeActualSteerMode } : {}),
+              updated_at: Date.now(),
+            },
+            signal: hb.signal,
+          });
+          if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+            throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+          }
+          const hasTaskId = res?.task && res.task.id !== undefined && res.task.id !== null && String(res.task.id) !== "";
+          const sameTask = Boolean(hasTaskId && String(res.task.id) === String(task.id));
+          if (res?.task?.state && res.task.state !== "working" && (!hasTaskId || sameTask)) {
+            hb.abort(`防重放确认发现任务状态已变为 ${res.task.state}`);
+            throw makeGuardBlockErr(`任务状态已变为 ${res.task.state}`, { code: "invalid_state", silent: true });
+          }
+          // 严禁凭 progress 原样回显或错配任务/过期租约认定保护已生效。
+          const updatedAtValid =
+            !(typeof res?.task?.updated_at === "number" && Number.isFinite(res.task.updated_at)) ||
+            res.task.lease_until > res.task.updated_at;
+          const confirmed = Boolean(
+            res?.ok === true &&
+            sameTask &&
+            res.task.state === "working" &&
+            typeof res.task.lease_until === "number" &&
+            Number.isFinite(res.task.lease_until) &&
+            res.task.lease_until > 0 &&
+            typeof res?.replay_guard?.armed === "boolean" &&
+            res.replay_guard.armed === true &&
+            typeof res?.replay_guard?.armed_at === "number" &&
+            Number.isFinite(res.replay_guard.armed_at) &&
+            res.replay_guard.armed_at > 0 &&
+            res.task.lease_until > res.replay_guard.armed_at &&
+            res.task.lease_until > Date.now() &&
+            updatedAtValid
+          );
+          if (!confirmed) {
+            throw makeGuardBlockErr(
+              "replay_guard_confirmation_missing: Hub 未返回有效的防重放确认响应，已阻止启动业务进程"
+            );
+          }
+          replayGuardArmed = true;
+          hb.trackLease(res.task, sentAt);
+          if (!hb.checkLease()) {
+            throw makeGuardBlockErr("lease_expired", { code: "lease_expired", silent: true });
+          }
+          return { ok: true, protected: true };
+        } catch (err) {
+          if (err?._replayGuardBlocked) throw err;
+          if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+            throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
+          }
+          if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
+            hb.abort(`防重放确认被拒绝 (${err?.status || err?.code})`);
+            throw makeGuardBlockErr(err?.message || "认领或租约已失效", {
+              code: err?.code || "stale_claim",
+              silent: true,
+            });
+          }
+          const transient = isTransientGatewayError(err, hb.signal) || err?.name === "AbortError";
+          if (!transient) {
+            throw makeGuardBlockErr(
+              `replay_guard_confirmation_failed: ${err?.message || String(err)}`.slice(0, 1000),
+              { code: err?.code || "replay_guard_confirmation_failed" }
+            );
+          }
+          if (attempt >= delays.length) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 发送前防重放确认重试耗尽，已阻止启动业务进程并等待 Hub 租约收口: ${err?.message || err}`
+            );
+            throw makeGuardBlockErr(err?.message || "replay_guard_confirmation_timeout", {
+              code: "replay_guard_confirmation_timeout",
+              silent: true,
+            });
+          }
+          await sleepAbortable(delays[attempt], hb.signal);
+        }
+      }
+      throw makeGuardBlockErr("replay_guard_confirmation_timeout", {
+        code: "replay_guard_confirmation_timeout",
+        silent: true,
+      });
+    };
+    const runWorkerProcess = async (
+      execCmd,
+      useArgPrompt,
+      stdinBody,
+      curRunDir,
+      resumeSessionId = "",
+      runSignal = hb.signal,
+      { isRepair = false, isSteerRestart = false, skipReplayGuardConfirm = false } = {}
+    ) => {
+      if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || runSignal?.aborted) {
+        return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      }
+      // 在启动可能有业务钩子的进程或发送任何业务帧之前，必须先向新 Hub 取得认领轮次级确认；
+      // 主动 restart 纠偏前再次幂等核验租约存活，租约失效时立刻阻止继续发指令。
+      const needReplayGuardConfirm =
+        requiresReplayGuard && this._hubSupportsReplayGuard !== false && !isRepair && !skipReplayGuardConfirm;
+      const runReplayGuardOnce = needReplayGuardConfirm
+        ? () => confirmReplayGuard({ forceCheck: replayGuardArmed && isSteerRestart })
+        : null;
       streamedOutputRing.clear();
       lastRunStreamState = null;
+      const echoInputs = isRepair
+        ? null
+        : {
+            primaryInputs: [task.input_text, ...appliedSteerTexts],
+            promptInputs: [stdinBody],
+          };
       const taskEnv = {
+        ...pickCliDirEnv(cliEnv),
         AH_AGENT_ID: task.to_agent_id,
         AH_DEVICE_ID: this.deviceId,
         AH_WORKER_KEY: worker.key,
@@ -2957,47 +4687,698 @@ export class DeviceDaemon {
       ).trim();
       const bypassWarmForWorktree = requestedIsolation === "worktree" || Boolean(wtInfo);
       const bypassWarmForSchema = Boolean(rawReceiptSchema);
+      let guardCheckedInWarm = false;
       if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
+        const coldSteerMode = resolveWorkerSteerMode({
+          ...worker,
+          warm_protocol: "",
+          transport_mode: "",
+          native_transport: "",
+          native_steer: false,
+          ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
+        });
         const warmTracker = createRunStreamTracker({
           warmMode: warmProtocol === "claude-stream-json",
           resumeSessionId,
           tpl: lastExecutedTpl,
+          disableTranscript: isRepair,
+          echoInputs,
         });
-        const warmRes = await this.warmPool.execute({
-          worker: workerForRender,
-          prompt: stdinBody,
-          task,
-          sessionId: resumeSessionId,
-          cwd: execCwd,
-          model: requestedModel,
-          thinkingLevel: effectiveThinking || rawThinking,
-          timeoutSec,
-          env: taskEnv,
-          homeDir: this.homeDir,
+        setExecutionModeProgress("warm_pool", workerSteerMode);
+        const warmExec = startExecution({
+          taskId: task.id,
+          mode: "warm_pool",
+          steerMode: workerSteerMode,
           signal: runSignal,
-          onSpawn: (child) => {
-            recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+          logger: this.logger,
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
           },
-          // claude-stream-json 仅走 onStdoutLine 单一回调驱动状态与进度，禁止与 onProgress 双写互相覆盖。
-          ...(warmProtocol === "claude-stream-json"
-            ? {}
-            : {
-                onProgress: (prog) => {
-                  if (prog?.sessionId) streamedSessionId = prog.sessionId;
-                  updateLiveProgress(prog, { strictStream: warmTracker.isStrict });
-                },
-              }),
-          onStdoutLine: warmTracker.onStdoutLine,
-          onStdoutLineOverflow: warmTracker.onStdoutLineOverflow,
+          adapter: createWarmPoolAdapter({
+            warmPool: this.warmPool,
+            taskId: task.id,
+            steerMode: workerSteerMode,
+            coldSteerMode,
+            signal: runSignal,
+            confirmReplayGuard: runReplayGuardOnce
+              ? async () => {
+                  await runReplayGuardOnce();
+                  guardCheckedInWarm = true;
+                }
+              : null,
+            shouldFallbackToCold: (warmRes) =>
+              !(replayGuardArmed && !PRE_SPAWN_WARM_SKIP_REASONS.has(String(warmRes?.reason || ""))),
+            executeArgs: {
+              worker: workerForRender,
+              prompt: stdinBody,
+              task,
+              sessionId: resumeSessionId,
+              cwd: execCwd,
+              model: requestedModel,
+              thinkingLevel: effectiveThinking || rawThinking,
+              timeoutSec,
+              env: taskEnv,
+              homeDir: this.homeDir,
+            },
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+            },
+            // claude-stream-json 仅走 onStdoutLine 单一回调驱动状态与进度，禁止与 onProgress 双写互相覆盖。
+            ...(warmProtocol === "claude-stream-json"
+              ? {}
+              : {
+                  onProgress: (prog) => {
+                    if (prog?.sessionId) streamedSessionId = prog.sessionId;
+                    updateLiveProgress(prog, { strictStream: warmTracker.isStrict });
+                  },
+                }),
+            onStdoutLine: warmTracker.onStdoutLine,
+            onStdoutLineOverflow: warmTracker.onStdoutLineOverflow,
+          }),
         });
+        currentExecution = warmExec;
+        flushPreExecSteersToExecution(warmExec);
+        const warmRes = await warmExec.result;
         if (!warmRes?.fallbackToCold) {
           return warmTracker.finish(warmRes);
         }
+        if (replayGuardArmed && !PRE_SPAWN_WARM_SKIP_REASONS.has(String(warmRes.reason || ""))) {
+          this.logger.warn?.(
+            `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止热池异常 (${warmRes.reason || "unknown"}) 后回退冷执行`
+          );
+          return warmTracker.finish({
+            fallbackToCold: false,
+            code: 1,
+            signal: null,
+            timedOut: false,
+            stdout: "",
+            stderr: warmRes.stderr || warmRes.reason || "warm_worker_failed_after_guard",
+            writeAttempted: true,
+            warm: true,
+            protocol: warmProtocol,
+            reason: warmRes.reason || "warm_worker_failed_after_guard",
+          });
+        }
         streamedOutputRing.clear();
+        workerSteerMode = coldSteerMode;
+        expectingNativeExecution = false;
+        setExecutionModeProgress("cold_cli", coldSteerMode);
+        settlePreExecSteers("failed", "fallback_to_cold");
         this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
-      } else if (warmProtocol && this.warmPool?.enabled && (bypassWarmForWorktree || bypassWarmForSchema)) {
-        const skipReason = bypassWarmForWorktree ? "worktree_isolation" : "receipt_schema";
+      } else if (warmProtocol) {
+        const skipReason = bypassWarmForWorktree
+          ? "worktree_isolation"
+          : (bypassWarmForSchema
+              ? "receipt_schema"
+              : (!this.warmPool?.enabled ? "warm_pool_disabled" : "warm_pool_unavailable"));
+        workerSteerMode = coldBaseSteerMode;
+        expectingNativeExecution = false;
+        setExecutionModeProgress("cold_cli", coldBaseSteerMode);
+        settlePreExecSteers("failed", "fallback_to_cold");
         this.logger.debug?.(`[device-daemon] 跳过热池走冷执行 (${worker.key}): ${skipReason}`);
+      }
+      if (!isRepair && !isSteerRestart && codexAppServerReady && !warmProtocol) {
+        const effEchoInputs = echoInputs || {
+          primaryInputs: [task.input_text, ...appliedSteerTexts],
+          promptInputs: [stdinBody],
+        };
+        const echoMatcher = createEchoExclusionMatcher(effEchoInputs);
+        activeStreamTurn?.close({ cancel: true, reason: "turn_replaced" });
+        activeStreamTurn?.clearUnconfirmed?.();
+        activeStreamCollector?.stopAndClear?.();
+        activeStreamTurn = null;
+        lastRunTranscriptSnap = null;
+        delete liveProgress.counts;
+        const curTurn = createStreamMilestoneTurn(echoMatcher);
+        activeStreamTurn = curTurn;
+        const collector = createStreamTranscriptCollector({
+          source: "codex",
+          enabled: !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+          maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+          maxChars: T3_TRANSCRIPT_MAX_CHARS,
+          excludedInputs: effEchoInputs,
+          onMilestones: (batch) => curTurn?.enqueue(batch),
+        });
+        activeStreamCollector = collector;
+        const codexExtraCounts = {
+          todo_completed: 0,
+          todo_total: 0,
+          subagents_started: 0,
+          subagents_completed: 0,
+          subagents_failed: 0,
+        };
+        const seenSubagentActs = new Set();
+        let codexEmittedMilestones = 0;
+        const codexEmittedMilestoneKeys = new Set();
+        let codexStreamTainted = false;
+        const clearCodexExtraCounts = () => {
+          codexExtraCounts.todo_completed = 0;
+          codexExtraCounts.todo_total = 0;
+          codexExtraCounts.subagents_started = 0;
+          codexExtraCounts.subagents_completed = 0;
+          codexExtraCounts.subagents_failed = 0;
+          seenSubagentActs.clear();
+        };
+        const enqueueCodexMilestone = (rawItem) => {
+          if (codexStreamTainted || milestoneStopped || !rawItem?.msg_key) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+          if (codexEmittedMilestoneKeys.has(rawItem.msg_key)) return;
+          if (codexEmittedMilestones >= RUNTIME_TRANSCRIPT_WORKING_MAX_ITEMS) {
+            collector.markPartial?.();
+            return;
+          }
+          const wireItem = sanitizeMilestoneForWire(rawItem, { isExcludedEcho: echoMatcher.isEcho });
+          if (!wireItem) return;
+          codexEmittedMilestoneKeys.add(wireItem.msg_key);
+          codexEmittedMilestones += 1;
+          curTurn?.enqueue([wireItem]);
+        };
+        const refreshCodexCounts = () => {
+          if (activeStreamCollector !== collector) return;
+          if (codexStreamTainted) {
+            clearCodexExtraCounts();
+            delete liveProgress.counts;
+            return;
+          }
+          const base = collector.getSafeCounts();
+          if (
+            !base &&
+            codexExtraCounts.todo_total === 0 &&
+            codexExtraCounts.subagents_started === 0 &&
+            codexExtraCounts.subagents_completed === 0 &&
+            codexExtraCounts.subagents_failed === 0
+          ) {
+            delete liveProgress.counts;
+            return;
+          }
+          const baseObj = base || {};
+          const merged = {
+            ...baseObj,
+            ...(codexExtraCounts.todo_total > 0
+              ? {
+                  todo_total: codexExtraCounts.todo_total,
+                  todo_completed: codexExtraCounts.todo_completed,
+                }
+              : {}),
+            subagents_started: (baseObj.subagents_started || 0) + codexExtraCounts.subagents_started,
+            subagents_completed: (baseObj.subagents_completed || 0) + codexExtraCounts.subagents_completed,
+            subagents_failed: (baseObj.subagents_failed || 0) + codexExtraCounts.subagents_failed,
+          };
+          const safe = sanitizeSafeProgressCounts(merged);
+          if (safe) liveProgress.counts = safe;
+          else delete liveProgress.counts;
+        };
+
+        let fellBackBeforeSend = false;
+        usedCodexAppServer = true;
+        setExecutionModeProgress("codex_app_server", "native");
+        const codexExec = startExecution({
+          taskId: task.id,
+          mode: "codex_app_server",
+          steerMode: "native",
+          signal: runSignal,
+          logger: this.logger,
+          onSessionId: (tid) => {
+            if (tid) streamedSessionId = tid;
+          },
+          onRunId: (rid) => {
+            if (rid) recordCliRunId(rid);
+          },
+          onProgress: (prog) => {
+            updateLiveProgress(prog, { strictStream: true });
+          },
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              fellBackBeforeSend = true;
+              usedCodexAppServer = false;
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
+          },
+          adapter: this.codexAppServerTransportFactory({
+            bin: codexSupport.binPath,
+            worker: workerForRender,
+            policy: codexSupport.policy,
+            promptText: stdinBody,
+            cwd: execCwd,
+            model: requestedModel,
+            effort: effectiveThinking || rawThinking,
+            sessionId: resumeSessionId,
+            outputSchema: nativeReceiptSchemaForCli || null,
+            timeoutSec,
+            env: nativeTaskEnv(cliEnv, taskEnv),
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+            signal: runSignal,
+            coldSteerMode: coldBaseSteerMode,
+            logger: this.logger,
+            confirmReplayGuard: runReplayGuardOnce
+              ? async () => {
+                  await runReplayGuardOnce();
+                  guardCheckedInWarm = true;
+                }
+              : null,
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+            },
+            onTranscriptEvent: (ev, classified) => {
+              if (classified?.mixedProtocol) {
+                codexStreamTainted = true;
+                clearCodexExtraCounts();
+                codexEmittedMilestoneKeys.clear();
+                curTurn.close({ cancel: true, reason: "stream_taint" });
+                curTurn.clearUnconfirmed();
+              }
+              collector.pushEvent(ev, classified);
+              refreshCodexCounts();
+            },
+            onPlanUpdate: ({ completed, total, activeTitle, sig, changed, sourceTime }) => {
+              if (codexStreamTainted) return;
+              codexExtraCounts.todo_completed = completed;
+              codexExtraCounts.todo_total = total;
+              refreshCodexCounts();
+              if (changed) {
+                enqueueCodexMilestone({
+                  type: "todo_list",
+                  completed,
+                  total,
+                  ...(activeTitle ? { active_title: activeTitle } : {}),
+                  msg_key: `todo:${sig}`,
+                  ...(sourceTime ? { source_time: sourceTime } : {}),
+                });
+              }
+            },
+            onSubagentActivity: ({ id, status, title, sourceTime }) => {
+              if (codexStreamTainted) return;
+              const dedupe = `${id}:${status}`;
+              if (!seenSubagentActs.has(dedupe)) {
+                seenSubagentActs.add(dedupe);
+                if (seenSubagentActs.size > 500) {
+                  const first = seenSubagentActs.values().next().value;
+                  if (first !== undefined) seenSubagentActs.delete(first);
+                }
+                if (status === "started") codexExtraCounts.subagents_started += 1;
+                else if (status === "completed") codexExtraCounts.subagents_completed += 1;
+                else if (status === "failed") codexExtraCounts.subagents_failed += 1;
+                refreshCodexCounts();
+                enqueueCodexMilestone({
+                  type: "subagent",
+                  status,
+                  ...(title ? { title } : {}),
+                  msg_key: `subact:${sha256Hex(id, 16)}:${status}`,
+                  ...(sourceTime ? { source_time: sourceTime } : {}),
+                });
+              }
+            },
+          }),
+        });
+        currentExecution = codexExec;
+        flushPreExecSteersToExecution(codexExec);
+        try {
+          const codexRes = await codexExec.result;
+          const codexParsed = codexRes?.parsed || null;
+          if (codexParsed?.sawTool) sawToolExecution = true;
+          if (codexParsed?.lineOverflow) sawLineOverflow = true;
+          if (codexParsed?.runId) recordCliRunId(codexParsed.runId);
+          if (codexParsed?.sessionId) streamedSessionId = codexParsed.sessionId;
+          const finishedSnap = collector.finish({
+            finalReplyTexts: codexParsed?.text ? [codexParsed.text] : [],
+            streamSnapshot: codexParsed
+              ? {
+                  corruptJsonl: codexParsed.corruptJsonl,
+                  mixedProtocol: codexParsed.mixedProtocol,
+                  sawLineOverflow: codexParsed.lineOverflow,
+                  sawFinalOverflow: false,
+                  lateFinalAnswer: codexParsed.lateFinalAnswer,
+                }
+              : null,
+          });
+          if (finishedSnap?.tainted) {
+            codexStreamTainted = true;
+            clearCodexExtraCounts();
+            codexEmittedMilestoneKeys.clear();
+            curTurn.close({ cancel: true, reason: "stream_taint" });
+            curTurn.clearUnconfirmed();
+          }
+          if (activeStreamCollector === collector) {
+            lastRunTranscriptSnap = finishedSnap;
+            if (codexStreamTainted) delete liveProgress.counts;
+            else refreshCodexCounts();
+            activeStreamCollector = null;
+          }
+          return codexRes;
+        } catch (err) {
+          if (err?._replayGuardBlocked) {
+            curTurn.close({ cancel: true, reason: "replay_guard_blocked" });
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            throw err;
+          }
+          if (
+            err?.staleSession &&
+            !codexExec.hasAttemptedBusinessSend() &&
+            !hb.isAborted() &&
+            !runSignal?.aborted
+          ) {
+            curTurn.close({ cancel: true, reason: "stale_session" });
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            return {
+              code: 1,
+              signal: null,
+              timedOut: false,
+              stdout: "",
+              stderr: String(err.message || "thread not found"),
+              sessionId: resumeSessionId,
+              protocol: CODEX_APP_SERVER_PROTOCOL,
+              preSend: true,
+              parsed: {
+                structured: true,
+                hasFinalResult: false,
+                hasExtractedText: false,
+                text: String(err.message || "thread not found"),
+                stageText: "",
+                sessionId: resumeSessionId,
+                runId: "",
+                actualModel: "",
+                usage: null,
+                isError: true,
+                needsInput: false,
+                sawTool: false,
+                errorMeta: null,
+                lineOverflow: false,
+                corruptJsonl: false,
+                invalidJsonl: false,
+                invalidJson: false,
+                mixedProtocol: false,
+                lateFinalAnswer: false,
+              },
+            };
+          }
+          if (
+            (fellBackBeforeSend || err?.preSendFallback) &&
+            !codexExec.hasAttemptedBusinessSend() &&
+            !hb.isAborted() &&
+            !runSignal?.aborted
+          ) {
+            curTurn.close({ cancel: true, reason: "fallback_to_cold" });
+            curTurn.clearUnconfirmed();
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            currentExecution = null;
+            usedCodexAppServer = false;
+            expectingNativeExecution = false;
+            streamedOutputRing.clear();
+            workerSteerMode = coldBaseSteerMode;
+            setExecutionModeProgress("cold_cli", coldBaseSteerMode);
+            settlePreExecSteers("failed", "fallback_to_cold");
+            this.logger.warn?.(
+              `[device-daemon] Codex app-server 发送前不可用 (${err?.code || "fallback"})，已安全降级冷执行 (${worker.key})`
+            );
+            // fall through to cold CLI below
+          } else {
+            curTurn.close({ cancel: true, reason: "app_server_failed" });
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            if (codexExec.hasAttemptedBusinessSend()) {
+              return {
+                code: 1,
+                signal: null,
+                timedOut: false,
+                stdout: "",
+                stderr: String(err?.message || "codex app-server failed"),
+                sessionId: streamedSessionId || resumeSessionId,
+                protocol: CODEX_APP_SERVER_PROTOCOL,
+                writeAttempted: true,
+                sawBusinessProgress: true,
+                parsed: {
+                  structured: true,
+                  hasFinalResult: false,
+                  hasExtractedText: false,
+                  text: String(err?.message || "codex app-server failed"),
+                  stageText: "",
+                  sessionId: streamedSessionId || resumeSessionId,
+                  runId: "",
+                  actualModel: "",
+                  usage: null,
+                  isError: true,
+                  needsInput: false,
+                  sawTool: sawToolExecution,
+                  errorMeta: err?.errorMeta || null,
+                  lineOverflow: sawLineOverflow,
+                  corruptJsonl: false,
+                  invalidJsonl: false,
+                  invalidJson: false,
+                  mixedProtocol: false,
+                  lateFinalAnswer: false,
+                },
+              };
+            }
+            throw err;
+          }
+        }
+      }
+      if (!isRepair && !isSteerRestart && claudeStreamReady && !warmProtocol) {
+        const roundExcludedSteers = [...appliedSteerTexts];
+        const buildClaudeEchoInputs = () => ({
+          primaryInputs: [task.input_text, ...roundExcludedSteers],
+          promptInputs: [stdinBody],
+        });
+        let curTurn = null;
+        let collector = null;
+        let claudeStreamTainted = false;
+        const markClaudeStreamTainted = (reason = "stream_taint") => {
+          claudeStreamTainted = true;
+          curTurn?.close({ cancel: true, reason: reason || "stream_taint" });
+          curTurn?.clearUnconfirmed?.();
+          collector?.markTainted?.(reason);
+          delete liveProgress.counts;
+        };
+        const refreshClaudeCounts = () => {
+          if (!collector || activeStreamCollector !== collector) return;
+          if (claudeStreamTainted) {
+            delete liveProgress.counts;
+            return;
+          }
+          const nextCounts = collector.getSafeCounts();
+          if (nextCounts) liveProgress.counts = nextCounts;
+          else delete liveProgress.counts;
+        };
+        const resetClaudeTranscriptRound = ({ steerTexts = [] } = {}) => {
+          streamedOutputRing.clear();
+          if (Array.isArray(steerTexts) && steerTexts.length > 0) {
+            for (const txt of steerTexts) {
+              if (typeof txt === "string" && txt.trim()) roundExcludedSteers.push(txt);
+            }
+          }
+          curTurn?.close({ cancel: true, reason: "turn_replaced" });
+          curTurn?.clearUnconfirmed?.();
+          collector?.stopAndClear?.();
+          activeStreamTurn = null;
+          activeStreamCollector = null;
+          lastRunTranscriptSnap = null;
+          delete liveProgress.counts;
+          const effEchoInputs = buildClaudeEchoInputs();
+          const echoMatcher = createEchoExclusionMatcher(effEchoInputs);
+          curTurn = createStreamMilestoneTurn(echoMatcher);
+          activeStreamTurn = curTurn;
+          const canCollect = !milestoneStopped && !claudeStreamTainted && this._isTranscriptEnabledForWorker(worker.key, worker);
+          collector = createStreamTranscriptCollector({
+            source: "claude",
+            enabled: canCollect,
+            maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+            maxChars: T3_TRANSCRIPT_MAX_CHARS,
+            excludedInputs: effEchoInputs,
+            onMilestones: (batch) => curTurn?.enqueue(batch),
+          });
+          activeStreamCollector = collector;
+        };
+
+        activeStreamTurn?.close({ cancel: true, reason: "turn_replaced" });
+        activeStreamTurn?.clearUnconfirmed?.();
+        activeStreamCollector?.stopAndClear?.();
+        resetClaudeTranscriptRound();
+
+        let fellBackBeforeSend = false;
+        usedClaudeStream = true;
+        setExecutionModeProgress("claude_stream", "native");
+        const claudeExec = startExecution({
+          taskId: task.id,
+          mode: "claude_stream",
+          steerMode: "native",
+          signal: runSignal,
+          logger: this.logger,
+          onSessionId: (sid) => {
+            if (sid) streamedSessionId = sid;
+          },
+          onRunId: (rid) => {
+            if (rid) recordCliRunId(rid);
+          },
+          onProgress: (prog) => {
+            updateLiveProgress(prog, { strictStream: true });
+          },
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              fellBackBeforeSend = true;
+              usedClaudeStream = false;
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
+          },
+          adapter: this.claudeStreamTransportFactory({
+            worker: workerForRender,
+            commandTemplate: worker.command,
+            promptText: stdinBody,
+            cwd: execCwd,
+            homeDir: this.homeDir,
+            model: requestedModel,
+            thinkingLevel: effectiveThinking || rawThinking,
+            sessionId: resumeSessionId,
+            outputSchema: nativeReceiptSchemaForCli || null,
+            hasReceiptSchema: Boolean(rawReceiptSchema),
+            timeoutSec,
+            env: nativeTaskEnv(cliEnv, taskEnv),
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+            signal: runSignal,
+            coldSteerMode: coldBaseSteerMode,
+            logger: this.logger,
+            confirmReplayGuard: runReplayGuardOnce
+              ? async () => {
+                  await runReplayGuardOnce();
+                  guardCheckedInWarm = true;
+                }
+              : null,
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+            },
+            onRoundReset: ({ steerTexts }) => {
+              resetClaudeTranscriptRound({ steerTexts });
+            },
+            onStreamTaint: (reason) => {
+              markClaudeStreamTainted(reason || "stream_taint");
+            },
+            onTranscriptEvent: (ev, classified, meta) => {
+              if (!milestoneStopped && !this._isTranscriptEnabledForWorker(worker.key, worker)) {
+                stopWorkingMilestones({ byToggle: true });
+              }
+              if (classified?.mixedProtocol) {
+                markClaudeStreamTainted("mixed_protocol");
+                return;
+              }
+              collector?.pushEvent(ev, classified, meta);
+              refreshClaudeCounts();
+            },
+          }),
+        });
+        currentExecution = claudeExec;
+        flushPreExecSteersToExecution(claudeExec);
+        try {
+          const claudeRes = await claudeExec.result;
+          const claudeParsed = claudeRes?.parsed || null;
+          if (claudeParsed?.sawTool) sawToolExecution = true;
+          if (claudeParsed?.lineOverflow) sawLineOverflow = true;
+          if (claudeParsed?.sessionId) streamedSessionId = claudeParsed.sessionId;
+          const finishedSnap = collector?.finish({
+            finalReplyTexts: claudeParsed?.text ? [claudeParsed.text] : [],
+            streamSnapshot: claudeParsed
+              ? {
+                  corruptJsonl: claudeParsed.corruptJsonl,
+                  mixedProtocol: claudeParsed.mixedProtocol,
+                  sawLineOverflow: claudeParsed.lineOverflow,
+                  sawFinalOverflow: false,
+                  lateFinalAnswer: claudeParsed.lateFinalAnswer,
+                }
+              : null,
+          });
+          if (finishedSnap?.tainted) {
+            markClaudeStreamTainted("stream_taint");
+          }
+          if (activeStreamCollector === collector) {
+            lastRunTranscriptSnap = finishedSnap;
+            if (claudeStreamTainted) delete liveProgress.counts;
+            else refreshClaudeCounts();
+            activeStreamCollector = null;
+          }
+          return claudeRes;
+        } catch (err) {
+          if (err?._replayGuardBlocked) {
+            curTurn?.close({ cancel: true, reason: "replay_guard_blocked" });
+            collector?.stopAndClear?.();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            throw err;
+          }
+          if (
+            (fellBackBeforeSend || err?.preSendFallback) &&
+            !claudeExec.hasAttemptedBusinessSend() &&
+            !hb.isAborted() &&
+            !runSignal?.aborted
+          ) {
+            curTurn?.close({ cancel: true, reason: "fallback_to_cold" });
+            curTurn?.clearUnconfirmed?.();
+            collector?.stopAndClear?.();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            currentExecution = null;
+            usedClaudeStream = false;
+            expectingNativeExecution = false;
+            streamedOutputRing.clear();
+            workerSteerMode = coldBaseSteerMode;
+            setExecutionModeProgress("cold_cli", coldBaseSteerMode);
+            settlePreExecSteers("failed", "fallback_to_cold");
+            this.logger.warn?.(
+              `[device-daemon] Claude 双向流启动前不可用 (${err?.code || "fallback"})，已安全降级冷执行 (${worker.key})`
+            );
+            // fall through to cold CLI below
+          } else {
+            curTurn?.close({ cancel: true, reason: "claude_stream_failed" });
+            collector?.stopAndClear?.();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            if (claudeExec.hasAttemptedBusinessSend()) {
+              return {
+                code: 1,
+                signal: null,
+                timedOut: false,
+                stdout: "",
+                stderr: String(err?.message || "claude stream failed"),
+                sessionId: streamedSessionId || resumeSessionId,
+                protocol: CLAUDE_STREAM_PROTOCOL,
+                writeAttempted: true,
+                sawBusinessProgress: true,
+                parsed: {
+                  structured: true,
+                  hasFinalResult: false,
+                  hasExtractedText: false,
+                  text: String(err?.message || "claude stream failed"),
+                  stageText: "",
+                  sessionId: streamedSessionId || resumeSessionId,
+                  runId: "",
+                  actualModel: "",
+                  usage: null,
+                  isError: true,
+                  needsInput: false,
+                  sawTool: sawToolExecution,
+                  errorMeta: null,
+                  lineOverflow: sawLineOverflow,
+                  corruptJsonl: false,
+                  invalidJsonl: false,
+                  invalidJson: false,
+                  mixedProtocol: false,
+                  lateFinalAnswer: false,
+                },
+              };
+            }
+            throw err;
+          }
+        }
       }
       // 仅对冷执行 CLI 子进程注入本机降权上报环境变量；WarmWorkerPool 跨任务复用，绝不注入 AH_REPORT_TOKEN。
       let coldTaskEnv = taskEnv;
@@ -3023,27 +5404,52 @@ export class DeviceDaemon {
         warmMode: false,
         resumeSessionId,
         tpl: lastExecutedTpl,
+        disableTranscript: isRepair,
+        echoInputs,
       });
-      const coldRes = await this.runner(
-        execCmd,
-        useArgPrompt ? null : stdinBody,
-        timeoutSec,
-        execCwd,
-        coldTaskEnv,
-        {
+      if (!isRepair) {
+        expectingNativeExecution = false;
+        settlePreExecSteers("failed", "fallback_to_cold");
+      }
+      const coldActualSteerMode = isRepair ? "none" : workerSteerMode;
+      setExecutionModeProgress("cold_cli", coldActualSteerMode);
+      const coldExec = startExecution({
+        taskId: task.id,
+        mode: "cold_cli",
+        steerMode: coldActualSteerMode,
+        signal: runSignal,
+        logger: this.logger,
+        onModeChange: ({ executionMode, actualSteerMode }) => {
+          setExecutionModeProgress(executionMode, actualSteerMode);
+        },
+        adapter: createOneShotCliAdapter({
+          command: execCmd,
+          stdinText: useArgPrompt ? null : stdinBody,
+          timeoutSec,
+          cwd: execCwd,
+          env: coldTaskEnv,
+          runner: this.runner,
+          runnerOpts: coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : null,
           signal: runSignal,
-          ...(coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
+          steerMode: coldActualSteerMode,
+          // 预检已确认但尚未发业务就降级，先用幂等确认把 Hub 路由切回本轮冷执行。
+          confirmReplayGuard: guardCheckedInWarm && replayGuardArmed
+            ? () => confirmReplayGuard({ forceCheck: true })
+            : runReplayGuardOnce,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
           onStdoutLine: coldTracker.onStdoutLine,
           onStdoutLineOverflow: coldTracker.onStdoutLineOverflow,
-        }
-      );
+        }),
+      });
+      currentExecution = coldExec;
+      const coldRes = await coldExec.result;
       return coldTracker.finish(coldRes);
     };
 
     let effectiveThinking = "";
+    let nativeReceiptSchemaForCli = null;
     let latestTextForCatch = "";
     let latestWorkerMetaForCatch = null;
     try {
@@ -3059,6 +5465,10 @@ export class DeviceDaemon {
       runDir = prepared.runDir;
       let promptPath = prepared.promptPath;
       let promptText = prepared.promptText;
+      t3EchoMatcher = createEchoExclusionMatcher({
+        primaryInputs: [task.input_text],
+        promptInputs: [promptText],
+      });
       if (hb.isAborted()) {
         rememberReceipt();
         return;
@@ -3127,7 +5537,7 @@ export class DeviceDaemon {
       let normalizedReceiptSchema = null;
       let schemaFilePath = "";
       let schemaJsonStr = "";
-      let nativeReceiptSchemaForCli = null;
+      nativeReceiptSchemaForCli = null;
       const logSchemaSkip = (reason, detail = {}) => {
         this.logger.warn?.(
           `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）跳过 CLI 原生 schema 注入 (${reason}${detail.byteLen ? `, ${detail.byteLen}B` : ""})，将依赖 Hub 终审校验`
@@ -3168,7 +5578,7 @@ export class DeviceDaemon {
           let probedCliVersion = "";
           let skipReason = "";
           if (isGatedBuiltinSchemaCli) {
-            if (isNativeSchemaDisabled(specKey, this.env)) {
+            if (isNativeSchemaDisabled(specKey, cliEnv)) {
               skipReason = "native_schema_disabled";
             } else {
               const builtinMatch = isStandardBuiltinWorkerTemplate(worker, {
@@ -3186,33 +5596,17 @@ export class DeviceDaemon {
                 if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
                   resolvedBin =
                     whichBinary(resolvedBin, {
-                      env: this.env,
+                      env: cliEnv,
                       homeDir: this.homeDir,
                       platform: this.platform,
                       fsImpl: this.fsImpl,
                     }) || resolvedBin;
                 }
-                if (resolvedBin) {
-                  let cacheKey = resolvedBin;
-                  try {
-                    const st = this.fsImpl.statSync(resolvedBin);
-                    cacheKey = `${resolvedBin}\0${st.mtimeMs}\0${st.size}`;
-                  } catch {}
-                  if (this._cliVersionCache.has(cacheKey)) {
-                    probedCliVersion = this._cliVersionCache.get(cacheKey);
-                  } else {
-                    try {
-                      probedCliVersion = String(
-                        (await this.probeCliVersionFn(resolvedBin, { env: this.env, signal: hb.signal })) || ""
-                      ).trim();
-                    } catch {
-                      probedCliVersion = "";
-                    }
-                    // 严禁缓存取消、失败或空结果，避免瞬态故障永久禁用原生 Schema。
-                    if (probedCliVersion && !hb.signal?.aborted) {
-                      this._cliVersionCache.set(cacheKey, probedCliVersion);
-                    }
-                  }
+                if (resolvedBin && (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)) {
+                  probedCliVersion = await this._probeAndCacheCliVersion(resolvedBin, {
+                    cliEnv,
+                    signal: hb.signal,
+                  });
                 }
               }
             }
@@ -3224,7 +5618,7 @@ export class DeviceDaemon {
               cliKey: specKey,
               cliVersion: probedCliVersion,
               platform: this.platform,
-              env: this.env,
+              env: cliEnv,
             });
             if (!compat.compatible) {
               logSchemaSkip(compat.reason, compat);
@@ -3260,19 +5654,12 @@ export class DeviceDaemon {
         model: requestedModel,
         thinkingLevel: rawThinking,
         homeDir: this.homeDir,
-        env: this.env,
+        env: cliEnv,
         workspaceDir: effectiveWorkspaceDir,
         ...initSchemaArgs,
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
-      let milestoneSeq = 0;
-      let milestoneUploadChain = Promise.resolve();
-      let milestoneStopped = false;
-      const stopWorkingMilestones = () => {
-        milestoneStopped = true;
-        t3Transport?.stopTranscriptCollection?.();
-      };
       const flushWorkingMilestones = async (maxWaitMs = 1500) => {
         if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
           stopWorkingMilestones();
@@ -3293,27 +5680,33 @@ export class DeviceDaemon {
           milestoneStopped = true;
         }
       };
-      const enqueueWorkingMilestones = (batch) => {
-        if (!isT3 || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
+      enqueueWorkingMilestones = (batch) => {
+        if (!supportsTranscript || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
         if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
-        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted || transcriptAttemptAbort.signal.aborted) {
           stopWorkingMilestones();
           return;
         }
         if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
-          stopWorkingMilestones();
+          stopWorkingMilestones({ byToggle: true });
           return;
         }
-        const batchOverflow = batch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
-        const selected = batchOverflow ? batch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : batch;
+        const safeBatch = [];
+        for (const rawItem of batch) {
+          const sanitized = sanitizeMilestoneForWire(rawItem, { isExcludedEcho: t3EchoMatcher.isEcho });
+          if (sanitized) safeBatch.push(sanitized);
+        }
+        if (!safeBatch.length) return;
+        const batchOverflow = safeBatch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? safeBatch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : safeBatch;
         const chunk = selected.map((m) => ({
           ...m,
           seq: milestoneSeq++,
         }));
         const uploadJob = milestoneUploadChain.then(async () => {
-          if (milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
+          if (milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted || transcriptAttemptAbort.signal.aborted) return;
           if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
-            stopWorkingMilestones();
+            stopWorkingMilestones({ byToggle: true });
             return;
           }
           const trimmed = trimTranscriptBatchToBytes(
@@ -3327,8 +5720,8 @@ export class DeviceDaemon {
           );
           if (!trimmed.items.length) return;
           const sig = this._transcriptAbort?.signal
-            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal])
-            : hb.signal;
+            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal, transcriptAttemptAbort.signal])
+            : AbortSignal.any([hb.signal, transcriptAttemptAbort.signal]);
           try {
             await this.client.submitTranscriptExcerpts(task.id, {
               phase: "working",
@@ -3339,10 +5732,11 @@ export class DeviceDaemon {
               signal: sig,
             });
           } catch (err) {
+            if (transcriptAttemptAbort.signal.aborted) return;
             const code = String(err?.code || err?.name || "milestone_upload_failed").slice(0, 64);
             // 若开关已关或任务已离开运行态/租约失效，立刻停采并丢弃缓存。
             if (code === "transcript_excerpts_disabled" || code === "task_not_working" || code === "stale_claim") {
-              stopWorkingMilestones();
+              stopWorkingMilestones({ byToggle: code === "transcript_excerpts_disabled" });
               return;
             }
             this.logger.warn?.(`[device-daemon] 工作态里程碑上报已跳过 (${task.id}): ${code}`);
@@ -3358,8 +5752,8 @@ export class DeviceDaemon {
         if (!t3Transport) return null;
         try {
           const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
-          if (!transcriptOn && !milestoneStopped && resolveT3TranscriptExcerptsEnabled(worker)) {
-            stopWorkingMilestones();
+          if (!transcriptOn && !milestoneStopped && resolveTranscriptExcerptsEnabled(worker)) {
+            stopWorkingMilestones({ byToggle: true });
           }
           if (transcriptOn && typeof t3Transport.syncActivity === "function") {
             await t3Transport.syncActivity({
@@ -3432,39 +5826,62 @@ export class DeviceDaemon {
         t3Transport = this.t3McpTransportFactory({
           configDir: this.configDir,
           homeDir: this.homeDir,
-          env: this.env,
+          env: cliEnv,
           worker,
           fetchImpl: this.fetchImpl,
           fsImpl: this.fsImpl,
         });
         usedT3Mcp = true;
         const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
-        return await t3Transport.executeTask({
-          task,
-          promptText: prompt,
-          workspaceDir: effectiveWorkspaceDir || execCwd,
-          requestedModel,
-          thinkingLevel: rawThinking,
-          modelCatalog: Array.isArray(workerForRender.model_catalog) ? workerForRender.model_catalog : [],
-          outputSchema: normalizedReceiptSchema,
-          canResume: resume,
-          resumeAfterQuestion: resumeQuestion,
-          sessionId: sessId,
-          timeoutSec,
+        setExecutionModeProgress("t3_mcp", workerSteerMode);
+        const t3Exec = startExecution({
+          taskId: task.id,
+          mode: "t3_mcp",
+          steerMode: workerSteerMode,
           signal: runSignal,
-          saveTranscriptExcerpts: transcriptOn,
-          isTranscriptEnabled: () => !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
-          onMilestones: enqueueWorkingMilestones,
-          onSessionId: (tid) => {
-            streamedSessionId = tid;
-            t3Pulse?.activateThread(tid);
+          logger: this.logger,
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
           },
-          onPulseSnapshot: (pulse) => {
-            if (!pulse) return;
-            t3Pulse?.activateThread(pulse.thread?.threadId || streamedSessionId);
-          },
-          attemptNonce: `${Date.now()}`,
+          adapter: createT3McpAdapter({
+            transport: t3Transport,
+            steerMode: workerSteerMode,
+            signal: runSignal,
+            executeArgs: {
+              task,
+              promptText: prompt,
+              workspaceDir: effectiveWorkspaceDir || execCwd,
+              requestedModel,
+              thinkingLevel: rawThinking,
+              modelCatalog: Array.isArray(workerForRender.model_catalog) ? workerForRender.model_catalog : [],
+              outputSchema: normalizedReceiptSchema,
+              canResume: resume,
+              resumeAfterQuestion: resumeQuestion,
+              sessionId: sessId,
+              timeoutSec,
+              saveTranscriptExcerpts: transcriptOn,
+              isTranscriptEnabled: () => !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+              onMilestones: enqueueWorkingMilestones,
+              onSessionId: (tid) => {
+                streamedSessionId = tid;
+                t3Pulse?.activateThread(tid);
+              },
+              onPulseSnapshot: (pulse) => {
+                if (!pulse) return;
+                t3Pulse?.activateThread(pulse.thread?.threadId || streamedSessionId);
+              },
+              attemptNonce: `${Date.now()}`,
+            },
+          }),
         });
+        currentExecution = t3Exec;
+        flushPreExecSteersToExecution(t3Exec);
+        return await t3Exec.result;
       };
 
       let res;
@@ -3483,7 +5900,10 @@ export class DeviceDaemon {
             void this.syncNow().catch(() => {});
             usedT3Mcp = false;
             t3Transport = null;
+            expectingNativeExecution = false;
             workerSteerMode = "none";
+            setExecutionModeProgress("cold_cli", "none");
+            settlePreExecSteers("failed", "fallback_to_cold");
             res = await runWorkerProcess(
               cmd,
               usesPromptArg,
@@ -3519,6 +5939,13 @@ export class DeviceDaemon {
       const drainPendingRestartSteers = async () => {
         let ran = false;
         while (!hb.isAborted() && pendingRestartSteers.length > 0 && steerRestartCount < 5) {
+          // 先完成防重放与租约核验再记 steer_result=started 与 flush，避免失败时伪报已启动。
+          if (requiresReplayGuard && this._hubSupportsReplayGuard !== false) {
+            await confirmReplayGuard({ forceCheck: true });
+            if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted) {
+              break;
+            }
+          }
           const batch = pendingRestartSteers.splice(0, pendingRestartSteers.length);
           for (const s of batch) {
             pendingAckSteerIds.push(s.steer_id);
@@ -3561,7 +5988,7 @@ export class DeviceDaemon {
             model: requestedModel,
             thinkingLevel: rawThinking,
             homeDir: this.homeDir,
-            env: this.env,
+            env: cliEnv,
             workspaceDir: effectiveWorkspaceDir,
             ...steerSchemaArgs,
             onSchemaSkip: logSchemaSkip,
@@ -3578,7 +6005,8 @@ export class DeviceDaemon {
             steerPrompt,
             runDir,
             useResumeForSteer ? activeSess : "",
-            AbortSignal.any([hb.signal, attemptAbort.signal])
+            AbortSignal.any([hb.signal, attemptAbort.signal]),
+            { isSteerRestart: true, skipReplayGuardConfirm: true }
           );
           saveTaskRunLogs(runDir, res);
         }
@@ -3587,9 +6015,12 @@ export class DeviceDaemon {
       await drainPendingRestartSteers();
       const waitNativeSteersIdle = async () => {
         const deadline = Date.now() + 5000;
-        while ((nativeSteerDraining || nativeSteerQueue.length > 0) && Date.now() < deadline && !hb.isAborted()) {
-          await drainNativeSteers();
-          if (nativeSteerDraining || nativeSteerQueue.length > 0) await sleepAbortable(15, hb.signal);
+        while (inFlightNativeSteers.size > 0 && Date.now() < deadline && !hb.isAborted()) {
+          const remaining = Math.max(15, deadline - Date.now());
+          await Promise.race([
+            Promise.allSettled([...inFlightNativeSteers]),
+            sleepAbortable(remaining, hb.signal),
+          ]);
         }
       };
       await waitNativeSteersIdle();
@@ -3655,7 +6086,11 @@ export class DeviceDaemon {
                 sawStageOutput ||
                 (Boolean(firstParsed.stageText) && !firstIsLegacyClaudeStale) ||
                 (!firstParsed.isError && firstParsed.hasExtractedText && String(firstParsed.text || "").trim())));
-          if (isStaleSession && hasUncertainBeforeRetry) {
+          if (isStaleSession && replayGuardArmed) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止因 stale session 自动清除会话并重建重跑`
+            );
+          } else if (isStaleSession && hasUncertainBeforeRetry) {
             this.logger.warn?.(
               `[device-daemon] 任务 ${task.id} 已检测到工具、阶段输出、超长行溢出或协议异常迹象，禁止因 stale session 自动重建重跑`
             );
@@ -3709,7 +6144,7 @@ export class DeviceDaemon {
               model: requestedModel,
               thinkingLevel: rawThinking,
               homeDir: this.homeDir,
-              env: this.env,
+              env: cliEnv,
               workspaceDir: effectiveWorkspaceDir,
               ...freshSchemaArgs,
               onSchemaSkip: logSchemaSkip,
@@ -3911,10 +6346,21 @@ export class DeviceDaemon {
               Boolean(lastRunStreamState?.sawLineOverflow) ||
               Boolean(lastRunStreamState?.sawSoftLineOverflow) ||
               Boolean(finalParsed.lineOverflow));
+          const blockRepairForReplayGuard =
+            replayGuardArmed &&
+            (repairCfg.mode === "resume_opt_in" ||
+              (repairCfg.mode === "repair_command" &&
+                !isSafeReplayGuardedRepairCommand(repairCfg.template, { specKey, platform: this.platform })));
+          if (blockRepairForReplayGuard) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止使用带业务权限或未经只读声明的格式修复命令重跑`
+            );
+          }
           const canRunRepair =
             !localCheck.valid &&
             !hb.isAborted() &&
             repairCfg.mode !== "off" &&
+            !blockRepairForReplayGuard &&
             !blockResumeReplayForOverflow &&
             (!repairCfg.requiresSession || Boolean(finalActiveSessionId));
           if (canRunRepair) {
@@ -3937,7 +6383,6 @@ export class DeviceDaemon {
               );
             }
             const repairPrompt = repairPromptLines.join("\n");
-            fs.writeFileSync(promptPath, repairPrompt, { mode: 0o600 });
             const repairWorker = repairCfg.requiresSession
               ? { ...workerForRender, resume_command: repairCfg.template }
               : { ...workerForRender, command: repairCfg.template, resume_command: "" };
@@ -3953,53 +6398,78 @@ export class DeviceDaemon {
               model: requestedModel,
               thinkingLevel: rawThinking,
               homeDir: this.homeDir,
-              env: this.env,
+              env: cliEnv,
               workspaceDir: effectiveWorkspaceDir,
               ...repairSchemaArgs,
               onSchemaSkip: logSchemaSkip,
             });
-            attemptAbort = new AbortController();
-            const repairRes = await runWorkerProcess(
-              repairCmd,
-              repairUsesPromptArg,
-              repairPrompt,
-              runDir,
-              repairCfg.requiresSession ? finalActiveSessionId : "",
-              AbortSignal.any([hb.signal, attemptAbort.signal])
-            );
-            saveTaskRunLogs(runDir, repairRes);
-            if (!hb.isAborted()) {
-              const repairParsed = parseRunOutput(repairRes, repairCfg.template);
-              if (repairParsed.sawTool) sawToolExecution = true;
-              const repairStreamCompletion = validateCliStreamCompletion(repairParsed, {
-                outputMode: effectiveOutputModeFor(repairRes, repairCfg.template),
-                workerPlatform: cliSpec?.platform || worker.platform || "",
-                cliKey: specKey,
-              });
-              if (
-                repairRes.code === 0 &&
-                !repairRes.stdinError &&
-                !repairParsed.isError &&
-                !repairParsed.needsInput &&
-                !repairParsed.invalidJson &&
-                repairStreamCompletion.ok &&
-                repairParsed.text
-              ) {
-                text = repairParsed.text;
-                finalParsed = {
-                  ...finalParsed,
-                  ...repairParsed,
-                  actualModel: repairParsed.actualModel || finalParsed.actualModel,
-                  usage: mergeUsageRecord(finalParsed.usage, repairParsed.usage, undefined, { sumCost: true }),
-                };
-                extracted = extractStructuredReceiptFromText(text, declaredReceiptSchema);
-                localCheck = validateReceiptDataAgainstSchema(
-                  declaredReceiptSchema,
-                  extracted.found ? extracted.data : {}
+            const blockRenderedRepairForReplayGuard =
+              replayGuardArmed &&
+              repairCfg.mode === "repair_command" &&
+              (!isSafeReplayGuardedRepairCommand(repairCmd, { specKey, platform: this.platform, isRendered: true }) ||
+                (this.platform === "win32" &&
+                  buildSpawnSpec(repairCmd, {
+                    cwd: execCwd,
+                    env: cliEnv,
+                    platform: "win32",
+                    fsImpl: this.fsImpl,
+                  })?.options?.shell !== false));
+            if (blockRenderedRepairForReplayGuard) {
+              this.logger.warn?.(
+                `[device-daemon] 任务 ${task.id} 渲染后的格式修复命令未通过断线防重放只读零壳校验，已跳过执行`
+              );
+            } else {
+              if (replayGuardArmed && repairCfg.mode === "repair_command") {
+                await confirmReplayGuard({ forceCheck: true });
+              }
+              if (!hb.isAborted() && !hb.signal.aborted && !this._taskAbort?.signal?.aborted) {
+                fs.writeFileSync(promptPath, repairPrompt, { mode: 0o600 });
+                attemptAbort = new AbortController();
+                activeStreamTurn?.close({ cancel: true, reason: "repair" });
+                const repairRes = await runWorkerProcess(
+                  repairCmd,
+                  repairUsesPromptArg,
+                  repairPrompt,
+                  runDir,
+                  repairCfg.requiresSession ? finalActiveSessionId : "",
+                  AbortSignal.any([hb.signal, attemptAbort.signal]),
+                  { isRepair: true }
                 );
+                saveTaskRunLogs(runDir, repairRes);
+                if (!hb.isAborted()) {
+                  const repairParsed = parseRunOutput(repairRes, repairCfg.template);
+                  if (repairParsed.sawTool) sawToolExecution = true;
+                  const repairStreamCompletion = validateCliStreamCompletion(repairParsed, {
+                    outputMode: effectiveOutputModeFor(repairRes, repairCfg.template),
+                    workerPlatform: cliSpec?.platform || worker.platform || "",
+                    cliKey: specKey,
+                  });
+                  if (
+                    repairRes.code === 0 &&
+                    !repairRes.stdinError &&
+                    !repairParsed.isError &&
+                    !repairParsed.needsInput &&
+                    !repairParsed.invalidJson &&
+                    repairStreamCompletion.ok &&
+                    repairParsed.text
+                  ) {
+                    text = repairParsed.text;
+                    finalParsed = {
+                      ...finalParsed,
+                      ...repairParsed,
+                      actualModel: repairParsed.actualModel || finalParsed.actualModel,
+                      usage: mergeUsageRecord(finalParsed.usage, repairParsed.usage, undefined, { sumCost: true }),
+                    };
+                    extracted = extractStructuredReceiptFromText(text, declaredReceiptSchema);
+                    localCheck = validateReceiptDataAgainstSchema(
+                      declaredReceiptSchema,
+                      extracted.found ? extracted.data : {}
+                    );
+                  }
+                }
+                latestTextForCatch = text;
               }
             }
-            latestTextForCatch = text;
           }
 
           if (localCheck.valid) {
@@ -4024,6 +6494,7 @@ export class DeviceDaemon {
         latestWorkerMetaForCatch = workerMeta;
 
         if (declaredReceiptSchema && !schemaPassed) {
+          if (isStreamTranscriptSource) activeStreamTurn?.close({ cancel: true, reason: "schema_failed" });
           submittingReceipt = true;
           targetReceiptState = "failed";
           await this.client.fail(task.id, {
@@ -4045,8 +6516,9 @@ export class DeviceDaemon {
           text === initialTextForDeliverables ? text : `${initialTextForDeliverables}\n${text}`;
         const deliverables = filterSafeHubDeliverables(extractDeliverables(deliverableSourceText));
 
-        // 终态前有界等待最后一批工作态里程碑落定，避免紧接 complete() 触发 409 task_not_working 丢失。
+        // T3 保留既有短等待；Claude/Codex 正式交付零网络等待，立即同步关闭工作态窗口并取消在途 working 请求。
         if (isT3) await flushWorkingMilestones(1500);
+        else if (isStreamTranscriptSource) activeStreamTurn?.close({ cancel: true, reason: "terminal_complete" });
         submittingReceipt = true;
         targetReceiptState = "completed";
         const completeRes = await this.client.complete(task.id, {
@@ -4067,10 +6539,22 @@ export class DeviceDaemon {
             grant: completeRes?.transcript_grant || null,
             sessionId: finalActiveSessionId,
             mcpTranscriptRead: res?._transcriptRead || null,
+            abortedByToggle: transcriptDisabledByToggle,
             allowedRunIds: res?._transcriptRead?.allowedRunIds || [...cliObservedRunIds],
             finalReplyTexts: res?._transcriptRead?.finalReplyTexts || [text],
             isCompleted: true,
             resumeAfterQuestion,
+          });
+        } else if (isStreamTranscriptSource) {
+          this._scheduleTranscriptUpload({
+            task,
+            worker,
+            grant: completeRes?.transcript_grant || null,
+            streamTranscript: lastRunTranscriptSnap,
+            unconfirmedMilestones: activeStreamTurn?.getUnconfirmed() || [],
+            abortedByToggle: transcriptDisabledByToggle,
+            finalReplyTexts: [initialTextForDeliverables, text],
+            isCompleted: true,
           });
         }
       } else if (finalIsNeedsInput && typeof this.client?.ask === "function") {
@@ -4097,6 +6581,10 @@ export class DeviceDaemon {
           return;
         }
         if (isT3) await flushWorkingMilestones(1500);
+        else if (isStreamTranscriptSource) {
+          activeStreamTurn?.close({ cancel: true, reason: "input_required" });
+          activeStreamTurn?.clearUnconfirmed?.();
+        }
         submittingReceipt = true;
         targetReceiptState = "input-required";
         await this.client.ask(task.id, {
@@ -4178,7 +6666,7 @@ export class DeviceDaemon {
               };
             }
           } else {
-            gitStatusResult = await collectReadonlyGitStatus(execCwd, { fsImpl: this.fsImpl, env: this.env });
+            gitStatusResult = await collectReadonlyGitStatus(execCwd, { fsImpl: this.fsImpl, env: cliEnv });
           }
         } catch {
           gitStatusResult = { changes: [], status: "error" };
@@ -4238,6 +6726,7 @@ export class DeviceDaemon {
           workspace_changes: gitShortChanges.slice(0, GIT_STATUS_MAX_LINES),
           workspace_changes_status: gitStatusResult.status,
           side_effects_unconfirmed: true,
+          ...(replayGuardArmed ? { may_have_executed: true } : {}),
         };
         if (runDir) {
           try {
@@ -4414,7 +6903,7 @@ export class DeviceDaemon {
           finalParsed.lateFinalAnswer
         );
         const retryable =
-          hasPotentialSideEffects || hasCorruptOrNonRetryableProtocol || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
+          replayGuardArmed || hasPotentialSideEffects || hasCorruptOrNonRetryableProtocol || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
             ? false
             : isTransientCliFailure({
                 parsed: finalParsed,
@@ -4426,6 +6915,7 @@ export class DeviceDaemon {
         const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
         if (isT3) await flushWorkingMilestones(1500);
+        else if (isStreamTranscriptSource) activeStreamTurn?.close({ cancel: true, reason: "terminal_fail" });
         submittingReceipt = true;
         targetReceiptState = "failed";
         const failRes = await this.client.fail(task.id, {
@@ -4440,6 +6930,7 @@ export class DeviceDaemon {
           data: {
             code: res.code,
             signal: res.signal,
+            ...(replayGuardArmed ? { replay_guarded: true, may_have_executed: true } : {}),
             ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
             ...worktreeReceiptFields(),
             ...(finalActiveSessionId ? { session_id: finalActiveSessionId } : {}),
@@ -4457,8 +6948,20 @@ export class DeviceDaemon {
             grant: failRes?.transcript_grant || null,
             sessionId: finalActiveSessionId,
             mcpTranscriptRead: res?._transcriptRead || null,
+            abortedByToggle: transcriptDisabledByToggle,
             allowedRunIds: res?._transcriptRead?.allowedRunIds || [...cliObservedRunIds],
             finalReplyTexts: res?._transcriptRead?.finalReplyTexts || [],
+            isCompleted: false,
+          });
+        } else if (isStreamTranscriptSource && failRes?.task?.state === "failed") {
+          this._scheduleTranscriptUpload({
+            task,
+            worker,
+            grant: failRes?.transcript_grant || null,
+            streamTranscript: lastRunTranscriptSnap,
+            unconfirmedMilestones: activeStreamTurn?.getUnconfirmed() || [],
+            abortedByToggle: transcriptDisabledByToggle,
+            finalReplyTexts: [],
             isCompleted: false,
           });
         }
@@ -4468,6 +6971,28 @@ export class DeviceDaemon {
       unregisterControlHook();
       hb.settle();
       const receiptSignal = this._taskAbort?.signal || null;
+      if (err?._replayGuardBlocked) {
+        if (err._replayGuardSilent) {
+          if (hb.isAborted()) rememberReceipt();
+          return;
+        }
+        await releaseWorktreeOnce();
+        try {
+          await this.client.fail(task.id, {
+            error: String(err?.message || "replay_guard_confirmation_failed").slice(0, 2000),
+            retryable: false,
+            data: {
+              worker_key: worker.key,
+              reason: String(err?.code || "replay_guard_confirmation_failed"),
+              ...worktreeReceiptFields(),
+            },
+            signal: receiptSignal,
+            ...claimTokenOpt,
+          });
+          rememberReceipt();
+        } catch { /* 确认失败且上报失败，交由 Hub 租约收口 */ }
+        return;
+      }
       if (hb.isAborted() || receiptSignal?.aborted) {
         if (hb.isAborted()) rememberReceipt();
         return;
@@ -4529,12 +7054,22 @@ export class DeviceDaemon {
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
       steerDrainOpen = false;
+      settlePreExecSteers("too_late", hb.isAborted() ? "interrupted" : "too_late");
+      activeStreamTurn?.close({ cancel: true, reason: "cleanup" });
       t3Pulse?.stop();
       unregisterControlHook();
+      unregisterTranscriptStopper();
+      if (currentExecution) {
+        if (hb.isAborted()) {
+          try { await currentExecution.interrupt("canceled"); } catch {}
+          try { await currentExecution.result.catch(() => {}); } catch {}
+        } else {
+          try { await currentExecution.closeSteerWindow({ graceMs: 0 }); } catch {}
+        }
+      } else if (!keepWorktreeForInput && hb.isAborted()) {
+        try { await activeExec.interrupt("canceled"); } catch {}
+      }
       if (!keepWorktreeForInput) {
-        try {
-          if (hb.isAborted()) await activeExec.interrupt("canceled");
-        } catch {}
         try { await releaseWorktreeOnce(); } catch {}
       }
       try { releaseWorkspaceLock?.(); } catch {}
@@ -4689,11 +7224,12 @@ export class DeviceDaemon {
 
   async _applyControlSignals(pollRes) {
     if (!pollRes || typeof pollRes !== "object") {
-      return { progressed: false, hasSignals: false };
+      return { progressed: false, hasSignals: false, syncFailed: false };
     }
     if (pollRes.seq) this._seq = Math.max(this._seq, Number(pollRes.seq));
     let progressed = false;
     let hasSignals = false;
+    let syncFailed = false;
     // 远端刷新改为后台异步触发，优先立刻认领本轮任务或响应在途控制，防止探测超时阻塞心跳
     if (pollRes.refresh_capabilities) {
       hasSignals = true;
@@ -4713,8 +7249,12 @@ export class DeviceDaemon {
       hasSignals = true;
       progressed = true;
       try {
-        await this.syncNow();
+        await this.syncNow({ onlyIfChanged: false });
       } catch (err) {
+        this._hubSupportsReplayGuard = null;
+        this._pendingConfigSync = true;
+        this._pendingConfigForceSync = true;
+        syncFailed = true;
         this.logger.warn?.(`[device-daemon] 响应 Hub 补同步请求失败: ${err?.message || err}`);
       }
     }
@@ -4768,7 +7308,7 @@ export class DeviceDaemon {
         this.logger.warn?.(`[device-daemon] 执行门铃提醒异常: ${err?.message || err}`);
       });
     }
-    return { progressed, hasSignals };
+    return { progressed, hasSignals, ...(syncFailed ? { syncFailed: true } : {}) };
   }
 
   async _handlePendingWakes(wakes = []) {
@@ -4864,6 +7404,18 @@ export class DeviceDaemon {
     });
     const pollDurationMs = Date.now() - pollStartedAt;
     const applied = await this._applyControlSignals(pollRes);
+    if (applied.syncFailed === true) {
+      this._lastPollState = {
+        paused: Boolean(pollRes?.paused),
+        candidateCount: 0,
+        started: 0,
+        controlProgressed: applied.progressed,
+        hadSignals: applied.hasSignals,
+        syncFailed: true,
+        pollDurationMs,
+      };
+      return 0;
+    }
     if (pollRes?.paused) {
       this._lastPollState = {
         paused: true,

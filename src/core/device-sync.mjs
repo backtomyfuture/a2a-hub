@@ -2,13 +2,18 @@
 // 严守安全边界：本机 Hub 设备的 Worker 清单、名称、角色与审批策略严格只信磁盘 workers.json 与 T3 trusted-folders。
 
 import { collectDeviceControlSignals, normalizePollIdList } from "./broker.mjs";
-import { isNonEmptyCapabilityCard } from "./capability-card.mjs";
+import { CATALOG_MODES, isExplicitCapabilityCard, normalizeCatalogMode } from "./capability-card.mjs";
 import {
   enrichWorkerSyncEntry,
+  isStandardBuiltinWorkerTemplate,
   isT3TrustedFoldersPresent,
   isT3Worker,
   loadWorkersJsonCached,
+  resolveWorkerCliSpec,
 } from "./config.mjs";
+import { resolveCodexAppServerPolicy } from "./codex-app-server-transport.mjs";
+import { resolveClaudeStreamEligibility } from "./claude-stream-transport.mjs";
+import { readNodeAppEnvState, resolveNativeClaudeEnabled, resolveNativeCodexEnabled } from "./node-config.mjs";
 import { inspectT3McpStatus } from "./t3-mcp-auth.mjs";
 
 // 解析设备 sync 应落库的 Worker 列表；本机 Hub 设备严格只信磁盘 workers.json，远端设备直接采用上报清单。
@@ -31,6 +36,9 @@ export function resolveDeviceSyncWorkers({
   const diskWorkers = loadWorkersJsonCached(configDir);
   const hasAnyT3 = diskWorkers.some((w) => isT3Worker(w));
   const t3TrustedPresent = hasAnyT3 ? isT3TrustedFoldersPresent({ env }) : false;
+  const localAppEnv = readNodeAppEnvState(configDir, { processEnv: env }).mergedEnv;
+  const localNativeCodexEnabled = resolveNativeCodexEnabled(localAppEnv, true);
+  const localNativeClaudeEnabled = resolveNativeClaudeEnabled(localAppEnv, true);
 
   return diskWorkers.map((diskW) => {
     const inc = incomingByKey.get(String(diskW?.key || "").trim());
@@ -54,23 +62,51 @@ export function resolveDeviceSyncWorkers({
     const t3Opt = isT3Worker(diskW)
       ? { t3McpStatus: inspectT3McpStatus({ configDir, env, worker: diskW }) }
       : {};
-    if (
-      inc?.capability_card_included &&
-      isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
-    ) {
+    const diskSpec = resolveWorkerCliSpec(diskW);
+    const codexNativeAllowed =
+      !isT3Worker(diskW) &&
+      diskSpec?.key === "codex" &&
+      localNativeCodexEnabled &&
+      inc?.metadata?.steer_mode === "native" &&
+      (() => {
+        const builtin = isStandardBuiltinWorkerTemplate(diskW, {
+          commandTemplate: diskW.command,
+          cliSpec: diskSpec,
+        });
+        if (!builtin.matched || builtin.isLegacy) return false;
+        const policy = resolveCodexAppServerPolicy(diskW, { cliSpec: diskSpec });
+        return Boolean(policy.supported && policy.isStandardBuiltin);
+      })();
+    const codexOpt = codexNativeAllowed ? { codexAppServerReady: true } : {};
+    const claudeNativeAllowed =
+      !isT3Worker(diskW) &&
+      diskSpec?.key === "claude" &&
+      localNativeClaudeEnabled &&
+      inc?.metadata?.steer_mode === "native" &&
+      Boolean(resolveClaudeStreamEligibility(diskW, { cliSpec: diskSpec }).supported);
+    const claudeOpt = claudeNativeAllowed ? { claudeStreamReady: true } : {};
+    const diskIsT3 = isT3Worker(diskW);
+    const rawIncomingMode = normalizeCatalogMode(inc?.metadata?.catalog_mode ?? inc?.catalog_mode);
+    // T3 始终忽略 suggested 标记，异常空建议卡不得清除旧权威目录。
+    const incomingMode = diskIsT3 && rawIncomingMode === CATALOG_MODES.SUGGESTED ? "" : rawIncomingMode;
+    const incomingCard = {
+      detected_model: String(inc?.detected_model || "").trim(),
+      models: Array.isArray(inc?.model_catalog) ? inc.model_catalog : [],
+      ...(incomingMode ? { catalog_mode: incomingMode } : {}),
+    };
+    if (inc?.capability_card_included && isExplicitCapabilityCard(incomingCard, { isT3: diskIsT3 })) {
       return enrichWorkerSyncEntry(diskW, {
         env,
         ...errOpt,
         ...wsOpt,
         ...editOpt,
         ...t3Opt,
-        capabilityCard: {
-          detected_model: String(inc.detected_model || "").trim(),
-          models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
-        },
+        ...codexOpt,
+        ...claudeOpt,
+        capabilityCard: incomingCard,
       });
     }
-    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, omitCapabilityCard: true });
+    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, ...codexOpt, ...claudeOpt, omitCapabilityCard: true });
   });
 }
 

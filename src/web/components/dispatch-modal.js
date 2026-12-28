@@ -17,7 +17,8 @@ import {
   effectiveAgentModel,
   escapeHtml,
   isEligibleCoordinatorAgent,
-  isModelInAgentCatalog,
+  formatModelCatalogHint,
+  isAgentSuggestedCatalog,
   isScriptAgent,
   normalizeModelPickerEntries,
   parseCoordinatorGuardrails,
@@ -26,7 +27,8 @@ import {
   renderScriptInputsFields,
   renderThinkingSelect,
   resolveThinkingControlState,
-  thinkingChoiceId,
+  resolveThinkingSelectionState,
+  SAVED_THINKING_CONFLICT_VALUE,
   showToast,
   sortAgentsForDisplay,
   uploadFilesToAttachments,
@@ -184,20 +186,32 @@ function renderQuickWorkspaceField(agents, selectedTargets) {
 
 function renderQuickThinkingField(singleAgent, activeModel) {
   const thinkingState = resolveThinkingControlState(singleAgent, activeModel);
-  const levelIds = thinkingState.levels.map((lv) => thinkingChoiceId(lv));
-  const effectiveThinking =
-    thinkingState.supported && levelIds.includes(draftThinkingLevel) ? draftThinkingLevel : "";
-  if (!thinkingState.visible) draftThinkingLevel = "";
+  const selState = resolveThinkingSelectionState({
+    agent: singleAgent,
+    model: activeModel,
+    value: draftThinkingLevel,
+    state: thinkingState,
+  });
+  let warningText = "";
+  if (draftThinkingLevel && !selState.valid) {
+    warningText = selState.warning;
+    draftThinkingLevel = "";
+  }
+  if (!thinkingState.visible && !warningText) draftThinkingLevel = "";
   return {
-    visible: thinkingState.visible,
+    visible: Boolean(thinkingState.visible || warningText),
     html: `
       <label for="dispatch-thinking-select" style="font-weight:550;color:var(--muted);font-size:12px">${tr("思考等级", "Thinking level")}</label>
       ${renderThinkingSelect({
         selectId: "dispatch-thinking-select",
         name: "thinking_level",
-        value: effectiveThinking,
+        value: selState.value,
         state: thinkingState,
+        agent: singleAgent,
+        model: activeModel,
+        allowSavedExtended: selState.savedAllowed,
       })}
+      ${warningText ? `<div data-thinking-warning class="muted" style="font-size:11px;color:var(--warning);margin-top:4px">${escapeHtml(warningText)}</div>` : thinkingState.suggested && thinkingState.hint ? `<div class="muted" style="font-size:11px;margin-top:4px">${escapeHtml(thinkingState.hint)}</div>` : ""}
     `,
   };
 }
@@ -229,8 +243,9 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
   const catalogEntries = singleAgent
     ? normalizeModelPickerEntries(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog : [])
     : [];
-  const catalogCheck = isModelInAgentCatalog(singleAgent, draftModel.trim());
-  const modelMismatch = !catalogCheck.valid;
+  const allowCustom = isAgentSuggestedCatalog(singleAgent);
+  const modelHint = formatModelCatalogHint(singleAgent, draftModel.trim());
+  const hintColor = modelHint.tone === "warning" ? "color:var(--warning);" : "";
   const modelPlaceholder = singleAgent ? agentDefaultModelOptionLabel(singleAgent) : tr("跟随默认", "Use default");
   const activeModel = draftModel.trim() || hintModel;
   const thinkingField = renderQuickThinkingField(singleAgent, activeModel);
@@ -238,7 +253,7 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
   // 先选模型（左），再根据当前有效模型带出思考等级（右）。
   return `
     <div class="field">
-      <label for="${catalogEntries.length ? "dispatch-model-select" : "dispatch-model-input"}" style="font-weight:550;color:var(--muted);font-size:12px">${tr("模型（可选）", "Model (optional)")}</label>
+      <label for="${catalogEntries.length && !allowCustom ? "dispatch-model-select" : "dispatch-model-input"}" style="font-weight:550;color:var(--muted);font-size:12px">${tr("模型（可选）", "Model (optional)")}</label>
       ${renderModelPicker({
         selectId: "dispatch-model-select",
         inputId: "dispatch-model-input",
@@ -246,14 +261,9 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
         value: draftModel,
         options: catalogEntries,
         emptyLabel: modelPlaceholder,
+        allowCustom,
       })}
-      <div id="dispatch-model-hint" class="muted ${modelMismatch ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:4px">${
-        modelMismatch
-          ? isEn()
-            ? `Note: "${escapeHtml(draftModel.trim())}" is not in this agent's reported model catalog (available: ${escapeHtml(catalogCheck.available.slice(0, 6).join(", "))})`
-            : `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(catalogCheck.available.slice(0, 6).join("、"))}）`
-          : ""
-      }</div>
+      <div id="dispatch-model-hint" class="muted ${modelHint.text ? "" : "hidden"}" style="font-size:11px;${hintColor}margin-top:4px">${escapeHtml(modelHint.text)}</div>
     </div>
     <div id="dispatch-thinking-box" class="field ${thinkingField.visible ? "" : "hidden"}">
       ${thinkingField.html}
@@ -775,7 +785,10 @@ export function renderDispatchModal(root, refreshFn) {
 
   const bindQuickThinkingEvent = () => {
     root.querySelector("#dispatch-thinking-select")?.addEventListener("change", (e) => {
-      draftThinkingLevel = e.target.value;
+      const nextVal = String(e.target.value || "").trim();
+      if (nextVal === SAVED_THINKING_CONFLICT_VALUE) return;
+      draftThinkingLevel = nextVal;
+      root.querySelector("#dispatch-thinking-box [data-thinking-warning]")?.remove?.();
     });
   };
 
@@ -786,17 +799,10 @@ export function renderDispatchModal(root, refreshFn) {
       const single = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
       const hintEl = root.querySelector("#dispatch-model-hint");
       if (hintEl) {
-        const val = draftModel.trim();
-        const check = isModelInAgentCatalog(single, val);
-        if (!check.valid) {
-          hintEl.textContent = isEn()
-            ? `Note: "${val}" is not in this agent's reported model catalog (available: ${check.available.slice(0, 6).join(", ")})`
-            : `提示：「${val}」不在该节点已上报的模型目录中（可用：${check.available.slice(0, 6).join("、")}）`;
-          hintEl.classList.remove("hidden");
-        } else {
-          hintEl.textContent = "";
-          hintEl.classList.add("hidden");
-        }
+        const hint = formatModelCatalogHint(single, draftModel.trim());
+        hintEl.textContent = hint.text;
+        if (hintEl.style) hintEl.style.color = hint.tone === "warning" ? "var(--warning)" : "";
+        hintEl.classList.toggle("hidden", !hint.text);
       }
       const thinkingBox = root.querySelector("#dispatch-thinking-box");
       if (thinkingBox) {
@@ -1069,7 +1075,22 @@ export function renderDispatchModal(root, refreshFn) {
         const summarizePrompt = summarizeBy ? String(fd.get("summarize_prompt") || "").trim() : "";
         const modelVal = !isSingleScript && targets.length === 1 ? String(fd.get("model") || "").trim() : "";
         const activeTargetModel = modelVal || (singleTarget ? effectiveAgentModel(singleTarget) : "");
-        const thinkingVal = !isSingleScript && targets.length === 1 && activeTargetModel ? String(fd.get("thinking_level") || "").trim() : "";
+        const rawThinkingVal = String(fd.get("thinking_level") || "").trim();
+        const quickThinkingSel =
+          !isSingleScript && targets.length === 1 && singleTarget && rawThinkingVal && rawThinkingVal !== SAVED_THINKING_CONFLICT_VALUE
+            ? resolveThinkingSelectionState({
+                agent: singleTarget,
+                model: activeTargetModel,
+                value: rawThinkingVal,
+              })
+            : null;
+        const thinkingVal =
+          !isSingleScript &&
+          targets.length === 1 &&
+          (activeTargetModel || isAgentSuggestedCatalog(singleTarget)) &&
+          quickThinkingSel?.valid
+            ? quickThinkingSel.value
+            : "";
         const workspaceVal = String(fd.get("workspace") || "").trim();
         let scriptInputsPayload = undefined;
         if (isSingleScript && singleTarget.args_schema && typeof singleTarget.args_schema === "object") {
@@ -1174,7 +1195,15 @@ export function renderDispatchModal(root, refreshFn) {
           const targetAgent = isSingle ? customAgentMap.get(stepAgents[0]) || null : null;
           const activeModel = stepModel || (targetAgent ? effectiveAgentModel(targetAgent) : "");
           const tState = targetAgent ? resolveThinkingControlState(targetAgent, activeModel) : { visible: true, supported: true };
-          const stepThinking = isSingle && tState.visible && tState.supported ? String(st.thinking_level || "").trim() : "";
+          const rawStepThinking = String(st.thinking_level || "").trim();
+          const stepSel =
+            isSingle && targetAgent && rawStepThinking && rawStepThinking !== SAVED_THINKING_CONFLICT_VALUE
+              ? resolveThinkingSelectionState({ agent: targetAgent, model: activeModel, value: rawStepThinking, state: tState })
+              : null;
+          const stepThinking =
+            isSingle && tState.visible && tState.supported && (!targetAgent || !rawStepThinking || stepSel?.valid)
+              ? (stepSel ? stepSel.value : rawStepThinking)
+              : "";
           return {
             key: st.key || `step-${idx + 1}`,
             name: String(st.name || defaultCustomStepName(idx + 1)).trim(),

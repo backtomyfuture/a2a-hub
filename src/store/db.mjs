@@ -4,6 +4,7 @@
 // schema、序列化与 HubStore 已拆到同目录模块，本文件保持全部既有导出兼容。
 
 export {
+  REPLAY_GUARD_PROGRESS_KEY,
   generateToken,
   hashToken,
   isHubScheduleTask,
@@ -22,6 +23,7 @@ export {
   serializeTaskActivity,
   serializeTaskSummary,
   serializeWorkflowRun,
+  stripPrivateProgressKeys,
   tokenPrefix,
 } from "./serialize.mjs";
 export { CURRENT_SCHEMA_VERSION } from "./schema.mjs";

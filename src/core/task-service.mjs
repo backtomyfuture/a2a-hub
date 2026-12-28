@@ -4,7 +4,15 @@
 
 import crypto from "node:crypto";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanReadTask, deviceOwnsAgent, timingSafeEqualStr } from "./access.mjs";
-import { isHubScheduleTask, randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
+import {
+  REPLAY_GUARD_PROGRESS_KEY,
+  isHubScheduleTask,
+  randomId,
+  serializeMessage,
+  serializeTask,
+  serializeTaskSummary,
+  stripPrivateProgressKeys,
+} from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
@@ -67,6 +75,7 @@ import {
   normalizeReceiptTransfer,
   validateReceiptDataAgainstSchema,
 } from "./receipt-schema.mjs";
+import { ACTUAL_EXECUTION_MODES, ACTUAL_STEER_MODES } from "./runtime-execution.mjs";
 import { classifyTaskCategory } from "./telemetry.mjs";
 import {
   annotateAttachmentsWithRole,
@@ -91,6 +100,66 @@ export const MAX_STEERS_PER_TASK = 5;
 export const MAX_INSTRUCTIONS_PER_TASK = 20;
 export const MAX_ACTIVITY_BODY_CHARS = 2000;
 export const MAX_ACTIVITY_EVIDENCE_ITEMS = 10;
+export const REPLAY_GUARD_LEASE_EXPIRED_REASON = "replay_guard_lease_expired";
+export const REPLAY_GUARD_LEASE_EXPIRED_ERROR =
+  "task_lease_expired: 连接中断，任务可能已执行。请先核对结果，再决定是否重试";
+
+function resolveEffectiveTaskSteerMode(task, agent) {
+  if (!agent?.device_id) return "none";
+  const rawActual = typeof task?.progress?.actual_steer_mode === "string"
+    ? task.progress.actual_steer_mode.trim().toLowerCase()
+    : "";
+  if (ACTUAL_STEER_MODES.has(rawActual)) return rawActual;
+  const declared = String(agent?.metadata?.steer_mode || "").trim().toLowerCase();
+  return declared === "native" || declared === "restart" ? declared : "none";
+}
+
+function hashClaimTokenForGuard(claimToken) {
+  return crypto.createHash("sha256").update(String(claimToken), "utf8").digest("hex");
+}
+
+function extractRawReplayGuard(rawProgressJson) {
+  if (typeof rawProgressJson !== "string" || !rawProgressJson.includes(REPLAY_GUARD_PROGRESS_KEY)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawProgressJson);
+    const guard = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed[REPLAY_GUARD_PROGRESS_KEY]
+      : null;
+    if (!guard || typeof guard !== "object" || Array.isArray(guard) || guard.armed !== true) {
+      return null;
+    }
+    const armedAt = Number(guard.armed_at);
+    const claimTokenHash = typeof guard.claim_token_hash === "string" ? guard.claim_token_hash.trim() : "";
+    return {
+      version: 1,
+      armed: true,
+      claim_token_hash: claimTokenHash,
+      armed_at: Number.isFinite(armedAt) && armedAt > 0 ? Math.trunc(armedAt) : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 绑定当前认领轮次判定是否已启用防重放保护；若已写保护但 claim_token 被意外清空或缺失哈希，按 fail-closed 视为已保护。
+function isReplayGuardArmedForClaim(rawProgressJson, storedClaimToken) {
+  const guard = extractRawReplayGuard(rawProgressJson);
+  if (!guard) return false;
+  const tok = typeof storedClaimToken === "string" ? storedClaimToken.trim() : "";
+  if (!tok || !guard.claim_token_hash) return true;
+  return timingSafeEqualStr(guard.claim_token_hash, hashClaimTokenForGuard(tok));
+}
+
+function preserveRawReplayGuard(rawProgressJson, nextProgress) {
+  const guard = extractRawReplayGuard(rawProgressJson);
+  if (!guard) return nextProgress;
+  return {
+    ...(nextProgress && typeof nextProgress === "object" && !Array.isArray(nextProgress) ? nextProgress : {}),
+    [REPLAY_GUARD_PROGRESS_KEY]: guard,
+  };
+}
 // 严格收敛 evidence.type 为枚举白名单，堵住通过自由文本 type 字段带出短凭据的侧门。
 const ALLOWED_ACTIVITY_EVIDENCE_TYPES = new Set([
   "link",
@@ -1497,13 +1566,17 @@ export class TaskService {
     // 每次认领签发唯一轮次令牌（Fencing Token），防止租约回收重领后遭旧会话迟到心跳/回执覆盖。
     const claimToken = randomId("clm");
 
-    // 新一轮认领时清理旧一轮遗留的 schema 校验失败标记（例如曾 400 后转 ask -> reply 重领），避免后续无关租约过期误判。
+    // 新一轮认领时清理旧一轮遗留的 schema 校验失败标记与私有防重放保护标记，避免跨轮次残留影响后续状态判定。
     let nextProgressJson = row.progress_json || "{}";
-    if (typeof row.progress_json === "string" && row.progress_json.includes("receipt_schema_validation")) {
+    if (
+      typeof row.progress_json === "string" &&
+      (row.progress_json.includes("receipt_schema_validation") || row.progress_json.includes(REPLAY_GUARD_PROGRESS_KEY))
+    ) {
       try {
         const parsedProgress = JSON.parse(row.progress_json);
         if (parsedProgress && typeof parsedProgress === "object" && !Array.isArray(parsedProgress)) {
           delete parsedProgress.receipt_schema_validation;
+          delete parsedProgress[REPLAY_GUARD_PROGRESS_KEY];
           nextProgressJson = JSON.stringify(parsedProgress);
         }
       } catch {}
@@ -1639,35 +1712,102 @@ export class TaskService {
     return insertedAny;
   }
 
+  _readRawTaskGuardRow(taskId) {
+    return this._stmt(
+      "SELECT state, claimed_by, claim_token, lease_until, updated_at, progress_json FROM tasks WHERE id = ?"
+    ).get(String(taskId));
+  }
+
   heartbeat(
     taskId,
-    { actorId, claimToken = null, progress = {}, leaseSec, ackSteerIds = [], steerResults = [], actor = null, requireClaimTokenOnRetry = false } = {}
+    {
+      actorId,
+      claimToken = null,
+      progress = {},
+      leaseSec,
+      ackSteerIds = [],
+      steerResults = [],
+      actor = null,
+      requireClaimTokenOnRetry = false,
+      replayGuardArm = undefined,
+    } = {}
   ) {
+    if (replayGuardArm !== undefined && replayGuardArm !== null && typeof replayGuardArm !== "boolean") {
+      throw makeHttpError("replay_guard_arm 必须是布尔值", 400, "invalid_replay_guard_arm");
+    }
+    const armReplayGuard = replayGuardArm === true;
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "working") {
         throw makeHttpError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
+      const rawGuardRow = this._readRawTaskGuardRow(task.id);
+      const storedToken = rawGuardRow?.claim_token ?? null;
       const hasNonEmptySteerResults = Array.isArray(steerResults) && steerResults.length > 0;
       this._assertClaimOwnership(task, {
         actorId,
         claimToken,
-        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor || hasNonEmptySteerResults),
-        requireTokenOnReclaim: hasNonEmptySteerResults,
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor || hasNonEmptySteerResults || armReplayGuard),
+        requireTokenOnReclaim: hasNonEmptySteerResults || armReplayGuard,
       });
-      if (hasNonEmptySteerResults) {
+      if (armReplayGuard) {
+        const expectedActor = String(task.claimed_by || task.to_agent_id || "");
+        const callerId = actorId ? String(actorId) : "";
+        if (!callerId || (expectedActor && callerId !== expectedActor)) {
+          throw makeHttpError(
+            `任务当前由 ${expectedActor || "unknown"} 认领执行中，无权以 ${callerId || "unknown"} 身份启用防重放保护`,
+            409,
+            "claim_ownership_mismatch"
+          );
+        }
+        if (
+          typeof claimToken !== "string" ||
+          !claimToken.trim() ||
+          typeof storedToken !== "string" ||
+          !storedToken.trim() ||
+          !timingSafeEqualStr(storedToken, claimToken)
+        ) {
+          throw makeHttpError("启用防重放保护必须携带有效且匹配的 claim_token", 409, "stale_claim");
+        }
+      } else if (hasNonEmptySteerResults) {
         // 携带 steer_results 会消费 pending_steers 并写系统活动，首次认领也必须持有匹配的有效 claim_token。
-        const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
         if (typeof claimToken !== "string" || !claimToken.trim() || !storedToken || claimToken !== String(storedToken)) {
           throw makeHttpError("提交纠偏结果必须携带有效且匹配的 claim_token", 409, "stale_claim");
         }
       }
       const now = Date.now();
+      const existingGuard = extractRawReplayGuard(rawGuardRow?.progress_json);
+      const alreadyArmedForClaim = isReplayGuardArmedForClaim(rawGuardRow?.progress_json, storedToken);
+      const isLeaseExpired =
+        rawGuardRow?.lease_until !== null && rawGuardRow?.lease_until !== undefined
+          ? Number(rawGuardRow.lease_until) <= now
+          : Number(rawGuardRow?.updated_at || 0) < now - STALE_MIN * 60_000;
+      if ((armReplayGuard || alreadyArmedForClaim) && isLeaseExpired) {
+        throw makeHttpError("任务租约已过期，禁止启用防重放保护或继续执行指令", 409, "lease_expired");
+      }
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
-      const { pending_steers: _ignoredPendingSteers, pending_instructions: _ignoredPendingInsts, ...safeProgress } =
-        progress && typeof progress === "object" ? progress : {};
+      const {
+        pending_steers: _ignoredPendingSteers,
+        pending_instructions: _ignoredPendingInsts,
+        [REPLAY_GUARD_PROGRESS_KEY]: _ignoredReplayGuard,
+        ...safeProgress
+      } = progress && typeof progress === "object" && !Array.isArray(progress) ? progress : {};
+      if (Object.prototype.hasOwnProperty.call(safeProgress, "execution_mode")) {
+        const normExecMode = typeof safeProgress.execution_mode === "string"
+          ? safeProgress.execution_mode.trim().toLowerCase()
+          : "";
+        if (ACTUAL_EXECUTION_MODES.has(normExecMode)) safeProgress.execution_mode = normExecMode;
+        else delete safeProgress.execution_mode;
+      }
+      if (Object.prototype.hasOwnProperty.call(safeProgress, "actual_steer_mode")) {
+        const normSteerMode = typeof safeProgress.actual_steer_mode === "string"
+          ? safeProgress.actual_steer_mode.trim().toLowerCase()
+          : "";
+        if (ACTUAL_STEER_MODES.has(normSteerMode)) safeProgress.actual_steer_mode = normSteerMode;
+        else delete safeProgress.actual_steer_mode;
+      }
       const ackSet = new Set((Array.isArray(ackSteerIds) ? ackSteerIds : []).map((x) => String(x || "").trim()).filter(Boolean));
       const existingSteers = Array.isArray(task.progress?.pending_steers) ? task.progress.pending_steers : [];
       const pendingSteerIdSet = new Set(existingSteers.map((s) => String(s?.steer_id || "").trim()).filter(Boolean));
@@ -1709,18 +1849,48 @@ export class TaskService {
         : existingSteers;
       const existingInstructions = Array.isArray(task.progress?.pending_instructions) ? task.progress.pending_instructions : [];
       const mergedProgress = {
-        ...(task.progress || {}),
+        ...stripPrivateProgressKeys(task.progress || {}),
         ...safeProgress,
         updated_at: now,
       };
+      if (mergedProgress.counts === null) delete mergedProgress.counts;
       if (remainingSteers.length > 0) mergedProgress.pending_steers = remainingSteers;
       else delete mergedProgress.pending_steers;
       if (existingInstructions.length > 0) mergedProgress.pending_instructions = existingInstructions;
       else delete mergedProgress.pending_instructions;
 
+      let replayGuardResponse = null;
+      const progressToPersist = { ...mergedProgress };
+      if (armReplayGuard) {
+        if (alreadyArmedForClaim && existingGuard) {
+          progressToPersist[REPLAY_GUARD_PROGRESS_KEY] = existingGuard;
+          replayGuardResponse = {
+            armed: true,
+            idempotent: true,
+            armed_at: Number(existingGuard.armed_at || now),
+          };
+        } else {
+          const armedGuard = {
+            version: 1,
+            armed: true,
+            claim_token_hash: hashClaimTokenForGuard(storedToken),
+            armed_at: now,
+          };
+          progressToPersist[REPLAY_GUARD_PROGRESS_KEY] = armedGuard;
+          replayGuardResponse = {
+            armed: true,
+            idempotent: false,
+            armed_at: now,
+          };
+        }
+      } else if (existingGuard) {
+        // 普通心跳严禁覆盖或清除服务端私有认领轮次保护标记。
+        progressToPersist[REPLAY_GUARD_PROGRESS_KEY] = existingGuard;
+      }
+
       this._stmt(`
         UPDATE tasks SET lease_until = ?, progress_json = ?, updated_at = ? WHERE id = ?
-      `).run(leaseUntil, JSON.stringify(mergedProgress), now, task.id);
+      `).run(leaseUntil, JSON.stringify(progressToPersist), now, task.id);
 
       this.store.touchAgentSeen(actorId || task.to_agent_id, now);
       if (insertedSteerActivity) {
@@ -1731,8 +1901,9 @@ export class TaskService {
       return {
         ...task,
         lease_until: leaseUntil,
-        progress: mergedProgress,
+        progress: stripPrivateProgressKeys(mergedProgress),
         pending_steers: remainingSteers,
+        ...(replayGuardResponse ? { replay_guard: replayGuardResponse } : {}),
         updated_at: now,
       };
     });
@@ -1996,8 +2167,9 @@ export class TaskService {
         return item;
       });
       if (ackUpdated) {
+        const rawGuardRow = this._readRawTaskGuardRow(task.id);
         this._stmt("UPDATE tasks SET progress_json = ? WHERE id = ?").run(
-          JSON.stringify({ ...prevProgress, pending_instructions: nextInsts }),
+          JSON.stringify(preserveRawReplayGuard(rawGuardRow?.progress_json, { ...prevProgress, pending_instructions: nextInsts })),
           task.id
         );
       }
@@ -2147,12 +2319,8 @@ export class TaskService {
           throw makeHttpError("需审批任务仅允许机主进行运行中纠偏", 403, "steer_requires_owner");
         }
       }
-      // 仅信任已绑定设备端明确上报的 metadata.steer_mode，避免向无 steer 消费能力的 Agent 写入幽灵纠偏
-      const declaredSteerMode = String(ag?.metadata?.steer_mode || "").trim().toLowerCase();
-      const steerMode =
-        ag?.device_id && (declaredSteerMode === "native" || declaredSteerMode === "restart")
-          ? declaredSteerMode
-          : "none";
+      // 优先采纳本轮实际执行上报的 task.progress.actual_steer_mode（白名单校验），未上报时回退 Agent metadata.steer_mode
+      const steerMode = resolveEffectiveTaskSteerMode(task, ag);
       if (steerMode === "none") {
         throw makeHttpError(
           `目标执行端（${ag?.name || task.to_agent_id}）不支持运行中纠偏（steer_mode=none）`,
@@ -2176,11 +2344,12 @@ export class TaskService {
       const prevProgress = task.progress && typeof task.progress === "object" ? task.progress : {};
       const prevSteers = Array.isArray(prevProgress.pending_steers) ? prevProgress.pending_steers : [];
       const nextSteers = [...prevSteers, steerEntry].slice(-50);
-      const nextProgress = {
+      const rawGuardRowForSteer = this._readRawTaskGuardRow(task.id);
+      const nextProgress = preserveRawReplayGuard(rawGuardRowForSteer?.progress_json, {
         ...prevProgress,
         pending_steers: nextSteers,
         updated_at: now,
-      };
+      });
       this._stmt(`
         UPDATE tasks SET progress_json = ?, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(nextProgress), now, seq, task.id);
@@ -2274,11 +2443,7 @@ export class TaskService {
         }
       }
 
-      const declaredSteerMode = String(ag?.metadata?.steer_mode || "").trim().toLowerCase();
-      const steerMode =
-        ag?.device_id && (declaredSteerMode === "native" || declaredSteerMode === "restart")
-          ? declaredSteerMode
-          : "none";
+      const steerMode = resolveEffectiveTaskSteerMode(task, ag);
 
       if (steerMode === "native") {
         const steerRes = this.steerTask(taskId, { fromNode, text: cleanText, actor, idempotencyKey });
@@ -2314,11 +2479,12 @@ export class TaskService {
       const prevProgress = task.progress && typeof task.progress === "object" ? task.progress : {};
       const prevInsts = Array.isArray(prevProgress.pending_instructions) ? prevProgress.pending_instructions : [];
       const nextInsts = [...prevInsts, instEntry].slice(-50);
-      const nextProgress = {
+      const rawGuardRowForInst = this._readRawTaskGuardRow(task.id);
+      const nextProgress = preserveRawReplayGuard(rawGuardRowForInst?.progress_json, {
         ...prevProgress,
         pending_instructions: nextInsts,
         updated_at: now,
-      };
+      });
       this._stmt("UPDATE tasks SET progress_json = ?, updated_at = ?, changed_seq = ? WHERE id = ?")
         .run(JSON.stringify(nextProgress), now, seq, task.id);
 
@@ -2420,6 +2586,7 @@ export class TaskService {
       });
       delete askProgress.pending_steers;
       delete askProgress.pending_instructions;
+      delete askProgress[REPLAY_GUARD_PROGRESS_KEY];
       this._stmt(`
         UPDATE tasks SET state = 'input-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(askProgress), now, seq, task.id);
@@ -2504,6 +2671,7 @@ export class TaskService {
       });
       delete authProgress.pending_steers;
       delete authProgress.pending_instructions;
+      delete authProgress[REPLAY_GUARD_PROGRESS_KEY];
       this._stmt(`
         UPDATE tasks SET state = 'auth-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(authProgress), now, seq, task.id);
@@ -2589,9 +2757,8 @@ export class TaskService {
         claimToken,
         requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
       });
-      const attemptClaimToken = String(
-        this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || claimToken || ""
-      );
+      const rawGuardRow = this._readRawTaskGuardRow(task.id);
+      const attemptClaimToken = String(rawGuardRow?.claim_token || claimToken || "");
       const now = Date.now();
       const seq = this.store.nextSeq();
 
@@ -2606,14 +2773,14 @@ export class TaskService {
       if (hasDeclaredSchema) {
         const check = validateReceiptDataAgainstSchema(declaredSchema, receiptData);
         if (!check.valid) {
-          const nextProgress = {
+          const nextProgress = preserveRawReplayGuard(rawGuardRow?.progress_json, {
             ...(task.progress && typeof task.progress === "object" ? task.progress : {}),
             receipt_schema_validation: {
               status: "failed",
               errors: check.errors,
               checked_at: now,
             },
-          };
+          });
           this._stmt(`
             UPDATE tasks
             SET progress_json = ?, updated_at = ?, changed_seq = ?
@@ -3058,9 +3225,12 @@ export class TaskService {
           requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
         });
       }
-      const attemptClaimToken = String(
-        this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || claimToken || ""
-      );
+      const rawFailGuardRow = this._readRawTaskGuardRow(task.id);
+      const attemptClaimToken = String(rawFailGuardRow?.claim_token || claimToken || "");
+      const rawFailGuard = extractRawReplayGuard(rawFailGuardRow?.progress_json);
+      const replayGuarded =
+        task.state === "working" &&
+        isReplayGuardArmedForClaim(rawFailGuardRow?.progress_json, rawFailGuardRow?.claim_token);
       const msgFromNode = isReaper ? "hub-stale-reaper" : String(actorId || task.to_agent_id);
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -3111,18 +3281,53 @@ export class TaskService {
       // 容量阻塞与鉴权过期属于非瞬态阻塞，即使调用方误传 retryable=true 也强拦截自动重试。
       const effectiveRetryable =
         Boolean(retryable) && !NON_RETRYABLE_FAILURE_CLASSES.has(failure.error_class);
+      // 已写入认领轮次级防重放保护的任务，即使 max_retries > 0 或调用方传入 retryable=true，也严禁自动重入队重排。
       const canRetry =
         effectiveRetryable &&
         !hasDispatchedCoordSubtasks &&
+        !replayGuarded &&
         Number(task.retry_count) < Number(task.max_retries);
 
+      if (replayGuarded) {
+        safeData.replay_guarded = true;
+        safeData.may_have_executed = true;
+        if (safeData.recovery_checkpoint && typeof safeData.recovery_checkpoint === "object" && !Array.isArray(safeData.recovery_checkpoint)) {
+          safeData.recovery_checkpoint = {
+            ...safeData.recovery_checkpoint,
+            side_effects_unconfirmed: true,
+            may_have_executed: true,
+          };
+        }
+      }
+
       const cleanedFailProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      if (replayGuarded && rawFailGuard) {
+        cleanedFailProgress[REPLAY_GUARD_PROGRESS_KEY] = rawFailGuard;
+      }
       this._finalizeUnconfirmedPendingSteersInTx(task, cleanedFailProgress, {
         body: canRetry ? "任务已重试重置，运行中纠偏结果未确认。" : STEER_TERMINAL_UNCONFIRMED_BODY,
         targetState: canRetry ? "submitted" : "failed",
       });
       delete cleanedFailProgress.pending_steers;
       delete cleanedFailProgress.pending_instructions;
+      if (!canRetry) {
+        const cpReason = String(safeData?.recovery_checkpoint?.reason || "").trim();
+        if (
+          cpReason === "corrupt_terminal" ||
+          cpReason === "invalid_jsonl" ||
+          cpReason === "invalid_json" ||
+          cpReason === "line_overflow" ||
+          cpReason === "mixed_protocol_frames" ||
+          cpReason === "late_final_answer"
+        ) {
+          cleanedFailProgress.stage = "error";
+          cleanedFailProgress.detail = "error";
+          delete cleanedFailProgress.counts;
+        } else if (safeData?.recovery_checkpoint?.last_stage === "error") {
+          cleanedFailProgress.stage = "error";
+          cleanedFailProgress.detail = "error";
+        }
+      }
 
       if (canRetry) {
         const nextRetry = Number(task.retry_count) + 1;
@@ -3191,6 +3396,7 @@ export class TaskService {
         error_class: failure.error_class,
         error_text: failure.error_text,
         classified_by: failure.classified_by,
+        ...(replayGuarded ? { replay_guarded: true, may_have_executed: true } : {}),
         ...(failure.reset_at ? { reset_at: failure.reset_at } : {}),
         ...(failure.error_provider ? { error_provider: failure.error_provider } : {}),
         ...(failure.actual_model ? { actual_model: failure.actual_model } : {}),
@@ -3552,6 +3758,10 @@ export class TaskService {
       const seq = this.store.nextSeq();
       const ag = this.store.getAgent(task.to_agent_id);
 
+      const rawGuardRow = this._readRawTaskGuardRow(task.id);
+      const keepReplayGuard =
+        task.state === "working" &&
+        isReplayGuardArmedForClaim(rawGuardRow?.progress_json, rawGuardRow?.claim_token);
       const cleanedCancelProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       this._finalizeUnconfirmedPendingSteersInTx(task, cleanedCancelProgress, {
         body: STEER_TERMINAL_UNCONFIRMED_BODY,
@@ -3559,11 +3769,14 @@ export class TaskService {
       });
       delete cleanedCancelProgress.pending_steers;
       delete cleanedCancelProgress.pending_instructions;
+      const persistedCancelProgress = keepReplayGuard
+        ? preserveRawReplayGuard(rawGuardRow?.progress_json, cleanedCancelProgress)
+        : cleanedCancelProgress;
       this._stmt(`
         UPDATE tasks
         SET state = 'canceled', error_message = ?, progress_json = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
-      `).run(String(reason || "canceled"), JSON.stringify(cleanedCancelProgress), now, now, seq, task.id);
+      `).run(String(reason || "canceled"), JSON.stringify(persistedCancelProgress), now, now, seq, task.id);
 
       const msg = this.store.appendMessage({
         task_id: task.id,
@@ -3807,6 +4020,7 @@ export class TaskService {
     thinkingLevel = undefined,
     thinking_level = undefined,
     workspace = undefined,
+    confirmReplay = false,
     now = Date.now(),
   } = {}) {
     return this.store.transaction(() => {
@@ -3824,6 +4038,17 @@ export class TaskService {
       const isEmptyCompleted = task.state === "completed" && evaluateReceiptQuality(task) === "empty";
       if (!RETRYABLE_TERMINAL_STATES.has(task.state) && !isEmptyCompleted) {
         throw makeHttpError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝、已取消或空回执任务可重试）`, 409, "invalid_state");
+      }
+      const rawRetryGuardRow = this._readRawTaskGuardRow(task.id);
+      const wasReplayGuarded =
+        Boolean(task.receipt?.meta?.replay_guarded === true && task.receipt?.meta?.may_have_executed === true) ||
+        Boolean(extractRawReplayGuard(rawRetryGuardRow?.progress_json));
+      if (wasReplayGuarded && confirmReplay !== true) {
+        throw makeHttpError(
+          "连接中断，原任务可能已执行。请先核对结果，确认后传入 confirm_replay=true 再人工重试（将创建新一轮任务）",
+          409,
+          "replay_confirmation_required"
+        );
       }
       let effectiveRunId = task.run_id || null;
       let effectiveStepIndex = task.step_index ?? null;
@@ -4037,8 +4262,10 @@ export class TaskService {
               : Number(cur.updated_at) < staleCutoff;
           if (!isExpired) return null;
           if ((cur.claimed_at ?? null) !== (row.claimed_at ?? null)) return null;
-          const curClaimToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(row.id)?.claim_token ?? null;
+          const rawCurGuardRow = this._readRawTaskGuardRow(row.id);
+          const curClaimToken = rawCurGuardRow?.claim_token ?? null;
           if ((curClaimToken ?? null) !== (row.claim_token ?? null)) return null;
+          const replayGuarded = isReplayGuardArmedForClaim(rawCurGuardRow?.progress_json, curClaimToken);
 
           // Issue #157：结构化回执校验失败且租约已过期时，严禁重入队重跑业务（防重复副作用），也绝不停在 working 僵死，
           // 直接以 retryable=false 推进到明确终态 failed 并唤醒下游编排器/通知发起方。
@@ -4054,6 +4281,46 @@ export class TaskService {
               data: {
                 reason: "receipt_schema_violation_lease_expired",
                 schema_errors: schemaErrors,
+                ...(replayGuarded
+                  ? {
+                      replay_guarded: true,
+                      may_have_executed: true,
+                      recovery_checkpoint: {
+                        version: 1,
+                        task_id: cur.id,
+                        reason: "receipt_schema_violation_lease_expired",
+                        captured_at: now,
+                        last_stage: cur.progress?.stage || "",
+                        last_detail: cur.progress?.detail || "",
+                        side_effects_unconfirmed: true,
+                        may_have_executed: true,
+                      },
+                    }
+                  : {}),
+              },
+            });
+          }
+
+          // Issue #255 PR5：认领轮次级防重放保护已写入时，租约过期严禁自动重入队（即便 max_retries > 0）。
+          if (replayGuarded) {
+            return this.fail(cur.id, {
+              actorId: STALE_REAPER_ACTOR,
+              error: REPLAY_GUARD_LEASE_EXPIRED_ERROR,
+              retryable: false,
+              data: {
+                reason: REPLAY_GUARD_LEASE_EXPIRED_REASON,
+                replay_guarded: true,
+                may_have_executed: true,
+                recovery_checkpoint: {
+                  version: 1,
+                  task_id: cur.id,
+                  reason: "lease_expired",
+                  captured_at: now,
+                  last_stage: cur.progress?.stage || "",
+                  last_detail: cur.progress?.detail || "",
+                  side_effects_unconfirmed: true,
+                  may_have_executed: true,
+                },
               },
             });
           }

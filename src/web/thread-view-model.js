@@ -269,6 +269,21 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
       rawEvidence: redactedRaw || schemaErrors.join("\n"),
     };
   }
+  if (/\breplay_guard_lease_expired\b|连接中断，任务可能已执行/i.test(errStr)) {
+    return {
+      code: "replay_guard_lease_expired",
+      known: true,
+      summary: `${prefixLabel}${tr(
+        "连接中断，任务可能已执行。请先核对结果，再决定是否重试",
+        "Connection interrupted; the task may have already executed. Check the result before deciding to retry."
+      )}`,
+      suggestion: tr(
+        "系统已阻止自动重排（不保证外部操作仅执行一次）。请先核对目标系统或本地文件结果，确认后再决定是否明确人工重试（重试将创建新一轮任务）。",
+        "Automatic replay was blocked (external exactly-once execution is not guaranteed). Verify the outcome in the target system or local files before explicitly retrying as a new task round."
+      ),
+      rawEvidence: redactedRaw,
+    };
+  }
   if (/\btask_lease_expired\b/i.test(errStr)) {
     return {
       code: "task_lease_expired",
@@ -654,6 +669,32 @@ function getActorDisplayName(actorId, agentMap, controllerMap = null) {
 
 const BARE_PROGRESS_STAGE_RE = /^(?:running|working|submitted|queued|pending|ok|done|step)$/i;
 
+function formatProgressCounts(counts) {
+  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return "";
+  const en = isEn();
+  const parts = [];
+  const toolCalls = Number(counts.tool_calls);
+  if (Number.isInteger(toolCalls) && toolCalls > 0) {
+    parts.push(en ? `${toolCalls} tool${toolCalls === 1 ? "" : "s"}` : `工具 ${toolCalls} 次`);
+  }
+  const todoTotal = Number(counts.todo_total);
+  if (Number.isInteger(todoTotal) && todoTotal > 0) {
+    const todoDone = Math.max(0, Math.min(todoTotal, Number.isInteger(Number(counts.todo_completed)) ? Number(counts.todo_completed) : 0));
+    parts.push(en ? `plan ${todoDone}/${todoTotal}` : `计划 ${todoDone}/${todoTotal}`);
+  }
+  const subStarted = Number(counts.subagents_started);
+  const subDone = Number.isInteger(Number(counts.subagents_completed)) ? Math.max(0, Number(counts.subagents_completed)) : 0;
+  const subFailed = Number.isInteger(Number(counts.subagents_failed)) ? Math.max(0, Number(counts.subagents_failed)) : 0;
+  if (Number.isInteger(subStarted) && subStarted > 0) {
+    if (subDone > 0 || subFailed > 0) {
+      parts.push(en ? `subagents ${subDone + subFailed}/${subStarted}` : `子任务 ${subDone + subFailed}/${subStarted}`);
+    } else {
+      parts.push(en ? `${subStarted} subagent${subStarted === 1 ? "" : "s"} started` : `子任务启动 ${subStarted}`);
+    }
+  }
+  return parts.join(" · ");
+}
+
 function formatTaskProgressText(progress) {
   if (!progress || typeof progress !== "object") return "";
   const parts = [];
@@ -669,6 +710,8 @@ function formatTaskProgressText(progress) {
     const clamped = Math.max(0, Math.min(100, Math.round(rawPct)));
     parts.push(`${clamped}%`);
   }
+  const countsText = formatProgressCounts(progress.counts);
+  if (countsText) parts.push(countsText);
   return parts.join(" · ");
 }
 
@@ -710,6 +753,12 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
   const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
   if (!rawClass && !FAILED_STATES.has(task.state)) return null;
   const hasStructuredClass = rawClass in FAILURE_LABELS_VM && rawClass !== "unknown";
+  const replayWarning = (f?.may_have_executed === true || meta?.may_have_executed === true)
+    ? tr("任务可能已执行。请先核对结果，再决定是否重试。", "The task may have already run. Check the outcome before retrying.")
+    : "";
+  const withReplayWarning = (code, suggestion) => replayWarning && code !== "replay_guard_lease_expired"
+    ? [replayWarning, suggestion].filter(Boolean).join(" ")
+    : suggestion;
   const redactedRaw = task.error_message ? redactSensitiveDisplayText(String(task.error_message).trim()) : "";
   if (!hasStructuredClass) {
     const legacy = explainFailureVM(task.error_message, {
@@ -731,7 +780,7 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
       rawEvidence: redactedMetaErr || legacy.rawEvidence,
       label,
       summary: legacy.summary,
-      suggestion: legacy.suggestion,
+      suggestion: withReplayWarning(legacy.code, legacy.suggestion),
       code: legacy.code,
       known: legacy.known,
       leader_hint: f?.leader_hint ? redactSensitiveDisplayText(String(f.leader_hint).trim()) : "",
@@ -846,7 +895,7 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
     rawEvidence,
     label,
     summary: finalSummary,
-    suggestion,
+    suggestion: withReplayWarning(code, suggestion),
     code,
     known,
     leader_hint: f?.leader_hint ? redactSensitiveDisplayText(String(f.leader_hint).trim()) : "",
