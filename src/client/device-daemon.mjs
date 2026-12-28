@@ -4058,7 +4058,7 @@ export class DeviceDaemon {
       }
     };
     const applySteers = (steers, { flushAck = false } = {}) => {
-      if (!Array.isArray(steers) || steers.length === 0) return false;
+      if (!Array.isArray(steers) || steers.length === 0 || !hb.checkLease()) return false;
       let handledAny = false;
       for (const s of steers) {
         const sid = String(s?.steer_id || "").trim();
@@ -4531,6 +4531,7 @@ export class DeviceDaemon {
           const safeActualSteerMode = liveProgress.actual_steer_mode
             ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
             : "";
+          const sentAt = Date.now();
           const res = await this.client.heartbeat(task.id, {
             claimToken,
             leaseSec: taskLivenessLeaseSec(),
@@ -4580,6 +4581,10 @@ export class DeviceDaemon {
             );
           }
           replayGuardArmed = true;
+          hb.trackLease(res.task, sentAt);
+          if (!hb.checkLease()) {
+            throw makeGuardBlockErr("lease_expired", { code: "lease_expired", silent: true });
+          }
           return { ok: true, protected: true };
         } catch (err) {
           if (err?._replayGuardBlocked) throw err;

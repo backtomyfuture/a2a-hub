@@ -27,7 +27,7 @@ async function runAhCli(args, env) {
 }
 import { DeviceDaemon, isSafeReplayGuardedRepairCommand } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
-import { isClaimConflictError } from "../src/client/task-runner.mjs";
+import { isClaimConflictError, startTaskHeartbeat } from "../src/client/task-runner.mjs";
 import { saveWorkersJson } from "../src/core/config.mjs";
 import { presentTaskFailure } from "../src/core/failure-classify.mjs";
 import { createInProcessDeviceClient, startHubRuntime } from "../src/core/hub-runtime.mjs";
@@ -46,6 +46,36 @@ import { setLocale } from "../src/web/i18n.js";
 const AH_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "ah.mjs");
 
 const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+
+test("受保护任务仅按有效心跳续租，断网到期主动中止并丢弃迟到纠偏", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  const task = { id: "guard", state: "working", updated_at: 500_000, lease_until: 530_000 };
+  let reply = async () => ({ ok: true, task });
+  const steers = [];
+  const hb = startTaskHeartbeat({
+    client: { heartbeat: () => reply() }, taskId: task.id, intervalMs: 60_000,
+    onSteers: (items) => steers.push(...items),
+  });
+  t.after(hb.stop);
+  hb.trackLease(task, Date.now());
+  t.mock.timers.tick(20_000);
+  await hb.flush();
+  t.mock.timers.tick(11_000);
+  assert.equal(hb.signal.aborted, false);
+  reply = async () => { throw new Error("offline"); };
+  await hb.flush();
+  reply = async () => ({ ok: true, task: { ...task, id: "other" }, pending_steers: [{ steer_id: "other" }] });
+  await hb.flush();
+  const late = Promise.withResolvers();
+  reply = () => late.promise;
+  const pending = hb.flush();
+  t.mock.timers.tick(19_000);
+  assert.equal(hb.signal.aborted, true);
+  assert.equal(hb.signal.reason.message, "lease_expired");
+  late.resolve({ ok: true, task, pending_steers: [{ steer_id: "late" }] });
+  await pending;
+  assert.deepEqual(steers, []);
+});
 
 function mkTmp(prefix = "ah-255-pr5-") {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
