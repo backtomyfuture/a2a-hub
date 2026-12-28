@@ -584,7 +584,7 @@ for await (const c of process.stdin) chunks.push(c);
 const input = Buffer.concat(chunks).toString("utf8");
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const tag = input.includes("TAG_B") ? "B" : (input.includes("TAG_SLOW") ? "SLOW" : (input.includes("TAG_STEER") ? "STEER" : (input.includes("TAG_STALE") ? "STALE" : "A")));
+const tag = input.includes("TAG_B") ? "B" : (input.includes("TAG_SLOW") ? "SLOW" : ((input.includes("TAG_STEER") || process.argv.includes("cx_steer_1")) ? "STEER" : (input.includes("TAG_STALE") ? "STALE" : "A")));
 const isResume = process.argv.includes("resume");
 if (tag === "STALE" && isResume) {
   process.stderr.write("thread stale_missing not found\\n");
@@ -807,10 +807,12 @@ out({ type: "result", subtype: "success", is_error: false, session_id: "cl_pr4_1
     const steerHook = daemon._taskControlHooks.get(steerTask.id);
     if (steerHook) steerHook.deliverSteers([{ steer_id: "st_pr4_1", text: "改为只输出新轮结果" }]);
     await waitFor(() => hub.rt.store.getTask(steerTask.id)?.state === "completed", { label: "steerTask completed" });
+    await daemon._activeTasks.get(steerTask.id);
     await daemon.flushTranscriptUploads();
     const steerActs = hub.rt.store.listTaskActivities({ taskId: steerTask.id });
     assert.ok(steerActs.every((x) => !x.body.includes("OLD_TURN_CANDIDATE_MUST_NOT_LEAK")), "纠偏换轮不得沿用旧轮候选");
     assert.ok(steerActs.some((x) => x.body === "阶段进展_STEER"), "纠偏新轮应正常记录本轮阶段进展");
+    assert.equal(hub.rt.store.getTask(steerTask.id).receipt.text, "正式结果_STEER");
 
     // 5d) 慢上传不阻塞正式交付，且热关闭立刻取消在途上传请求，重开不补旧内容
     let markUploadStarted;
