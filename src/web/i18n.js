@@ -724,9 +724,14 @@ export function localizeHubSystemText(raw) {
   if (m) {
     const hint = m[4] === "该模型不支持思考等级"
       ? "this model does not support thinking levels"
-      : m[4].replace(/^可选：/, "available: ").replace(/、/g, ", ");
+      : m[4] === "当前终端不支持传递思考等级"
+        ? "this CLI does not support passing thinking levels"
+        : m[4].replace(/^可选：/, "available: ").replace(/、/g, ", ");
     return `${stepPrefixEn}Target agent "${m[1]}" (${m[2]}) does not accept thinking level "${m[3]}"; ${hint}`;
   }
+
+  m = /^当前终端不支持传递思考等级「([^」]+)」$/.exec(bodyAfterPrefix);
+  if (m) return `${stepPrefixEn}This CLI does not support passing thinking level "${m[1]}"`;
 
   m = /^目标 Agent「([^」]+)」\(([^)]+)\) 未上报可用工作区（([^）]+)），不能指定工作区「([^」]+)」$/.exec(bodyAfterPrefix);
   if (m) return `${stepPrefixEn}Target agent "${m[1]}" (${m[2]}) reported no available workspaces; cannot select workspace "${m[4]}"`;

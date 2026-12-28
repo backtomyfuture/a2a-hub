@@ -49,13 +49,13 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 ### 默认模型与 `thinking_level` 支持矩阵
 
 - **默认模型留空语义**：内置发现的 CLI 默认保持 `default_model: ""`（跟随工具自身配置与默认模型）；若本地配置文件探测到默认模型，则记录到 `detected_model` 供界面柔和展示（`自动 · <detected_model>`）与候选提示，不会强行附加 `-m/--model`。
-- **模型列表探测（`modelsCommand`）**：`opencode`（`models`）、`agy`（`models`）、`grok`（`models`）、`cursor`（`models`）、`pi`（`--list-models`）、企业版 `cli`（`--help` 里的当前账号模型 ID）支持通过 `ah workers scan --probe-models` 或控制台「探测模型」按钮动态探测可用模型；`claude`、`codex`、`gemini` 附带常用预设候选。企业版 `cli` 的思考档位与 T3 一样写在每个模型上：快照里的 `supportedEfforts` 优先，没有声明的模型用清单上的同一套档位。
+- **模型列表探测（`modelsCommand`）与建议/权威目录（`metadata.catalog_mode`）**：`opencode`（`models`）、`agy`（`models`）、`grok`（`models`）、`cursor`（`models`）、`pi`（`--list-models`）、企业版 `cli`（`--help` 里的当前账号模型 ID）支持通过 `ah workers scan --probe-models` 或控制台「刷新模型」动态探测可用模型；`claude` 静态别名与 `codex` 本机 `models_cache.json`（按 `CODEX_HOME` 解析配置、缓存与文件监听，默认 `~/.codex`，仅随文件变更限量读取、过滤隐藏/无效/重复项并逐模型保留 `thinking_values` 原词如 `ultra`/`persistent`，绝不周期启动 CLI）上报为 `metadata.catalog_mode: "suggested"`，允许合法手填模型与本 CLI 明确支持的安全思考原词并保留机主手填默认值；可信完整目录（如 `t3` 就绪缓存与成功实时探测）为 `"authoritative"`；旧节点无 `catalog_mode` 沿用原有严格规则；显式空建议卡可清除过期严格目录，省略或半写/损坏等暂时失败保留上次快照。企业版 `cli` 的思考档位与 T3 一样写在每个模型上：快照里的 `supportedEfforts` 优先，没有声明的模型用清单上的同一套档位。
 - **思考等级（`thinking_level`）支持矩阵**（统一使用 `off` / `low` / `medium` / `high` / `max` 原始档位名，留空跟随工具默认；不支持的 CLI 自动忽略不传参）：
 
 | CLI Key | 命令行参数形式 | 支持档位 | 映射说明 |
 | --- | --- | --- | --- |
 | `claude` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
-| `codex` | `-c model_reasoning_effort=<level>` | `low` / `medium` / `high` / `max` | `off`→`low`，`max`→`xhigh` |
+| `codex` | `-c model_reasoning_effort=<level>` | `low` / `medium` / `high` / `xhigh`（缓存逐模型原词如 `ultra` / `persistent` 原样透传） | 原词透传；未指定时不传参跟随终端默认 |
 | `opencode` | `--variant <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `aider` | `--reasoning-effort <level>` | `low` / `medium` / `high` | `off`→`low`，`max`→`high` |
 | `amp` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |

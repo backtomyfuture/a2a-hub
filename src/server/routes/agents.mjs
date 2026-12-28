@@ -387,12 +387,17 @@ export async function handleAgentRoutes(ctx) {
         }
       }
       if (existing.kind === "device-worker" && (patch.default_model !== undefined || patch.default_thinking !== undefined)) {
-        const nextModel = patch.default_model !== undefined ? patch.default_model : String(existing.default_model || "");
-        const nextThinking = patch.default_thinking !== undefined ? patch.default_thinking : String(existing.default_thinking || "");
-        try {
-          assertCapabilityDispatch(existing, { model: nextModel, thinkingLevel: nextThinking });
-        } catch (err) {
-          return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_dispatch");
+        const prevModel = String(existing.default_model || "").trim();
+        const prevThinking = normalizeThinkingLevel(existing.default_thinking || "", { strict: false });
+        const nextModel = patch.default_model !== undefined ? patch.default_model : prevModel;
+        const nextThinking = patch.default_thinking !== undefined ? patch.default_thinking : prevThinking;
+        // 仅改备注或提交与库中完全一致的默认值时不阻塞，避免临时目录变化锁死常规编辑。
+        if (nextModel !== prevModel || nextThinking !== prevThinking) {
+          try {
+            assertCapabilityDispatch(existing, { model: nextModel, thinkingLevel: nextThinking });
+          } catch (err) {
+            return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_dispatch");
+          }
         }
       }
       // 远端 device-worker 的设备同步字段只读：实质变更返回 409 并列出字段；同值 no-op 放行（兼容旧前端全量 PATCH）。

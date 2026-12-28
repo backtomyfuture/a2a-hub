@@ -1,5 +1,10 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
+import {
+  CATALOG_MODES,
+  resolveAgentCatalogMode,
+  resolveCliThinkingFallbackLevels,
+} from "../core/capability-card.mjs";
 import { DAEMON_VERSION, loadWorkersJsonCached, resolveWorkerCliSpec, resolveWorkerSteerMode } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { buildOwnerReviewContext, decorateWorkflowRunForOwnerReview } from "../core/workflow-review.mjs";
@@ -467,11 +472,18 @@ function _storeStmtForIn(store, sql, argCount = 0) {
 function resolveAgentModelMeta(agent) {
   const detectedThinking = String(agent?.metadata?.detected_thinking || "").trim();
   const defaultModel = String(agent?.default_model || "").trim();
+  const isT3 =
+    String(agent?.platform || "").trim().toLowerCase() === "t3" ||
+    String(agent?.worker_key || agent?.key || "").trim().toLowerCase() === "t3";
+  const catalogMode = resolveAgentCatalogMode(agent);
+  const isSuggested = agent?.kind === "device-worker" && !isT3 && catalogMode === CATALOG_MODES.SUGGESTED;
+  const cliThinkingLevels = isSuggested ? resolveCliThinkingFallbackLevels(agent) : [];
   const available = Array.isArray(agent?.model_catalog)
     ? agent.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean)
     : [];
   const defaultModelInvalid = Boolean(
-    defaultModel &&
+    !isSuggested &&
+      defaultModel &&
       available.length > 0 &&
       !available.includes(defaultModel)
   );
@@ -479,16 +491,24 @@ function resolveAgentModelMeta(agent) {
     detected_thinking: detectedThinking,
     default_model_invalid: defaultModelInvalid,
     can_refresh_models: agent?.kind === "device-worker",
+    ...(catalogMode ? { catalog_mode: catalogMode } : {}),
+    ...(cliThinkingLevels.length > 0 ? { cli_thinking_levels: cliThinkingLevels } : {}),
   };
 }
 
-// 思考原词只来自已同步的能力卡。没有卡时不拿静态目录冒充。
+// 思考原词只来自已同步的能力卡。建议目录可按本 CLI 明确支持的安全原词回退提示，不冒充 thinking_levels。
 function resolveAgentThinkingView(agent, _localSpec = null) {
   const storedLevels = Array.isArray(agent?.thinking_levels) ? agent.thinking_levels : [];
   if (agent?.kind !== "device-worker") {
     return { thinking_levels: storedLevels, thinking_supported: true };
   }
-  return { thinking_levels: storedLevels, thinking_supported: storedLevels.length > 0 };
+  const isT3 =
+    String(agent?.platform || "").trim().toLowerCase() === "t3" ||
+    String(agent?.worker_key || agent?.key || "").trim().toLowerCase() === "t3";
+  const catalogMode = resolveAgentCatalogMode(agent);
+  const hasCliFallback =
+    !isT3 && catalogMode === CATALOG_MODES.SUGGESTED && resolveCliThinkingFallbackLevels(agent).length > 0;
+  return { thinking_levels: storedLevels, thinking_supported: storedLevels.length > 0 || hasCliFallback };
 }
 
 function buildScriptMetaFields(a) {

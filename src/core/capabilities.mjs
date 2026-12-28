@@ -1,7 +1,13 @@
 // Agent 能力目录、运行模式与约束条件归一化及派前校验辅助。
 // 兼容老节点仅传 string[] models 的历史行为，避免在未显式上报能力目录时误拒旧节点。
 
-import { assertCapabilityDispatch, reconcileOwnerDefaults, unionThinkingIds } from "./capability-card.mjs";
+import {
+  CATALOG_MODES,
+  assertCapabilityDispatch,
+  normalizeCatalogMode,
+  reconcileOwnerDefaults,
+  unionThinkingIds,
+} from "./capability-card.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { isScriptWorker } from "./script-worker.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
@@ -327,29 +333,46 @@ export function assertAgentAcceptsDispatch(
   validateAgentWorkspaceDispatch(agent, { workspace, stepLabel });
 }
 
-// 设备同步带来一张非空能力卡时，替换目录并核对机主默认值。没有这张卡就返回 null，调用方保留原值。
+// 设备同步带来能力卡（含显式空建议卡）时，替换目录并核对机主默认值。
+// 省略载荷或空权威/旧协议空卡返回 null，调用方保留上一快照与原 mode。
 export function capabilityFieldsFromSync(worker, { defaultModel = "", defaultThinking = "", platform = "", key = "" } = {}) {
   if (!worker) return null;
-  const hasCatalog = Array.isArray(worker.model_catalog) && worker.model_catalog.length > 0;
+  const rawCatalog = Array.isArray(worker.model_catalog) ? worker.model_catalog : [];
+  const hasCatalog = rawCatalog.length > 0;
+  const isT3 =
+    String(platform || worker.platform || "").trim().toLowerCase() === "t3" ||
+    String(key || worker.key || "").trim().toLowerCase() === "t3";
+  const rawIncomingMode = normalizeCatalogMode(worker.metadata?.catalog_mode ?? worker.catalog_mode);
+  // T3 始终按权威/严格语义处理，统一忽略 suggested 标记，防止异常空建议卡清掉旧目录与机主默认。
+  const incomingMode = isT3 && rawIncomingMode === CATALOG_MODES.SUGGESTED ? "" : rawIncomingMode;
   if (worker.capability_card_included !== true && !hasCatalog) return null;
-  const catalog = normalizeModelCatalog(Array.isArray(worker.model_catalog) ? worker.model_catalog : []);
-  const detected = String(worker.detected_model || "").trim();
-  if (!catalog.length && !detected) return null;
+  const catalog = normalizeModelCatalog(rawCatalog);
+  const rawDetected = String(worker.detected_model || "").trim();
+  const detected = rawDetected && isValidModelInput(rawDetected) ? rawDetected : "";
+  const isExplicitEmptySuggested =
+    !isT3 &&
+    worker.capability_card_included === true &&
+    incomingMode === CATALOG_MODES.SUGGESTED &&
+    catalog.length === 0 &&
+    !detected;
+  if (!catalog.length && !detected && !isExplicitEmptySuggested) return null;
   const reconciled = reconcileOwnerDefaults({
     defaultModel,
     defaultThinking,
     detectedModel: detected,
     models: catalog,
-    isT3: String(platform || worker.platform || "").toLowerCase() === "t3" || String(key || worker.key || "").toLowerCase() === "t3",
+    isT3,
+    catalogMode: incomingMode,
   });
   return {
     models: catalog.map((m) => m.id),
     model_catalog: catalog,
-    capabilities_reported: true,
+    capabilities_reported: catalog.length > 0,
     detected_model: detected,
     default_model: reconciled.default_model,
     default_thinking: reconciled.default_thinking,
     thinking_levels: unionThinkingIds(catalog),
+    catalog_mode: incomingMode,
     cleared_defaults: reconciled.cleared,
   };
 }

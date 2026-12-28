@@ -25,6 +25,7 @@ import {
   writeJsonAtomic,
   writeLockedAppEnvVars,
 } from "./config.mjs";
+import { resolveEffectiveCliEnv } from "./node-config.mjs";
 import { FeishuApprovalChannel } from "./feishu-approval.mjs";
 import { HubHealthMonitor } from "./hub-health.mjs";
 import { ExternalNotifier } from "./notifier.mjs";
@@ -110,7 +111,7 @@ export function createInProcessDeviceClient({
         isLocalHubDevice,
         incomingWorkers: workers,
         configDir,
-        env,
+        env: resolveEffectiveCliEnv(configDir, env),
       });
       const synced = store.syncDeviceWorkers(devId, resolvedWorkers, {
         platform: deviceMeta.platform,
@@ -122,7 +123,7 @@ export function createInProcessDeviceClient({
       if (deviceMeta?.capabilities && typeof broker.setDeviceCapabilities === "function") {
         broker.setDeviceCapabilities(devId, deviceMeta.capabilities);
       }
-      return { ok: true, ...synced };
+      return { ok: true, ...synced, hub_capabilities: { catalog_mode: true } };
     },
 
     async reportWakeResult(targetDeviceId, result = {}) {
@@ -769,6 +770,19 @@ export async function startHubRuntime({
     env: appEnv,
     processEnv: env,
     envResolver: resolveEnv,
+    // 复用内嵌 DeviceDaemon 的串行刷新机制，确保本机 HTTP 探测/刷新与 daemon 内存能力卡及 hub.db 始终一致；
+    // 无内嵌 daemon 时保持 null，自动走原有 HTTP 本地探测路径。
+    refreshLocalCapabilities: enableDeviceDaemon
+      ? async (opts = {}) => {
+          if (!deviceDaemon || deviceDaemon._pollAbort?.signal?.aborted) return null;
+          const synced = await deviceDaemon.refreshCapabilities(opts);
+          const cards =
+            typeof deviceDaemon.getCapabilityCardSnapshot === "function"
+              ? deviceDaemon.getCapabilityCardSnapshot()
+              : null;
+          return { synced, cards };
+        }
+      : null,
     logger,
   });
 

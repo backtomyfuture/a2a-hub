@@ -2,7 +2,7 @@
 // 严守安全边界：本机 Hub 设备的 Worker 清单、名称、角色与审批策略严格只信磁盘 workers.json 与 T3 trusted-folders。
 
 import { collectDeviceControlSignals, normalizePollIdList } from "./broker.mjs";
-import { isNonEmptyCapabilityCard } from "./capability-card.mjs";
+import { CATALOG_MODES, isExplicitCapabilityCard, normalizeCatalogMode } from "./capability-card.mjs";
 import {
   enrichWorkerSyncEntry,
   isT3TrustedFoldersPresent,
@@ -54,20 +54,23 @@ export function resolveDeviceSyncWorkers({
     const t3Opt = isT3Worker(diskW)
       ? { t3McpStatus: inspectT3McpStatus({ configDir, env, worker: diskW }) }
       : {};
-    if (
-      inc?.capability_card_included &&
-      isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
-    ) {
+    const diskIsT3 = isT3Worker(diskW);
+    const rawIncomingMode = normalizeCatalogMode(inc?.metadata?.catalog_mode ?? inc?.catalog_mode);
+    // T3 始终忽略 suggested 标记，异常空建议卡不得清除旧权威目录。
+    const incomingMode = diskIsT3 && rawIncomingMode === CATALOG_MODES.SUGGESTED ? "" : rawIncomingMode;
+    const incomingCard = {
+      detected_model: String(inc?.detected_model || "").trim(),
+      models: Array.isArray(inc?.model_catalog) ? inc.model_catalog : [],
+      ...(incomingMode ? { catalog_mode: incomingMode } : {}),
+    };
+    if (inc?.capability_card_included && isExplicitCapabilityCard(incomingCard, { isT3: diskIsT3 })) {
       return enrichWorkerSyncEntry(diskW, {
         env,
         ...errOpt,
         ...wsOpt,
         ...editOpt,
         ...t3Opt,
-        capabilityCard: {
-          detected_model: String(inc.detected_model || "").trim(),
-          models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
-        },
+        capabilityCard: incomingCard,
       });
     }
     return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, omitCapabilityCard: true });

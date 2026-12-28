@@ -18,7 +18,7 @@ import {
   findHubScheduleById,
   syncScheduleRunHead,
 } from "./run-runtime.mjs";
-import { thinkingValueIds } from "./capability-card.mjs";
+import { resolveAgentCatalogMode, thinkingValueIds } from "./capability-card.mjs";
 import { controlKeysIn, resolveWorkerCliSpec } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import {
@@ -846,6 +846,10 @@ export class CoordinatorService {
           provider_cooldowns: providerCooldowns,
           models,
           model_catalog: modelCatalog,
+          ...(() => {
+            const resolvedMode = resolveAgentCatalogMode(a);
+            return resolvedMode ? { catalog_mode: resolvedMode } : {};
+          })(),
         };
       });
   }
@@ -1198,7 +1202,8 @@ export class CoordinatorService {
             .map((m) => (m.thinking_values?.length ? `${m.id} [${m.thinking_values.join("/")}]` : m.id))
             .join(", ");
           const more = ordered.length > MAX_GUIDANCE_MODELS ? ` 等共 ${ordered.length} 个` : "";
-          capParts.push(`可选模型: ${shown}${more}`);
+          const modeLabel = a.catalog_mode === "suggested" ? "参考模型（可手填合法模型）" : "可选模型";
+          capParts.push(`${modeLabel}: ${shown}${more}`);
           if (a.default_thinking) {
             capParts.push(`默认思考: ${a.default_thinking}`);
           }

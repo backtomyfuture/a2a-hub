@@ -79,6 +79,39 @@ export const REMOTE_EDITABLE_WORKER_FIELDS = new Set([
   "save_transcript_excerpts",
 ]);
 
+// 允许从本机 app.env 热加载到 CLI 配置探测、监听与子进程的白名单目录键。
+// 显式注入/进程环境始终优先，绝不把 AH_API_TOKEN 等其余 app.env 密钥混入子进程。
+export const CLI_DIR_ENV_KEYS = Object.freeze(["CODEX_HOME", "T3CODE_HOME"]);
+
+export function resolveEffectiveCliEnv(configDir, baseEnv = process.env) {
+  const rawBase = baseEnv && typeof baseEnv === "object" ? baseEnv : {};
+  if (!configDir) return rawBase;
+  const diskEnv = readEnvFileCached(path.join(configDir, "app.env"));
+  let next = null;
+  for (const key of CLI_DIR_ENV_KEYS) {
+    const hasExternal = Object.prototype.hasOwnProperty.call(rawBase, key) && rawBase[key] !== undefined;
+    if (hasExternal) continue;
+    const diskVal = diskEnv[key];
+    if (diskVal !== undefined && String(diskVal).trim() !== "") {
+      if (!next) next = { ...rawBase };
+      next[key] = diskVal;
+    }
+  }
+  return next || rawBase;
+}
+
+export function pickCliDirEnv(env = {}) {
+  const out = {};
+  if (!env || typeof env !== "object") return out;
+  for (const key of CLI_DIR_ENV_KEYS) {
+    const val = env[key];
+    if (val !== undefined && String(val).trim() !== "") {
+      out[key] = String(val);
+    }
+  }
+  return out;
+}
+
 const ALIAS_TO_CANONICAL_KEY = new Map();
 const KNOWN_NODE_ENV_KEYS = new Set();
 for (const [key, spec] of Object.entries(NODE_ENV_FIELD_SPECS)) {
