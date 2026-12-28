@@ -5,6 +5,7 @@
 // 3. doctor 检查明细与错误消息在设备上报前与 Hub 接收时双重脱敏并截断，杜绝凭据经内存快照回流控制台。
 
 import { controlKeysIn } from "./config.mjs";
+import { TRANSCRIPT_EXCERPTS_SOURCES } from "./cli-catalog.mjs";
 import {
   normalizeImessageWakeTargetsInput,
   REMOTE_EDITABLE_ENV_KEYS,
@@ -12,6 +13,8 @@ import {
 import { redactSensitiveText } from "./receipt.mjs";
 import { isEnLocale } from "./i18n.mjs";
 import { validateImessageTarget } from "./wake-channels.mjs";
+
+const ALLOWED_TRANSCRIPT_EXCERPTS_SOURCES = new Set(TRANSCRIPT_EXCERPTS_SOURCES);
 
 export const MAX_DOCTOR_CHECKS = 50;
 export const MAX_DOCTOR_MESSAGE_LEN = 240;
@@ -367,6 +370,17 @@ export function sanitizeDeviceCapabilities(raw, now = Date.now()) {
   }
   if (Object.prototype.hasOwnProperty.call(raw, "supports_worker_transcript_toggle")) {
     out.supports_worker_transcript_toggle = Boolean(raw.supports_worker_transcript_toggle);
+  }
+  if (Array.isArray(raw.transcript_excerpts_sources)) {
+    const cleanSources = [];
+    const seenSources = new Set();
+    for (const s of raw.transcript_excerpts_sources) {
+      const norm = String(s || "").trim().toLowerCase();
+      if (!ALLOWED_TRANSCRIPT_EXCERPTS_SOURCES.has(norm) || seenSources.has(norm)) continue;
+      seenSources.add(norm);
+      cleanSources.push(norm);
+    }
+    out.transcript_excerpts_sources = cleanSources;
   }
   if (Object.prototype.hasOwnProperty.call(raw, "remote_settings_source")) {
     const src = String(raw.remote_settings_source || "").trim();

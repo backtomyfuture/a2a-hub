@@ -26,7 +26,6 @@ import {
   readEnvFileCached,
   resolveClientToken,
   resolveSpecBinary,
-  resolveT3TranscriptExcerptsEnabled,
   resolveWorkerOutputMode,
   resolveWorkerSchemaRepairConfig,
   resolveWorkerSteerMode,
@@ -56,7 +55,13 @@ import {
   isExplicitCapabilityCard,
   normalizeCatalogMode,
 } from "../core/capability-card.mjs";
-import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
+import {
+  readT3CapabilityCard,
+  resolveTranscriptExcerptsEnabled,
+  resolveTranscriptExcerptsSource,
+  supportsTranscriptExcerpts,
+  TRANSCRIPT_EXCERPTS_SOURCES,
+} from "../core/cli-catalog.mjs";
 import {
   inspectT3McpStatus,
   invalidateT3McpCredential,
@@ -65,6 +70,17 @@ import {
   t3ServerRuntimePath,
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
+import {
+  addFinalCompareKeys,
+  createEchoExclusionMatcher,
+  createStreamTranscriptCollector,
+  normalizeServerMilestoneItems,
+  sanitizeMilestoneForWire,
+  sanitizeSafeProgressCounts,
+  sanitizeTranscriptText,
+  sha256Hex,
+  truncateWithoutSplittingRedacted,
+} from "../core/runtime-transcript.mjs";
 import {
   extractT3TranscriptExcerpts,
   T3_TRANSCRIPT_BATCH_MAX_BYTES,
@@ -916,6 +932,13 @@ export class DeviceDaemon {
     this._taskAbort = new AbortController();
     this._transcriptAbort = new AbortController();
     this._transcriptUploads = new Set();
+    this._streamTranscriptUploadChain = Promise.resolve();
+    this._pendingStreamTranscriptUploads = 0;
+    this._workerTranscriptStoppers = new Map(); // workerKey -> Set<() => void>
+    this._lastTranscriptEnabledByKey = new Map();
+    for (const w of this.workers) {
+      if (w?.key) this._lastTranscriptEnabledByKey.set(w.key, resolveTranscriptExcerptsEnabled(w));
+    }
     this._maintenanceTimer = null;
     this._modelProbeTimer = null;
     this._configWatchTimer = null;
@@ -978,12 +1001,41 @@ export class DeviceDaemon {
     return [...this._activeTasks.keys()];
   }
 
+  _registerWorkerTranscriptStopper(workerKey, fn) {
+    const key = String(workerKey || "").trim();
+    if (!key || typeof fn !== "function") return () => {};
+    let bucket = this._workerTranscriptStoppers.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this._workerTranscriptStoppers.set(key, bucket);
+    }
+    bucket.add(fn);
+    return () => {
+      const cur = this._workerTranscriptStoppers.get(key);
+      if (!cur) return;
+      cur.delete(fn);
+      if (cur.size === 0) this._workerTranscriptStoppers.delete(key);
+    };
+  }
+
+  _stopTranscriptsForWorker(workerKey) {
+    const key = String(workerKey || "").trim();
+    if (!key) return;
+    const bucket = this._workerTranscriptStoppers.get(key);
+    if (!bucket || bucket.size === 0) return;
+    for (const stopFn of [...bucket]) {
+      try { stopFn(); } catch {}
+    }
+  }
+
   _isTranscriptEnabledForWorker(workerKey, fallbackWorker = null) {
     try {
-      this._loadWorkersIfChanged();
+      if (this._workersMtime > 0 || fs.existsSync(path.join(this.configDir, "workers.json"))) {
+        this._loadWorkersIfChanged();
+      }
     } catch {}
     const current = this.workers.find((w) => w && w.key === workerKey);
-    return resolveT3TranscriptExcerptsEnabled(current || fallbackWorker);
+    return resolveTranscriptExcerptsEnabled(current || fallbackWorker);
   }
 
   async flushTranscriptUploads() {
@@ -992,36 +1044,194 @@ export class DeviceDaemon {
   }
 
   // 终态回执确认后独立异步补写受限过程摘录：
-  // T3 Worker 默认开启（可显式设 save_transcript_excerpts: false 关闭）；MCP 复用已读/增量缓存结果，CLI 最多补 1 次 30 条只读查询（<=5s），
-  // 全程不延迟正式回执、续租或后续领单，任何异常仅记录不含凭据/正文的脱敏诊断。
+  // T3 Worker 默认开启（可显式设 save_transcript_excerpts: false 关闭），Claude Code / Codex 默认关闭；
+  // T3 MCP 复用已读/增量缓存结果、CLI 最多补 1 次 30 条只读查询（<=5s），Claude/Codex 直接消费本轮有界流快照；
+  // 全程不延迟正式回执、续租或后续领单，热关闭立即取消在途请求，任何异常仅记录不含凭据/正文的脱敏诊断。
   _scheduleTranscriptUpload({
     task,
     worker,
     grant,
     sessionId = "",
     mcpTranscriptRead = null,
+    streamTranscript = null,
+    unconfirmedMilestones = [],
+    abortedByToggle = false,
     allowedRunIds = [],
     finalReplyTexts = [],
     isCompleted = true,
     resumeAfterQuestion = false,
   } = {}) {
-    if (!task?.id || !worker || !isT3Worker(worker)) return;
+    if (!task?.id || !worker || !supportsTranscriptExcerpts(worker)) return;
+    if (abortedByToggle) return;
     if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
     if (!grant || typeof grant.token !== "string" || !grant.token.startsWith("ah_tr_")) return;
     if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
     if (this._transcriptAbort?.signal?.aborted) return;
 
+    const source = resolveTranscriptExcerptsSource(worker);
+    const isStreamSource = source === "claude" || source === "codex";
+    const uploadAbort = new AbortController();
+    const unregisterStopper = this._registerWorkerTranscriptStopper(worker.key, () => {
+      try { uploadAbort.abort(new Error("transcript_disabled")); } catch {}
+    });
+    const makeUploadSignal = () =>
+      this._transcriptAbort?.signal
+        ? AbortSignal.any([this._transcriptAbort.signal, uploadAbort.signal])
+        : uploadAbort.signal;
+
+    if (isStreamSource) {
+      if (!streamTranscript || streamTranscript.tainted) {
+        unregisterStopper();
+        return;
+      }
+      // 终态补写严格有界串行，防止慢网络堆积挂起请求或内存。
+      if (this._pendingStreamTranscriptUploads >= 16) {
+        unregisterStopper();
+        this.logger.warn?.(`[device-daemon] 过程摘录队列已满，跳过 (${task.id})`);
+        return;
+      }
+      this._pendingStreamTranscriptUploads += 1;
+      const runStreamJob = async () => {
+        try {
+          if (uploadAbort.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+          const maxItems = Math.min(T3_TRANSCRIPT_MAX_ITEMS, Math.max(1, Number(grant.max_items) || T3_TRANSCRIPT_MAX_ITEMS));
+          const maxChars = Math.min(T3_TRANSCRIPT_MAX_CHARS, Math.max(16, Number(grant.max_chars) || T3_TRANSCRIPT_MAX_CHARS));
+          const finalHashes = new Set();
+          for (const rawFinal of Array.isArray(finalReplyTexts) ? finalReplyTexts : []) {
+            addFinalCompareKeys(finalHashes, rawFinal, maxChars, 0);
+            if (maxChars !== T3_TRANSCRIPT_MAX_CHARS) {
+              addFinalCompareKeys(finalHashes, rawFinal, T3_TRANSCRIPT_MAX_CHARS, 0);
+            }
+          }
+          // 复用 normalizeServerMilestoneItems 将未确认安全里程碑转为与工作态相同 msg_key 的终态条目，
+          // 交由 Hub 依据 stable_key 与工作态行去重，零丢弃、零重复。
+          let milestonePartial = false;
+          const milestoneItems = [];
+          if (Array.isArray(unconfirmedMilestones) && unconfirmedMilestones.length > 0) {
+            const cappedMilestones = unconfirmedMilestones.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS);
+            if (unconfirmedMilestones.length > cappedMilestones.length) milestonePartial = true;
+            const normMs = normalizeServerMilestoneItems(cappedMilestones, {
+              maxItems: T3_TRANSCRIPT_WORKING_MAX_ITEMS,
+              maxChars,
+            });
+            if (normMs.ok) {
+              for (const ms of normMs.items) {
+                milestoneItems.push({
+                  text: ms.text,
+                  msg_key: ms.msg_key,
+                  has_source_time: Boolean(ms.has_source_time),
+                  ...(ms.source_time ? { source_time: ms.source_time } : {}),
+                });
+              }
+            }
+          }
+          const rawItems = Array.isArray(streamTranscript.items) ? streamTranscript.items : [];
+          const excerptItems = [];
+          for (const it of rawItems) {
+            if (!it || typeof it.text !== "string") continue;
+            const rawText = String(it.text);
+            const safeText = sanitizeTranscriptText(rawText, maxChars);
+            if (!safeText) continue;
+            if (
+              finalHashes.has(sha256Hex(rawText, 24)) ||
+              finalHashes.has(sha256Hex(safeText, 24))
+            ) {
+              continue;
+            }
+            const rawMsgKey = typeof it.msg_key === "string" ? it.msg_key.trim() : "";
+            const msgKey = rawMsgKey && /^[A-Za-z0-9:._-]{1,64}$/.test(rawMsgKey) && redactSensitiveText(rawMsgKey) === rawMsgKey
+              ? rawMsgKey
+              : `h:${sha256Hex(rawMsgKey || safeText, 24)}`;
+            excerptItems.push({
+              text: truncateWithoutSplittingRedacted(safeText, maxChars),
+              msg_key: msgKey,
+              has_source_time: Boolean(it.has_source_time),
+              ...(it.source_time ? { source_time: it.source_time } : {}),
+            });
+          }
+          const dedupedMilestones = [];
+          const dedupedExcerpts = [];
+          const seenKeys = new Set();
+          const seenTexts = new Set();
+          for (const it of milestoneItems) {
+            if (seenKeys.has(it.msg_key) || seenTexts.has(it.text)) continue;
+            seenKeys.add(it.msg_key);
+            seenTexts.add(it.text);
+            dedupedMilestones.push(it);
+          }
+          for (const it of excerptItems) {
+            if (seenKeys.has(it.msg_key) || seenTexts.has(it.text)) continue;
+            seenKeys.add(it.msg_key);
+            seenTexts.add(it.text);
+            dedupedExcerpts.push(it);
+          }
+          const keepMilestones = dedupedMilestones.slice(-maxItems);
+          const excerptBudget = Math.max(0, maxItems - keepMilestones.length);
+          const keepExcerpts = excerptBudget > 0 ? dedupedExcerpts.slice(-excerptBudget) : [];
+          const merged = [...keepMilestones, ...keepExcerpts].map((it, idx) => ({
+            ...it,
+            seq: idx,
+          }));
+          const isPartial = Boolean(
+            streamTranscript.partial ||
+            milestonePartial ||
+            dedupedMilestones.length > keepMilestones.length ||
+            dedupedExcerpts.length > keepExcerpts.length
+          );
+          if (!merged.length && !isPartial) return;
+          const trimmed = trimTranscriptBatchToBytes(
+            {
+              grant_token: grant.token,
+              items: merged,
+              partial: isPartial,
+            },
+            T3_TRANSCRIPT_BATCH_MAX_BYTES
+          );
+          if (!trimmed.items.length && !trimmed.partial) return;
+          await this.client.submitTranscriptExcerpts(task.id, {
+            grantToken: grant.token,
+            items: trimmed.items,
+            partial: trimmed.partial,
+            timeoutMs: 5000,
+            signal: makeUploadSignal(),
+          });
+        } catch (err) {
+          if (uploadAbort.signal.aborted) return;
+          const code = String(err?.code || err?.name || "upload_failed").slice(0, 64);
+          this.logger.warn?.(`[device-daemon] 过程摘录补写已跳过 (${task.id}): ${code}`);
+        } finally {
+          this._pendingStreamTranscriptUploads = Math.max(0, this._pendingStreamTranscriptUploads - 1);
+          unregisterStopper();
+        }
+      };
+      const job = this._streamTranscriptUploadChain.then(runStreamJob, runStreamJob);
+      this._streamTranscriptUploadChain = job;
+      this._transcriptUploads.add(job);
+      void job.finally(() => {
+        this._transcriptUploads.delete(job);
+      });
+      return;
+    }
+
     const cleanThreadId = String(mcpTranscriptRead?.threadId || sessionId || "").trim();
     const effectiveRunIds = Array.isArray(mcpTranscriptRead?.allowedRunIds)
       ? mcpTranscriptRead.allowedRunIds
       : (Array.isArray(allowedRunIds) ? allowedRunIds : []);
-    if (!effectiveRunIds.length) return;
+    if (!effectiveRunIds.length) {
+      unregisterStopper();
+      return;
+    }
     const effectiveCompleted = mcpTranscriptRead?.isCompleted !== undefined
       ? Boolean(mcpTranscriptRead.isCompleted)
       : Boolean(isCompleted);
     // CLI messages[] 无完成状态字段与可靠回答前边界：失败/中断或回答追问同 run 时跳过补读与上传。
-    if (!mcpTranscriptRead && (!effectiveCompleted || resumeAfterQuestion)) return;
+    if (!mcpTranscriptRead && (!effectiveCompleted || resumeAfterQuestion)) {
+      unregisterStopper();
+      return;
+    }
     if (!mcpTranscriptRead && (!cleanThreadId || !T3_SAFE_THREAD_ID_RE.test(cleanThreadId) || typeof this.inspectT3ThreadFn !== "function")) {
+      unregisterStopper();
       return;
     }
 
@@ -1035,9 +1245,7 @@ export class DeviceDaemon {
             try { cliAbort.abort(new Error("transcript_cli_timeout")); } catch {}
           }, Math.min(T3_SHOW_TIMEOUT_MS, 5000));
           if (typeof cliTimer.unref === "function") cliTimer.unref();
-          const cliSignal = this._transcriptAbort?.signal
-            ? AbortSignal.any([this._transcriptAbort.signal, cliAbort.signal])
-            : cliAbort.signal;
+          const cliSignal = AbortSignal.any([makeUploadSignal(), cliAbort.signal]);
           try {
             const inspected = await this.inspectT3ThreadFn(worker, cleanThreadId, {
               signal: cliSignal,
@@ -1051,7 +1259,7 @@ export class DeviceDaemon {
             clearTimeout(cliTimer);
           }
         }
-        if (!readRes || this._transcriptAbort?.signal?.aborted) return;
+        if (!readRes || uploadAbort.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
         if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
 
         // 预算协商：兼容旧 Hub 返回的 10/240 grant，新 Hub 使用 30/500。
@@ -1073,7 +1281,7 @@ export class DeviceDaemon {
           maxItems,
           maxChars,
         });
-        if (this._transcriptAbort?.signal?.aborted || !this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+        if (uploadAbort.signal.aborted || this._transcriptAbort?.signal?.aborted || !this._isTranscriptEnabledForWorker(worker.key, worker)) return;
         const allowEmptyPartialNotice =
           extracted.items.length === 0 &&
           extracted.partial &&
@@ -1096,11 +1304,14 @@ export class DeviceDaemon {
           items: trimmed.items,
           partial: trimmed.partial,
           timeoutMs: 5000,
-          signal: this._transcriptAbort?.signal || null,
+          signal: makeUploadSignal(),
         });
       } catch (err) {
+        if (uploadAbort.signal.aborted) return;
         const code = String(err?.code || err?.name || "upload_failed").slice(0, 64);
         this.logger.warn?.(`[device-daemon] 过程摘录补写已跳过 (${task.id}): ${code}`);
+      } finally {
+        unregisterStopper();
       }
     })();
 
@@ -1298,7 +1509,21 @@ export class DeviceDaemon {
     // workers 为空时也要比较 mtime，否则每轮都判定“已变更”并重复同步，形成热循环
     if (mtime === this._workersMtime) return false;
     this._workersMtime = mtime;
-    this.workers = loadWorkersJson(this.configDir);
+    const prevEnabled = this._lastTranscriptEnabledByKey;
+    const nextWorkers = loadWorkersJson(this.configDir);
+    const nextEnabled = new Map();
+    for (const w of nextWorkers) {
+      if (w?.key) nextEnabled.set(w.key, resolveTranscriptExcerptsEnabled(w));
+    }
+    this.workers = nextWorkers;
+    this._lastTranscriptEnabledByKey = nextEnabled;
+    if (prevEnabled) {
+      for (const [wk, wasOn] of prevEnabled.entries()) {
+        if (wasOn && nextEnabled.get(wk) !== true) {
+          this._stopTranscriptsForWorker(wk);
+        }
+      }
+    }
     return true;
   }
 
@@ -1744,10 +1969,7 @@ export class DeviceDaemon {
                     missing = true;
                     return { abort: true };
                   }
-                  const isScript =
-                    String(target.kind || "agent").trim().toLowerCase() === "script" ||
-                    String(target.type || "").trim().toLowerCase() === "script";
-                  if (isScript || !isT3Worker(target)) {
+                  if (!supportsTranscriptExcerpts(target)) {
                     notT3 = true;
                     return { abort: true };
                   }
@@ -1775,11 +1997,12 @@ export class DeviceDaemon {
                   at: Date.now(),
                   ok: false,
                   code: "not_t3_worker",
-                  message: "仅支持修改 T3 Worker 的执行过程留痕开关",
+                  message: "仅支持修改 T3、Claude Code 与 Codex Worker 的执行过程留痕开关",
                   operator,
                 };
               } else {
                 this._workersMtime = null;
+                if (!enabled) this._stopTranscriptsForWorker(wk);
                 if (workerChanged) changedKeys.push(`worker_transcript_excerpts:${wk}`);
                 appliedParts.push(`worker_transcript_excerpts(${wk}=${enabled})`);
               }
@@ -1959,6 +2182,7 @@ export class DeviceDaemon {
         remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.remoteSettingsSource || "default",
         supports_worker_transcript_toggle: true,
+        transcript_excerpts_sources: [...TRANSCRIPT_EXCERPTS_SOURCES],
         imessage_config: {
           supported: this.platform === "darwin",
           enabled: Boolean(this.imessageWakeEnabled),
@@ -2651,6 +2875,9 @@ export class DeviceDaemon {
           (prevWorkspaceDir && resolvedWorkspaceDir && prevWorkspaceDir !== resolvedWorkspaceDir))
     );
     const isT3 = isT3Worker(worker);
+    const transcriptSource = resolveTranscriptExcerptsSource(worker);
+    const isStreamTranscriptSource = transcriptSource === "claude" || transcriptSource === "codex";
+    const supportsTranscript = transcriptSource !== "";
     const cliSpec = resolveWorkerCliSpec(worker);
     const specKey = String(cliSpec?.key || worker.platform || worker.key || "").trim().toLowerCase();
     const executionHint = String(
@@ -2766,6 +2993,7 @@ export class DeviceDaemon {
     };
 
     const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
+    let sentProgressCounts = false;
     let streamedSessionId = "";
     const cliObservedRunIds = new Set();
     const recordCliRunId = (rawRid) => {
@@ -2826,7 +3054,13 @@ export class DeviceDaemon {
         const baseProgress = liveProgress.detail
           ? { stage: liveProgress.stage || "running", detail: liveProgress.detail, updated_at: liveProgress.updated_at }
           : (payload.progress && typeof payload.progress === "object" ? payload.progress : { stage: "running" });
-        const mergedProgress = pulseSnap ? { ...baseProgress, t3_pulse: pulseSnap } : baseProgress;
+        const safeCounts = liveProgress.counts ? sanitizeSafeProgressCounts(liveProgress.counts) : null;
+        if (safeCounts) sentProgressCounts = true;
+        const mergedProgress = {
+          ...baseProgress,
+          ...(pulseSnap ? { t3_pulse: pulseSnap } : {}),
+          ...(safeCounts ? { counts: safeCounts } : (sentProgressCounts ? { counts: null } : {})),
+        };
         const acks = pendingAckSteerIds.splice(0, pendingAckSteerIds.length);
         const results = pendingSteerResults.splice(0, pendingSteerResults.length);
         const reqPromise = Promise.resolve(this.client.heartbeat(id, {
@@ -2932,7 +3166,7 @@ export class DeviceDaemon {
           if (!t3McpReady && effectiveResumeCmd && steerRestartCount < 5) {
             seenSteerIds.add(sid);
             pendingRestartSteers.push({ steer_id: sid, text: stext });
-            attemptAbort?.abort(new Error("steer_restart"));
+            abortCurrentAttempt("steer_restart");
           } else {
             suppressedSteerIds.add(sid);
             const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
@@ -2966,7 +3200,7 @@ export class DeviceDaemon {
           if (steerRestartCount < 5) {
             seenSteerIds.add(sid);
             pendingRestartSteers.push({ steer_id: sid, text: stext });
-            attemptAbort?.abort(new Error("steer_restart"));
+            abortCurrentAttempt("steer_restart");
             handledAny = true;
           } else {
             suppressedSteerIds.add(sid);
@@ -3042,13 +3276,204 @@ export class DeviceDaemon {
       }
       return parseCliOutput(runRes.stdout, runRes.stderr, buildParseOpts(runRes, tpl));
     };
-    const createRunStreamTracker = ({ warmMode = false, resumeSessionId = "", tpl = lastExecutedTpl } = {}) => {
+    let activeStreamCollector = null;
+    let activeStreamTurn = null;
+    let lastRunTranscriptSnap = null;
+    let milestoneSeq = 0;
+    let milestoneUploadChain = Promise.resolve();
+    let milestoneStopped = false;
+    let transcriptDisabledByToggle = false;
+    let t3EchoMatcher = createEchoExclusionMatcher({
+      primaryInputs: [task.input_text],
+      promptInputs: [],
+    });
+    const transcriptAttemptAbort = new AbortController();
+    let enqueueWorkingMilestones = () => {};
+    const abortCurrentAttempt = (reason = "steer_restart") => {
+      activeStreamTurn?.close({ cancel: true, reason });
+      activeStreamTurn?.clearUnconfirmed?.();
+      activeStreamCollector?.stopAndClear?.();
+      attemptAbort?.abort(new Error(reason));
+    };
+    const createStreamMilestoneTurn = (echoMatcher) => {
+      const turnAbort = new AbortController();
+      let closed = false;
+      let chain = Promise.resolve();
+      let turnSeq = 0;
+      let turnPartial = false;
+      const unconfirmed = new Map();
+      const confirmedKeys = new Set();
+
+      const close = ({ cancel = true, reason = "turn_closed" } = {}) => {
+        closed = true;
+        if (cancel && !turnAbort.signal.aborted) {
+          try { turnAbort.abort(new Error(reason)); } catch {}
+        }
+      };
+      const clearUnconfirmed = () => {
+        unconfirmed.clear();
+        confirmedKeys.clear();
+      };
+      const getUnconfirmed = () => [...unconfirmed.values()];
+      const enqueue = (batch) => {
+        if (!supportsTranscript || !claimToken || closed || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
+        if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted || turnAbort.signal.aborted) {
+          close({ cancel: true, reason: "transcript_stopped" });
+          return;
+        }
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+          stopWorkingMilestones({ byToggle: true });
+          return;
+        }
+        const safeBatch = [];
+        for (const rawItem of batch) {
+          const sanitized = sanitizeMilestoneForWire(rawItem, { isExcludedEcho: echoMatcher?.isEcho });
+          if (sanitized) safeBatch.push(sanitized);
+        }
+        if (!safeBatch.length) return;
+        const batchOverflow = safeBatch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? safeBatch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : safeBatch;
+        if (batchOverflow) turnPartial = true;
+        const chunk = selected.map((m) => ({
+          ...m,
+          seq: turnSeq++,
+        }));
+        for (const item of chunk) {
+          if (confirmedKeys.has(item.msg_key)) continue;
+          if (unconfirmed.has(item.msg_key)) unconfirmed.delete(item.msg_key);
+          unconfirmed.set(item.msg_key, item);
+          while (unconfirmed.size > T3_TRANSCRIPT_WORKING_MAX_ITEMS) {
+            const oldestKey = unconfirmed.keys().next().value;
+            if (oldestKey === undefined) break;
+            unconfirmed.delete(oldestKey);
+            turnPartial = true;
+          }
+        }
+        // 每轮独立串行队列，旧轮慢请求被 abort 后绝不阻塞或污染新轮。
+        const uploadJob = chain.then(async () => {
+          if (closed || milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted || turnAbort.signal.aborted) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+            stopWorkingMilestones({ byToggle: true });
+            return;
+          }
+          const trimmed = trimTranscriptBatchToBytes(
+            {
+              phase: "working",
+              claim_token: claimToken,
+              items: chunk,
+              partial: turnPartial || batchOverflow,
+            },
+            T3_TRANSCRIPT_BATCH_MAX_BYTES
+          );
+          if (!trimmed.items.length) return;
+          const sig = this._transcriptAbort?.signal
+            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal, turnAbort.signal])
+            : AbortSignal.any([hb.signal, turnAbort.signal]);
+          try {
+            await this.client.submitTranscriptExcerpts(task.id, {
+              phase: "working",
+              claimToken,
+              items: trimmed.items,
+              partial: trimmed.partial,
+              timeoutMs: 5000,
+              signal: sig,
+            });
+            if (!closed && !turnAbort.signal.aborted) {
+              for (const item of trimmed.items) {
+                confirmedKeys.add(item.msg_key);
+                unconfirmed.delete(item.msg_key);
+              }
+            }
+          } catch (err) {
+            if (closed || turnAbort.signal.aborted) return;
+            const code = String(err?.code || err?.name || "milestone_upload_failed").slice(0, 64);
+            if (code === "transcript_excerpts_disabled") {
+              stopWorkingMilestones({ byToggle: true });
+              return;
+            }
+            if (code === "task_not_working" || code === "stale_claim") {
+              close({ cancel: true, reason: code });
+              return;
+            }
+            this.logger.warn?.(`[device-daemon] 工作态里程碑上报已跳过 (${task.id}): ${code}`);
+          }
+        });
+        chain = uploadJob;
+        this._transcriptUploads.add(uploadJob);
+        void uploadJob.finally(() => {
+          this._transcriptUploads.delete(uploadJob);
+        });
+      };
+
+      return { close, clearUnconfirmed, getUnconfirmed, enqueue };
+    };
+    let stopWorkingMilestones = ({ byToggle = false } = {}) => {
+      milestoneStopped = true;
+      if (byToggle) transcriptDisabledByToggle = true;
+      t3Transport?.stopTranscriptCollection?.();
+      activeStreamTurn?.close({ cancel: true, reason: byToggle ? "transcript_disabled" : "transcript_stopped" });
+      activeStreamTurn?.clearUnconfirmed?.();
+      activeStreamCollector?.stopAndClear?.();
+      try { transcriptAttemptAbort.abort(new Error(byToggle ? "transcript_disabled" : "transcript_stopped")); } catch {}
+    };
+    const unregisterTranscriptStopper = supportsTranscript
+      ? this._registerWorkerTranscriptStopper(worker.key, () => stopWorkingMilestones({ byToggle: true }))
+      : () => {};
+    const createRunStreamTracker = ({ warmMode = false, resumeSessionId = "", tpl = lastExecutedTpl, disableTranscript = false, echoInputs = null } = {}) => {
       const trackerOutputMode = warmMode ? "jsonl" : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
       const trackerIsStrict = isStrictCliStream({
         outputMode: trackerOutputMode,
         workerPlatform: cliSpec?.platform || worker.platform || "",
         cliKey: specKey,
       });
+      // 格式修复过程严禁覆盖业务轮摘录/计数或产生新业务里程碑，仅保留独立严格流状态机做输出校验。
+      let streamCollector = null;
+      let curTurn = null;
+      const shouldCollect = !disableTranscript && trackerIsStrict && isStreamTranscriptSource;
+      if (!disableTranscript) {
+        activeStreamTurn?.close({ cancel: true, reason: "turn_replaced" });
+        activeStreamTurn?.clearUnconfirmed?.();
+        activeStreamCollector?.stopAndClear?.();
+        activeStreamTurn = null;
+        lastRunTranscriptSnap = null;
+        delete liveProgress.counts;
+      }
+      if (shouldCollect) {
+        const effEchoInputs = echoInputs || {
+          primaryInputs: [task.input_text, ...appliedSteerTexts],
+          promptInputs: [],
+        };
+        const echoMatcher = createEchoExclusionMatcher(effEchoInputs);
+        curTurn = createStreamMilestoneTurn(echoMatcher);
+        activeStreamTurn = curTurn;
+        streamCollector = createStreamTranscriptCollector({
+          source: transcriptSource,
+          enabled: !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+          maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+          maxChars: T3_TRANSCRIPT_MAX_CHARS,
+          excludedInputs: effEchoInputs,
+          onMilestones: (batch) => curTurn?.enqueue(batch),
+          onTurnReset: () => {
+            curTurn?.close({ cancel: true, reason: "turn_started" });
+            curTurn?.clearUnconfirmed?.();
+            if (activeStreamCollector === streamCollector && !milestoneStopped) {
+              const nextTurn = createStreamMilestoneTurn(echoMatcher);
+              curTurn = nextTurn;
+              activeStreamTurn = nextTurn;
+            } else {
+              curTurn = null;
+            }
+          },
+        });
+        activeStreamCollector = streamCollector;
+      }
+      const refreshCounts = () => {
+        if (!streamCollector || activeStreamCollector !== streamCollector) return;
+        const nextCounts = streamCollector.getSafeCounts();
+        if (nextCounts) liveProgress.counts = nextCounts;
+        else delete liveProgress.counts;
+      };
       const streamState = createEventStreamState({
         outputMode: trackerOutputMode,
         hasReceiptSchema: Boolean(rawReceiptSchema),
@@ -3057,6 +3482,27 @@ export class DeviceDaemon {
         expectedSessionId: resumeSessionId,
         retainDetails: false,
         ...(trackerIsStrict ? { maxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : {}),
+        ...(!disableTranscript && (streamCollector || trackerIsStrict)
+          ? {
+              ...(streamCollector
+                ? {
+                    onParsedEvent: (ev, classified, meta) => {
+                      streamCollector.pushEvent(ev, classified, meta);
+                      refreshCounts();
+                    },
+                  }
+                : {}),
+              onStreamTaint: (reason) => {
+                curTurn?.close({ cancel: true, reason: reason || "stream_taint" });
+                curTurn?.clearUnconfirmed?.();
+                streamCollector?.markTainted(reason);
+                refreshCounts();
+                if (trackerIsStrict) {
+                  updateLiveProgress({ stage: "error", detail: "error" }, { strictStream: true });
+                }
+              },
+            }
+          : {}),
       });
       const handleStdoutLine = (line, meta = null) => {
         const rawLine = String(line ?? "");
@@ -3086,16 +3532,44 @@ export class DeviceDaemon {
         if (snap.sawLineOverflow) sawLineOverflow = true;
         if (snap.sawSoftLineOverflow) sawSoftLineOverflow = true;
         lastRunStreamState = snap;
+        let parsedFinal = null;
         if (streamState.isStrict && runRes && typeof runRes === "object") {
-          runParsedCache.set(runRes, resolveStrictStreamResult(streamState, runRes, buildParseOpts(runRes, tpl)));
+          parsedFinal = resolveStrictStreamResult(streamState, runRes, buildParseOpts(runRes, tpl));
+          runParsedCache.set(runRes, parsedFinal);
+        }
+        if (streamCollector) {
+          const finishedSnap = streamCollector.finish({
+            finalReplyTexts: parsedFinal?.text ? [parsedFinal.text] : [],
+            streamSnapshot: snap,
+          });
+          if (activeStreamCollector === streamCollector) {
+            lastRunTranscriptSnap = finishedSnap;
+            if (finishedSnap?.counts) liveProgress.counts = finishedSnap.counts;
+            else delete liveProgress.counts;
+            activeStreamCollector = null;
+          }
         }
         return runRes;
       };
       return { isStrict: trackerIsStrict, onStdoutLine: handleStdoutLine, onStdoutLineOverflow, finish };
     };
-    const runWorkerProcess = async (execCmd, useArgPrompt, stdinBody, curRunDir, resumeSessionId = "", runSignal = hb.signal) => {
+    const runWorkerProcess = async (
+      execCmd,
+      useArgPrompt,
+      stdinBody,
+      curRunDir,
+      resumeSessionId = "",
+      runSignal = hb.signal,
+      { isRepair = false } = {}
+    ) => {
       streamedOutputRing.clear();
       lastRunStreamState = null;
+      const echoInputs = isRepair
+        ? null
+        : {
+            primaryInputs: [task.input_text, ...appliedSteerTexts],
+            promptInputs: [stdinBody],
+          };
       const taskEnv = {
         ...pickCliDirEnv(cliEnv),
         AH_AGENT_ID: task.to_agent_id,
@@ -3117,6 +3591,8 @@ export class DeviceDaemon {
           warmMode: warmProtocol === "claude-stream-json",
           resumeSessionId,
           tpl: lastExecutedTpl,
+          disableTranscript: isRepair,
+          echoInputs,
         });
         const warmRes = await this.warmPool.execute({
           worker: workerForRender,
@@ -3178,6 +3654,8 @@ export class DeviceDaemon {
         warmMode: false,
         resumeSessionId,
         tpl: lastExecutedTpl,
+        disableTranscript: isRepair,
+        echoInputs,
       });
       const coldRes = await this.runner(
         execCmd,
@@ -3214,6 +3692,10 @@ export class DeviceDaemon {
       runDir = prepared.runDir;
       let promptPath = prepared.promptPath;
       let promptText = prepared.promptText;
+      t3EchoMatcher = createEchoExclusionMatcher({
+        primaryInputs: [task.input_text],
+        promptInputs: [promptText],
+      });
       if (hb.isAborted()) {
         rememberReceipt();
         return;
@@ -3421,13 +3903,6 @@ export class DeviceDaemon {
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
-      let milestoneSeq = 0;
-      let milestoneUploadChain = Promise.resolve();
-      let milestoneStopped = false;
-      const stopWorkingMilestones = () => {
-        milestoneStopped = true;
-        t3Transport?.stopTranscriptCollection?.();
-      };
       const flushWorkingMilestones = async (maxWaitMs = 1500) => {
         if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
           stopWorkingMilestones();
@@ -3448,27 +3923,33 @@ export class DeviceDaemon {
           milestoneStopped = true;
         }
       };
-      const enqueueWorkingMilestones = (batch) => {
-        if (!isT3 || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
+      enqueueWorkingMilestones = (batch) => {
+        if (!supportsTranscript || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
         if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
-        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted || transcriptAttemptAbort.signal.aborted) {
           stopWorkingMilestones();
           return;
         }
         if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
-          stopWorkingMilestones();
+          stopWorkingMilestones({ byToggle: true });
           return;
         }
-        const batchOverflow = batch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
-        const selected = batchOverflow ? batch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : batch;
+        const safeBatch = [];
+        for (const rawItem of batch) {
+          const sanitized = sanitizeMilestoneForWire(rawItem, { isExcludedEcho: t3EchoMatcher.isEcho });
+          if (sanitized) safeBatch.push(sanitized);
+        }
+        if (!safeBatch.length) return;
+        const batchOverflow = safeBatch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? safeBatch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : safeBatch;
         const chunk = selected.map((m) => ({
           ...m,
           seq: milestoneSeq++,
         }));
         const uploadJob = milestoneUploadChain.then(async () => {
-          if (milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
+          if (milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted || transcriptAttemptAbort.signal.aborted) return;
           if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
-            stopWorkingMilestones();
+            stopWorkingMilestones({ byToggle: true });
             return;
           }
           const trimmed = trimTranscriptBatchToBytes(
@@ -3482,8 +3963,8 @@ export class DeviceDaemon {
           );
           if (!trimmed.items.length) return;
           const sig = this._transcriptAbort?.signal
-            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal])
-            : hb.signal;
+            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal, transcriptAttemptAbort.signal])
+            : AbortSignal.any([hb.signal, transcriptAttemptAbort.signal]);
           try {
             await this.client.submitTranscriptExcerpts(task.id, {
               phase: "working",
@@ -3494,10 +3975,11 @@ export class DeviceDaemon {
               signal: sig,
             });
           } catch (err) {
+            if (transcriptAttemptAbort.signal.aborted) return;
             const code = String(err?.code || err?.name || "milestone_upload_failed").slice(0, 64);
             // 若开关已关或任务已离开运行态/租约失效，立刻停采并丢弃缓存。
             if (code === "transcript_excerpts_disabled" || code === "task_not_working" || code === "stale_claim") {
-              stopWorkingMilestones();
+              stopWorkingMilestones({ byToggle: code === "transcript_excerpts_disabled" });
               return;
             }
             this.logger.warn?.(`[device-daemon] 工作态里程碑上报已跳过 (${task.id}): ${code}`);
@@ -3513,8 +3995,8 @@ export class DeviceDaemon {
         if (!t3Transport) return null;
         try {
           const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
-          if (!transcriptOn && !milestoneStopped && resolveT3TranscriptExcerptsEnabled(worker)) {
-            stopWorkingMilestones();
+          if (!transcriptOn && !milestoneStopped && resolveTranscriptExcerptsEnabled(worker)) {
+            stopWorkingMilestones({ byToggle: true });
           }
           if (transcriptOn && typeof t3Transport.syncActivity === "function") {
             await t3Transport.syncActivity({
@@ -4114,13 +4596,15 @@ export class DeviceDaemon {
               onSchemaSkip: logSchemaSkip,
             });
             attemptAbort = new AbortController();
+            activeStreamTurn?.close({ cancel: true, reason: "repair" });
             const repairRes = await runWorkerProcess(
               repairCmd,
               repairUsesPromptArg,
               repairPrompt,
               runDir,
               repairCfg.requiresSession ? finalActiveSessionId : "",
-              AbortSignal.any([hb.signal, attemptAbort.signal])
+              AbortSignal.any([hb.signal, attemptAbort.signal]),
+              { isRepair: true }
             );
             saveTaskRunLogs(runDir, repairRes);
             if (!hb.isAborted()) {
@@ -4179,6 +4663,7 @@ export class DeviceDaemon {
         latestWorkerMetaForCatch = workerMeta;
 
         if (declaredReceiptSchema && !schemaPassed) {
+          if (isStreamTranscriptSource) activeStreamTurn?.close({ cancel: true, reason: "schema_failed" });
           submittingReceipt = true;
           targetReceiptState = "failed";
           await this.client.fail(task.id, {
@@ -4200,8 +4685,9 @@ export class DeviceDaemon {
           text === initialTextForDeliverables ? text : `${initialTextForDeliverables}\n${text}`;
         const deliverables = filterSafeHubDeliverables(extractDeliverables(deliverableSourceText));
 
-        // 终态前有界等待最后一批工作态里程碑落定，避免紧接 complete() 触发 409 task_not_working 丢失。
+        // T3 保留既有短等待；Claude/Codex 正式交付零网络等待，立即同步关闭工作态窗口并取消在途 working 请求。
         if (isT3) await flushWorkingMilestones(1500);
+        else if (isStreamTranscriptSource) activeStreamTurn?.close({ cancel: true, reason: "terminal_complete" });
         submittingReceipt = true;
         targetReceiptState = "completed";
         const completeRes = await this.client.complete(task.id, {
@@ -4222,10 +4708,22 @@ export class DeviceDaemon {
             grant: completeRes?.transcript_grant || null,
             sessionId: finalActiveSessionId,
             mcpTranscriptRead: res?._transcriptRead || null,
+            abortedByToggle: transcriptDisabledByToggle,
             allowedRunIds: res?._transcriptRead?.allowedRunIds || [...cliObservedRunIds],
             finalReplyTexts: res?._transcriptRead?.finalReplyTexts || [text],
             isCompleted: true,
             resumeAfterQuestion,
+          });
+        } else if (isStreamTranscriptSource) {
+          this._scheduleTranscriptUpload({
+            task,
+            worker,
+            grant: completeRes?.transcript_grant || null,
+            streamTranscript: lastRunTranscriptSnap,
+            unconfirmedMilestones: activeStreamTurn?.getUnconfirmed() || [],
+            abortedByToggle: transcriptDisabledByToggle,
+            finalReplyTexts: [initialTextForDeliverables, text],
+            isCompleted: true,
           });
         }
       } else if (finalIsNeedsInput && typeof this.client?.ask === "function") {
@@ -4252,6 +4750,10 @@ export class DeviceDaemon {
           return;
         }
         if (isT3) await flushWorkingMilestones(1500);
+        else if (isStreamTranscriptSource) {
+          activeStreamTurn?.close({ cancel: true, reason: "input_required" });
+          activeStreamTurn?.clearUnconfirmed?.();
+        }
         submittingReceipt = true;
         targetReceiptState = "input-required";
         await this.client.ask(task.id, {
@@ -4581,6 +5083,7 @@ export class DeviceDaemon {
         const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
         if (isT3) await flushWorkingMilestones(1500);
+        else if (isStreamTranscriptSource) activeStreamTurn?.close({ cancel: true, reason: "terminal_fail" });
         submittingReceipt = true;
         targetReceiptState = "failed";
         const failRes = await this.client.fail(task.id, {
@@ -4612,8 +5115,20 @@ export class DeviceDaemon {
             grant: failRes?.transcript_grant || null,
             sessionId: finalActiveSessionId,
             mcpTranscriptRead: res?._transcriptRead || null,
+            abortedByToggle: transcriptDisabledByToggle,
             allowedRunIds: res?._transcriptRead?.allowedRunIds || [...cliObservedRunIds],
             finalReplyTexts: res?._transcriptRead?.finalReplyTexts || [],
+            isCompleted: false,
+          });
+        } else if (isStreamTranscriptSource && failRes?.task?.state === "failed") {
+          this._scheduleTranscriptUpload({
+            task,
+            worker,
+            grant: failRes?.transcript_grant || null,
+            streamTranscript: lastRunTranscriptSnap,
+            unconfirmedMilestones: activeStreamTurn?.getUnconfirmed() || [],
+            abortedByToggle: transcriptDisabledByToggle,
+            finalReplyTexts: [],
             isCompleted: false,
           });
         }
@@ -4684,8 +5199,10 @@ export class DeviceDaemon {
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
       steerDrainOpen = false;
+      activeStreamTurn?.close({ cancel: true, reason: "cleanup" });
       t3Pulse?.stop();
       unregisterControlHook();
+      unregisterTranscriptStopper();
       if (!keepWorktreeForInput) {
         try {
           if (hb.isAborted()) await activeExec.interrupt("canceled");

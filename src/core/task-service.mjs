@@ -1713,6 +1713,7 @@ export class TaskService {
         ...safeProgress,
         updated_at: now,
       };
+      if (mergedProgress.counts === null) delete mergedProgress.counts;
       if (remainingSteers.length > 0) mergedProgress.pending_steers = remainingSteers;
       else delete mergedProgress.pending_steers;
       if (existingInstructions.length > 0) mergedProgress.pending_instructions = existingInstructions;
@@ -3123,6 +3124,24 @@ export class TaskService {
       });
       delete cleanedFailProgress.pending_steers;
       delete cleanedFailProgress.pending_instructions;
+      if (!canRetry) {
+        const cpReason = String(safeData?.recovery_checkpoint?.reason || "").trim();
+        if (
+          cpReason === "corrupt_terminal" ||
+          cpReason === "invalid_jsonl" ||
+          cpReason === "invalid_json" ||
+          cpReason === "line_overflow" ||
+          cpReason === "mixed_protocol_frames" ||
+          cpReason === "late_final_answer"
+        ) {
+          cleanedFailProgress.stage = "error";
+          cleanedFailProgress.detail = "error";
+          delete cleanedFailProgress.counts;
+        } else if (safeData?.recovery_checkpoint?.last_stage === "error") {
+          cleanedFailProgress.stage = "error";
+          cleanedFailProgress.detail = "error";
+        }
+      }
 
       if (canRetry) {
         const nextRetry = Number(task.retry_count) + 1;

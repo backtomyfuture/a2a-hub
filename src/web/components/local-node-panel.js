@@ -242,6 +242,7 @@ export function mountLocalNodePanel(container, {
             ${state.workers.map((w) => {
               const showTranscriptToggle = typeof w.save_transcript_excerpts === "boolean";
               const saveTranscriptOn = w.save_transcript_excerpts === true;
+              const isT3Transcript = (w.transcript_excerpts_source || "") === "t3" || (!w.transcript_excerpts_source && (w.preset === "t3" || w.key === "t3"));
               const up = w.template_upgrade || null;
               const showUpgradeBadge = Boolean(up && up.status === "upgrade_available");
               const showUpToDate = Boolean(up && up.status === "already_upgraded");
@@ -266,11 +267,19 @@ export function mountLocalNodePanel(container, {
                       <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
                         <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
                         <span>
-                          <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认开启）", " (on by default)")}<br>
-                          <span class="ln-muted">${tr(
-                            "保存执行过程摘要（默认开启）：仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程、工具原文或子任务正文），脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；可随时关闭。",
-                            "Save execution summary excerpts (on by default): stores only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted and uploaded to Hub for roles with task read access (including Leaders); can be turned off anytime."
-                          )}</span>
+                          ${isT3Transcript ? `
+                            <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认开启）", " (on by default)")}<br>
+                            <span class="ln-muted">${tr(
+                              "保存执行过程摘要（默认开启）：仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程、工具原文或子任务正文），脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；可随时关闭。",
+                              "Save execution summary excerpts (on by default): stores only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted and uploaded to Hub for roles with task read access (including Leaders); can be turned off anytime."
+                            )}</span>
+                          ` : `
+                            <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr(" · 默认关闭", " · off by default")}<br>
+                            <span class="ln-muted">${tr(
+                              "默认关闭：开启后才保存阶段文字与结构化里程碑（不含隐藏推理、命令、输入回显、工具原文或子任务正文）。阶段文字可能包含业务信息，脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；关闭后仅保留基础心跳与安全计数，已存历史不会自动删除。",
+                              "Off by default: when enabled, stores phase notes and structured milestones (no hidden reasoning, commands, input echoes, raw tool output, or subtask bodies). Phase notes may contain business information and are redacted and uploaded to Hub for roles with task read access (including Leaders); turning it off keeps only base heartbeat and safe counts without deleting saved history."
+                            )}</span>
+                          `}
                         </span>
                       </label>
                     ` : ""}
@@ -616,11 +625,11 @@ export function mountLocalNodePanel(container, {
             "ok",
             nextVal
               ? (isEn()
-                  ? `Enabled execution summary excerpts for worker "${key}" (public assistant milestones only; takes effect after restart or config sync)`
-                  : `已为 Worker "${key}" 开启执行过程摘要上传（仅保存助手公开的阶段性回复，重启本机节点或等待配置同步后生效）`)
+                  ? `Enabled execution summary excerpts for worker "${key}" (phase notes may include business information; takes effect on the next sync/task)`
+                  : `已为 Worker "${key}" 开启执行过程摘要上传（阶段文字可能包含业务信息；下轮同步或新任务生效）`)
               : (isEn()
-                  ? `Disabled execution summary excerpts for worker "${key}" (existing records are kept)`
-                  : `已为 Worker "${key}" 关闭执行过程摘要上传，不再新增历史文字上传（不删除已有记录）`)
+                  ? `Disabled execution summary excerpts for worker "${key}" (keeps base heartbeat and safe counts; existing records are kept)`
+                  : `已为 Worker "${key}" 关闭执行过程摘要上传（仅保留基础心跳与安全计数，不删除已有记录）`)
           );
           if (typeof onChanged === "function") onChanged("workers");
         } catch (err) {

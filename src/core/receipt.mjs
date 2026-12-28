@@ -1315,6 +1315,17 @@ export function createEventStreamState(opts = {}) {
   const exactLegacyStaleNotice = expectedSessionLower
     ? `no conversation found with session id: ${expectedSessionLower}`
     : "";
+  const onParsedEvent = typeof opts?.onParsedEvent === "function" ? opts.onParsedEvent : null;
+  const onStreamTaint = typeof opts?.onStreamTaint === "function" ? opts.onStreamTaint : null;
+  const notifyParsedEvent = (ev, classified, meta = null) => {
+    if (!onParsedEvent) return;
+    try { onParsedEvent(ev, classified, meta); } catch {}
+  };
+  const notifyStreamTaint = (reason) => {
+    if (!onStreamTaint) return;
+    try { onStreamTaint(reason); } catch {}
+  };
+  let curLineSoftOversized = false;
 
   let sessionId = "";
   let runId = "";
@@ -1394,30 +1405,87 @@ export function createEventStreamState(opts = {}) {
     }
   };
 
+  const makeLatchedErrorEvent = (c) => ({
+    ...c,
+    sessionId: "",
+    runId: "",
+    model: "",
+    threadLink: "",
+    progress: { stage: "error", detail: "error" },
+    sawTool: false,
+    toolTraces: [],
+    phase: "",
+    isNested: false,
+    isError: true,
+    isFatalError: true,
+    isRecoverableError: false,
+    isReconnectWarning: false,
+    isCleanTerminalSuccess: false,
+    latchedError: true,
+    errorText: "",
+    errorMeta: null,
+    resultKind: c.resultKind === "claude_result" ? "claude_result" : "none",
+    hasStructuredOutput: false,
+    structuredOutput: undefined,
+    text: "",
+    itemErrorFallback: "",
+    usage: null,
+    totalCostUsd: undefined,
+    usageScope: "none",
+    ...(mixedProtocol ? { mixedProtocol: true } : {}),
+    ...(corruptJsonl ? { corruptJsonl: true } : {}),
+    ...(lateFinalAnswer ? { lateFinalAnswer: true } : {}),
+    ...(sawLineOverflow || sawFinalOverflow ? { lineOverflow: true } : {}),
+  });
+
   const pushEvent = (ev) => {
     resetBytesFromFinalThisEvent = false;
     const c = classifyStreamEvent(ev);
     if (!c) return null;
     sawValidEvent = true;
-    if (retainDetails) events.push(ev);
-    if (c.isClaudeSig && !explicitNonClaude) sawClaudeStream = true;
+    const hasLatchedStrictFailure =
+      strictStream &&
+      (sawFatalError || mixedProtocol || lateFinalAnswer || sawLineOverflow || sawFinalOverflow || corruptJsonl);
     if (c.sawTool) {
       sawTool = true;
       sawDisqualifyingStaleEvent = true;
-      if (retainDetails) appendToolTraces(toolTraces, c.toolTraces);
+      if (retainDetails && !hasLatchedStrictFailure) appendToolTraces(toolTraces, c.toolTraces);
     }
+    // 严格模式一旦锁存污染或致命错误，后续帧一律返回 error 进度且禁止覆盖结果、归属、计数或恢复 stale 判定。
+    if (hasLatchedStrictFailure) {
+      sawDisqualifyingStaleEvent = true;
+      // 保留合法嵌套子代理工具迹象，避免误丢工具执行证据（仍保持 isError/latchedError 且禁主进度/归属/正文）。
+      if (c.isNested && c.sawTool && c.progress && (c.progress.stage === "tool_use" || c.progress.stage === "tool_result")) {
+        return {
+          ...makeLatchedErrorEvent(c),
+          isNested: true,
+          sawTool: true,
+          mixedProtocol: false,
+          progress: sanitizeStrictProgress(c.rawType, c.progress),
+        };
+      }
+      if (!c.isNested && isForeignStrictFrame(workerPlatform, c)) {
+        mixedProtocol = true;
+        notifyStreamTaint("mixed_protocol");
+      }
+      return makeLatchedErrorEvent(c);
+    }
+    if (retainDetails) events.push(ev);
+    if (c.isClaudeSig && !explicitNonClaude) sawClaudeStream = true;
     // 嵌套子代理帧不得覆盖主会话归属、状态或终态；严格模式下同样过滤进度文案。
     if (c.isNested) {
-      if (strictStream && c.progress) {
-        return { ...c, progress: sanitizeStrictProgress(c.rawType, c.progress) };
-      }
-      return c;
+      const nestedRet = strictStream && c.progress
+        ? { ...c, progress: sanitizeStrictProgress(c.rawType, c.progress) }
+        : c;
+      notifyParsedEvent(ev, nestedRet, curLineSoftOversized ? { softOversized: true } : null);
+      return nestedRet;
     }
 
     // 严格单平台模式下禁止混用其他平台的协议帧或通用终帧（completion/run_result 等），避免劫持终态、覆盖结果、更新归属或泄露原文。
     if (isForeignStrictFrame(workerPlatform, c)) {
       mixedProtocol = true;
       sawDisqualifyingStaleEvent = true;
+      notifyStreamTaint("mixed_protocol");
       return {
         ...c,
         sessionId: "",
@@ -1574,6 +1642,7 @@ export function createEventStreamState(opts = {}) {
         fatalErrorText = "";
         errorMeta = null;
       }
+      notifyParsedEvent(ev, safeEvent, curLineSoftOversized ? { softOversized: true } : null);
       return safeEvent;
     }
 
@@ -1587,6 +1656,7 @@ export function createEventStreamState(opts = {}) {
           const pieceBytes = enforceFinalLimit ? Buffer.byteLength(piece, "utf8") : 0;
           if (enforceFinalLimit && legacyCodexCompletedBytes + pieceBytes > maxFinalBytes) {
             sawFinalOverflow = true;
+            notifyStreamTaint("final_overflow");
             legacyCodexCompletedText = "";
             legacyCodexCompletedBytes = 0;
           } else {
@@ -1675,6 +1745,7 @@ export function createEventStreamState(opts = {}) {
         if (c.hasStructuredOutput && needStructured) {
           if (!fitsFinalLimit(structuredText)) {
             sawFinalOverflow = true;
+            notifyStreamTaint("final_overflow");
             hasStructuredOutputValue = false;
             structuredOutputValue = undefined;
             finalResultText = "";
@@ -1690,6 +1761,7 @@ export function createEventStreamState(opts = {}) {
           } else if (hasNonEmptyResult) {
             if (!fitsFinalLimit(rawResultText)) {
               sawFinalOverflow = true;
+              notifyStreamTaint("final_overflow");
               finalResultText = "";
             } else {
               finalResultText = rawResultText;
@@ -1714,7 +1786,10 @@ export function createEventStreamState(opts = {}) {
       if ((sawTurnCompleted || sawAnyTurnCompleted) && (workerPlatform === "codex" || strictFinalOnly)) {
         // turn.completed 之后才到达的 final_answer 视为异常乱序终态，不得交付。
         lateFinalAnswer = true;
-        return safeEvent;
+        notifyStreamTaint("late_final_answer");
+        return strictStream
+          ? { ...safeEvent, progress: { stage: "error", detail: "error" }, isError: true, lateFinalAnswer: true }
+          : safeEvent;
       }
       sawPhasedCodexMessage = true;
       const nonEmptyFinal = Boolean(String(c.text || "").trim());
@@ -1722,6 +1797,7 @@ export function createEventStreamState(opts = {}) {
       if (nonEmptyFinal) {
         if (!fitsFinalLimit(c.text)) {
           sawFinalOverflow = true;
+          notifyStreamTaint("final_overflow");
           codexFinalAnswerText = "";
         } else {
           codexFinalAnswerText = c.text;
@@ -1755,7 +1831,10 @@ export function createEventStreamState(opts = {}) {
     } else if (c.resultKind === "codex_agent_message") {
       if ((sawTurnCompleted || sawAnyTurnCompleted) && workerPlatform === "codex" && (sawTurnStarted || sawPhasedCodexMessage)) {
         lateFinalAnswer = true;
-        return safeEvent;
+        notifyStreamTaint("late_final_answer");
+        return strictStream
+          ? { ...safeEvent, progress: { stage: "error", detail: "error" }, isError: true, lateFinalAnswer: true }
+          : safeEvent;
       }
       // 无 turn.started 且无 phase 的老版 Codex 多轮流：新消息到达后清除已完成标记，防止末轮缺 turn.completed 时放行旧轮结果。
       sawTurnCompleted = false;
@@ -1764,6 +1843,7 @@ export function createEventStreamState(opts = {}) {
       if (c.text) {
         if (!fitsFinalLimit(c.text)) {
           sawFinalOverflow = true;
+          notifyStreamTaint("final_overflow");
           legacyCodexTurnLast = "";
         } else {
           legacyCodexTurnLast = c.text;
@@ -1808,7 +1888,12 @@ export function createEventStreamState(opts = {}) {
         }
       }
     }
-    return safeEvent;
+    const effSafeEvent =
+      strictStream && (sawFatalError || mixedProtocol || lateFinalAnswer || sawLineOverflow || sawFinalOverflow || corruptJsonl)
+        ? { ...safeEvent, progress: { stage: "error", detail: "error" } }
+        : safeEvent;
+    notifyParsedEvent(ev, effSafeEvent, curLineSoftOversized ? { softOversized: true } : null);
+    return effSafeEvent;
   };
 
   const computeHasFinalResult = () => {
@@ -1866,16 +1951,26 @@ export function createEventStreamState(opts = {}) {
       const s = rawLine.trim();
       if (!s) return null;
       sawNonEmptyLine = true;
-      if (strictStream && rawLine.length > DEFAULT_STREAM_MAX_LINE_BYTES) {
+      const lineSoftOversized = Boolean(strictStream && rawLine.length > DEFAULT_STREAM_MAX_LINE_BYTES);
+      if (lineSoftOversized) {
         sawSoftLineOverflow = true;
       }
       if (meta?.truncated === true) {
-        if (strictStream) sawLineOverflow = true;
+        if (strictStream) {
+          sawLineOverflow = true;
+          notifyStreamTaint("line_overflow");
+        }
         return null;
       }
       const ev = s[0] === "{" ? tryParseJson(s) : null;
       if (isPlainJsonObject(ev)) {
-        const res = pushEvent(ev);
+        curLineSoftOversized = lineSoftOversized;
+        let res;
+        try {
+          res = pushEvent(ev);
+        } finally {
+          curLineSoftOversized = false;
+        }
         if (enforceFinalLimit && bytesFromFinal >= 0 && !resetBytesFromFinalThisEvent) {
           bytesFromFinal += Buffer.byteLength(rawLine, "utf8") + 1;
           if (bytesFromFinal > maxFinalBytes) sawFinalEvicted = true;
@@ -1886,15 +1981,20 @@ export function createEventStreamState(opts = {}) {
       // 避免把超硬上限损坏帧放过并误交付后续正常终帧。
       if (strictStream && meta?.truncated !== false && rawLine.length >= maxLineBytes) {
         sawLineOverflow = true;
+        notifyStreamTaint("line_overflow");
         return null;
       }
       if (strictStream && isLikelyCorruptJsonLine(s)) {
         corruptJsonl = true;
+        notifyStreamTaint("corrupt_jsonl");
       }
       return null;
     },
     markOverflow() {
-      if (strictStream) sawLineOverflow = true;
+      if (strictStream) {
+        sawLineOverflow = true;
+        notifyStreamTaint("line_overflow");
+      }
     },
     snapshot() {
       const { hasProtocolCorruption, hasFinalResult } = computeHasFinalResult();

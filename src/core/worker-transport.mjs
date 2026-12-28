@@ -726,11 +726,11 @@ export class WarmWorkerPool {
 
           if (protocol === "claude-stream-json") {
             const ev = claudeStreamState.pushLine(trimmed, meta);
-            if (!ev || ev.mixedProtocol) {
+            if (!ev || (ev.mixedProtocol && ev.resultKind !== "claude_result")) {
               if (ev?.mixedProtocol) sawBusinessProgress = true;
               return;
             }
-            pushTurnStdoutLine(trimmed);
+            if (!ev.latchedError) pushTurnStdoutLine(trimmed);
             if (ev.sawTool) {
               hadToolUse = true;
               sawBusinessProgress = true;
@@ -760,7 +760,7 @@ export class WarmWorkerPool {
                 snap.corruptJsonl ||
                 snap.mixedProtocol ||
                 snap.lateFinalAnswer ||
-                (snap.sawFatalError && !ev.isError)
+                (snap.sawFatalError && (!ev.isError || ev.latchedError))
               );
               const isError = Boolean(taintedStream || ev.isError || snap.isError || !snap.hasFinalResult);
               const resultProgress = isError ? { stage: "error", detail: "error" } : ev.progress;

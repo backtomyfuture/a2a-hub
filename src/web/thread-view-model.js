@@ -654,6 +654,32 @@ function getActorDisplayName(actorId, agentMap, controllerMap = null) {
 
 const BARE_PROGRESS_STAGE_RE = /^(?:running|working|submitted|queued|pending|ok|done|step)$/i;
 
+function formatProgressCounts(counts) {
+  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return "";
+  const en = isEn();
+  const parts = [];
+  const toolCalls = Number(counts.tool_calls);
+  if (Number.isInteger(toolCalls) && toolCalls > 0) {
+    parts.push(en ? `${toolCalls} tool${toolCalls === 1 ? "" : "s"}` : `工具 ${toolCalls} 次`);
+  }
+  const todoTotal = Number(counts.todo_total);
+  if (Number.isInteger(todoTotal) && todoTotal > 0) {
+    const todoDone = Math.max(0, Math.min(todoTotal, Number.isInteger(Number(counts.todo_completed)) ? Number(counts.todo_completed) : 0));
+    parts.push(en ? `plan ${todoDone}/${todoTotal}` : `计划 ${todoDone}/${todoTotal}`);
+  }
+  const subStarted = Number(counts.subagents_started);
+  const subDone = Number.isInteger(Number(counts.subagents_completed)) ? Math.max(0, Number(counts.subagents_completed)) : 0;
+  const subFailed = Number.isInteger(Number(counts.subagents_failed)) ? Math.max(0, Number(counts.subagents_failed)) : 0;
+  if (Number.isInteger(subStarted) && subStarted > 0) {
+    if (subDone > 0 || subFailed > 0) {
+      parts.push(en ? `subagents ${subDone + subFailed}/${subStarted}` : `子任务 ${subDone + subFailed}/${subStarted}`);
+    } else {
+      parts.push(en ? `${subStarted} subagent${subStarted === 1 ? "" : "s"} started` : `子任务启动 ${subStarted}`);
+    }
+  }
+  return parts.join(" · ");
+}
+
 function formatTaskProgressText(progress) {
   if (!progress || typeof progress !== "object") return "";
   const parts = [];
@@ -669,6 +695,8 @@ function formatTaskProgressText(progress) {
     const clamped = Math.max(0, Math.min(100, Math.round(rawPct)));
     parts.push(`${clamped}%`);
   }
+  const countsText = formatProgressCounts(progress.counts);
+  if (countsText) parts.push(countsText);
   return parts.join(" · ");
 }
 
