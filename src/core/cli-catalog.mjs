@@ -2826,16 +2826,51 @@ function isT3WorkerLike(workerOrAgent) {
   return platform === "t3" || key === "t3";
 }
 
-// 设备侧 T3 执行过程留痕开关单一真源：
-// 仅对非脚本 T3 Worker 生效；未写字段默认开启（true），显式布尔值原样生效，非法非布尔值 fail-closed 返回 false。
-export function resolveT3TranscriptExcerptsEnabled(worker) {
-  if (!worker || typeof worker !== "object") return false;
+export const TRANSCRIPT_EXCERPTS_SOURCES = Object.freeze(["t3", "claude", "codex"]);
+
+// 统一判定 Worker 所属的执行过程留痕来源：仅限非脚本的 T3、Claude Code 与 Codex；自定义/其他 CLI 一律返回空串。
+export function resolveTranscriptExcerptsSource(worker) {
+  if (!worker || typeof worker !== "object") return "";
   const isScript = isScriptWorker(worker) || String(worker.type || "").trim().toLowerCase() === "script";
-  if (isScript || !isT3Worker(worker)) return false;
-  if (worker.save_transcript_excerpts === undefined) return true;
+  if (isScript) return "";
+  if (isT3Worker(worker)) return "t3";
+  const platform = String(worker.platform || "").trim().toLowerCase();
+  const key = String(worker.key || worker.worker_key || "").trim().toLowerCase();
+  if (platform) {
+    if (platform === "claude-code" || platform === "claude") return "claude";
+    if (platform === "codex") return "codex";
+    return "";
+  }
+  if (key === "claude") return "claude";
+  if (key === "codex") return "codex";
+  return "";
+}
+
+export function supportsTranscriptExcerpts(worker) {
+  return resolveTranscriptExcerptsSource(worker) !== "";
+}
+
+export function getTranscriptExcerptsDefault(worker) {
+  // T3 保留现有默认开启策略；Claude Code / Codex 涉及业务阶段文本，默认关闭须机主明确开启。
+  return resolveTranscriptExcerptsSource(worker) === "t3";
+}
+
+// 设备侧执行过程留痕开关单一真源：
+// T3 未写字段默认 true，Claude Code / Codex 未写字段默认 false；显式布尔值原样生效，非法非布尔值一律 fail-closed 返回 false。
+export function resolveTranscriptExcerptsEnabled(worker) {
+  const source = resolveTranscriptExcerptsSource(worker);
+  if (!source) return false;
+  if (worker.save_transcript_excerpts === undefined) return source === "t3";
   if (worker.save_transcript_excerpts === true) return true;
   if (worker.save_transcript_excerpts === false) return false;
   return false;
+}
+
+// 兼容旧导出：严格仅对 T3 Worker 返回有效值，非 T3 一律返回 false。
+export function resolveT3TranscriptExcerptsEnabled(worker) {
+  if (!worker || typeof worker !== "object") return false;
+  if (resolveTranscriptExcerptsSource(worker) !== "t3") return false;
+  return resolveTranscriptExcerptsEnabled(worker);
 }
 
 // 按能力分档解析 Worker 运行中 steer 能力：
@@ -2955,10 +2990,9 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
       delete baseMeta.t3_native_control;
       baseMeta.steer_mode = resolveWorkerSteerMode(worker);
     }
-    // 摘录开关严格对齐执行侧与 local-node 的 isT3Worker 判定，不为仅 preset=t3 或 script 类型的执行器上报失效开关。
-    const isScriptLike = String(worker.type || "").trim().toLowerCase() === "script";
-    if (isT3Worker(worker) && !isScriptLike) {
-      baseMeta.save_transcript_excerpts = resolveT3TranscriptExcerptsEnabled(worker);
+    // 摘录开关严格对齐执行侧与 local-node 的 supportsTranscriptExcerpts 判定，不为自定义或脚本执行器上报失效开关。
+    if (supportsTranscriptExcerpts(worker)) {
+      baseMeta.save_transcript_excerpts = resolveTranscriptExcerptsEnabled(worker);
     } else {
       delete baseMeta.save_transcript_excerpts;
     }

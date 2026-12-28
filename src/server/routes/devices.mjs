@@ -22,6 +22,7 @@ import {
   isT3Worker,
   whichBinary,
 } from "../../core/config.mjs";
+import { resolveTranscriptExcerptsSource } from "../../core/cli-catalog.mjs";
 import { resolveEffectiveCliEnv } from "../../core/node-config.mjs";
 import { inspectT3McpStatus } from "../../core/t3-mcp-auth.mjs";
 import { capabilityFieldsFromSync } from "../../core/capabilities.mjs";
@@ -846,6 +847,28 @@ export async function handleDeviceRoutes(ctx) {
       const agent = store.getAgent(`${devId}--${wk}`);
       if (!agent || agent.device_id !== devId) {
         return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
+      }
+      const caps = broker.getDeviceCapabilities?.(devId) || null;
+      const targetSource = resolveTranscriptExcerptsSource({
+        key: wk,
+        worker_key: wk,
+        platform: agent.platform,
+        type: agent.metadata?.worker_kind,
+      });
+      if (caps?.remote_settings_enabled === true) {
+        const supportsToggle = caps?.supports_worker_transcript_toggle === true;
+        const supportsSource =
+          targetSource === "t3" ||
+          !targetSource ||
+          (Array.isArray(caps?.transcript_excerpts_sources) && caps.transcript_excerpts_sources.includes(targetSource));
+        if (!supportsToggle || !supportsSource) {
+          return sendError(
+            res,
+            409,
+            "该电脑客户端版本较旧，不支持远程修改该助手的执行过程留痕开关，请先在该电脑运行 ah update 升级",
+            "device_upgrade_required"
+          );
+        }
       }
     }
     const caps = broker.getDeviceCapabilities?.(devId) || null;

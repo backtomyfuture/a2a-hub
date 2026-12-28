@@ -749,12 +749,14 @@ test("P1-5 本机 Worker save_transcript_excerpts 默认开启、显式关闭、
   try {
     saveWorkersJson(cfgDir, [
       { key: "t3", preset: "t3", platform: "t3", command: "t3", model: "openai/gpt-5", workspace_root: "/tmp/ws" },
-      { key: "claude", preset: "claude", platform: "claude", command: "claude" },
+      { key: "claude", preset: "claude", platform: "claude-code", command: "claude" },
+      { key: "gemini", preset: "gemini", platform: "gemini", command: "gemini" },
     ]);
     assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, true);
     assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: false }).metadata.save_transcript_excerpts, false);
     assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: true }).metadata.save_transcript_excerpts, true);
-    assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "claude", preset: "claude" }).metadata, false);
+    assert.equal(enrichWorkerSyncEntry({ key: "claude", preset: "claude" }).metadata.save_transcript_excerpts, false);
+    assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "gemini", preset: "gemini" }).metadata, false);
 
     const srv = http.createServer(async (req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -786,8 +788,11 @@ test("P1-5 本机 Worker save_transcript_excerpts 默认开启、显式关闭、
       const list1 = await call("GET", "/local-api/v1/workers");
       const t3w1 = list1.json.workers.find((w) => w.key === "t3");
       const clw1 = list1.json.workers.find((w) => w.key === "claude");
+      const gmw1 = list1.json.workers.find((w) => w.key === "gemini");
       assert.equal(t3w1.save_transcript_excerpts, true);
-      assert.equal("save_transcript_excerpts" in clw1, false);
+      assert.equal(clw1.save_transcript_excerpts, false);
+      assert.equal(clw1.transcript_excerpts_source, "claude");
+      assert.equal("save_transcript_excerpts" in gmw1, false);
 
       const badBool = await call("PUT", "/local-api/v1/workers/t3", { kind: "agent", preset: "t3", command: "t3", save_transcript_excerpts: "yes" });
       assert.equal(badBool.status, 400);
@@ -1018,8 +1023,9 @@ test("P1-R1-1 专用 PATCH 开关只改单一布尔字段，不重建条目且�
       summary: "我的 T3",
     };
     const seedClaude = { key: "claude", kind: "agent", preset: "claude", command: "claude" };
+    const seedGemini = { key: "gemini", kind: "agent", preset: "gemini", platform: "gemini", command: "gemini" };
     const seedScript = { key: "job", kind: "script", command: "node job.mjs" };
-    saveWorkersJson(cfgDir, [seedT3, seedClaude, seedScript]);
+    saveWorkersJson(cfgDir, [seedT3, seedClaude, seedGemini, seedScript]);
 
     const srv = http.createServer(async (req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -1048,10 +1054,11 @@ test("P1-R1-1 专用 PATCH 开关只改单一布尔字段，不重建条目且�
       return { status: res.status, json: await res.json() };
     };
     try {
-      // 拒绝额外字段 / command / 非布尔 / 非 T3 / 脚本 / 不存在的 Worker
+      // 拒绝额外字段 / command / 非布尔 / 不支持的 CLI（如 gemini） / 脚本 / 不存在的 Worker
       assert.equal((await call("PATCH", "/local-api/v1/workers/t3/transcript-excerpts", { save_transcript_excerpts: true, command: "evil" })).status, 400);
       assert.equal((await call("PATCH", "/local-api/v1/workers/t3/transcript-excerpts", { save_transcript_excerpts: "true" })).status, 400);
-      assert.equal((await call("PATCH", "/local-api/v1/workers/claude/transcript-excerpts", { save_transcript_excerpts: true })).status, 400);
+      assert.equal((await call("PATCH", "/local-api/v1/workers/claude/transcript-excerpts", { save_transcript_excerpts: true })).status, 200);
+      assert.equal((await call("PATCH", "/local-api/v1/workers/gemini/transcript-excerpts", { save_transcript_excerpts: true })).status, 400);
       assert.equal((await call("PATCH", "/local-api/v1/workers/job/transcript-excerpts", { save_transcript_excerpts: true })).status, 400);
       assert.equal((await call("PATCH", "/local-api/v1/workers/missing/transcript-excerpts", { save_transcript_excerpts: true })).status, 404);
 

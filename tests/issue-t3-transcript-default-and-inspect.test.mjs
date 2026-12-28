@@ -98,19 +98,25 @@ test("PR3-A1 单一真源 resolveT3TranscriptExcerptsEnabled 与 enrichWorkerSyn
       false
     );
   }
-  // 非 T3、自定义非标准 key、script 一律 false 且不写入 metadata
-  for (const nonT3 of [
+  // 非 T3/Claude/Codex、自定义非标准 key、script 一律 false 且不写入 metadata；
+  // Claude/Codex 支持留痕但 resolveT3TranscriptExcerptsEnabled 仍仅对 T3 返回 true，且 enrichWorkerSyncEntry 默认上报 false。
+  assert.equal(resolveT3TranscriptExcerptsEnabled({ key: "claude", preset: "claude" }), false);
+  assert.equal(enrichWorkerSyncEntry({ key: "claude", preset: "claude" }).metadata.save_transcript_excerpts, false);
+  assert.equal(enrichWorkerSyncEntry({ key: "codex", preset: "codex" }).metadata.save_transcript_excerpts, false);
+  for (const nonSupported of [
     null,
     undefined,
-    { key: "claude", preset: "claude" },
+    { key: "gemini", preset: "gemini" },
     { key: "my-custom", preset: "t3" },
+    { key: "my-custom", preset: "claude" },
     { key: "t3", kind: "script", command: "node a.mjs" },
     { key: "t3", type: "script", command: "node a.mjs" },
     { key: "t3", kind: "script", save_transcript_excerpts: true, command: "node a.mjs" },
+    { key: "claude", kind: "script", save_transcript_excerpts: true, command: "node a.mjs" },
   ]) {
-    assert.equal(resolveT3TranscriptExcerptsEnabled(nonT3), false);
-    if (nonT3) {
-      const meta = enrichWorkerSyncEntry(nonT3).metadata;
+    assert.equal(resolveT3TranscriptExcerptsEnabled(nonSupported), false);
+    if (nonSupported) {
+      const meta = enrichWorkerSyncEntry(nonSupported).metadata;
       assert.equal("save_transcript_excerpts" in meta, false);
     }
   }
@@ -202,15 +208,32 @@ test("PR3-A2 local-node PUT /workers/:key 新增/编辑不传字段不物化 fal
     const list2 = await call("GET", "/local-api/v1/workers");
     assert.equal(list2.json.workers.find((w) => w.key === "t3").save_transcript_excerpts, false);
 
-    // 5) 非 T3 Worker 不写入 save_transcript_excerpts
-    const claudeRes = await call("PUT", "/local-api/v1/workers/claude", {
+    // 5) 不支持的 Worker（如 gemini）不写入 save_transcript_excerpts；内置 Claude/Codex 默认省略且 GET 返回 false，显式开启则保留
+    const geminiRes = await call("PUT", "/local-api/v1/workers/gemini", {
+      kind: "agent",
+      preset: "gemini",
+      command: "gemini",
+      save_transcript_excerpts: true,
+    });
+    assert.equal(geminiRes.status, 200);
+    assert.equal("save_transcript_excerpts" in readWorkersJson(cfgDir).find((w) => w.key === "gemini"), false);
+    const claudeDefaultRes = await call("PUT", "/local-api/v1/workers/claude", {
+      kind: "agent",
+      preset: "claude",
+      command: "claude",
+    });
+    assert.equal(claudeDefaultRes.status, 200);
+    assert.equal("save_transcript_excerpts" in readWorkersJson(cfgDir).find((w) => w.key === "claude"), false);
+    const list3 = await call("GET", "/local-api/v1/workers");
+    assert.equal(list3.json.workers.find((w) => w.key === "claude").save_transcript_excerpts, false);
+    const claudeOnRes = await call("PUT", "/local-api/v1/workers/claude", {
       kind: "agent",
       preset: "claude",
       command: "claude",
       save_transcript_excerpts: true,
     });
-    assert.equal(claudeRes.status, 200);
-    assert.equal("save_transcript_excerpts" in readWorkersJson(cfgDir).find((w) => w.key === "claude"), false);
+    assert.equal(claudeOnRes.status, 200);
+    assert.equal(readWorkersJson(cfgDir).find((w) => w.key === "claude").save_transcript_excerpts, true);
   } finally {
     await new Promise((r) => srv.close(r));
     fs.rmSync(cfgDir, { recursive: true, force: true });
@@ -302,6 +325,7 @@ test("PR3-B2 远端设备开关端到端：默认关闭拒绝、开启后改写 
     saveWorkersJson(devDir, [
       { key: "t3", kind: "agent", preset: "t3", platform: "t3", command: "t3" },
       { key: "claude", kind: "agent", preset: "claude", platform: "claude-code", command: "claude" },
+      { key: "gemini", kind: "agent", preset: "gemini", platform: "gemini", command: "gemini" },
     ]);
     const env = {};
     daemon = new DeviceDaemon({
@@ -351,15 +375,24 @@ test("PR3-B2 远端设备开关端到端：默认关闭拒绝、开启后改写 
     assert.equal(readWorkersJson(devDir).find((w) => w.key === "t3").save_transcript_excerpts, false);
     assert.equal(hub.rt.store.getAgent("mac-pr3--t3").metadata.save_transcript_excerpts, false);
 
-    // 3) 对非 T3 Worker 下发 -> 设备返回 not_t3_worker
-    const nonT3Resp = await hub.owner.post("/api/v1/devices/mac-pr3/settings", {
+    // 3) 对不支持的 Worker（如 gemini）下发 -> 设备仍返回兼容错误码 not_t3_worker；Claude 支持远程切换且默认关闭
+    const unsupportedResp = await hub.owner.post("/api/v1/devices/mac-pr3/settings", {
+      worker_transcript_excerpts: { worker_key: "gemini", enabled: true },
+    });
+    await daemon.runOnce();
+    const applyUnsupported = hub.rt.broker.getDeviceCapabilities("mac-pr3").settings_apply;
+    assert.equal(applyUnsupported.request_id, unsupportedResp.request_id);
+    assert.equal(applyUnsupported.ok, false);
+    assert.equal(applyUnsupported.code, "not_t3_worker");
+    assert.equal(hub.rt.store.getAgent("mac-pr3--claude")?.metadata?.save_transcript_excerpts, false);
+    const claudeOnResp = await hub.owner.post("/api/v1/devices/mac-pr3/settings", {
       worker_transcript_excerpts: { worker_key: "claude", enabled: true },
     });
     await daemon.runOnce();
-    const applyNonT3 = hub.rt.broker.getDeviceCapabilities("mac-pr3").settings_apply;
-    assert.equal(applyNonT3.request_id, nonT3Resp.request_id);
-    assert.equal(applyNonT3.ok, false);
-    assert.equal(applyNonT3.code, "not_t3_worker");
+    const applyClaude = hub.rt.broker.getDeviceCapabilities("mac-pr3").settings_apply;
+    assert.equal(applyClaude.request_id, claudeOnResp.request_id);
+    assert.equal(applyClaude.ok, true);
+    assert.equal(hub.rt.store.getAgent("mac-pr3--claude")?.metadata?.save_transcript_excerpts, true);
 
     // 4) Hub 路由层对未声明 supports_worker_transcript_toggle 的老设备返回 409 device_upgrade_required，且绝不排队下发
     const oldDevRec = await hub.owner.post("/api/v1/devices", { name: "old-mac", id: "old-mac" });
@@ -475,11 +508,15 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
     assert.ok(hUpgrade.includes("ah update"));
     assert.ok(/data-device-transcript-toggle="t3"[^>]*disabled/.test(hUpgrade));
 
-    // script worker 与普通 claude 不展示留痕控件
+    // script worker 与不支持的 gemini 不展示留痕控件；PR3 老设备上的 claude 提示需升级
     const hScript = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: true, workerKind: "script" });
     assert.equal(hScript.includes("data-device-transcript-row"), false);
-    const hClaude = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "claude" });
-    assert.equal(hClaude.includes("data-device-transcript-row"), false);
+    const hGemini = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "gemini", platform: "gemini" });
+    assert.equal(hGemini.includes("data-device-transcript-row"), false);
+    const hClaudeOld = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "claude", platform: "claude-code" });
+    assert.ok(hClaudeOld.includes('data-device-transcript-row="claude"'));
+    assert.ok(hClaudeOld.includes("需升级"));
+    assert.ok(/data-device-transcript-toggle="claude"[^>]*disabled/.test(hClaudeOld));
 
     // P1-1 回归：
     // (a) 老设备（无 supports_worker_transcript_toggle）仅有 platform: "t3"（Hub 序列化无 preset）应展示「需升级」并禁用按钮
