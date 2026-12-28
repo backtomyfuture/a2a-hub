@@ -75,6 +75,7 @@ import {
   normalizeReceiptTransfer,
   validateReceiptDataAgainstSchema,
 } from "./receipt-schema.mjs";
+import { ACTUAL_EXECUTION_MODES, ACTUAL_STEER_MODES } from "./runtime-execution.mjs";
 import { classifyTaskCategory } from "./telemetry.mjs";
 import {
   annotateAttachmentsWithRole,
@@ -102,6 +103,16 @@ export const MAX_ACTIVITY_EVIDENCE_ITEMS = 10;
 export const REPLAY_GUARD_LEASE_EXPIRED_REASON = "replay_guard_lease_expired";
 export const REPLAY_GUARD_LEASE_EXPIRED_ERROR =
   "task_lease_expired: 连接中断，任务可能已执行。请先核对结果，再决定是否重试";
+
+function resolveEffectiveTaskSteerMode(task, agent) {
+  if (!agent?.device_id) return "none";
+  const rawActual = typeof task?.progress?.actual_steer_mode === "string"
+    ? task.progress.actual_steer_mode.trim().toLowerCase()
+    : "";
+  if (ACTUAL_STEER_MODES.has(rawActual)) return rawActual;
+  const declared = String(agent?.metadata?.steer_mode || "").trim().toLowerCase();
+  return declared === "native" || declared === "restart" ? declared : "none";
+}
 
 function hashClaimTokenForGuard(claimToken) {
   return crypto.createHash("sha256").update(String(claimToken), "utf8").digest("hex");
@@ -1783,6 +1794,20 @@ export class TaskService {
         [REPLAY_GUARD_PROGRESS_KEY]: _ignoredReplayGuard,
         ...safeProgress
       } = progress && typeof progress === "object" && !Array.isArray(progress) ? progress : {};
+      if (Object.prototype.hasOwnProperty.call(safeProgress, "execution_mode")) {
+        const normExecMode = typeof safeProgress.execution_mode === "string"
+          ? safeProgress.execution_mode.trim().toLowerCase()
+          : "";
+        if (ACTUAL_EXECUTION_MODES.has(normExecMode)) safeProgress.execution_mode = normExecMode;
+        else delete safeProgress.execution_mode;
+      }
+      if (Object.prototype.hasOwnProperty.call(safeProgress, "actual_steer_mode")) {
+        const normSteerMode = typeof safeProgress.actual_steer_mode === "string"
+          ? safeProgress.actual_steer_mode.trim().toLowerCase()
+          : "";
+        if (ACTUAL_STEER_MODES.has(normSteerMode)) safeProgress.actual_steer_mode = normSteerMode;
+        else delete safeProgress.actual_steer_mode;
+      }
       const ackSet = new Set((Array.isArray(ackSteerIds) ? ackSteerIds : []).map((x) => String(x || "").trim()).filter(Boolean));
       const existingSteers = Array.isArray(task.progress?.pending_steers) ? task.progress.pending_steers : [];
       const pendingSteerIdSet = new Set(existingSteers.map((s) => String(s?.steer_id || "").trim()).filter(Boolean));
@@ -2294,12 +2319,8 @@ export class TaskService {
           throw makeHttpError("需审批任务仅允许机主进行运行中纠偏", 403, "steer_requires_owner");
         }
       }
-      // 仅信任已绑定设备端明确上报的 metadata.steer_mode，避免向无 steer 消费能力的 Agent 写入幽灵纠偏
-      const declaredSteerMode = String(ag?.metadata?.steer_mode || "").trim().toLowerCase();
-      const steerMode =
-        ag?.device_id && (declaredSteerMode === "native" || declaredSteerMode === "restart")
-          ? declaredSteerMode
-          : "none";
+      // 优先采纳本轮实际执行上报的 task.progress.actual_steer_mode（白名单校验），未上报时回退 Agent metadata.steer_mode
+      const steerMode = resolveEffectiveTaskSteerMode(task, ag);
       if (steerMode === "none") {
         throw makeHttpError(
           `目标执行端（${ag?.name || task.to_agent_id}）不支持运行中纠偏（steer_mode=none）`,
@@ -2422,11 +2443,7 @@ export class TaskService {
         }
       }
 
-      const declaredSteerMode = String(ag?.metadata?.steer_mode || "").trim().toLowerCase();
-      const steerMode =
-        ag?.device_id && (declaredSteerMode === "native" || declaredSteerMode === "restart")
-          ? declaredSteerMode
-          : "none";
+      const steerMode = resolveEffectiveTaskSteerMode(task, ag);
 
       if (steerMode === "native") {
         const steerRes = this.steerTask(taskId, { fromNode, text: cleanText, actor, idempotencyKey });

@@ -77,7 +77,7 @@ const CODEX_BRANDED_VER_RE = /(?:^|\r?\n)\s*codex(?:-cli)?\s+v?(\d+\.\d+\.\d+(?:
 const CLAUDE_BRANDED_VER_RE = /(?:^|\r?\n)\s*(?:(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*\(Claude Code\)|claude(?:-code)?\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?))\s*(?:$|\r?\n)/i;
 const BARE_SEMVER_ONLY_RE = /^\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$/;
 
-function checkVerifiedCliVersion(cliKey, rawVersion, minVersion) {
+export function checkVerifiedCliVersion(cliKey, rawVersion, minVersion) {
   const text = String(rawVersion || "").trim();
   if (!text) return { ok: false, reason: "cli_version_unknown" };
   const brandedRe = cliKey === "codex" ? CODEX_BRANDED_VER_RE : CLAUDE_BRANDED_VER_RE;

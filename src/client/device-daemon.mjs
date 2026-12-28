@@ -71,10 +71,17 @@ import {
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
 import {
+  CODEX_APP_SERVER_PROTOCOL,
+  createCodexAppServerAdapter,
+  probeCodexAppServerModels,
+  resolveCodexAppServerPolicy,
+} from "../core/codex-app-server-transport.mjs";
+import {
   addFinalCompareKeys,
   createEchoExclusionMatcher,
   createStreamTranscriptCollector,
   normalizeServerMilestoneItems,
+  RUNTIME_TRANSCRIPT_WORKING_MAX_ITEMS,
   sanitizeMilestoneForWire,
   sanitizeSafeProgressCounts,
   sanitizeTranscriptText,
@@ -97,6 +104,8 @@ import {
 } from "../core/failure-classify.mjs";
 import {
   checkNativeReceiptSchemaCompatibility,
+  checkVerifiedCliVersion,
+  CODEX_VERIFIED_MIN_VERSION,
   extractStructuredReceiptFromText,
   isNativeSchemaDisabled,
   normalizeReceiptSchema,
@@ -1188,6 +1197,8 @@ export class DeviceDaemon {
     warmIdleTtlMs = 5 * 60_000,
     fetchImpl = globalThis.fetch,
     t3McpTransportFactory = createT3McpTransport,
+    codexAppServerTransportFactory = createCodexAppServerAdapter,
+    probeCodexAppServerModelsFn = undefined,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -1231,7 +1242,11 @@ export class DeviceDaemon {
         : DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS;
     this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
     this.probeCliVersionFn = typeof probeCliVersionFn === "function" ? probeCliVersionFn : probeCliVersion;
+    this._hasCustomProbeCliVersionFn = probeCliVersionFn !== undefined;
     this._cliVersionCache = new Map();
+    this.probeCodexAppServerModelsFn =
+      typeof probeCodexAppServerModelsFn === "function" ? probeCodexAppServerModelsFn : probeCodexAppServerModels;
+    this._hasCustomProbeCodexModelsFn = probeCodexAppServerModelsFn !== undefined;
     this.collectGitChangesFn = typeof collectGitChangesFn === "function" ? collectGitChangesFn : null;
     this.inspectT3ThreadFn =
       inspectT3ThreadFn !== undefined
@@ -1247,6 +1262,8 @@ export class DeviceDaemon {
     this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
     this.t3McpTransportFactory =
       typeof t3McpTransportFactory === "function" ? t3McpTransportFactory : createT3McpTransport;
+    this.codexAppServerTransportFactory =
+      typeof codexAppServerTransportFactory === "function" ? codexAppServerTransportFactory : createCodexAppServerAdapter;
     this.logger = logger;
     // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
     // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
@@ -1325,6 +1342,7 @@ export class DeviceDaemon {
     this._pendingConfigForceSync = false;
     this._pendingConfigProbeReason = "";
     this._pendingConfigWorkerKeys = new Set();
+    this._pendingCodexVersionProbe = false;
     // 单实例本机 Loopback 上报代理：仅向冷执行 CLI 子进程下发降权短效 token，绝不暴露 claim_token。
     this._reportServer = null;
     this._reportUrl = "";
@@ -1398,6 +1416,117 @@ export class DeviceDaemon {
         : "";
       invalidateT3McpCredential(this.configDir, { fsImpl: this.fsImpl, baseDir });
     } catch {}
+  }
+
+  _resolveCodexBinary(worker, cliSpec = null, cliEnv = null) {
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const cmdParts = extractLeadingCommandToken(worker?.command || "");
+    const rawBinTok = cmdParts?.value || "";
+    let resolvedBin = rawBinTok === "{bin}" || !rawBinTok
+      ? ((spec && resolveSpecBinary(spec, (name) => whichBinary(name, { env: effEnv, homeDir: this.homeDir, platform: this.platform, fsImpl: this.fsImpl }))) || "")
+      : rawBinTok;
+    if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
+      resolvedBin =
+        whichBinary(resolvedBin, {
+          env: effEnv,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+        }) || resolvedBin;
+    }
+    return resolvedBin || "";
+  }
+
+  _resolveWorkerProbeCwd(worker, cliEnv = null) {
+    const spec = resolveWorkerCliSpec(worker);
+    const expandedCwd = worker?.cwd
+      ? expandWorkerCwdPath(worker.cwd, { homeDir: this.homeDir, specKey: spec?.key || worker?.platform || worker?.key || "" })
+      : "";
+    try {
+      if (expandedCwd && this.fsImpl.existsSync(expandedCwd)) return expandedCwd;
+    } catch {}
+    return this.homeDir || os.homedir();
+  }
+
+  _cliVersionCacheKey(resolvedBin) {
+    if (!resolvedBin) return "";
+    try {
+      const st = this.fsImpl.statSync(resolvedBin);
+      return `${resolvedBin}\0${st.mtimeMs}\0${st.size}`;
+    } catch {
+      return resolvedBin;
+    }
+  }
+
+  _getCachedCliVersion(resolvedBin) {
+    const key = this._cliVersionCacheKey(resolvedBin);
+    return key ? (this._cliVersionCache.get(key) || "") : "";
+  }
+
+  async _probeAndCacheCliVersion(resolvedBin, { cliEnv = null, signal = null } = {}) {
+    if (!resolvedBin) return "";
+    const cacheKey = this._cliVersionCacheKey(resolvedBin);
+    if (cacheKey && this._cliVersionCache.has(cacheKey)) {
+      return this._cliVersionCache.get(cacheKey);
+    }
+    let probed = "";
+    try {
+      probed = String(
+        (await this.probeCliVersionFn(resolvedBin, { env: cliEnv || this._effectiveCliEnv(), signal })) || ""
+      ).trim();
+    } catch {
+      probed = "";
+    }
+    // 严禁缓存取消、失败或空结果，避免瞬态故障永久禁用原生能力。
+    if (probed && !signal?.aborted && cacheKey) {
+      this._cliVersionCache.set(cacheKey, probed);
+    }
+    return probed;
+  }
+
+  _evaluateCodexAppServerSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
+    const deny = (reason, policy = null, binPath = "", version = "") => ({
+      ready: false,
+      reason,
+      policy,
+      binPath,
+      version,
+    });
+    if (!worker || typeof worker !== "object") return deny("invalid_worker");
+    if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
+    if (!this.nativeCodexEnabled) return deny("native_codex_disabled");
+    const explicitSteer = String(worker.steer_mode || "").trim().toLowerCase();
+    if (explicitSteer && explicitSteer !== "native") return deny("explicit_steer_override");
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    if (!spec || spec.key !== "codex") return deny("not_codex");
+    const builtinMatch = isStandardBuiltinWorkerTemplate(worker, {
+      commandTemplate: activeTpl || worker.command || "",
+      cliSpec: spec,
+      platform: this.platform,
+    });
+    if (!builtinMatch.matched || builtinMatch.isLegacy) {
+      return deny(builtinMatch.isLegacy ? "legacy_template" : "nonstandard_template");
+    }
+    const policy = resolveCodexAppServerPolicy(worker, { cliSpec: spec, platform: this.platform });
+    if (!policy.supported || !policy.isStandardBuiltin) {
+      return deny(policy.reason || "unsupported_policy", policy);
+    }
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const binPath = this._resolveCodexBinary(worker, spec, effEnv);
+    if (!binPath) return deny("missing_bin", policy);
+    const version = this._getCachedCliVersion(binPath);
+    const verCheck = checkVerifiedCliVersion("codex", version, CODEX_VERIFIED_MIN_VERSION);
+    if (!verCheck.ok) {
+      return deny(verCheck.reason, policy, binPath, version);
+    }
+    return {
+      ready: true,
+      reason: "ok",
+      policy,
+      binPath,
+      version: verCheck.cliVersion || version,
+    };
   }
 
   getActiveTaskIds() {
@@ -2170,12 +2299,19 @@ export class DeviceDaemon {
               return st;
             })()
           : null;
+        const codexAppServerReady = !wIsT3 && spec?.key === "codex"
+          ? this._evaluateCodexAppServerSupport(w, { cliSpec: spec, cliEnv }).ready
+          : false;
+        const nativeSyncOpts = {
+          ...(t3McpStatus ? { t3McpStatus } : {}),
+          ...(codexAppServerReady ? { codexAppServerReady: true } : {}),
+        };
         if (this._transientCardErrorKeys.has(w.key)) {
           return enrichWorkerSyncEntry(w, {
             ...wsOpts,
             commandError,
             omitCapabilityCard: true,
-            ...(t3McpStatus ? { t3McpStatus } : {}),
+            ...nativeSyncOpts,
           });
         }
         if (isExplicitCapabilityCard(card, { isT3: wIsT3 })) {
@@ -2183,7 +2319,7 @@ export class DeviceDaemon {
             ...wsOpts,
             commandError,
             capabilityCard: card,
-            ...(t3McpStatus ? { t3McpStatus } : {}),
+            ...nativeSyncOpts,
           });
         }
         if (spec?.key === "codex") {
@@ -2196,7 +2332,7 @@ export class DeviceDaemon {
               ...wsOpts,
               commandError,
               capabilityCard: freshCodex,
-              ...(t3McpStatus ? { t3McpStatus } : {}),
+              ...nativeSyncOpts,
             });
           }
           if (freshCodex === null) {
@@ -2207,7 +2343,7 @@ export class DeviceDaemon {
             ...wsOpts,
             commandError,
             omitCapabilityCard: true,
-            ...(t3McpStatus ? { t3McpStatus } : {}),
+            ...nativeSyncOpts,
           });
         }
         // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡。
@@ -2216,13 +2352,13 @@ export class DeviceDaemon {
             ...wsOpts,
             commandError,
             omitCapabilityCard: true,
-            ...(t3McpStatus ? { t3McpStatus } : {}),
+            ...nativeSyncOpts,
           });
         }
         return enrichWorkerSyncEntry(w, {
           ...wsOpts,
           commandError,
-          ...(t3McpStatus ? { t3McpStatus } : {}),
+          ...nativeSyncOpts,
         });
       });
   }
@@ -2556,6 +2692,9 @@ export class DeviceDaemon {
         prevNativeCodex !== this.nativeCodexEnabled ||
         prevNativeClaude !== this.nativeClaudeEnabled ||
         prevCliDirEnvSig !== nextCliDirEnvSig);
+    if (this._appEnvInitialized === true && prevNativeCodex === false && this.nativeCodexEnabled === true) {
+      this._pendingCodexVersionProbe = true;
+    }
     this._appEnvInitialized = true;
     if (changed) {
       this._pendingConfigSync = true;
@@ -2678,6 +2817,31 @@ export class DeviceDaemon {
         if (!this._pendingConfigProbeReason) this._pendingConfigProbeReason = "cli_config_changed";
       }
     }
+    if (this._pendingCodexVersionProbe) {
+      this._pendingCodexVersionProbe = false;
+      const codexKeys = this.workers
+        .filter((w) => {
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          const spec = resolveWorkerCliSpec(w);
+          if (spec?.key !== "codex") return false;
+          const bm = isStandardBuiltinWorkerTemplate(w, {
+            commandTemplate: w.command,
+            cliSpec: spec,
+            platform: this.platform,
+          });
+          return bm.matched && !bm.isLegacy;
+        })
+        .map((w) => w.key);
+      if (
+        codexKeys.length > 0 &&
+        (!this._pendingConfigProbeReason ||
+          this._pendingConfigProbeReason === "cli_config_changed" ||
+          this._pendingConfigProbeReason === "codex_native_enabled")
+      ) {
+        this._pendingConfigProbeReason = "codex_native_enabled";
+        for (const k of codexKeys) this._pendingConfigWorkerKeys.add(k);
+      }
+    }
     if (!this._pendingConfigSync && !this._pendingConfigProbeReason) return false;
 
     const forceSync = this._pendingConfigForceSync;
@@ -2695,7 +2859,7 @@ export class DeviceDaemon {
       this._pendingConfigProbeReason = "";
       this._pendingConfigWorkerKeys.clear();
       const targetOpts =
-        probeReason === "cli_config_changed" && changedKeys.length > 0
+        (probeReason === "cli_config_changed" || probeReason === "codex_native_enabled") && changedKeys.length > 0
           ? (changedKeys.length === 1 ? { workerKey: changedKeys[0] } : { workerKeys: changedKeys })
           : { workerKey: "" };
       void this.refreshCapabilities({ reason: probeReason, ...targetOpts }).catch(() => {});
@@ -2770,7 +2934,77 @@ export class DeviceDaemon {
           return;
         }
         if (spec.key === "codex") {
-          // Codex 仅在启动、手动刷新或文件变更/短暂重试时读取缓存；周期探测不重复读盘也不启动 CLI。
+          const isExplicitRefresh = reason === "remote" || reason === "manual";
+          const shouldProbeVersion =
+            isExplicitRefresh ||
+            reason === "startup" ||
+            reason === "workers_changed" ||
+            reason === "codex_native_enabled";
+          const builtinMatch = isStandardBuiltinWorkerTemplate(w, {
+            commandTemplate: w.command,
+            cliSpec: spec,
+            platform: this.platform,
+          });
+          const codexPolicy = builtinMatch.matched && !builtinMatch.isLegacy
+            ? resolveCodexAppServerPolicy(w, { cliSpec: spec, platform: this.platform })
+            : { supported: false, isStandardBuiltin: false };
+          const canUseAppServerForWorker = Boolean(
+            builtinMatch.matched &&
+            !builtinMatch.isLegacy &&
+            codexPolicy.supported &&
+            codexPolicy.isStandardBuiltin &&
+            this.nativeCodexEnabled &&
+            this._canUseProtectedNativeExecution()
+          );
+          const binPath = canUseAppServerForWorker ? this._resolveCodexBinary(w, spec, cliEnv) : "";
+          // 仅对标准内置非旧版模板且允许原生路径时探测版本与 model/list，严禁对自定义/手改模板或 5 秒/周期巡检启动 CLI。
+          if (
+            canUseAppServerForWorker &&
+            shouldProbeVersion &&
+            binPath &&
+            (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)
+          ) {
+            await this._probeAndCacheCliVersion(binPath, { cliEnv, signal: this._pollAbort.signal });
+          }
+          const codexVersionOk =
+            canUseAppServerForWorker &&
+            Boolean(binPath) &&
+            checkVerifiedCliVersion("codex", this._getCachedCliVersion(binPath), CODEX_VERIFIED_MIN_VERSION).ok;
+          if (
+            canUseAppServerForWorker &&
+            codexVersionOk &&
+            isExplicitRefresh &&
+            binPath &&
+            (this.runner === runDetachedCommand || this._hasCustomProbeCodexModelsFn)
+          ) {
+            try {
+              const probeRes = await this.probeCodexAppServerModelsFn({
+                bin: binPath,
+                cwd: this._resolveWorkerProbeCwd(w, cliEnv),
+                env: cliEnv,
+                homeDir: this.homeDir,
+                platform: this.platform,
+                fsImpl: this.fsImpl,
+                signal: this._pollAbort.signal,
+              });
+              if (probeRes?.ok === true && Array.isArray(probeRes.model_catalog)) {
+                const card = capabilityCardFromProbe(spec, probeRes);
+                if (isExplicitCapabilityCard(card)) {
+                  this._capabilityCards.set(w.key, card);
+                  this._probedCapabilities.set(w.key, probeRes);
+                  this._transientCardErrorKeys.delete(w.key);
+                  this._codexCacheRetryCounts.delete(w.key);
+                  this._probeFailCounts.delete(w.key);
+                  this._probeNextAllowedAt.delete(w.key);
+                  this._probeDegradedKeys.delete(w.key);
+                  return;
+                }
+              }
+            } catch {
+              // 显式 model/list 探测异常时优雅回退文件缓存。
+            }
+          }
+          // Codex 在周期巡检且已有缓存卡时跳过重复读盘也不启动 CLI。
           if (isPeriodicProbe && !bypassBackoff && this._capabilityCards.has(w.key) && !this._transientCardErrorKeys.has(w.key)) {
             return;
           }
@@ -3380,11 +3614,43 @@ export class DeviceDaemon {
     const effectiveResumeCmd = worker.resume_command || cliSpec?.resumeCommand || "";
     const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
     const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
-    let workerSteerMode = resolveWorkerSteerMode({
+    const codexSupport = !isT3 && specKey === "codex"
+      ? this._evaluateCodexAppServerSupport(worker, { cliSpec, cliEnv, activeTpl: worker.command })
+      : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
+    const codexAppServerReady = Boolean(codexSupport.ready);
+    let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady);
+    const coldBaseSteerMode = resolveWorkerSteerMode({
       ...worker,
+      warm_protocol: "",
+      transport_mode: "",
+      native_transport: "",
+      native_steer: false,
       ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
-      ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
     });
+    const initWarmProtocol = String(
+      worker.warm_protocol || (worker.transport_mode === "ndjson-stdio" ? "ndjson-stdio" : "")
+    ).trim();
+    const initWarmWillSkip = Boolean(
+      !t3McpReady &&
+      !codexAppServerReady &&
+      initWarmProtocol &&
+      (!this.warmPool?.enabled ||
+        this.runner !== runDetachedCommand ||
+        requestedIsolation === "worktree" ||
+        Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)))
+    );
+    let workerSteerMode = codexAppServerReady
+      ? "native"
+      : (initWarmWillSkip
+          ? coldBaseSteerMode
+          : resolveWorkerSteerMode({
+              ...worker,
+              ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
+              ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
+            }));
+    if (initWarmWillSkip) {
+      expectingNativeExecution = false;
+    }
     const seenSteerIds = new Set();
     // 记录因超上限或无续跑能力而本机无法消费的 steer_id：不上报 ack（不谎称已执行），但随 poll seen_steer_ids 上报防止 0ms 空转
     const suppressedSteerIds = new Set();
@@ -3399,10 +3665,11 @@ export class DeviceDaemon {
     let t3Transport = null;
     let currentExecution = null;
     let usedT3Mcp = false;
+    let usedCodexAppServer = false;
     let steerDrainOpen = true;
     const inflightSteerIds = new Set();
-    const nativeSteerQueue = [];
-    let nativeSteerDraining = false;
+    const preExecSteerQueue = [];
+    const inFlightNativeSteers = new Set();
     const activeExec = {
       steer: async (text, { steerId } = {}) => {
         if (currentExecution) return await currentExecution.steer(text, { steerId });
@@ -3420,7 +3687,10 @@ export class DeviceDaemon {
     const liveProgress = {
       stage: "running",
       detail: "",
-      execution_mode: normalizeActualExecutionMode(t3McpReady ? "t3_mcp" : "cold_cli", "cold_cli"),
+      execution_mode: normalizeActualExecutionMode(
+        t3McpReady ? "t3_mcp" : (codexAppServerReady ? "codex_app_server" : "cold_cli"),
+        "cold_cli"
+      ),
       actual_steer_mode: normalizeActualSteerMode(workerSteerMode, "none"),
       updated_at: Date.now(),
     };
@@ -3569,68 +3839,103 @@ export class DeviceDaemon {
         }).catch(() => {});
       }
     };
-    const drainNativeSteers = async () => {
-      if (nativeSteerDraining) return;
-      nativeSteerDraining = true;
+    const isProtectedNativeExecution = (exec) => {
+      if (exec) {
+        const m = exec.getActualMode();
+        if (m === "codex_app_server" || m === "t3_mcp") return true;
+      }
+      return Boolean(t3McpReady || usedT3Mcp || usedCodexAppServer);
+    };
+    const handleNativeSteerResult = (sid, stext, deliveredRes, { allowRestart = false } = {}) => {
+      inflightSteerIds.delete(sid);
+      if (deliveredRes?.reason === "t3_mcp_unauthorized") {
+        this._markT3McpUnauthorized(worker);
+        void this.syncNow().catch(() => {});
+      }
+      if (deliveredRes?.delivered) {
+        seenSteerIds.add(sid);
+        pendingAckSteerIds.push(sid);
+        appliedSteerTexts.push(stext);
+        steeredVia = deliveredRes.via || "native";
+        const okStatus = STEER_RESULT_STATUSES.has(deliveredRes.status)
+          ? deliveredRes.status
+          : (steeredVia === "queued" ? "queued" : (steeredVia === "started" || steeredVia === "restart" ? "started" : "steered"));
+        recordSteerResult(sid, okStatus, { via: steeredVia });
+        if (!hb.isAborted()) void hb.flush?.();
+        return;
+      }
+      // 仅允许非 T3/Codex 原生通道（如 WarmWorkerPool）在非 fallback_to_cold 的显式 failed 下回退 restart；
+      // preSendFallback 结算为 fallback_to_cold、未知与迟到一律不得转为重启。
+      if (
+        allowRestart &&
+        effectiveResumeCmd &&
+        steerRestartCount < 5 &&
+        deliveredRes?.status === "failed" &&
+        deliveredRes?.reason !== "fallback_to_cold"
+      ) {
+        seenSteerIds.add(sid);
+        pendingRestartSteers.push({ steer_id: sid, text: stext });
+        abortCurrentAttempt("steer_restart");
+      } else {
+        suppressedSteerIds.add(sid);
+        const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
+          ? deliveredRes.status
+          : (deliveredRes?.reason === "too_late" || deliveredRes?.reason === "task_finished" ? "too_late" : "failed");
+        recordSteerResult(sid, failStatus, {
+          reason: deliveredRes?.reason || (failStatus === "unknown" ? "unknown" : "steer_failed"),
+        });
+        if (!hb.isAborted()) void hb.flush?.();
+      }
+    };
+    const submitSteerToExecution = (exec, sid, stext) => {
+      const allowRestart = !isProtectedNativeExecution(exec);
+      let steerPromise;
       try {
-        while (nativeSteerQueue.length > 0) {
-          const item = nativeSteerQueue[0];
-          if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !currentExecution && !hb.isAborted()) {
-            await sleepAbortable(40, hb.signal);
-            if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !currentExecution && !hb.isAborted()) continue;
-          }
-          nativeSteerQueue.shift();
-          const sid = item.steer_id;
-          const stext = item.text;
-          let deliveredRes = { delivered: false, status: "failed", reason: "steer_failed" };
-          try {
-            deliveredRes = await activeExec.steer(stext, { steerId: sid });
-          } catch (err) {
-            deliveredRes = { delivered: false, status: "unknown", reason: normalizeSteerResultReason(err?.code, "unknown") };
-          }
-          inflightSteerIds.delete(sid);
-          if (deliveredRes?.reason === "t3_mcp_unauthorized") {
-            this._markT3McpUnauthorized(worker);
-            void this.syncNow().catch(() => {});
-          }
-          if (deliveredRes?.delivered) {
-            seenSteerIds.add(sid);
-            pendingAckSteerIds.push(sid);
-            appliedSteerTexts.push(stext);
-            steeredVia = deliveredRes.via || "native";
-            const okStatus = STEER_RESULT_STATUSES.has(deliveredRes.status)
-              ? deliveredRes.status
-              : (steeredVia === "queued" ? "queued" : (steeredVia === "started" || steeredVia === "restart" ? "started" : "steered"));
-            recordSteerResult(sid, okStatus, { via: steeredVia });
-            if (!hb.isAborted()) void hb.flush?.();
-            continue;
-          }
-          // 本任务按 T3 MCP 原生通道启动过（含 401 降级回 CLI 的情形）、未知/迟到或启动前降级结算均不得转为重启。
-          if (
-            !t3McpReady &&
-            !usedT3Mcp &&
-            effectiveResumeCmd &&
-            steerRestartCount < 5 &&
-            deliveredRes?.status === "failed" &&
-            deliveredRes?.reason !== "fallback_to_cold"
-          ) {
-            seenSteerIds.add(sid);
-            pendingRestartSteers.push({ steer_id: sid, text: stext });
-            abortCurrentAttempt("steer_restart");
-          } else {
-            suppressedSteerIds.add(sid);
-            const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
-              ? deliveredRes.status
-              : (deliveredRes?.reason === "too_late" || deliveredRes?.reason === "task_finished" ? "too_late" : "failed");
-            recordSteerResult(sid, failStatus, {
-              reason: deliveredRes?.reason || (failStatus === "unknown" ? "unknown" : "steer_failed"),
-            });
-            if (!hb.isAborted()) void hb.flush?.();
-          }
-        }
-      } finally {
-        nativeSteerDraining = false;
-        if (nativeSteerQueue.length > 0) void drainNativeSteers();
+        // 同步递交到 startExecution 单一 FIFO 队列，确保同批多条纠偏与 transitionModeBeforeSend 同 tick 统一结算。
+        steerPromise = Promise.resolve(exec.steer(stext, { steerId: sid }));
+      } catch (err) {
+        steerPromise = Promise.resolve({
+          delivered: false,
+          status: "unknown",
+          reason: normalizeSteerResultReason(err?.code, "unknown"),
+        });
+      }
+      const tracked = steerPromise
+        .catch((err) => ({
+          delivered: false,
+          status: "unknown",
+          reason: normalizeSteerResultReason(err?.code, "unknown"),
+        }))
+        .then((res) => handleNativeSteerResult(sid, stext, res, { allowRestart }))
+        .finally(() => {
+          inFlightNativeSteers.delete(tracked);
+        });
+      inFlightNativeSteers.add(tracked);
+      return tracked;
+    };
+    const settlePreExecSteers = (status = "failed", reason = "fallback_to_cold") => {
+      if (preExecSteerQueue.length === 0) return 0;
+      const items = preExecSteerQueue.splice(0, preExecSteerQueue.length);
+      for (const item of items) {
+        handleNativeSteerResult(
+          item.steer_id,
+          item.text,
+          { delivered: false, status, reason },
+          { allowRestart: false }
+        );
+      }
+      return items.length;
+    };
+    const flushPreExecSteersToExecution = (exec) => {
+      if (!exec || preExecSteerQueue.length === 0) return;
+      // 若 startExecution 内同步触发了启动前降级，直接按 fallback_to_cold 结算，严禁误入 cold_cli 报 too_late。
+      if (exec.getActualMode() === "cold_cli" || exec.getActualSteerMode() === "none") {
+        settlePreExecSteers("failed", "fallback_to_cold");
+        return;
+      }
+      const items = preExecSteerQueue.splice(0, preExecSteerQueue.length);
+      for (const item of items) {
+        submitSteerToExecution(exec, item.steer_id, item.text);
       }
     };
     const applySteers = (steers, { flushAck = false } = {}) => {
@@ -3642,9 +3947,19 @@ export class DeviceDaemon {
         if (!sid || !stext || seenSteerIds.has(sid) || suppressedSteerIds.has(sid) || inflightSteerIds.has(sid)) continue;
         // 仅在真正投递成功后才登记 seen/ack；无法消费的 steer 登记 suppressed 防长轮询空转
         if (workerSteerMode === "native") {
-          inflightSteerIds.add(sid);
-          nativeSteerQueue.push({ steer_id: sid, text: stext });
-          handledAny = true;
+          if (currentExecution) {
+            inflightSteerIds.add(sid);
+            submitSteerToExecution(currentExecution, sid, stext);
+            handledAny = true;
+          } else if (steerDrainOpen && expectingNativeExecution) {
+            inflightSteerIds.add(sid);
+            preExecSteerQueue.push({ steer_id: sid, text: stext });
+            handledAny = true;
+          } else {
+            suppressedSteerIds.add(sid);
+            recordSteerResult(sid, "too_late", { reason: hb.isAborted() ? "interrupted" : "too_late" });
+            handledAny = true;
+          }
         } else if (workerSteerMode === "restart") {
           // restart 分档仅在未超上限时中止当前尝试，保持 hb.signal 与 claim_token 租约存活并续跑
           if (steerRestartCount < 5) {
@@ -3662,9 +3977,6 @@ export class DeviceDaemon {
           recordSteerResult(sid, "failed", { reason: "unsupported" });
           handledAny = true;
         }
-      }
-      if (workerSteerMode === "native" && nativeSteerQueue.length > 0) {
-        void drainNativeSteers();
       }
       if (flushAck && (pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
         void hb.flush?.();
@@ -3709,7 +4021,8 @@ export class DeviceDaemon {
     let lastExecutedTpl = activeTpl;
     const runParsedCache = new WeakMap();
     const effectiveOutputModeFor = (runRes, tpl = lastExecutedTpl) =>
-      runRes?.warm && runRes?.protocol === "claude-stream-json"
+      (runRes?.warm && runRes?.protocol === "claude-stream-json") ||
+      runRes?.protocol === CODEX_APP_SERVER_PROTOCOL
         ? "jsonl"
         : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
     const buildParseOpts = (runRes, tpl = lastExecutedTpl) => ({
@@ -3721,6 +4034,9 @@ export class DeviceDaemon {
       ...(runRes.stdoutTruncation ? { stdoutTruncation: runRes.stdoutTruncation } : {}),
     });
     const parseRunOutput = (runRes, tpl = lastExecutedTpl) => {
+      if (runRes?.protocol === CODEX_APP_SERVER_PROTOCOL && runRes.parsed) {
+        return runRes.parsed;
+      }
       if (runRes && runParsedCache.has(runRes)) {
         return runParsedCache.get(runRes);
       }
@@ -4239,6 +4555,11 @@ export class DeviceDaemon {
           logger: this.logger,
           onModeChange: ({ executionMode, actualSteerMode }) => {
             setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
           },
           adapter: createWarmPoolAdapter({
             warmPool: this.warmPool,
@@ -4283,6 +4604,7 @@ export class DeviceDaemon {
           }),
         });
         currentExecution = warmExec;
+        flushPreExecSteersToExecution(warmExec);
         const warmRes = await warmExec.result;
         if (!warmRes?.fallbackToCold) {
           return warmTracker.finish(warmRes);
@@ -4306,11 +4628,364 @@ export class DeviceDaemon {
         }
         streamedOutputRing.clear();
         workerSteerMode = coldSteerMode;
+        expectingNativeExecution = false;
         setExecutionModeProgress("cold_cli", coldSteerMode);
+        settlePreExecSteers("failed", "fallback_to_cold");
         this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
-      } else if (warmProtocol && this.warmPool?.enabled && (bypassWarmForWorktree || bypassWarmForSchema)) {
-        const skipReason = bypassWarmForWorktree ? "worktree_isolation" : "receipt_schema";
+      } else if (warmProtocol) {
+        const skipReason = bypassWarmForWorktree
+          ? "worktree_isolation"
+          : (bypassWarmForSchema
+              ? "receipt_schema"
+              : (!this.warmPool?.enabled ? "warm_pool_disabled" : "warm_pool_unavailable"));
+        workerSteerMode = coldBaseSteerMode;
+        expectingNativeExecution = false;
+        setExecutionModeProgress("cold_cli", coldBaseSteerMode);
+        settlePreExecSteers("failed", "fallback_to_cold");
         this.logger.debug?.(`[device-daemon] 跳过热池走冷执行 (${worker.key}): ${skipReason}`);
+      }
+      if (!isRepair && !isSteerRestart && codexAppServerReady && !warmProtocol) {
+        const effEchoInputs = echoInputs || {
+          primaryInputs: [task.input_text, ...appliedSteerTexts],
+          promptInputs: [stdinBody],
+        };
+        const echoMatcher = createEchoExclusionMatcher(effEchoInputs);
+        activeStreamTurn?.close({ cancel: true, reason: "turn_replaced" });
+        activeStreamTurn?.clearUnconfirmed?.();
+        activeStreamCollector?.stopAndClear?.();
+        activeStreamTurn = null;
+        lastRunTranscriptSnap = null;
+        delete liveProgress.counts;
+        const curTurn = createStreamMilestoneTurn(echoMatcher);
+        activeStreamTurn = curTurn;
+        const collector = createStreamTranscriptCollector({
+          source: "codex",
+          enabled: !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+          maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+          maxChars: T3_TRANSCRIPT_MAX_CHARS,
+          excludedInputs: effEchoInputs,
+          onMilestones: (batch) => curTurn?.enqueue(batch),
+        });
+        activeStreamCollector = collector;
+        const codexExtraCounts = {
+          todo_completed: 0,
+          todo_total: 0,
+          subagents_started: 0,
+          subagents_completed: 0,
+          subagents_failed: 0,
+        };
+        const seenSubagentActs = new Set();
+        let codexEmittedMilestones = 0;
+        const codexEmittedMilestoneKeys = new Set();
+        let codexStreamTainted = false;
+        const clearCodexExtraCounts = () => {
+          codexExtraCounts.todo_completed = 0;
+          codexExtraCounts.todo_total = 0;
+          codexExtraCounts.subagents_started = 0;
+          codexExtraCounts.subagents_completed = 0;
+          codexExtraCounts.subagents_failed = 0;
+          seenSubagentActs.clear();
+        };
+        const enqueueCodexMilestone = (rawItem) => {
+          if (codexStreamTainted || milestoneStopped || !rawItem?.msg_key) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+          if (codexEmittedMilestoneKeys.has(rawItem.msg_key)) return;
+          if (codexEmittedMilestones >= RUNTIME_TRANSCRIPT_WORKING_MAX_ITEMS) {
+            collector.markPartial?.();
+            return;
+          }
+          const wireItem = sanitizeMilestoneForWire(rawItem, { isExcludedEcho: echoMatcher.isEcho });
+          if (!wireItem) return;
+          codexEmittedMilestoneKeys.add(wireItem.msg_key);
+          codexEmittedMilestones += 1;
+          curTurn?.enqueue([wireItem]);
+        };
+        const refreshCodexCounts = () => {
+          if (activeStreamCollector !== collector) return;
+          if (codexStreamTainted) {
+            clearCodexExtraCounts();
+            delete liveProgress.counts;
+            return;
+          }
+          const base = collector.getSafeCounts();
+          if (
+            !base &&
+            codexExtraCounts.todo_total === 0 &&
+            codexExtraCounts.subagents_started === 0 &&
+            codexExtraCounts.subagents_completed === 0 &&
+            codexExtraCounts.subagents_failed === 0
+          ) {
+            delete liveProgress.counts;
+            return;
+          }
+          const baseObj = base || {};
+          const merged = {
+            ...baseObj,
+            ...(codexExtraCounts.todo_total > 0
+              ? {
+                  todo_total: codexExtraCounts.todo_total,
+                  todo_completed: codexExtraCounts.todo_completed,
+                }
+              : {}),
+            subagents_started: (baseObj.subagents_started || 0) + codexExtraCounts.subagents_started,
+            subagents_completed: (baseObj.subagents_completed || 0) + codexExtraCounts.subagents_completed,
+            subagents_failed: (baseObj.subagents_failed || 0) + codexExtraCounts.subagents_failed,
+          };
+          const safe = sanitizeSafeProgressCounts(merged);
+          if (safe) liveProgress.counts = safe;
+          else delete liveProgress.counts;
+        };
+
+        let fellBackBeforeSend = false;
+        usedCodexAppServer = true;
+        setExecutionModeProgress("codex_app_server", "native");
+        const codexExec = startExecution({
+          taskId: task.id,
+          mode: "codex_app_server",
+          steerMode: "native",
+          signal: runSignal,
+          logger: this.logger,
+          onSessionId: (tid) => {
+            if (tid) streamedSessionId = tid;
+          },
+          onRunId: (rid) => {
+            if (rid) recordCliRunId(rid);
+          },
+          onProgress: (prog) => {
+            updateLiveProgress(prog, { strictStream: true });
+          },
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              fellBackBeforeSend = true;
+              usedCodexAppServer = false;
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
+          },
+          adapter: this.codexAppServerTransportFactory({
+            bin: codexSupport.binPath,
+            worker: workerForRender,
+            policy: codexSupport.policy,
+            promptText: stdinBody,
+            cwd: execCwd,
+            model: requestedModel,
+            effort: effectiveThinking || rawThinking,
+            sessionId: resumeSessionId,
+            outputSchema: nativeReceiptSchemaForCli || null,
+            timeoutSec,
+            env: taskEnv,
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+            signal: runSignal,
+            coldSteerMode: coldBaseSteerMode,
+            logger: this.logger,
+            confirmReplayGuard: runReplayGuardOnce
+              ? async () => {
+                  await runReplayGuardOnce();
+                  guardCheckedInWarm = true;
+                }
+              : null,
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+            },
+            onTranscriptEvent: (ev, classified) => {
+              if (classified?.mixedProtocol) {
+                codexStreamTainted = true;
+                clearCodexExtraCounts();
+                codexEmittedMilestoneKeys.clear();
+                curTurn.close({ cancel: true, reason: "stream_taint" });
+                curTurn.clearUnconfirmed();
+              }
+              collector.pushEvent(ev, classified);
+              refreshCodexCounts();
+            },
+            onPlanUpdate: ({ completed, total, activeTitle, sig, changed, sourceTime }) => {
+              if (codexStreamTainted) return;
+              codexExtraCounts.todo_completed = completed;
+              codexExtraCounts.todo_total = total;
+              refreshCodexCounts();
+              if (changed) {
+                enqueueCodexMilestone({
+                  type: "todo_list",
+                  completed,
+                  total,
+                  ...(activeTitle ? { active_title: activeTitle } : {}),
+                  msg_key: `todo:${sig}`,
+                  ...(sourceTime ? { source_time: sourceTime } : {}),
+                });
+              }
+            },
+            onSubagentActivity: ({ id, status, title, sourceTime }) => {
+              if (codexStreamTainted) return;
+              const dedupe = `${id}:${status}`;
+              if (!seenSubagentActs.has(dedupe)) {
+                seenSubagentActs.add(dedupe);
+                if (seenSubagentActs.size > 500) {
+                  const first = seenSubagentActs.values().next().value;
+                  if (first !== undefined) seenSubagentActs.delete(first);
+                }
+                if (status === "started") codexExtraCounts.subagents_started += 1;
+                else if (status === "completed") codexExtraCounts.subagents_completed += 1;
+                else if (status === "failed") codexExtraCounts.subagents_failed += 1;
+                refreshCodexCounts();
+                enqueueCodexMilestone({
+                  type: "subagent",
+                  status,
+                  ...(title ? { title } : {}),
+                  msg_key: `subact:${sha256Hex(id, 16)}:${status}`,
+                  ...(sourceTime ? { source_time: sourceTime } : {}),
+                });
+              }
+            },
+          }),
+        });
+        currentExecution = codexExec;
+        flushPreExecSteersToExecution(codexExec);
+        try {
+          const codexRes = await codexExec.result;
+          const codexParsed = codexRes?.parsed || null;
+          if (codexParsed?.sawTool) sawToolExecution = true;
+          if (codexParsed?.lineOverflow) sawLineOverflow = true;
+          if (codexParsed?.runId) recordCliRunId(codexParsed.runId);
+          if (codexParsed?.sessionId) streamedSessionId = codexParsed.sessionId;
+          const finishedSnap = collector.finish({
+            finalReplyTexts: codexParsed?.text ? [codexParsed.text] : [],
+            streamSnapshot: codexParsed
+              ? {
+                  corruptJsonl: codexParsed.corruptJsonl,
+                  mixedProtocol: codexParsed.mixedProtocol,
+                  sawLineOverflow: codexParsed.lineOverflow,
+                  sawFinalOverflow: false,
+                  lateFinalAnswer: codexParsed.lateFinalAnswer,
+                }
+              : null,
+          });
+          if (finishedSnap?.tainted) {
+            codexStreamTainted = true;
+            clearCodexExtraCounts();
+            codexEmittedMilestoneKeys.clear();
+            curTurn.close({ cancel: true, reason: "stream_taint" });
+            curTurn.clearUnconfirmed();
+          }
+          if (activeStreamCollector === collector) {
+            lastRunTranscriptSnap = finishedSnap;
+            if (codexStreamTainted) delete liveProgress.counts;
+            else refreshCodexCounts();
+            activeStreamCollector = null;
+          }
+          return codexRes;
+        } catch (err) {
+          if (err?._replayGuardBlocked) {
+            curTurn.close({ cancel: true, reason: "replay_guard_blocked" });
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            throw err;
+          }
+          if (
+            err?.staleSession &&
+            !codexExec.hasAttemptedBusinessSend() &&
+            !hb.isAborted() &&
+            !runSignal?.aborted
+          ) {
+            curTurn.close({ cancel: true, reason: "stale_session" });
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            return {
+              code: 1,
+              signal: null,
+              timedOut: false,
+              stdout: "",
+              stderr: String(err.message || "thread not found"),
+              sessionId: resumeSessionId,
+              protocol: CODEX_APP_SERVER_PROTOCOL,
+              preSend: true,
+              parsed: {
+                structured: true,
+                hasFinalResult: false,
+                hasExtractedText: false,
+                text: String(err.message || "thread not found"),
+                stageText: "",
+                sessionId: resumeSessionId,
+                runId: "",
+                actualModel: "",
+                usage: null,
+                isError: true,
+                needsInput: false,
+                sawTool: false,
+                errorMeta: null,
+                lineOverflow: false,
+                corruptJsonl: false,
+                invalidJsonl: false,
+                invalidJson: false,
+                mixedProtocol: false,
+                lateFinalAnswer: false,
+              },
+            };
+          }
+          if (
+            (fellBackBeforeSend || err?.preSendFallback) &&
+            !codexExec.hasAttemptedBusinessSend() &&
+            !hb.isAborted() &&
+            !runSignal?.aborted
+          ) {
+            curTurn.close({ cancel: true, reason: "fallback_to_cold" });
+            curTurn.clearUnconfirmed();
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            currentExecution = null;
+            usedCodexAppServer = false;
+            expectingNativeExecution = false;
+            streamedOutputRing.clear();
+            workerSteerMode = coldBaseSteerMode;
+            setExecutionModeProgress("cold_cli", coldBaseSteerMode);
+            settlePreExecSteers("failed", "fallback_to_cold");
+            this.logger.warn?.(
+              `[device-daemon] Codex app-server 发送前不可用 (${err?.code || "fallback"})，已安全降级冷执行 (${worker.key})`
+            );
+            // fall through to cold CLI below
+          } else {
+            curTurn.close({ cancel: true, reason: "app_server_failed" });
+            collector.stopAndClear();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            if (codexExec.hasAttemptedBusinessSend()) {
+              return {
+                code: 1,
+                signal: null,
+                timedOut: false,
+                stdout: "",
+                stderr: String(err?.message || "codex app-server failed"),
+                sessionId: streamedSessionId || resumeSessionId,
+                protocol: CODEX_APP_SERVER_PROTOCOL,
+                writeAttempted: true,
+                sawBusinessProgress: true,
+                parsed: {
+                  structured: true,
+                  hasFinalResult: false,
+                  hasExtractedText: false,
+                  text: String(err?.message || "codex app-server failed"),
+                  stageText: "",
+                  sessionId: streamedSessionId || resumeSessionId,
+                  runId: "",
+                  actualModel: "",
+                  usage: null,
+                  isError: true,
+                  needsInput: false,
+                  sawTool: sawToolExecution,
+                  errorMeta: err?.errorMeta || null,
+                  lineOverflow: sawLineOverflow,
+                  corruptJsonl: false,
+                  invalidJsonl: false,
+                  invalidJson: false,
+                  mixedProtocol: false,
+                  lateFinalAnswer: false,
+                },
+              };
+            }
+            throw err;
+          }
+        }
       }
       // 仅对冷执行 CLI 子进程注入本机降权上报环境变量；WarmWorkerPool 跨任务复用，绝不注入 AH_REPORT_TOKEN。
       let coldTaskEnv = taskEnv;
@@ -4339,6 +5014,10 @@ export class DeviceDaemon {
         disableTranscript: isRepair,
         echoInputs,
       });
+      if (!isRepair) {
+        expectingNativeExecution = false;
+        settlePreExecSteers("failed", "fallback_to_cold");
+      }
       const coldActualSteerMode = isRepair ? "none" : workerSteerMode;
       setExecutionModeProgress("cold_cli", coldActualSteerMode);
       const coldExec = startExecution({
@@ -4374,6 +5053,7 @@ export class DeviceDaemon {
     };
 
     let effectiveThinking = "";
+    let nativeReceiptSchemaForCli = null;
     let latestTextForCatch = "";
     let latestWorkerMetaForCatch = null;
     try {
@@ -4461,7 +5141,7 @@ export class DeviceDaemon {
       let normalizedReceiptSchema = null;
       let schemaFilePath = "";
       let schemaJsonStr = "";
-      let nativeReceiptSchemaForCli = null;
+      nativeReceiptSchemaForCli = null;
       const logSchemaSkip = (reason, detail = {}) => {
         this.logger.warn?.(
           `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）跳过 CLI 原生 schema 注入 (${reason}${detail.byteLen ? `, ${detail.byteLen}B` : ""})，将依赖 Hub 终审校验`
@@ -4527,26 +5207,10 @@ export class DeviceDaemon {
                     }) || resolvedBin;
                 }
                 if (resolvedBin) {
-                  let cacheKey = resolvedBin;
-                  try {
-                    const st = this.fsImpl.statSync(resolvedBin);
-                    cacheKey = `${resolvedBin}\0${st.mtimeMs}\0${st.size}`;
-                  } catch {}
-                  if (this._cliVersionCache.has(cacheKey)) {
-                    probedCliVersion = this._cliVersionCache.get(cacheKey);
-                  } else {
-                    try {
-                      probedCliVersion = String(
-                        (await this.probeCliVersionFn(resolvedBin, { env: cliEnv, signal: hb.signal })) || ""
-                      ).trim();
-                    } catch {
-                      probedCliVersion = "";
-                    }
-                    // 严禁缓存取消、失败或空结果，避免瞬态故障永久禁用原生 Schema。
-                    if (probedCliVersion && !hb.signal?.aborted) {
-                      this._cliVersionCache.set(cacheKey, probedCliVersion);
-                    }
-                  }
+                  probedCliVersion = await this._probeAndCacheCliVersion(resolvedBin, {
+                    cliEnv,
+                    signal: hb.signal,
+                  });
                 }
               }
             }
@@ -4782,6 +5446,11 @@ export class DeviceDaemon {
           logger: this.logger,
           onModeChange: ({ executionMode, actualSteerMode }) => {
             setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
           },
           adapter: createT3McpAdapter({
             transport: t3Transport,
@@ -4815,6 +5484,7 @@ export class DeviceDaemon {
           }),
         });
         currentExecution = t3Exec;
+        flushPreExecSteersToExecution(t3Exec);
         return await t3Exec.result;
       };
 
@@ -4834,7 +5504,10 @@ export class DeviceDaemon {
             void this.syncNow().catch(() => {});
             usedT3Mcp = false;
             t3Transport = null;
+            expectingNativeExecution = false;
             workerSteerMode = "none";
+            setExecutionModeProgress("cold_cli", "none");
+            settlePreExecSteers("failed", "fallback_to_cold");
             res = await runWorkerProcess(
               cmd,
               usesPromptArg,
@@ -4946,9 +5619,12 @@ export class DeviceDaemon {
       await drainPendingRestartSteers();
       const waitNativeSteersIdle = async () => {
         const deadline = Date.now() + 5000;
-        while ((nativeSteerDraining || nativeSteerQueue.length > 0) && Date.now() < deadline && !hb.isAborted()) {
-          await drainNativeSteers();
-          if (nativeSteerDraining || nativeSteerQueue.length > 0) await sleepAbortable(15, hb.signal);
+        while (inFlightNativeSteers.size > 0 && Date.now() < deadline && !hb.isAborted()) {
+          const remaining = Math.max(15, deadline - Date.now());
+          await Promise.race([
+            Promise.allSettled([...inFlightNativeSteers]),
+            sleepAbortable(remaining, hb.signal),
+          ]);
         }
       };
       await waitNativeSteersIdle();
@@ -5982,6 +6658,7 @@ export class DeviceDaemon {
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
       steerDrainOpen = false;
+      settlePreExecSteers("too_late", hb.isAborted() ? "interrupted" : "too_late");
       activeStreamTurn?.close({ cancel: true, reason: "cleanup" });
       t3Pulse?.stop();
       unregisterControlHook();
