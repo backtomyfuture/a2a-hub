@@ -202,9 +202,11 @@ if (!isBidi) {
     process.on("SIGTERM", () => {
       process.exit(b.exitCode || 3);
     });
-  } else if (mode === "sigsegv_on_sigterm_after_clean_success") {
+  } else if (mode === "sighup_on_sigterm_after_clean_success") {
     process.on("SIGTERM", () => {
-      process.kill(process.pid, "SIGSEGV");
+      // 使用 SIGHUP 而非 SIGSEGV：Linux 下 V8 WASM 陷阱处理器会拦截 SIGSEGV 导致延迟被 SIGKILL 收割；
+      // SIGHUP 在 macOS/Linux 上均无 core dump 且即时终止，稳定验证非 SIGTERM/SIGKILL 信号不被翻判为 0。
+      process.kill(process.pid, "SIGHUP");
     });
   }
 
@@ -403,7 +405,7 @@ if (!isBidi) {
       if (
         mode === "hang_after_clean_success" ||
         mode === "self_exit_on_sigterm_after_clean_success" ||
-        mode === "sigsegv_on_sigterm_after_clean_success"
+        mode === "sighup_on_sigterm_after_clean_success"
       ) {
         send({ type: "system", subtype: "init", session_id: sessionId });
         emitRoundResult(b.resultText || "HANG_CLEAN_OK");
@@ -602,7 +604,7 @@ if (!isBidi) {
       mode === "hang_after_clean_success" ||
       mode === "self_exit_nonzero_after_clean_success" ||
       mode === "self_exit_on_sigterm_after_clean_success" ||
-      mode === "sigsegv_on_sigterm_after_clean_success" ||
+      mode === "sighup_on_sigterm_after_clean_success" ||
       mode === "taint_after_tool"
     ) {
       return;
@@ -2104,10 +2106,10 @@ test("PR7.13 [P1-4 + P2-1] 干净终帧后清理强杀不翻判失败、自行�
       assert.equal(rTermExit3.parsed.isError, true);
       assert.equal(rTermExit3.parsed.hasFinalResult, false);
 
-      // P1-4d (P1-B): 干净 result(success) 后在收到清理 SIGTERM 时自杀于 SIGSEGV -> exitCode=null, exitSignal="SIGSEGV"，不得翻判为 0
-      fs.writeFileSync(behaviorFile, JSON.stringify({ mode: "sigsegv_on_sigterm_after_clean_success" }));
-      const hTermSegv = startExecution({
-        taskId: "t-p1b-term-segv",
+      // P1-4d (P1-B): 干净 result(success) 后在收到清理 SIGTERM 时死于非清理信号 SIGHUP -> exitCode=null, exitSignal="SIGHUP"，不得翻判为 0
+      fs.writeFileSync(behaviorFile, JSON.stringify({ mode: "sighup_on_sigterm_after_clean_success" }));
+      const hTermSighup = startExecution({
+        taskId: "t-p1b-term-sighup",
         mode: "claude_stream",
         steerMode: "native",
         adapter: createClaudeStreamAdapter({
@@ -2119,11 +2121,11 @@ test("PR7.13 [P1-4 + P2-1] 干净终帧后清理强杀不翻判失败、自行�
           exitGraceMs: 120,
         }),
       });
-      const rTermSegv = await hTermSegv.result;
-      assert.equal(rTermSegv.code, null);
-      assert.equal(rTermSegv.signal, "SIGSEGV");
-      assert.equal(rTermSegv.parsed.isError, true);
-      assert.equal(rTermSegv.parsed.hasFinalResult, false);
+      const rTermSighup = await hTermSighup.result;
+      assert.equal(rTermSighup.code, null);
+      assert.equal(rTermSighup.signal, "SIGHUP");
+      assert.equal(rTermSighup.parsed.isError, true);
+      assert.equal(rTermSighup.parsed.hasFinalResult, false);
     }
 
     // P2-1a: 不支持的思考参数导致 buildClaudeStreamCommand 抛错 -> 不调用 confirmReplayGuard
