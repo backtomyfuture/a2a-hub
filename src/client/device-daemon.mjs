@@ -1043,6 +1043,16 @@ function createT3PulseController({
   };
 }
 
+// 原生适配器接收完整的子进程环境。保留本机 CLI 的登录目录、代理与 PATH，
+// Hub 私有变量不继承，任务标识只能来自本轮装配。
+function nativeTaskEnv(cliEnv, taskEnv) {
+  const env = { ...cliEnv };
+  for (const key of Object.keys(env)) {
+    if (/^AH_/i.test(key)) delete env[key];
+  }
+  return Object.assign(env, taskEnv);
+}
+
 function extractBinFromCommand(command) {
   return extractLeadingCommandToken(command)?.value || "";
 }
@@ -4911,7 +4921,7 @@ export class DeviceDaemon {
             sessionId: resumeSessionId,
             outputSchema: nativeReceiptSchemaForCli || null,
             timeoutSec,
-            env: taskEnv,
+            env: nativeTaskEnv(cliEnv, taskEnv),
             platform: this.platform,
             fsImpl: this.fsImpl,
             signal: runSignal,
@@ -5224,7 +5234,7 @@ export class DeviceDaemon {
             outputSchema: nativeReceiptSchemaForCli || null,
             hasReceiptSchema: Boolean(rawReceiptSchema),
             timeoutSec,
-            env: taskEnv,
+            env: nativeTaskEnv(cliEnv, taskEnv),
             platform: this.platform,
             fsImpl: this.fsImpl,
             signal: runSignal,

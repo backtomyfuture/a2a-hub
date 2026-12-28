@@ -166,7 +166,8 @@ if (args.includes("--version")) {
 
 const isBidi = args.includes("--input-format") && args[args.indexOf("--input-format") + 1] === "stream-json";
 const b = readBehavior();
-logEvent({ kind: isBidi ? "bidi_spawn" : "cold_spawn", args, cwd: process.cwd(), mode: b.mode || "ok" });
+logEvent({ kind: isBidi ? "bidi_spawn" : "cold_spawn", args, cwd: process.cwd(), mode: b.mode || "ok",
+  localEnv: process.env.CLAUDE_CONFIG_DIR === "fixture-dir" && !!process.env.HOME && !process.env.AH_TEST_PRIVATE });
 
 const send = (obj) => {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -248,6 +249,16 @@ if (!isBidi) {
     let msg;
     try { msg = JSON.parse(line); } catch { return; }
     logEvent({ kind: "stdin_frame", msg });
+
+    if (mode === "inbound_control") {
+      if (msg.type === "user") {
+        send({ type: "system", subtype: "init", session_id: sessionId });
+        send({ type: "control_request", request_id: "p1", request: { subtype: "can_use_tool", input: "private-fixture" } });
+      } else if (msg.type === "control_response") {
+        emitRoundResult("DENIAL_RECEIVED");
+      }
+      return;
+    }
 
     if (msg.type === "control_request" && msg.request?.subtype === "interrupt") {
       const reqId = msg.request_id || "";
@@ -880,6 +891,32 @@ test("PR7.2 同进程上下文保留、旧轮隔离、单终态与诚实双语�
     await daemon?.stop({ graceMs: 200 });
     await rt?.stop();
     cleanupDirs(dirs);
+  }
+});
+
+test("Claude 未支持的入站请求按 ID 明确拒绝，不回显输入或开启新轮", async () => {
+  const tmp = mkTmp();
+  try {
+    const binDir = path.join(tmp, "bin");
+    const logFile = path.join(tmp, "calls.jsonl");
+    const behaviorFile = path.join(tmp, "behavior.json");
+    fs.writeFileSync(behaviorFile, JSON.stringify({ mode: "inbound_control" }));
+    const worker = makeBuiltinClaudeWorker(writeFakeClaudeBin(binDir, makeScriptedClaudeSource({ logFile, behaviorFile })));
+    const exec = startExecution({
+      taskId: "inbound", mode: "claude_stream", steerMode: "native",
+      adapter: createClaudeStreamAdapter({
+        worker, promptText: "hi", cwd: tmp, homeDir: tmp, timeoutSec: 5, env: makeIsolatedEnv(tmp, binDir),
+      }),
+    });
+    const result = await exec.result;
+    const frames = readJsonLines(logFile).filter(e => e.kind === "stdin_frame").map(e => e.msg);
+    assert.deepEqual(frames.map(f => f.type), ["user", "control_response"]);
+    assert.equal(frames[1].response.request_id, "p1");
+    assert.equal(frames[1].response.subtype, "error");
+    assert.doesNotMatch(JSON.stringify(frames[1]), /private-fixture/);
+    assert.equal(result.code, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1593,6 +1630,7 @@ test("PR7.10 AH_NATIVE_CLAUDE 热开关独立于 Codex、0->1 补探升格、moc
       worker,
       logFile,
       appEnv: { AH_NATIVE_CLAUDE: "0", AH_NATIVE_CODEX: "1" },
+      envExtra: { CLAUDE_CONFIG_DIR: "fixture-dir", AH_TEST_PRIVATE: "fixture" },
     });
     rt = ctx.rt;
     daemon = ctx.daemon;
@@ -1640,6 +1678,7 @@ test("PR7.10 AH_NATIVE_CLAUDE 热开关独立于 Codex、0->1 补探升格、moc
     ]);
     assert.equal(rt.store.getTask(ta.id).receipt?.text, "你好世界🚀");
     assert.equal(rt.store.getTask(tb.id).receipt?.text, "你好世界🚀");
+    assert.equal(readJsonLines(logFile).filter(e => e.kind === "bidi_spawn" && e.localEnv).length, 2);
 
     // 5) mock runner 且未注入 probeCliVersionFn 绝不调用真实 CLI --version
     const logMock = path.join(tmp, "calls-mock.jsonl");

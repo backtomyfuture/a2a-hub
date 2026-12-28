@@ -818,6 +818,20 @@ export function createClaudeStreamAdapter({
       return;
     }
 
+    // 入站请求与本机发出的 interrupt 分流。未接入逐工具审批，明确拒绝，禁止回显工具输入。
+    if (obj.type === "control_request") {
+      const id = obj.request_id;
+      if (typeof id !== "string" || !id.trim() || id.length > 512) {
+        failAndStopRound("invalid control request id");
+        return;
+      }
+      const response = { subtype: "error", request_id: id, error: "unsupported_control_request" };
+      if (!writeRaw(JSON.stringify({ type: "control_response", response }) + "\n")) {
+        failAndStopRound("control response write failed");
+      }
+      return;
+    }
+
     // 1) 控制响应帧：独立分流，不写入业务流状态与 roundStdoutLines。
     if (obj.type === "control_response") {
       const ctrlResp = parseClaudeControlResponse(obj);
