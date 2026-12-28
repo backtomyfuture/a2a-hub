@@ -120,7 +120,7 @@ test("CLI Setup & Doctor: ah up / ah join 配置生成与只读健康巡检", as
     assert.equal(setupLog.includes("?token="), false, "初始化日志不得把长期机主 Token 拼进控制台 URL");
     assert.ok(setupLog.includes("请勿把长期口令写进网址或书签"));
 
-    const docCode = await runDoctor({ configDir: dir, io: silentIo });
+    const docCode = await runDoctor({ configDir: dir, io: silentIo, probeLoginFn: null, probeT3Fn: null });
     assert.equal(docCode, 0);
 
     const joinDir = path.join(dir, "remote-dev");

@@ -287,6 +287,31 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
   m = /^登录或授权已过期(?:（([^）]+)）)?，需重新登录$/.exec(trimmed);
   if (m) return m[1] ? `Authentication expired (${m[1]}); please sign in again.` : "Authentication expired; please sign in again.";
 
+  m = /^(Claude Code|Codex CLI|CLI)(?: \(#(\d+)\))? 登录状态：(已登录|需登录|暂无法确认)(?:[（；。][\s\S]*)?$/.exec(trimmed);
+  if (m) {
+    const [, rawLabel, rawSlot, zhStatus] = m;
+    const slotNum = rawSlot ? Number(rawSlot) : 0;
+    const slotSuffix = Number.isInteger(slotNum) && slotNum >= 2 && slotNum <= 50 ? ` (#${slotNum})` : "";
+    const label = `${rawLabel}${slotSuffix}`;
+    if (zhStatus === "已登录") {
+      return `${label} login status: Signed in (signed-in status does not guarantee available quota).`;
+    }
+    if (zhStatus === "需登录") {
+      const hint = rawLabel === "Claude Code"
+        ? "Run `claude auth login` in a local terminal"
+        : rawLabel === "Codex CLI"
+          ? "Run `codex login` in a local terminal"
+          : "Sign in again in a local terminal and retry";
+      return `${label} login status: Sign-in required. ${hint} (signed-in status does not guarantee available quota).`;
+    }
+    const hint = rawLabel === "Claude Code"
+      ? "Check that the local CLI supports `auth status` and retry in a local terminal"
+      : rawLabel === "Codex CLI"
+        ? "Check that the local CLI supports `login status` and retry in a local terminal"
+        : "Check login status in a local terminal";
+    return `${label} login status: Unable to confirm. ${hint} (signed-in status does not guarantee available quota).`;
+  }
+
   // 2) Hub 健康监控告警原因
   m = /^电脑设备「([^」]+)」已失联（上次心跳：([^）]+)）$/.exec(trimmed);
   if (m) return `Device "${m[1]}" is offline (last heartbeat: ${localizeZhAgo(m[2])})`;
