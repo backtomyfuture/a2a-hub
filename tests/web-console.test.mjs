@@ -257,7 +257,7 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "chatgpt-dot" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "doubao" && t.transport === "webhook" && t.poll_interval_min === 60 && t.connect_mode === "http"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "doubao" && t.transport === "webhook" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
@@ -374,11 +374,12 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
     agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "poll", poll_interval_min: 60 },
     token: "ah_ag_db_tok",
   });
-  assert.ok(doubaoPrompt.includes("每 60 分钟"));
-  assert.ok(doubaoPrompt.includes("/home/user/.a2a/token"));
-  assert.ok(doubaoPrompt.includes("0600"));
-  assert.ok(doubaoPrompt.includes("/home/user/.a2a/token 缺失"));
-  assert.ok(doubaoPrompt.includes("404/409/422"));
+  assert.ok(doubaoPrompt.includes("60 分钟"));
+  assert.ok(doubaoPrompt.includes("a2a_register"));
+  assert.ok(doubaoPrompt.includes("a2a_poll_inbox"));
+  assert.equal(doubaoPrompt.includes("ah_ag_db_tok"), false);
+  assert.equal(/\bcurl\b/i.test(doubaoPrompt), false);
+  assert.equal(doubaoPrompt.includes("/home/user/.a2a/token"), false);
   assert.ok(!doubaoPrompt.includes('state = "submitted"'));
 
   const doubaoBellPrompt = buildAgentOnboardingPrompt({
@@ -388,12 +389,13 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   });
   assert.ok(doubaoBellPrompt.includes("飞书群"));
   assert.ok(doubaoBellPrompt.includes("门铃"));
-  assert.ok(doubaoBellPrompt.includes("每 60 分钟"));
-  assert.ok(doubaoBellPrompt.includes("/home/user/.a2a/token"));
-  assert.ok(doubaoBellPrompt.includes("0600"));
-  assert.ok(doubaoBellPrompt.includes("/home/user/.a2a/token 缺失"));
-  assert.ok(doubaoBellPrompt.includes("404/409/422"));
+  assert.ok(doubaoBellPrompt.includes("60 分钟"));
+  assert.ok(doubaoBellPrompt.includes("a2a_register"));
+  assert.ok(doubaoBellPrompt.includes("a2a_poll_inbox"));
   assert.ok(doubaoBellPrompt.includes("不要把任务结果"));
+  assert.equal(doubaoBellPrompt.includes("ah_ag_db_tok"), false);
+  assert.equal(/\bcurl\b/i.test(doubaoBellPrompt), false);
+  assert.equal(doubaoBellPrompt.includes("/home/user/.a2a/token"), false);
   assert.equal(doubaoBellPrompt.includes("HMAC-SHA256"), false);
   assert.ok(!doubaoBellPrompt.includes('state = "submitted"'));
 
@@ -1900,6 +1902,7 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
   const { renderAddModal, resetAddModalState, renderResultStep } = await import("../src/web/components/add-modal.js");
   const { renderAgentOnboardingSection } = await import("../src/web/components/onboarding-box.js");
+  const { setLocale } = await import("../src/web/i18n.js");
   const { renderAttachmentsBar } = await import("../src/web/utils.js");
   const { renderSchedulesView } = await import("../src/web/views/schedules.js");
   const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
@@ -2062,6 +2065,29 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   });
   assert.ok(joinHtml.includes('data-join-plat="unix"'));
   assert.ok(joinHtml.includes('data-join-plat="windows"') && joinHtml.includes("Windows PowerShell"));
+
+  setLocale("zh-CN", { persist: false, notify: false });
+  const doubaoPendingHtml = renderResultStep({
+    kind: "agent",
+    title: "助手「豆包」已添加",
+    copyText: "MCP 激活说明",
+    platform: "doubao",
+    connectMode: "mcp",
+    mcpOnboarding: { mcp_url: "https://hub.example.test/api/v1/mcp", mcp_prompt: "MCP 激活说明", connect_mode: "mcp" },
+    webhookPending: true,
+  });
+  assert.ok(doubaoPendingHtml.includes("飞书多维表格"));
+  assert.equal(doubaoPendingHtml.includes("POST to / key"), false);
+  const grokPendingHtml = renderResultStep({
+    kind: "agent",
+    title: "助手「Grok Bot」已添加",
+    copyText: "MCP 激活说明",
+    platform: "grok-bot",
+    connectMode: "mcp",
+    mcpOnboarding: { mcp_url: "https://hub.example.test/api/v1/mcp", mcp_prompt: "MCP 激活说明", connect_mode: "mcp" },
+    webhookPending: true,
+  });
+  assert.ok(grokPendingHtml.includes("POST to / key"));
 
   // 单轨引导 UI：彻底移除双轨切换条与 5 个手动配置 Tab，MCP 统一 OAuth 2.1 干净地址 + 激活提示词，Worker 不展示 data-claude-mcp-warning
   const oauthWorkerOnboarding = renderAgentOnboardingSection({
@@ -2457,10 +2483,10 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
       ],
     };
     const httpAgent = {
-      id: "ag_doubao_1",
-      name: "豆包助手",
+      id: "ag_workbuddy_1",
+      name: "WorkBuddy 助手",
       kind: "cloud",
-      platform: "doubao",
+      platform: "workbuddy",
       role: "worker",
       transport: "poll",
       enabled: true,
@@ -2483,7 +2509,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
       selectedAgentId: standaloneAgent.id,
       templates: [
         { id: "generic", connect_mode: "mcp" },
-        { id: "doubao", connect_mode: "http" },
+        { id: "workbuddy", connect_mode: "http" },
       ],
       state: { ...store.state, agents: [standaloneAgent, httpAgent, workerAgent] },
     });
@@ -2795,11 +2821,11 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
     assert.equal(rotMcpResp.status, 400);
     assert.equal(rotMcp.error, "oauth_only_agent");
 
-    // 2) HTTP 模板 (doubao)：create / onboarding / rotate-token 全部返回 connect_mode=http 且 mcp_onboarding=null
+    // 2) HTTP 模板 (workbuddy)：create / onboarding / rotate-token 全部返回 connect_mode=http 且 mcp_onboarding=null
     const createHttpResp = await fetch(`${rt.url}/api/v1/agents`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ id: "doubao-1", platform: "doubao", name: "豆包 1" }),
+      body: JSON.stringify({ id: "workbuddy-1", platform: "workbuddy", name: "WorkBuddy 1" }),
     });
     const createHttp = await createHttpResp.json();
     assert.equal(createHttpResp.status, 201);
@@ -2807,12 +2833,12 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
     assert.equal(createHttp.mcp_onboarding, null);
     assert.ok(createHttp.onboarding_prompt.includes(createHttp.token));
 
-    const getHttpResp = await fetch(`${rt.url}/api/v1/agents/doubao-1/onboarding`, { headers: authHeaders });
+    const getHttpResp = await fetch(`${rt.url}/api/v1/agents/workbuddy-1/onboarding`, { headers: authHeaders });
     const getHttp = await getHttpResp.json();
     assert.equal(getHttp.connect_mode, "http");
     assert.equal(getHttp.mcp_onboarding, null);
 
-    const rotHttpResp = await fetch(`${rt.url}/api/v1/agents/doubao-1/rotate-token`, {
+    const rotHttpResp = await fetch(`${rt.url}/api/v1/agents/workbuddy-1/rotate-token`, {
       method: "POST",
       headers: authHeaders,
       body: "{}",

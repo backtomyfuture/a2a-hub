@@ -895,10 +895,10 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
     assert.equal(e1.agent.id, "Research-Bot");
     assert.equal(e2.agent.id, "Research-Bot-2");
 
-    // 3) 9 套 MCP 模板：既有 8 套默认 mcp_url 保持通用；仅 grok-build 默认专属 mcp_url，且详情页不重复显示试用入口
+    // 3) 10 套 MCP 模板默认专属 mcp_url，详情页不重复显示试用入口
     const mcpTemplates = DEFAULT_AGENT_TEMPLATES.filter((t) => resolveTemplateConnectMode(t) === "mcp");
-    assert.equal(mcpTemplates.length, 9);
-    assert.equal(g1.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`);
+    assert.equal(mcpTemplates.length, 10);
+    assert.equal(g1.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`);
     assert.equal(g1.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`);
 
     const gb1 = await owner.post("/api/v1/agents", { platform: "grok-build", name: "Grok Build macOS", id: "grok-build", id_is_default: true });
@@ -910,10 +910,10 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
     assert.equal(gb2.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-build-2`);
 
     const onb = await owner.get("/api/v1/agents/grok-bot-2/onboarding");
-    assert.equal(onb.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`);
+    assert.equal(onb.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot-2`);
     assert.equal(onb.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot-2`);
 
-    // 4) UI 渲染：创建弹窗不显示试用折叠块；详情页默认折叠展示试用地址及指引（中英文）；grok-build 已默认专属，详情页不重复显示试用折叠块
+    // 4) UI 渲染：默认已是专属地址时，创建弹窗与详情页都不重复显示试用折叠块
     setLocale("zh-CN", { persist: false, notify: false });
     const addModalHtml = renderAgentOnboardingSection({
       mcpOnboarding: onb.mcp_onboarding,
@@ -922,6 +922,8 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
       agentId: "grok-bot-2",
     });
     assert.equal(addModalHtml.includes("data-dedicated-mcp-trial"), false);
+    assert.ok(addModalHtml.includes("专属 MCP 服务地址"));
+    assert.ok(addModalHtml.includes(`${rt.url}/api/v1/mcp/agents/grok-bot-2`));
 
     const gbDrawerZhHtml = renderAgentOnboardingSection({
       mcpOnboarding: gb1.mcp_onboarding,
@@ -929,7 +931,7 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
       showDedicatedTrial: true,
       agentId: "grok-build",
     });
-    assert.equal(gbDrawerZhHtml.includes("data-dedicated-mcp-trial"), false, "grok-build 默认已是专属地址，不应重复展示试用折叠块");
+    assert.equal(gbDrawerZhHtml.includes("data-dedicated-mcp-trial"), false, "默认已是专属地址，不应重复展示试用折叠块");
     assert.ok(gbDrawerZhHtml.includes("专属 MCP 服务地址"));
     assert.ok(gbDrawerZhHtml.includes(`${rt.url}/api/v1/mcp/agents/grok-build`));
 
@@ -939,17 +941,15 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
       showDedicatedTrial: true,
       agentId: "grok-bot-2",
     });
-    assert.ok(drawerZhHtml.includes("data-dedicated-mcp-trial"));
-    assert.equal(drawerZhHtml.includes("data-dedicated-mcp-trial open"), false, "应默认折叠");
+    assert.equal(drawerZhHtml.includes("data-dedicated-mcp-trial"), false, "默认已是专属地址，详情页不应再折叠试用入口");
+    assert.ok(drawerZhHtml.includes("专属 MCP 服务地址"));
     assert.ok(drawerZhHtml.includes(`${rt.url}/api/v1/mcp/agents/grok-bot-2`));
-    assert.ok(drawerZhHtml.includes("a2a-grok-bot-2"));
-    assert.ok(drawerZhHtml.includes("已授权的 MCP 连接"));
 
     const gb1En = await owner.get("/api/v1/agents/grok-build/onboarding?lang=en");
     assert.equal(gb1En.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-build`);
     assert.equal(gb1En.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-build`);
     const onbEn = await owner.get("/api/v1/agents/grok-bot-2/onboarding?lang=en");
-    assert.equal(onbEn.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`);
+    assert.equal(onbEn.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot-2`);
     assert.equal(onbEn.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot-2`);
     setLocale("en", { persist: false, notify: false });
     const gbDrawerEnHtml = renderAgentOnboardingSection({
@@ -967,9 +967,9 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
       showDedicatedTrial: true,
       agentId: "grok-bot-2",
     });
-    assert.ok(drawerEnHtml.includes("Dedicated per-agent URL (beta)"));
-    assert.ok(drawerEnHtml.includes("a2a-grok-bot-2"));
-    assert.ok(drawerEnHtml.includes("Authorized MCP Connections"));
+    assert.equal(drawerEnHtml.includes("data-dedicated-mcp-trial"), false);
+    assert.ok(drawerEnHtml.includes("Dedicated MCP Server URL"));
+    assert.ok(drawerEnHtml.includes(`${rt.url}/api/v1/mcp/agents/grok-bot-2`));
     assert.equal(/[\u4e00-\u9fa5]/.test(drawerEnHtml), false, "英文 UI 片段不应残留中文");
     setLocale("zh-CN", { persist: false, notify: false });
   });

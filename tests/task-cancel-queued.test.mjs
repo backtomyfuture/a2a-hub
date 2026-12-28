@@ -150,7 +150,7 @@ test("端到端: 豆包(poll 云端节点)排队中任务取消后进入 cancele
     const owner = new GatewayClient(rt.url, { token: "owner_tok_cancel" });
     const doubaoCreated = await owner.post("/api/v1/agents", {
       id: "doubao",
-      platform: "doubao",
+      platform: "workbuddy",
       name: "豆包",
       role: "worker",
     });
@@ -285,7 +285,7 @@ test("端到端: POST /api/v1/threads/:contextId/cancel 原子取消扇出/协�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_thread" });
-    const a1 = await owner.post("/api/v1/agents", { id: "doubao", platform: "doubao", name: "豆包", role: "worker" });
+    const a1 = await owner.post("/api/v1/agents", { id: "doubao", platform: "workbuddy", name: "豆包", role: "worker" });
     const a2 = await owner.post("/api/v1/agents", { id: "qwen", platform: "qwen", name: "千问", role: "worker" });
     const l1 = await owner.post("/api/v1/agents", { id: "leader-a", platform: "muse", name: "总管A", role: "leader" });
     const l2 = await owner.post("/api/v1/agents", { id: "leader-b", platform: "muse", name: "总管B", role: "leader" });

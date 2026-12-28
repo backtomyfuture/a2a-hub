@@ -70,7 +70,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 
 ## 16 套云端 / 桌面端接入模板（单轨制）
 
-每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 9 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨（`grok-build` 默认直接下发专属 MCP 地址 `/api/v1/mcp/agents/:id`，其余 8 套保持通用 `/api/v1/mcp`）；其余 7 套不支持 MCP 的平台保留 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。
+每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 10 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨，并默认下发该助手专属 MCP 地址 `/api/v1/mcp/agents/:id`；其余 6 套不支持 MCP 的平台保留 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。外部控制端仍使用通用 `/api/v1/mcp`。
 
 | 模板 ID | 预设名称 | 角色 | 单轨协议 | 接入方式与默认节奏 | 典型定位 |
 | --- | --- | --- | --- | --- | --- |
@@ -80,12 +80,12 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `gemini` | Gemini（桌面端） | `worker` | `mcp`（配置片段优先） | MCP Scheduled Action 60 分钟 | 多模态分析与超大上下文检索（含 `list_mcp` 防弹窗规约） |
 | `amazon-quick` | Amazon Quick（云端 MCP） | `worker` | `mcp`（配置片段优先） | MCP Quick Flows 15 分钟 | Quick Flows 定时巡检与企业数据协作 |
 | `grok-bot` | Grok Bot（Webhook 门铃 + MCP） | `worker` | `mcp`（OAuth 优先） | Webhook 门铃唤醒 + MCP + 30 分钟兜底 | 实时联网搜索与 X/Web 舆情分析 |
-| `grok-build` | Grok Build 云端电脑（Webhook + MCP） | `worker` | `mcp`（OAuth · 默认专属路径） | Webhook 门铃唤醒 + 专属 MCP + 60 分钟可选兜底 | 托管 macOS / Windows / Linux 隔离沙箱（编译测试、提 PR、Computer Use） |
+| `grok-build` | Grok Build 云端电脑（Webhook + MCP） | `worker` | `mcp`（OAuth 优先） | Webhook 门铃唤醒 + MCP + 60 分钟可选兜底 | 托管 macOS / Windows / Linux 隔离沙箱（编译测试、提 PR、Computer Use） |
 | `instinct` | Instinct（MCP 助手） | `worker` | `mcp`（OAuth 优先） | MCP 定时 5 分钟 | Instinct AI 助手，通过 MCP + OAuth 接入中台协同 |
 | `today` | Today AI（云端 MCP） | `worker` | `mcp`（OAuth 优先） | MCP 定时 15 分钟 | Today AI 云端 Agent，自定义 MCP + OAuth 接入巡检 |
 | `chatgpt-dot` | ChatGPT Dots（云端 MCP · 实时事件） | `worker` | `mcp`（OAuth 优先） | MCP Events（`inbox.task_ready`）+ 60 分钟低频保活兜底 | OpenAI ChatGPT Dot 云端主动型 Agent，零手工 Webhook 实时接单 |
 | `workbuddy` | WorkBuddy（云端定时版） | `worker` | `http` | HTTP 定时 10 分钟（新沙箱请求头） | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
-| `doubao` | 豆包（飞书群门铃） | `worker` | `http` | 飞书多维表格 Webhook → 群消息唤醒 + 60 分钟兜底 | 中文长文写作、资料总结与创意策划 |
+| `doubao` | 豆包（飞书群门铃 + MCP） | `worker` | `mcp`（OAuth 优先） | 飞书多维表格 Webhook → 群消息唤醒 + MCP 取单 + 60 分钟兜底 | 中文长文写作、资料总结与创意策划 |
 | `xiaodou` | 小豆（豆包工作沙箱） | `worker` | `http` | `ah` CLI + `ensure.sh` + 60 分钟定时 | 豆包工作 Linux 沙箱小时级定时接单 |
 | `lingguang` | 灵光（蚂蚁 Agent） | `worker` | `http` | HTTP 定时 60 分钟 | 中文资料整理与结构化总结 |
 | `qwen` | 千问 Go（小时级定时） | `worker` | `http` | HTTP 定时 60 分钟 | 结构化数据分析、文档翻译与代码辅助 |

@@ -616,7 +616,17 @@ export function renderResultStep(res) {
       </div>
       ${
         res.webhookPending
-          ? `<div class="muted card" style="padding:8px 12px;font-size:12px;background:var(--bg)">${tr("提示：尚未填写 Webhook 门铃地址。先把下方说明发给对方拿到 POST to / key，再点开该助手详情的「高级连接与运行设置」补填即可启用即时唤醒（补填前可先靠定时兜底接单）。", "Note: Webhook URL is not set yet. Send the guide below to obtain the POST URL / key, then fill it in under Agent Details → Advanced Connection & Runtime to enable instant wake (polling fallback works in the meantime).")}</div>`
+          ? `<div class="muted card" style="padding:8px 12px;font-size:12px;background:var(--bg)">${
+              res.platform === "doubao"
+                ? tr(
+                    "提示：尚未填写飞书多维表格「接收 Webhook」网址。把下方 MCP 说明发给豆包完成接入，再点开该助手详情的「高级连接与运行设置」补填该网址，即可让群消息即时唤醒（补填前可先靠 60 分钟兜底接单）。",
+                    "Note: The Feishu Base webhook URL is not set yet. Send the MCP guide below to Doubao, then fill the URL under Agent Details → Advanced Connection & Runtime so group messages can wake it (the 60-minute fallback works in the meantime)."
+                  )
+                : tr(
+                    "提示：尚未填写 Webhook 门铃地址。先把下方说明发给对方拿到 POST to / key，再点开该助手详情的「高级连接与运行设置」补填即可启用即时唤醒（补填前可先靠定时兜底接单）。",
+                    "Note: Webhook URL is not set yet. Send the guide below to obtain the POST URL / key, then fill it in under Agent Details → Advanced Connection & Runtime to enable instant wake (polling fallback works in the meantime)."
+                  )
+            }</div>`
           : ""
       }
       ${

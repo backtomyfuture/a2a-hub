@@ -80,12 +80,12 @@ async function withHub(fn) {
   }
 }
 
-test("1. grok-build 多实例专属 MCP URL 与存量模板通用入口不变（含 OAuth PRM 实探、UI 引导、老快照升级与图标）", async () => {
+test("1. MCP Agent 默认专属 MCP URL 与 grok-build 多实例隔离（含 OAuth PRM 实探、UI 引导、老快照升级与图标）", async () => {
   await withHub(async ({ rt, owner }) => {
     // 1) 模板注册与双语元数据
     const tplZhRes = await owner.get("/api/v1/templates");
     const tplEnRes = await owner.get("/api/v1/templates?lang=en");
-    assert.equal(tplZhRes.templates.length, 16, "应包含 16 套单轨内置模板（9 MCP + 7 HTTP/CLI）");
+    assert.equal(tplZhRes.templates.length, 16, "应包含 16 套单轨内置模板（10 MCP + 6 HTTP/CLI）");
     assert.equal(tplEnRes.templates.length, 16);
 
     const gbZh = tplZhRes.templates.find((t) => t.id === "grok-build");
@@ -109,7 +109,7 @@ test("1. grok-build 多实例专属 MCP URL 与存量模板通用入口不变（
       assertNoHan(gbEn[field], `grok-build EN meta.${field}`);
     }
 
-    // 2) 先建存量 grok-bot 与 generic，验证通用入口不受影响
+    // 2) 先建 grok-bot 与 generic，验证所有 MCP Agent 默认专属入口；控制端仍走通用入口
     const grokBot = await owner.post("/api/v1/agents", {
       platform: "grok-bot",
       name: "Grok Bot",
@@ -120,10 +120,10 @@ test("1. grok-build 多实例专属 MCP URL 与存量模板通用入口不变（
       name: "Generic MCP",
       id: "generic-1",
     });
-    assert.equal(grokBot.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`, "存量 grok-bot 默认 mcp_url 必须保持通用入口");
+    assert.equal(grokBot.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`, "grok-bot 默认 mcp_url 必须是专属入口");
     assert.equal(grokBot.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`);
-    assert.equal(genericAg.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`, "存量 generic 默认 mcp_url 必须保持通用入口");
-    assert.equal((await owner.get("/api/v1/agents/grok-bot/onboarding")).mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`);
+    assert.equal(genericAg.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/generic-1`, "generic 默认 mcp_url 必须是专属入口");
+    assert.equal((await owner.get("/api/v1/agents/grok-bot/onboarding")).mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`);
     assert.equal((await owner.get("/api/v1/admin/controllers")).mcp_url, `${rt.url}/api/v1/mcp`);
 
     for (const legacyId of LEGACY_MCP_IDS) {
@@ -134,7 +134,7 @@ test("1. grok-build 多实例专属 MCP URL 与存量模板通用入口不变（
         agent: { id: `legacy-${legacyId}`, name: tpl.default_name || legacyId, role: tpl.role, platform: legacyId },
         template: tpl,
       });
-      assert.equal(onb.mcp_url, "https://hub.example.test/api/v1/mcp", `存量模板 ${legacyId} 通用入口不可被改坏`);
+      assert.equal(onb.mcp_url, `https://hub.example.test/api/v1/mcp/agents/legacy-${legacyId}`, `存量模板 ${legacyId} 默认应下发专属入口`);
       assert.equal(onb.agent_mcp_url, `https://hub.example.test/api/v1/mcp/agents/legacy-${legacyId}`);
     }
 
@@ -204,7 +204,7 @@ test("1. grok-build 多实例专属 MCP URL 与存量模板通用入口不变（
       assert.equal(prm.resource, `${rt.url}/api/v1/mcp/agents/${id}`);
     }
 
-    // 5) 控制台接入 UI：grok-build 创建结果页直接展示专属地址；存量 grok-bot 仍展示通用地址
+    // 5) 控制台接入 UI：MCP Agent 创建结果页直接展示专属地址
     setLocale("zh-CN", { persist: false, notify: false });
     const gbCreateHtml = renderResultStep({
       kind: "agent",
@@ -243,8 +243,8 @@ test("1. grok-build 多实例专属 MCP URL 与存量模板通用入口不变（
       copyText: grokBot.onboarding_prompt,
       mcpOnboarding: grokBot.mcp_onboarding,
     });
-    assert.ok(botCreateHtml.includes(`${rt.url}/api/v1/mcp`));
-    assert.equal(botCreateHtml.includes("/api/v1/mcp/agents/grok-bot"), false, "存量 grok-bot 创建结果页不应改切专属地址");
+    assert.ok(botCreateHtml.includes(`${rt.url}/api/v1/mcp/agents/grok-bot`));
+    assert.equal(botCreateHtml.includes("data-dedicated-mcp-trial"), false, "默认已是专属地址时，创建结果页不应再折叠试用入口");
 
     // 6) 老快照升级自动补齐 grok-build，且自定义实例名仍命中品牌图标而非退回默认机器人图标
     const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-gb-upgrade-"));
