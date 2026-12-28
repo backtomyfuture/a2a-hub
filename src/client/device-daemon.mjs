@@ -1480,27 +1480,29 @@ export class DeviceDaemon {
   }
 
   _getCachedCliVersion(resolvedBin) {
-    const key = this._cliVersionCacheKey(resolvedBin);
-    return key ? (this._cliVersionCache.get(key) || "") : "";
+    const cached = this._cliVersionCache.get(resolvedBin);
+    return cached && cached.key === this._cliVersionCacheKey(resolvedBin) ? cached.version : "";
   }
 
   async _probeAndCacheCliVersion(resolvedBin, { cliEnv = null, signal = null } = {}) {
     if (!resolvedBin) return "";
     const cacheKey = this._cliVersionCacheKey(resolvedBin);
-    if (cacheKey && this._cliVersionCache.has(cacheKey)) {
-      return this._cliVersionCache.get(cacheKey);
-    }
-    let probed = "";
-    try {
-      probed = String(
-        (await this.probeCliVersionFn(resolvedBin, { env: cliEnv || this._effectiveCliEnv(), signal })) || ""
-      ).trim();
-    } catch {
-      probed = "";
-    }
-    // 严禁缓存取消、失败或空结果，避免瞬态故障永久禁用原生能力。
-    if (probed && !signal?.aborted && cacheKey) {
-      this._cliVersionCache.set(cacheKey, probed);
+    const cached = this._cliVersionCache.get(resolvedBin);
+    if (cached?.key === cacheKey) return cached.version || cached.pending;
+    // 启动探测与首单可能并发，只启动一次 --version。同步读取方只看已完成的版本。
+    const pending = Promise.resolve()
+      .then(() => this.probeCliVersionFn(resolvedBin, { env: cliEnv || this._effectiveCliEnv(), signal }))
+      .then(value => String(value || "").trim())
+      .catch(() => "");
+    const entry = { key: cacheKey, version: "", pending };
+    this._cliVersionCache.set(resolvedBin, entry);
+    const probed = await pending;
+    if (this._cliVersionCache.get(resolvedBin) !== entry) return "";
+    if (probed && !signal?.aborted) {
+      entry.version = probed;
+      entry.pending = null;
+    } else {
+      this._cliVersionCache.delete(resolvedBin);
     }
     return probed;
   }
@@ -3737,13 +3739,23 @@ export class DeviceDaemon {
     const effectiveResumeCmd = worker.resume_command || cliSpec?.resumeCommand || "";
     const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
     const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
-    const codexSupport = !isT3 && specKey === "codex"
-      ? this._evaluateCodexAppServerSupport(worker, { cliSpec, cliEnv, activeTpl: worker.command })
+    const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };
+    let codexSupport = !isT3 && specKey === "codex"
+      ? this._evaluateCodexAppServerSupport(worker, supportOpts)
       : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
-    const codexAppServerReady = Boolean(codexSupport.ready);
-    const claudeSupport = !isT3 && specKey === "claude"
-      ? this._evaluateClaudeStreamSupport(worker, { cliSpec, cliEnv, activeTpl: worker.command })
+    let claudeSupport = !isT3 && specKey === "claude"
+      ? this._evaluateClaudeStreamSupport(worker, supportOpts)
       : { ready: false, reason: "not_claude", eligibility: null, binPath: "", version: "" };
+    // 只在派单时补齐启动中或本机升级失效的版本，周期巡检不启动 CLI。
+    const support = specKey === "codex" ? codexSupport : claudeSupport;
+    if (support.reason === "cli_version_unknown" && !support.version && support.binPath &&
+        (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn) &&
+        (this._running || this._cliVersionCache.has(support.binPath))) {
+      await this._probeAndCacheCliVersion(support.binPath, { cliEnv, signal: this._taskAbort.signal });
+      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(worker, supportOpts);
+      else claudeSupport = this._evaluateClaudeStreamSupport(worker, supportOpts);
+    }
+    const codexAppServerReady = Boolean(codexSupport.ready);
     const claudeStreamReady = Boolean(claudeSupport.ready);
     let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady || claudeStreamReady);
     const coldBaseSteerMode = resolveWorkerSteerMode({
@@ -5420,7 +5432,10 @@ export class DeviceDaemon {
           runnerOpts: coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : null,
           signal: runSignal,
           steerMode: coldActualSteerMode,
-          confirmReplayGuard: guardCheckedInWarm ? null : runReplayGuardOnce,
+          // 预检已确认但尚未发业务就降级，先用幂等确认把 Hub 路由切回本轮冷执行。
+          confirmReplayGuard: guardCheckedInWarm && replayGuardArmed
+            ? () => confirmReplayGuard({ forceCheck: true })
+            : runReplayGuardOnce,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },

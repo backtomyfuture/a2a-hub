@@ -40,7 +40,7 @@ import { TASK_SUMMARY_SELECT_COLS } from "../src/store/serialize.mjs";
 import { api as webApi } from "../src/web/api.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../src/web/components/workflow-actions.js";
 import { store as webStore } from "../src/web/state.js";
-import { explainFailureVM } from "../src/web/thread-view-model.js";
+import { explainFailureVM, resolveTaskFailureInfo } from "../src/web/thread-view-model.js";
 import { setLocale } from "../src/web/i18n.js";
 
 const AH_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "ah.mjs");
@@ -1146,12 +1146,16 @@ test("#255 PR5 合法审批、补充输入、主动纠偏、新旧混跑与普�
       assert.equal(zhVm.code, "replay_guard_lease_expired");
       assert.ok(zhVm.summary.includes("连接中断，任务可能已执行。请先核对结果，再决定是否重试"));
       assert.ok(zhVm.suggestion.includes("不保证外部操作仅执行一次"));
+      const guarded = { state: "failed", failure: { error_class: "provider_error", may_have_executed: true } };
+      assert.match(resolveTaskFailureInfo(guarded).suggestion, /先核对结果/);
 
       setLocale("en", { persist: false, notify: false });
       const enVm = explainFailureVM(REPLAY_GUARD_LEASE_EXPIRED_ERROR);
       assert.equal(enVm.code, "replay_guard_lease_expired");
       assert.match(enVm.summary, /may have already executed/i);
       assert.match(enVm.suggestion, /exactly-once.*not guaranteed/i);
+      assert.match(resolveTaskFailureInfo(guarded).suggestion, /Check the outcome/);
+      assert.match(resolveTaskFailureInfo({ state: "failed", receipt: { meta: { may_have_executed: true } } }).suggestion, /Check the outcome/);
       setLocale("zh-CN", { persist: false, notify: false });
 
       assert.match(localizeHubSystemText(REPLAY_GUARD_LEASE_EXPIRED_ERROR, "en"), /may have already executed/i);

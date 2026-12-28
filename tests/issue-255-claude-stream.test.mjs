@@ -1614,6 +1614,64 @@ test("PR7.9 receipt_schema（structured_output 优先）、worktree、--resume�
   }
 });
 
+test("首单共享启动版本探测，就地升级后按需重探，发送前降级立即同步实际路由", async () => {
+  const tmp = mkTmp();
+  const logFile = path.join(tmp, "calls.jsonl");
+  const bin = writeFakeClaudeBin(path.join(tmp, "bin"), makeScriptedClaudeSource({ logFile }));
+  const ctx = await startTempHubAndDaemon({ tmpDir: tmp, worker: makeBuiltinClaudeWorker(bin), logFile });
+  const { daemon, client, owner, rt, devId } = ctx;
+  const dispatch = async () => {
+    const task = (await owner.dispatchTask({ to: devId + "--claude", input_text: "test" })).tasks[0];
+    return (await client.claimTask(task.id, { leaseSec: 120 })).task;
+  };
+  try {
+    daemon.heartbeatIntervalMs = 60_000;
+    await daemon.syncNow();
+    const first = await dispatch();
+    const probe = daemon.probeCliVersionFn;
+    const gate = Promise.withResolvers();
+    daemon.probeCliVersionFn = async (...args) => {
+      await gate.promise;
+      return probe(...args);
+    };
+    const refresh = daemon.refreshCapabilities({ reason: "startup" });
+    const firstExec = daemon.executeTask(first);
+    gate.resolve();
+    await Promise.all([refresh, firstExec]);
+    assert.equal(rt.store.getTask(first.id).progress.execution_mode, "claude_stream");
+    const probes = () => readJsonLines(logFile).filter(e => e.kind === "version").length;
+    assert.equal(probes(), 1);
+    fs.appendFileSync(bin, process.platform === "win32" ? "\r\n" : "\n");
+    await daemon.refreshCapabilities({ reason: "periodic" });
+    assert.equal(probes(), 1);
+    const second = await dispatch();
+    await daemon.executeTask(second);
+    assert.equal(probes(), 2);
+    assert.equal(rt.store.getTask(second.id).progress.execution_mode, "claude_stream");
+
+    daemon.claudeStreamTransportFactory = opts => ({
+      mode: "claude_stream", steerMode: "native",
+      async start(ctrl) {
+        await opts.confirmReplayGuard();
+        ctrl.transitionModeBeforeSend("cold_cli", "restart", "fallback_to_cold");
+        throw Object.assign(new Error("spawn failed"), { preSendFallback: true });
+      },
+      interrupt() {},
+    });
+    const third = await dispatch();
+    await daemon.executeTask(third);
+    const done = rt.store.getTask(third.id);
+    assert.equal(done.receipt?.text, "COLD_OK");
+    assert.equal(done.progress.execution_mode, "cold_cli");
+    assert.equal(done.progress.actual_steer_mode, "restart");
+    assert.equal(readJsonLines(logFile).filter(e => e.kind === "cold_spawn").length, 1);
+  } finally {
+    await daemon.stop({ graceMs: 200 });
+    await rt.stop();
+    cleanupDirs([tmp]);
+  }
+});
+
 test("PR7.10 AH_NATIVE_CLAUDE 热开关独立于 Codex、0->1 补探升格、mock runner 不误调真实 CLI、旧 Hub/低版本降级与双任务并发隔离", async () => {
   const tmp = mkTmp();
   let rt = null;
@@ -2253,7 +2311,8 @@ test("PR7.14 [P1-5 + P1-6 + P2-3] mock runner 门控、默认关闭摘录仍计�
       logger: silentLogger,
     });
     await mockDaemon.syncNow();
-    mockDaemon._cliVersionCache.set(mockDaemon._cliVersionCacheKey(claudeMock), "2.1.358 (Claude Code)");
+    mockDaemon._cliVersionCache.set(claudeMock, { key: mockDaemon._cliVersionCacheKey(claudeMock), version: "2.1.358 (Claude Code)" });
+    assert.equal(mockDaemon._getCachedCliVersion(claudeMock), "2.1.358 (Claude Code)");
     const evalRes = mockDaemon._evaluateClaudeStreamSupport(mockWorker);
     assert.equal(evalRes.ready, false);
     assert.equal(evalRes.reason, "custom_runner");
