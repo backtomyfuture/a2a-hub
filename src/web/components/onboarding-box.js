@@ -69,7 +69,7 @@ export function renderAgentOnboardingSection({
   const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
   const rawAgentMcpUrl = isMcp ? String(mcpOnboarding?.agent_mcp_url || "").trim() : "";
   const isDedicatedDefault = Boolean(cleanMcpUrl && rawAgentMcpUrl && rawAgentMcpUrl === cleanMcpUrl);
-  // 若默认 mcp_url 已是专属地址（如 grok-build），不再重复展示折叠的试用入口。
+  // 若默认 mcp_url 已是专属地址，不再重复展示折叠的试用入口。
   const agentMcpUrl = isMcp && showDedicatedTrial && rawAgentMcpUrl && !isDedicatedDefault ? rawAgentMcpUrl : "";
   const isLeader = role === "leader";
   const isDot = String(platform || "").trim().toLowerCase() === "chatgpt-dot";

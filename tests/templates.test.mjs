@@ -12,10 +12,10 @@ import {
   resolveTemplateConnectMode,
 } from "../src/templates/index.mjs";
 
-const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"];
-const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
+const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "doubao"];
+const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "xiaodou", "lingguang", "qwen", "generic-http"];
 
-test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
+test("Template Library: 16 套单轨模板契约、10 套纯 MCP 与 6 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
@@ -32,12 +32,12 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "mcp").map((t) => t.id),
       MCP_TEMPLATE_IDS,
-      "9 套纯 MCP 模板应准确声明 connect_mode=mcp"
+      "10 套纯 MCP 模板应准确声明 connect_mode=mcp"
     );
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),
       HTTP_TEMPLATE_IDS,
-      "7 套 HTTP/CLI 模板应准确声明 connect_mode=http"
+      "6 套 HTTP/CLI 模板应准确声明 connect_mode=http"
     );
 
     for (const tpl of DEFAULT_AGENT_TEMPLATES) {
@@ -81,11 +81,8 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
         assert.equal(mcp.connect_mode, "mcp");
         assert.equal(mcp.preferred_connect, undefined);
         assert.equal(mcp.mcp_prompt, prompt);
-        const expectedMcpUrl =
-          tpl.id === "grok-build"
-            ? `https://hub.example.test/api/v1/mcp/agents/${agent.id}`
-            : "https://hub.example.test/api/v1/mcp";
-        assert.equal(mcp.mcp_url, expectedMcpUrl, `${tpl.id} 默认 mcp_url 应符合单模板专属策略`);
+        const expectedMcpUrl = `https://hub.example.test/api/v1/mcp/agents/${agent.id}`;
+        assert.equal(mcp.mcp_url, expectedMcpUrl, `${tpl.id} 默认 mcp_url 应为该助手专属地址`);
         assert.equal(mcp.agent_mcp_url, `https://hub.example.test/api/v1/mcp/agents/${agent.id}`);
         assert.equal(mcp.http_json, undefined);
         assert.equal(mcp.mcp_url_with_token, undefined);
@@ -97,6 +94,7 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
     const doubaoTpl = loaded.find((t) => t.id === "doubao");
     assert.equal(doubaoTpl.transport, "webhook");
     assert.equal(doubaoTpl.poll_interval_min, 60);
+    assert.equal(doubaoTpl.connect_mode, "mcp");
     const doubaoBellPrompt = buildAgentOnboardingPrompt({
       hubUrl: "https://hub.example.test",
       agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "webhook", poll_interval_min: 60 },
@@ -104,6 +102,10 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
     });
     assert.ok(doubaoBellPrompt.includes("飞书群"));
     assert.ok(doubaoBellPrompt.includes("门铃"));
+    assert.ok(doubaoBellPrompt.includes("a2a_register"));
+    assert.ok(doubaoBellPrompt.includes("a2a_poll_inbox"));
+    assert.equal(doubaoBellPrompt.includes("tok_doubao"), false);
+    assert.equal(/\bcurl\b/i.test(doubaoBellPrompt), false);
     assert.equal(doubaoBellPrompt.includes("HMAC-SHA256"), false);
 
     // 平台专属 MCP 特征校验
@@ -257,7 +259,7 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
       agent: { id: "instinct", name: "Instinct", role: "worker", platform: "instinct" },
     });
     assert.equal(instinctOnboarding.connect_mode, "mcp");
-    assert.equal(instinctOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp");
+    assert.equal(instinctOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp/agents/instinct");
     assert.equal(instinctOnboarding.auth_style, undefined);
 
     const todayPrompt = buildAgentOnboardingPrompt({
@@ -275,7 +277,7 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
       agent: { id: "today", name: "Today AI", role: "worker", platform: "today" },
     });
     assert.equal(todayOnboarding.connect_mode, "mcp");
-    assert.equal(todayOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp");
+    assert.equal(todayOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp/agents/today");
     assert.equal(todayOnboarding.auth_style, undefined);
 
     // AutoClaw 切为 Worker 时，开场白不得自称「常驻总管」

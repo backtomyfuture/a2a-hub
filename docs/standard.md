@@ -42,7 +42,7 @@
   - `POST /oauth/revoke`（RFC 7009 令牌撤销，按哈希吊销授权并在关联 OAuth 控制端无剩余活跃授权时联动撤销控制端）
   - 401 发现挑战与专属身份强匹配：`WWW-Authenticate`（`resource_metadata` 精确指向同路径元数据，失效/过期/非 OAuth 令牌追加 `error="invalid_token"`）仅在 MCP 端点返回；访问专属 `/api/v1/mcp/agents/:agent_id` 时有效 OAuth Token 必须满足 `actor.kind === "agent" && actor.id === agent_id`，否则返回 `403 mcp_agent_mismatch`（不查目标存在性、无业务副作用）。通用入口与同身份专属入口可共用同一份有效凭据。
   - `/api/v1/mcp*` 与 OAuth 边界：`ah_oa_` 及所有鉴权均不接受 `?token=`；OAuth Access Token 在路由层纵深隔离仅放行 `/api/v1/mcp`、合法 `/api/v1/mcp/agents/:agent_id` 与 `/api/v1/files*`（其余 `/api/*` 返回 `403 oauth_scope_forbidden`）。`/api/v1/mcp` 已下线静态控制端 Token、Owner Token 与 `ah mcp` stdio 桥接。
-  - 分期策略与验证限制：当前阶段仅 `grok-build` 默认将 `mcp_url` 设为专属 `/api/v1/mcp/agents/:agent_id`（并在控制台跳过重复的折叠试用入口），既有 8 套 MCP 模板保留通用 `/api/v1/mcp` 不变、不全量切换、不重写提示词、不加全局开关；服务端在 `mcp_onboarding` 中为合法独立/云端 MCP 助手轻量附加 `agent_mcp_url`，供机主在助手详情现有 MCP 区域折叠展开试用。创建助手时拒绝 `.` / `..` 与系统保留字，空 `id` 或前端自动预填的模板默认代号（`id_is_default: true`）顺延 `-2`/`-3`，手输冲突原样 `409`。跨客户端 URL 索引去重、`resource` 携带差异与并发刷新仍需真实客户端实机验证。
+  - 默认入口：所有 MCP Agent 默认将 `mcp_url` 设为专属 `/api/v1/mcp/agents/:agent_id`（控制台跳过重复的折叠试用入口）；外部控制端继续使用通用 `/api/v1/mcp`。通用入口仍接受已授权 Agent 的同一份凭据，便于存量连接继续工作。创建助手时拒绝 `.` / `..` 与系统保留字，空 `id` 或前端自动预填的模板默认代号（`id_is_default: true`）顺延 `-2`/`-3`，手输冲突原样 `409`。跨客户端 URL 索引去重、`resource` 携带差异与并发刷新仍需真实客户端实机验证。
   - 边界隔离：OAuth 2.1 授权仅用于外部 MCP 客户端接入认证，与 A2A 八态任务 `auth-required`（机主审批高危操作，`from_node === "owner"`）完全分离。
 - **认证与控制台状态**：
   - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`（控制台使用 `HttpOnly; SameSite=Lax` 的 `ah_session` Cookie 或本机一次性 `?login=` 码登录，不提供 `?token=` 直登）

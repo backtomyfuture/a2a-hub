@@ -99,7 +99,7 @@ Railway IaC 配置见 [`.railway/railway.ts`](.railway/railway.ts)（保留 `/da
 
 ### 2. 接入外部 AI 助手（MCP OAuth 2.1）
 
-将干净的 MCP 地址 `https://<HUB_HOST>/api/v1/mcp` 填入 **Claude Code**、**Cursor**、**Gemini 桌面端** 等支持 OAuth 的客户端：
+独立 / 云端 MCP 助手请使用控制台给出的专属地址 `https://<HUB_HOST>/api/v1/mcp/agents/<助手代号>`。若只是让 **Claude Code**、**Cursor** 等客户端临时指挥中台，填入通用地址 `https://<HUB_HOST>/api/v1/mcp`：
 
 ```sh
 claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
@@ -128,7 +128,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 ## 核心能力
 
 - **28+ 本机 CLI 自动发现**：覆盖 Claude Code、Codex、Gemini、Cursor、OpenCode、Copilot、Amp、Droid、Grok、Qwen、Kimi 等，默认 `maxConcurrent = 4` 真并发池 + 同 `(context_id, worker_key)` 串行 `--resume` 续接。详见 [`docs/ecosystem.md`](docs/ecosystem.md)。
-- **16 套云端与桌面端单轨预设**：9 套纯 MCP 预设 + 7 套 HTTP/CLI 预设，创建即直出唯一接法与激活提示词。
+- **16 套云端与桌面端单轨预设**：10 套纯 MCP 预设 + 6 套 HTTP/CLI 预设，创建即直出唯一接法与激活提示词。
 - **19 个原生 MCP 工具 + 附件全链路**：Streamable HTTP + OAuth 2.1 PKCE、角色分级过滤、`outputSchema` 出门校验、多 Leader 水位隔离与 `hub://files/<id>` 附件中转。详见 [`docs/mcp.md`](docs/mcp.md)。
 - **零 Token 定时任务**：支持中台定时派发多步协作流，以及外部脚本/Bot 打卡上报（`ah schedule run` / `POST /api/v1/schedules/<id>/runs`），仅失败或漏报时告警。
 - **严格安全边界**：指令与数据彻底分离（请求夹带 `command`/`cwd`/`env` 直接返回 `HTTP 400`）；工作区白名单 `realpath` 防逃逸；高危 `auth-required` 仅机主本人可放行。详见 [`SECURITY.md`](SECURITY.md)。

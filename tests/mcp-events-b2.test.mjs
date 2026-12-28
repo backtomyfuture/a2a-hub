@@ -606,7 +606,7 @@ test("chatgpt-dot 与 generic MCP 模板契约: 精简围绕 MCP Events 保活�
     token: "ah_ag_never_leak",
   });
   assert.equal(onboarding.connect_mode, "mcp");
-  assert.equal(onboarding.mcp_url, "https://ahub.up.railway.app/api/v1/mcp");
+  assert.equal(onboarding.mcp_url, "https://ahub.up.railway.app/api/v1/mcp/agents/dot");
 
   const extractRuleBlock = (text) => {
     const startMarker = "\n【执行规则开始】\n";

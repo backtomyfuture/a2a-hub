@@ -428,6 +428,10 @@ test("templates: all 16 built-in templates produce clean English metadata & onbo
       assertNoHan(tpl.webhook_key_placeholder, "doubao webhook_key_placeholder");
       assert.equal(tpl.transport, "webhook");
       assert.ok(prompt.includes("Feishu group"));
+      assert.ok(prompt.includes("a2a_register"));
+      assert.ok(prompt.includes("a2a_poll_inbox"));
+      assert.equal(prompt.includes(token), false);
+      assert.equal(/\bcurl\b/i.test(prompt), false);
       assert.equal(prompt.includes("HMAC-SHA256"), false);
     }
 

@@ -447,9 +447,7 @@ export function buildAgentMcpPrompt({
   ].join("\n");
 }
 
-// 仅 grok-build 默认直接下发专属 MCP 入口避免多实例 OAuth 串号；既有 8 套 MCP 模板维持通用入口不变。
-const DEDICATED_MCP_DEFAULT_TEMPLATE_IDS = new Set(["grok-build"]);
-
+// MCP Agent 默认下发专属入口，避免同账号多助手 OAuth 串号；无合法 Agent ID 时回退通用入口。
 export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "" }) {
   const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const tpl = template || {};
@@ -461,11 +459,7 @@ export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "
     agent?.kind !== "controller" &&
     isValidAgentId(agent?.id);
   const agentMcpUrl = canUseDedicated ? buildAgentMcpUrl(baseUrl, agent.id) : "";
-  const templateId = String(tpl?.id || agent?.platform || "").trim().toLowerCase();
-  const mcpUrl =
-    agentMcpUrl && DEDICATED_MCP_DEFAULT_TEMPLATE_IDS.has(templateId)
-      ? agentMcpUrl
-      : `${baseUrl}/api/v1/mcp`;
+  const mcpUrl = agentMcpUrl || `${baseUrl}/api/v1/mcp`;
 
   return {
     connect_mode: connectMode,

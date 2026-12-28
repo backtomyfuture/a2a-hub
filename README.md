@@ -99,7 +99,7 @@ Railway IaC config is in [`.railway/railway.ts`](.railway/railway.ts) (keeps `/d
 
 ### 2. Connect Your AI Tools (MCP OAuth 2.1)
 
-Point **Claude Code**, **Cursor**, **Gemini Desktop**, or any OAuth-capable MCP client at `https://<HUB_HOST>/api/v1/mcp`:
+Standalone and cloud MCP agents use the dedicated URL shown in the console: `https://<HUB_HOST>/api/v1/mcp/agents/<AGENT_ID>`. To let **Claude Code**, **Cursor**, or another client control the Hub temporarily, point it at the shared endpoint `https://<HUB_HOST>/api/v1/mcp`:
 
 ```sh
 claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
@@ -127,7 +127,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 ## Core Capabilities
 
 - **28+ Auto-Discovered Local CLIs**: Claude Code, Codex, Gemini, Cursor, OpenCode, Copilot, Amp, Droid, Grok, Qwen, Kimi, and more with a real concurrency pool (`maxConcurrent = 4` default) and per-`(context_id, worker_key)` `--resume` serialization. See [`docs/ecosystem.md`](docs/ecosystem.md).
-- **16 Cloud & Desktop Presets**: 9 pure-MCP presets and 7 HTTP/CLI presets with single-track onboarding prompts.
+- **16 Cloud & Desktop Presets**: 10 pure-MCP presets and 6 HTTP/CLI presets with single-track onboarding prompts.
 - **19 Native MCP Tools + Attachments**: Role-filtered Streamable HTTP MCP with OAuth 2.1 PKCE, strict `outputSchema` validation, multi-leader watermark isolation, and `hub://files/<id>` end-to-end file attachments. See [`docs/mcp.md`](docs/mcp.md).
 - **Zero-Token Scheduled Tasks**: Run recurring Hub-dispatched workflows or report external cron/bot runs (`ah schedule run` / `POST /api/v1/schedules/<id>/runs`) with failure/miss alerts.
 - **Strict Security Boundaries**: Command/data separation rejects `command`/`cwd`/`env` injection (`HTTP 400`); workspace sandboxing enforces `realpath` containment; `auth-required` tasks require verified owner approval before execution. See [`SECURITY.md`](SECURITY.md).

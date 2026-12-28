@@ -220,7 +220,7 @@ test("1. 通用入口兼容、专属路径共用网关、401 发现与 OAuth-onl
     assert.equal(badTok.status, 401);
     assert.match(String(badTok.headers["www-authenticate"] || ""), /error="invalid_token"/);
     assert.equal((await rawHttpRequest(rt.url, dedicatedPath(AGENT_A.id), { method: "POST", headers: { Authorization: `Bearer ${OWNER_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize" }) })).status, 401);
-    const created = await owner.post("/api/v1/agents", { id: "http-static", name: "静态助手", role: "worker", platform: "doubao" });
+    const created = await owner.post("/api/v1/agents", { id: "http-static", name: "静态助手", role: "worker", platform: "generic-http" });
     if (created.token) assert.equal((await mcpRpc(rt.url, dedicatedPath("http-static"), created.token, { jsonrpc: "2.0", id: 6, method: "initialize" })).status, 401);
 
     const queryTok = await rawHttpRequest(rt.url, `${dedicatedPath(AGENT_A.id)}?token=${encodeURIComponent(genericAgent.tokens.access_token)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "initialize" }) });
@@ -514,13 +514,13 @@ test("9. 多标签页授权可乱序完成，CSRF 与授权码禁止重放", asy
   });
 });
 
-test("10. 模板默认仍走通用 MCP，详情可复制专属试用地址", async () => {
+test("10. MCP Agent 默认走专属地址，控制端仍用通用入口", async () => {
   await withHub(async ({ rt, owner }) => {
     await seedAgents(owner);
     const created = await owner.post("/api/v1/agents", { id: "trial-agent", name: "试用助手", role: "worker", platform: "generic" });
-    assert.equal(created.mcp_onboarding?.mcp_url, `${rt.url}/api/v1/mcp`);
+    assert.equal(created.mcp_onboarding?.mcp_url, `${rt.url}/api/v1/mcp/agents/trial-agent`);
     const onboarding = await owner.get("/api/v1/agents/trial-agent/onboarding");
-    assert.equal(onboarding.mcp_onboarding?.mcp_url, `${rt.url}/api/v1/mcp`);
+    assert.equal(onboarding.mcp_onboarding?.mcp_url, `${rt.url}/api/v1/mcp/agents/trial-agent`);
     assert.equal(jsonHasDedicatedUrl(onboarding, rt.url, "trial-agent") || jsonHasDedicatedUrl(await owner.get("/api/v1/agents/trial-agent"), rt.url, "trial-agent"), true, "助手详情或接入引导应提供可复制的专属 MCP 地址");
     assert.equal((await owner.get("/api/v1/admin/controllers")).mcp_url, `${rt.url}/api/v1/mcp`);
   });
