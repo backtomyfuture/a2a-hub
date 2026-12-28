@@ -2269,7 +2269,7 @@ function normalizeRestTemplate(rest) {
   return String(rest || "").replace(/\s+/g, " ").trim();
 }
 
-function matchesSpecBinaryToken(tokenValue, spec) {
+export function matchesSpecBinaryToken(tokenValue, spec) {
   const v = String(tokenValue || "").trim();
   if (!v || !spec) return false;
   if (v === "{bin}") return true;
@@ -2284,7 +2284,7 @@ function isWindowsStylePath(val) {
   return /^[A-Za-z]:[\\/]/.test(s) || s.includes("\\");
 }
 
-function normalizeBinaryEquality(a, b, { platform = process.platform } = {}) {
+export function normalizeBinaryEquality(a, b, { platform = process.platform } = {}) {
   const sa = String(a || "").trim();
   const sb = String(b || "").trim();
   if (platform === "win32" || isWindowsStylePath(sa) || isWindowsStylePath(sb)) {
@@ -2943,6 +2943,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     trustedFoldersResult = null,
     workspaceEdit = undefined,
     t3McpStatus = null,
+    codexAppServerReady = false,
   } = opts || {};
   const scriptMode = isScriptWorker(worker);
   const entryIsT3 = !scriptMode && isT3WorkerLike(worker);
@@ -2988,7 +2989,13 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
       delete baseMeta.access_token;
     } else {
       delete baseMeta.t3_native_control;
-      baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+      delete baseMeta.codex_app_server_ready;
+      const explicitSteer = normalizeSteerMode(worker.steer_mode);
+      if (spec?.key === "codex" && codexAppServerReady === true && !explicitSteer) {
+        baseMeta.steer_mode = "native";
+      } else {
+        baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+      }
     }
     // 摘录开关严格对齐执行侧与 local-node 的 supportsTranscriptExcerpts 判定，不为自定义或脚本执行器上报失效开关。
     if (supportsTranscriptExcerpts(worker)) {
