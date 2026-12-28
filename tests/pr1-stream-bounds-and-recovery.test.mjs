@@ -1087,6 +1087,19 @@ test("R6-01: createLineStreamer 与 runDetachedCommand 溢出信号覆盖同块/
   }
 });
 
+function makeLegacyNoReplayGuardClient(realClient) {
+  const client = Object.create(realClient);
+  client.syncDevice = async (deviceId, workers, deviceMeta, opts) => {
+    const res = await realClient.syncDevice(deviceId, workers, deviceMeta, opts);
+    if (!res || typeof res !== "object" || !res.hub_capabilities || typeof res.hub_capabilities !== "object") {
+      return res;
+    }
+    const { replay_guard: _omitted, ...restCaps } = res.hub_capabilities;
+    return { ...res, hub_capabilities: restCaps };
+  };
+  return client;
+}
+
 test("R6-02 [R5-OVERSIZE-01]: 两 daemon 超长行溢出阻断 retry/stale/resume_opt_in，不伪造进度，不误伤合法长结果与无副作用恢复", async () => {
   const dir = mkTmp("ah-r6-02-");
   const hubDir = path.join(dir, "hub");
@@ -1265,6 +1278,13 @@ if (mode.includes("BIG_FINAL_350K")) {
     ]);
 
     const realClient = new GatewayClient(rt.url, { token: reg.token });
+    const singleArgRunner = (cmd, stdinText, timeoutSec, cwd, extraEnv, opts = {}) => {
+      const origOnStdout = opts?.onStdoutLine;
+      return runDetachedCommand(cmd, stdinText, timeoutSec, cwd, extraEnv, {
+        ...opts,
+        onStdoutLine: origOnStdout ? (line) => origOnStdout(line) : undefined,
+      });
+    };
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "dev-r602",
@@ -1276,23 +1296,34 @@ if (mode.includes("BIG_FINAL_350K")) {
       manageLocalRetention: false,
       collectGitChangesFn: async () => ({ changes: [], status: "ok" }),
       // 模拟包装器只透传单个 line 参数、丢弃 meta。
-      runner: (cmd, stdinText, timeoutSec, cwd, extraEnv, opts = {}) => {
-        const origOnStdout = opts?.onStdoutLine;
-        return runDetachedCommand(cmd, stdinText, timeoutSec, cwd, extraEnv, {
-          ...opts,
-          onStdoutLine: origOnStdout ? (line) => origOnStdout(line) : undefined,
-        });
-      },
+      runner: singleArgRunner,
       logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
     });
     await daemon.syncNow();
 
-    const runDevTask = async (to, inputText, { contextId, maxRetries = 2, params } = {}) => {
+    const legacyDaemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "dev-r602",
+      hubUrl: rt.url,
+      client: makeLegacyNoReplayGuardClient(realClient),
+      validateWorker: null,
+      modelProbeIntervalMs: 0,
+      configWatchIntervalMs: 0,
+      manageLocalRetention: false,
+      collectGitChangesFn: async () => ({ changes: [], status: "ok" }),
+      runner: singleArgRunner,
+      logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+    });
+    await legacyDaemon.syncNow();
+
+    const runOnDaemon = async (targetDaemon, to, inputText, { contextId, maxRetries = 2, params } = {}) => {
       fs.rmSync(invFile, { force: true });
       const t = rt.taskService.dispatchTasks({ fromNode: "owner", to, inputText, contextId, maxRetries, params }).tasks[0];
-      await daemon.executeTask(rt.taskService.claimTaskById(t.id, { claimant: to }));
+      await targetDaemon.executeTask(rt.taskService.claimTaskById(t.id, { claimant: to }));
       return { detail: rt.taskService.getTaskDetail(t.id), invs: readInvs(invFile) };
     };
+    const runDevTask = (to, inputText, opts) => runOnDaemon(daemon, to, inputText, opts);
+    const runLegacyDevTask = (to, inputText, opts) => runOnDaemon(legacyDaemon, to, inputText, opts);
 
     // 1) Codex stale_session + 300KB file_change 溢出：禁重建重跑，禁自动重试
     const rStaleT1 = await runDevTask("dev-r602--codex", "STALE_OVERSIZE_1", { contextId: "ctx_ov_stale" });
@@ -1318,10 +1349,15 @@ if (mode.includes("BIG_FINAL_350K")) {
     assert.equal(cl503Ov.detail.retry_count, 0);
     assert.equal(cl503Ov.invs.length, 1);
 
-    // 4) Codex 无副作用 503：必须保持 retryable=true（任务重回 submitted）
-    const rClean503 = await runDevTask("dev-r602--codex", "CLEAN_503", { maxRetries: 2 });
+    // 4) 旧 Hub 兼容模式：Codex 无副作用 503 必须保持 retryable=true（任务重回 submitted）
+    const rClean503 = await runLegacyDevTask("dev-r602--codex", "CLEAN_503", { maxRetries: 2 });
     assert.equal(rClean503.detail.state, "submitted");
     assert.equal(rClean503.detail.retry_count, 1);
+    // 配对验证 PR5 真新 Hub：受保护任务严禁自动重排
+    const rClean503New = await runDevTask("dev-r602--codex", "CLEAN_503", { maxRetries: 2 });
+    assert.equal(rClean503New.detail.state, "failed");
+    assert.equal(rClean503New.detail.retry_count, 0);
+    assert.equal(rClean503New.invs.length, 1);
 
     // 5) 合法 350KB final_answer / result（经单参包装器）：必须完整 completed
     const cxBigFinal = await runDevTask("dev-r602--codex", "BIG_FINAL_350K");
@@ -1339,12 +1375,18 @@ if (mode.includes("BIG_FINAL_350K")) {
     assert.equal(clBigToolOk.detail.state, "completed");
     assert.equal(clBigToolOk.detail.receipt?.text, "CL_AFTER_TOOL_OK");
 
-    // 7) Codex 首帧无业务 stale 恢复成功；有完整阶段证据则禁止 stale 重跑
-    daemon.sessionStore.save("ctx_cx_stale_clean", "codex", { sessionId: "thr_prev", taskId: "prev" });
-    const cxStaleClean = await runDevTask("dev-r602--codex", "STALE_CLEAN", { contextId: "ctx_cx_stale_clean" });
+    // 7) 旧 Hub 兼容模式：Codex 首帧无业务 stale 恢复成功；新 Hub 禁自动重建重跑；有完整阶段证据则禁止 stale 重跑
+    legacyDaemon.sessionStore.save("ctx_cx_stale_clean", "codex", { sessionId: "thr_prev", taskId: "prev" });
+    const cxStaleClean = await runLegacyDevTask("dev-r602--codex", "STALE_CLEAN", { contextId: "ctx_cx_stale_clean" });
     assert.equal(cxStaleClean.detail.state, "completed");
     assert.equal(cxStaleClean.detail.receipt?.text, "RECOVERED_CLEAN");
     assert.equal(cxStaleClean.invs.length, 2);
+
+    daemon.sessionStore.save("ctx_cx_stale_clean_new", "codex", { sessionId: "thr_prev", taskId: "prev" });
+    const cxStaleCleanNew = await runDevTask("dev-r602--codex", "STALE_CLEAN", { contextId: "ctx_cx_stale_clean_new" });
+    assert.equal(cxStaleCleanNew.detail.state, "failed");
+    assert.equal(cxStaleCleanNew.detail.retry_count, 0);
+    assert.equal(cxStaleCleanNew.invs.length, 1);
 
     daemon.sessionStore.save("ctx_cx_stale_stage", "codex", { sessionId: "thr_prev", taskId: "prev" });
     const cxStaleStage = await runDevTask("dev-r602--codex", "STALE_WITH_STAGE", { contextId: "ctx_cx_stale_stage" });
@@ -1352,12 +1394,18 @@ if (mode.includes("BIG_FINAL_350K")) {
     assert.equal(cxStaleStage.invs.length, 1);
     assert.equal(JSON.stringify(cxStaleStage.detail).includes("PRIVATE_STAGE_EVIDENCE"), false);
 
-    // 8) Claude 旧格式首帧无业务 stale 恢复成功；有业务 assistant 阶段输出则禁止 stale 重跑
-    daemon.sessionStore.save("ctx_cl_stale_clean", "claude", { sessionId: "cl_stale_dead", taskId: "prev" });
-    const clStaleClean = await runDevTask("dev-r602--claude", "STALE_LEGACY_CLEAN", { contextId: "ctx_cl_stale_clean" });
+    // 8) 旧 Hub 兼容模式：Claude 旧格式首帧无业务 stale 恢复成功；新 Hub 禁自动重建重跑；有业务 assistant 阶段输出则禁止 stale 重跑
+    legacyDaemon.sessionStore.save("ctx_cl_stale_clean", "claude", { sessionId: "cl_stale_dead", taskId: "prev" });
+    const clStaleClean = await runLegacyDevTask("dev-r602--claude", "STALE_LEGACY_CLEAN", { contextId: "ctx_cl_stale_clean" });
     assert.equal(clStaleClean.detail.state, "completed");
     assert.equal(clStaleClean.detail.receipt?.text, "CL_STALE_RECOVERED");
     assert.equal(clStaleClean.invs.length, 2);
+
+    daemon.sessionStore.save("ctx_cl_stale_clean_new", "claude", { sessionId: "cl_stale_dead", taskId: "prev" });
+    const clStaleCleanNew = await runDevTask("dev-r602--claude", "STALE_LEGACY_CLEAN", { contextId: "ctx_cl_stale_clean_new" });
+    assert.equal(clStaleCleanNew.detail.state, "failed");
+    assert.equal(clStaleCleanNew.detail.retry_count, 0);
+    assert.equal(clStaleCleanNew.invs.length, 1);
 
     daemon.sessionStore.save("ctx_cl_stale_biz", "claude", { sessionId: "cl_stale_biz", taskId: "prev" });
     const clStaleBiz = await runDevTask("dev-r602--claude", "STALE_WITH_BIZ_STAGE", { contextId: "ctx_cl_stale_biz" });

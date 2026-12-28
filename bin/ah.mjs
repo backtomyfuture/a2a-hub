@@ -162,9 +162,9 @@ const HELP_COMMANDS = {
   workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
       管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；upgrade 按单个助手预览（--dry-run）并安全升级 claude/codex 内置模板，跳过任何手改并保留个性化设置；auth t3 默认纯本机免浏览器一键配对 T3 MCP（失败自动回退浏览器），也支持查看/撤销`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
+      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；retry <task_id> [--confirm-replay]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
-      显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号）`,
+      显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号；retry <run_id> [--confirm-replay]）`,
   schedule: `  ah schedule <register <id> --name <名称> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
@@ -217,9 +217,9 @@ const HELP_COMMANDS_EN = {
   workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
       Manage local workers.json (upgrade previews/applies safe per-assistant claude/codex template upgrades while preserving custom settings; supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs)`,
+      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs; retry <task_id> [--confirm-replay])`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
-      Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based)`,
+      Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based; retry <run_id> [--confirm-replay])`,
   schedule: `  ah schedule <register <id> --name <name> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
@@ -1262,8 +1262,9 @@ async function main() {
     }
     if (sub === "retry") {
       const id = flags._[2];
-      if (!id) throw new Error(t("用法: ah task retry <task_id>", "Usage: ah task retry <task_id>"));
-      const r = await client.retryTask(id);
+      if (!id) throw new Error(t("用法: ah task retry <task_id> [--confirm-replay]", "Usage: ah task retry <task_id> [--confirm-replay]"));
+      const confirmReplay = flags["confirm-replay"] === true || flags["confirm-replay"] === "true";
+      const r = await client.retryTask(id, confirmReplay ? { confirm_replay: true } : {});
       console.log(
         t(
           `✓ 已重试任务 ${id} -> 新任务 ${r.task?.id || "-"}`,
@@ -1605,8 +1606,9 @@ async function main() {
     }
     if (sub === "retry") {
       const id = flags._[2];
-      if (!id) throw new Error(t("用法: ah workflow retry <run_id>", "Usage: ah workflow retry <run_id>"));
-      const r = await client.retryWorkflow(id);
+      if (!id) throw new Error(t("用法: ah workflow retry <run_id> [--confirm-replay]", "Usage: ah workflow retry <run_id> [--confirm-replay]"));
+      const confirmReplay = flags["confirm-replay"] === true || flags["confirm-replay"] === "true";
+      const r = await client.retryWorkflow(id, confirmReplay ? { confirm_replay: true } : {});
       console.log(
         t(
           `✓ 已重试失败步骤 ${id} -> 状态 ${r.workflow_run?.status}`,

@@ -1679,6 +1679,19 @@ process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
   }
 });
 
+function makeLegacyNoReplayGuardClient(realClient) {
+  const client = Object.create(realClient);
+  client.syncDevice = async (deviceId, workers, deviceMeta, opts) => {
+    const res = await realClient.syncDevice(deviceId, workers, deviceMeta, opts);
+    if (!res || typeof res !== "object" || !res.hub_capabilities || typeof res.hub_capabilities !== "object") {
+      return res;
+    }
+    const { replay_guard: _omitted, ...restCaps } = res.hub_capabilities;
+    return { ...res, hub_capabilities: restCaps };
+  };
+  return client;
+}
+
 test("R3-F2 [P0]: 内置 Claude/Codex JSONL 零副作用瞬态 503/ECONNRESET 不得被 !streamCompletion.ok 全部误杀为 retryable=false（DeviceDaemon + AgentDaemon）", async () => {
   const dir = mkTmp("ah-r3-f2-");
   const hubDir = path.join(dir, "hub");
@@ -1719,11 +1732,12 @@ test("R3-F2 [P0]: 内置 Claude/Codex JSONL 零副作用瞬态 503/ECONNRESET �
     ]);
 
     let nextRes = null;
-    const daemon = new DeviceDaemon({
+    const realClient = new GatewayClient(rt.url, { token: reg.token });
+    const legacyDaemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "dev-r3-f2",
       hubUrl: rt.url,
-      client: new GatewayClient(rt.url, { token: reg.token }),
+      client: makeLegacyNoReplayGuardClient(realClient),
       validateWorker: null,
       modelProbeIntervalMs: 0,
       configWatchIntervalMs: 0,
@@ -1732,12 +1746,13 @@ test("R3-F2 [P0]: 内置 Claude/Codex JSONL 零副作用瞬态 503/ECONNRESET �
       runner: async () => nextRes,
       logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
     });
-    await daemon.syncNow();
+    await legacyDaemon.syncNow();
 
+    // 旧 Hub 兼容模式：完整保留 PR1 自动重试断言
     // 2a) Codex 启动即 503（空 stdout，无任何工具/阶段/副作用）
     nextRes = { code: 1, stdout: "", stderr: "HTTP 503 Service Unavailable" };
     const t1 = rt.taskService.dispatchTasks({ fromNode: "owner", to: "dev-r3-f2--codex", inputText: "check", maxRetries: 2 }).tasks[0];
-    await daemon.executeTask(rt.taskService.claimTaskById(t1.id, { claimant: "dev-r3-f2--codex" }));
+    await legacyDaemon.executeTask(rt.taskService.claimTaskById(t1.id, { claimant: "dev-r3-f2--codex" }));
     const d1 = rt.taskService.getTaskDetail(t1.id);
     assert.equal(d1.state, "submitted", `Codex 空 stdout 瞬态 503 应自动重试入队 (submitted)，实际 state=${d1.state}, retry_count=${d1.retry_count}`);
     assert.equal(d1.retry_count, 1);
@@ -1752,16 +1767,61 @@ test("R3-F2 [P0]: 内置 Claude/Codex JSONL 零副作用瞬态 503/ECONNRESET �
       stderr: "",
     };
     const t2 = rt.taskService.dispatchTasks({ fromNode: "owner", to: "dev-r3-f2--codex", inputText: "check2", maxRetries: 2 }).tasks[0];
-    await daemon.executeTask(rt.taskService.claimTaskById(t2.id, { claimant: "dev-r3-f2--codex" }));
+    await legacyDaemon.executeTask(rt.taskService.claimTaskById(t2.id, { claimant: "dev-r3-f2--codex" }));
     const d2 = rt.taskService.getTaskDetail(t2.id);
     assert.equal(d2.state, "submitted", `Codex 结构化 503 零副作用应自动重试，实际 state=${d2.state}, retry_count=${d2.retry_count}`);
 
     // 2c) Claude 空 stdout ECONNRESET
     nextRes = { code: 1, stdout: "", stderr: "Error: ECONNRESET" };
     const t3 = rt.taskService.dispatchTasks({ fromNode: "owner", to: "dev-r3-f2--claude", inputText: "check3", maxRetries: 2 }).tasks[0];
-    await daemon.executeTask(rt.taskService.claimTaskById(t3.id, { claimant: "dev-r3-f2--claude" }));
+    await legacyDaemon.executeTask(rt.taskService.claimTaskById(t3.id, { claimant: "dev-r3-f2--claude" }));
     const d3 = rt.taskService.getTaskDetail(t3.id);
     assert.equal(d3.state, "submitted", `Claude 空 stdout ECONNRESET 应自动重试，实际 state=${d3.state}, retry_count=${d3.retry_count}`);
+
+    // PR5 真新 Hub 配对验证：受保护任务严禁自动重排，必须落 failed、retry_count=0 且仅执行 1 次
+    let newHubRuns = 0;
+    const newHubDaemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "dev-r3-f2",
+      hubUrl: rt.url,
+      client: realClient,
+      validateWorker: null,
+      modelProbeIntervalMs: 0,
+      configWatchIntervalMs: 0,
+      manageLocalRetention: false,
+      collectGitChangesFn: async () => ({ changes: [], status: "ok" }),
+      runner: async () => {
+        newHubRuns += 1;
+        return nextRes;
+      },
+      logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+    });
+    await newHubDaemon.syncNow();
+    for (const [to, resCase, label] of [
+      ["dev-r3-f2--codex", { code: 1, stdout: "", stderr: "HTTP 503 Service Unavailable" }, "codex_empty_503"],
+      [
+        "dev-r3-f2--codex",
+        {
+          code: 1,
+          stdout: [
+            JSON.stringify({ type: "thread.started", thread_id: "thr_503_new" }),
+            JSON.stringify({ type: "turn.failed", error: { message: "HTTP 503 Service Unavailable", codexErrorInfo: "serviceUnavailable" } }),
+          ].join("\n"),
+          stderr: "",
+        },
+        "codex_turn_failed_503",
+      ],
+      ["dev-r3-f2--claude", { code: 1, stdout: "", stderr: "Error: ECONNRESET" }, "claude_econnreset"],
+    ]) {
+      newHubRuns = 0;
+      nextRes = resCase;
+      const tn = rt.taskService.dispatchTasks({ fromNode: "owner", to, inputText: label, maxRetries: 2 }).tasks[0];
+      await newHubDaemon.executeTask(rt.taskService.claimTaskById(tn.id, { claimant: to }));
+      const dn = rt.taskService.getTaskDetail(tn.id);
+      assert.equal(dn.state, "failed", `新 Hub PR5 ${label} 不得自动重试`);
+      assert.equal(dn.retry_count, 0, `新 Hub PR5 ${label} retry_count 必须为 0`);
+      assert.equal(newHubRuns, 1, `新 Hub PR5 ${label} 真实调用计数必须为 1`);
+    }
 
     // 2d) AgentDaemon 同款回归
     let adFailPayload = null;
@@ -2048,46 +2108,48 @@ test("R3-F9 [P1]: 验证 tests/p2-warm-workers-telemetry.test.mjs 原夹具退�
     ]);
 
     let calls = 0;
-    const daemon = new DeviceDaemon({
+    const realClient = new GatewayClient(rt.url, { token: reg.token });
+    const mockRunner = async (cmd) => {
+      calls += 1;
+      if (cmd.includes("sess_stale_dead")) {
+        // 这正是 0cacb44 基线 tests/p2-warm-workers-telemetry.test.mjs 原有的真实夹具格式
+        return {
+          code: 1,
+          stdout: [
+            JSON.stringify({ type: "system", subtype: "init", session_id: "sess_stale_dead" }),
+            JSON.stringify({
+              type: "assistant",
+              message: { role: "assistant", content: [{ type: "text", text: "No conversation found with session ID: sess_stale_dead" }] },
+            }),
+            JSON.stringify({ type: "result", subtype: "error", is_error: true, session_id: "sess_stale_dead", result: "" }),
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return {
+        code: 0,
+        stdout: [
+          JSON.stringify({ type: "system", subtype: "init", session_id: "sess_fresh_ok" }),
+          JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "sess_fresh_ok", result: "REBUILT_OK" }),
+        ].join("\n"),
+        stderr: "",
+      };
+    };
+    const legacyDaemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "dev-r3-f9",
       hubUrl: rt.url,
-      client: new GatewayClient(rt.url, { token: reg.token }),
+      client: makeLegacyNoReplayGuardClient(realClient),
       validateWorker: null,
       modelProbeIntervalMs: 0,
       configWatchIntervalMs: 0,
       manageLocalRetention: false,
       collectGitChangesFn: async () => ({ changes: [], status: "ok" }),
-      runner: async (cmd) => {
-        calls += 1;
-        if (cmd.includes("sess_stale_dead")) {
-          // 这正是 0cacb44 基线 tests/p2-warm-workers-telemetry.test.mjs 原有的真实夹具格式
-          return {
-            code: 1,
-            stdout: [
-              JSON.stringify({ type: "system", subtype: "init", session_id: "sess_stale_dead" }),
-              JSON.stringify({
-                type: "assistant",
-                message: { role: "assistant", content: [{ type: "text", text: "No conversation found with session ID: sess_stale_dead" }] },
-              }),
-              JSON.stringify({ type: "result", subtype: "error", is_error: true, session_id: "sess_stale_dead", result: "" }),
-            ].join("\n"),
-            stderr: "",
-          };
-        }
-        return {
-          code: 0,
-          stdout: [
-            JSON.stringify({ type: "system", subtype: "init", session_id: "sess_fresh_ok" }),
-            JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "sess_fresh_ok", result: "REBUILT_OK" }),
-          ].join("\n"),
-          stderr: "",
-        };
-      },
+      runner: mockRunner,
       logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
     });
-    await daemon.syncNow();
-    daemon.sessionStore.save("ctx_stale_old", "claude", { sessionId: "sess_stale_dead", taskId: "prev" });
+    await legacyDaemon.syncNow();
+    legacyDaemon.sessionStore.save("ctx_stale_old", "claude", { sessionId: "sess_stale_dead", taskId: "prev" });
 
     const t = rt.taskService.dispatchTasks({
       fromNode: "owner",
@@ -2095,10 +2157,39 @@ test("R3-F9 [P1]: 验证 tests/p2-warm-workers-telemetry.test.mjs 原夹具退�
       contextId: "ctx_stale_old",
       inputText: "continue",
     }).tasks[0];
-    await daemon.executeTask(rt.taskService.claimTaskById(t.id, { claimant: "dev-r3-f9--claude" }));
+    await legacyDaemon.executeTask(rt.taskService.claimTaskById(t.id, { claimant: "dev-r3-f9--claude" }));
     const d = rt.taskService.getTaskDetail(t.id);
     assert.equal(d.state, "completed", `旧格式 stale_session 未恢复（calls=${calls}, state=${d.state}, err=${d.error_message}）`);
     assert.equal(calls, 2);
+
+    // PR5 真新 Hub 配对验证：受保护任务严禁因 stale_session 自动重建重跑
+    calls = 0;
+    const newHubDaemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "dev-r3-f9",
+      hubUrl: rt.url,
+      client: realClient,
+      validateWorker: null,
+      modelProbeIntervalMs: 0,
+      configWatchIntervalMs: 0,
+      manageLocalRetention: false,
+      collectGitChangesFn: async () => ({ changes: [], status: "ok" }),
+      runner: mockRunner,
+      logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+    });
+    await newHubDaemon.syncNow();
+    newHubDaemon.sessionStore.save("ctx_stale_new", "claude", { sessionId: "sess_stale_dead", taskId: "prev" });
+    const tNew = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: "dev-r3-f9--claude",
+      contextId: "ctx_stale_new",
+      inputText: "continue",
+    }).tasks[0];
+    await newHubDaemon.executeTask(rt.taskService.claimTaskById(tNew.id, { claimant: "dev-r3-f9--claude" }));
+    const dNew = rt.taskService.getTaskDetail(tNew.id);
+    assert.equal(dNew.state, "failed", "新 Hub PR5 受保护任务遇到 stale_session 必须落 failed");
+    assert.equal(dNew.retry_count, 0, "新 Hub PR5 retry_count 必须为 0");
+    assert.equal(calls, 1, "新 Hub PR5 真实调用计数必须为 1");
   } finally {
     await rt.stop();
     rmTmp(dir);

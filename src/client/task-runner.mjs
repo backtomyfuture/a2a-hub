@@ -57,7 +57,7 @@ export function sleepAbortable(ms, signal, { unref = false } = {}) {
 }
 
 const REMOTE_TERMINAL_STATES = new Set(["canceled", "rejected", "failed", "completed"]);
-const CLAIM_CONFLICT_CODES = new Set(["stale_claim", "claim_ownership_mismatch", "invalid_state"]);
+const CLAIM_CONFLICT_CODES = new Set(["stale_claim", "claim_ownership_mismatch", "invalid_state", "lease_expired"]);
 
 // 仅认定认领冲突 / 状态冲突类错误，避免把其他业务 409（如 agent_paused）误当成过时回执静默吞掉。
 export const isClaimConflictError = (err) =>

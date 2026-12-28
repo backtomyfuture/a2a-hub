@@ -1593,7 +1593,20 @@ function bindHomeEvents(container, refreshFn, vm) {
       e.stopPropagation?.();
       const id = btn.getAttribute("data-retry-task");
       void runHomeLockedTaskAction(container, `retry:${id}`, async () => {
-        const res = await api.retryTask(id);
+        let res;
+        try {
+          res = await api.retryTask(id);
+        } catch (firstErr) {
+          if (firstErr?.code !== "replay_confirmation_required") throw firstErr;
+          const ok = confirm(
+            tr(
+              "连接中断，原任务可能已执行。系统无法保证外部操作仅执行一次。\n\n请先核对目标结果，再确认是否重新发起新一轮任务？",
+              "Connection was interrupted and the original task may have already executed. External exactly-once execution is not guaranteed.\n\nHave you verified the result and want to start a new retry round?"
+            )
+          );
+          if (!ok) return;
+          res = await api.retryTask(id, { confirm_replay: true });
+        }
         extraFailedTasks = extraFailedTasks.filter((t) => t.id !== id);
         const dropped = Number(res?.dropped_attachments || 0);
         showToast(

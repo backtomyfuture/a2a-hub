@@ -269,6 +269,21 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
       rawEvidence: redactedRaw || schemaErrors.join("\n"),
     };
   }
+  if (/\breplay_guard_lease_expired\b|连接中断，任务可能已执行/i.test(errStr)) {
+    return {
+      code: "replay_guard_lease_expired",
+      known: true,
+      summary: `${prefixLabel}${tr(
+        "连接中断，任务可能已执行。请先核对结果，再决定是否重试",
+        "Connection interrupted; the task may have already executed. Check the result before deciding to retry."
+      )}`,
+      suggestion: tr(
+        "系统已阻止自动重排（不保证外部操作仅执行一次）。请先核对目标系统或本地文件结果，确认后再决定是否明确人工重试（重试将创建新一轮任务）。",
+        "Automatic replay was blocked (external exactly-once execution is not guaranteed). Verify the outcome in the target system or local files before explicitly retrying as a new task round."
+      ),
+      rawEvidence: redactedRaw,
+    };
+  }
   if (/\btask_lease_expired\b/i.test(errStr)) {
     return {
       code: "task_lease_expired",

@@ -36,6 +36,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-browser",
   "no-open",
   "revoke",
+  "confirm-replay",
 ]);
 
 const REPEATABLE_FLAGS = new Set(["attach", "ack"]);

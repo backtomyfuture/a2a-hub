@@ -818,7 +818,7 @@ export async function handleDeviceRoutes(ctx) {
     return sendJson(res, 200, {
       ok: true,
       ...synced,
-      hub_capabilities: { catalog_mode: true },
+      hub_capabilities: { catalog_mode: true, replay_guard: true },
     });
   }
 
