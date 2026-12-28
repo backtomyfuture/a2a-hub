@@ -3233,6 +3233,7 @@ export const STEER_RESULT_VIAS = new Set([
   "started",
   "restart",
   "cold_restart",
+  "interrupt_continue",
 ]);
 
 export const STEER_RESULT_REASONS = new Set([
@@ -3524,7 +3525,10 @@ export function validateCliStreamCompletion(parsed, { outputMode = "", workerPla
 
 export function formatSteerResultActivityBody(status, { via = "", reason = "" } = {}) {
   const safeStatus = STEER_RESULT_STATUSES.has(status) ? status : "unknown";
-  const base = STEER_RESULT_STATUS_COPY[safeStatus] || STEER_RESULT_STATUS_COPY.unknown;
+  const base =
+    safeStatus === "started" && via === "interrupt_continue"
+      ? "已中断上一轮，正在按补充要求继续（不代表助手已采纳）。"
+      : (STEER_RESULT_STATUS_COPY[safeStatus] || STEER_RESULT_STATUS_COPY.unknown);
   const details = [];
   if (via && STEER_RESULT_VIAS.has(via)) details.push(`方式：${via}`);
   if (

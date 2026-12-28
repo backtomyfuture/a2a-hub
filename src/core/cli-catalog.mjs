@@ -2944,6 +2944,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     workspaceEdit = undefined,
     t3McpStatus = null,
     codexAppServerReady = false,
+    claudeStreamReady = false,
   } = opts || {};
   const scriptMode = isScriptWorker(worker);
   const entryIsT3 = !scriptMode && isT3WorkerLike(worker);
@@ -2990,8 +2991,11 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     } else {
       delete baseMeta.t3_native_control;
       delete baseMeta.codex_app_server_ready;
+      delete baseMeta.claude_stream_ready;
       const explicitSteer = normalizeSteerMode(worker.steer_mode);
       if (spec?.key === "codex" && codexAppServerReady === true && !explicitSteer) {
+        baseMeta.steer_mode = "native";
+      } else if (spec?.key === "claude" && claudeStreamReady === true && !explicitSteer) {
         baseMeta.steer_mode = "native";
       } else {
         baseMeta.steer_mode = resolveWorkerSteerMode(worker);

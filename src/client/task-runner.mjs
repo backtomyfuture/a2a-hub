@@ -69,9 +69,11 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
   const execAbort = new AbortController();
   const signal = baseSignal ? AbortSignal.any([baseSignal, execAbort.signal]) : execAbort.signal;
   let cancelled = false, settled = false, hbTimer = null;
+  let leaseTimer = null, leaseDeadline = 0;
   const stop = () => {
     settled = true;
     if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+    clearTimeout(leaseTimer);
   };
   const abort = (reason) => {
     if (settled || cancelled) return;
@@ -79,11 +81,36 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
     stop();
     execAbort.abort(reason ? new Error(reason) : undefined);
   };
+  // 仅发送前确认成功的任务启用。断网时收不到 Hub 的 409，设备也必须自行中止该任务。
+  const checkLease = () => {
+    if (leaseDeadline && Date.now() >= leaseDeadline) abort("lease_expired");
+    return !settled && !signal.aborted;
+  };
+  const trackLease = (task, sentAt) => {
+    if (!checkLease() || task?.id !== taskId || task.state !== "working" || !Number.isFinite(task.lease_until)) return;
+    // 用 Hub 的租约时长和本地发包时间计算，避免回包延迟延长执行窗口。
+    const deadline = Number.isFinite(task.updated_at)
+      ? sentAt + (task.lease_until - task.updated_at)
+      : task.lease_until;
+    if (deadline <= leaseDeadline) return;
+    leaseDeadline = deadline;
+    clearTimeout(leaseTimer);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return abort("lease_expired");
+    leaseTimer = setTimeout(() => abort("lease_expired"), remaining);
+    leaseTimer.unref?.();
+  };
   const beat = () => {
-    if (settled || cancelled || signal.aborted) return Promise.resolve();
+    if (!checkLease()) return Promise.resolve();
+    const sentAt = Date.now();
     try {
       return Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, signal, ...(claimToken ? { claimToken } : {}) }))
         .then((res) => {
+          if (!checkLease()) return res;
+          if (leaseDeadline) {
+            if (res?.ok !== true || res.task?.id !== taskId) return res;
+            trackLease(res.task, sentAt);
+          }
           const s = res?.task?.state;
           if (s && REMOTE_TERMINAL_STATES.has(s)) {
             abort(`任务已在服务端变为 ${s}`);
@@ -107,7 +134,7 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
   };
   hbTimer = setInterval(beat, intervalMs);
   if (typeof hbTimer.unref === "function") hbTimer.unref();
-  return { signal, isAborted: () => cancelled, settle: stop, stop, abort, flush: beat };
+  return { signal, isAborted: () => cancelled, settle: stop, stop, abort, flush: beat, trackLease, checkLease };
 }
 
 export function collectAnswersSinceLastQuestion(messages) {

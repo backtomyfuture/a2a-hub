@@ -753,6 +753,12 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
   const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
   if (!rawClass && !FAILED_STATES.has(task.state)) return null;
   const hasStructuredClass = rawClass in FAILURE_LABELS_VM && rawClass !== "unknown";
+  const replayWarning = (f?.may_have_executed === true || meta?.may_have_executed === true)
+    ? tr("任务可能已执行。请先核对结果，再决定是否重试。", "The task may have already run. Check the outcome before retrying.")
+    : "";
+  const withReplayWarning = (code, suggestion) => replayWarning && code !== "replay_guard_lease_expired"
+    ? [replayWarning, suggestion].filter(Boolean).join(" ")
+    : suggestion;
   const redactedRaw = task.error_message ? redactSensitiveDisplayText(String(task.error_message).trim()) : "";
   if (!hasStructuredClass) {
     const legacy = explainFailureVM(task.error_message, {
@@ -774,7 +780,7 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
       rawEvidence: redactedMetaErr || legacy.rawEvidence,
       label,
       summary: legacy.summary,
-      suggestion: legacy.suggestion,
+      suggestion: withReplayWarning(legacy.code, legacy.suggestion),
       code: legacy.code,
       known: legacy.known,
       leader_hint: f?.leader_hint ? redactSensitiveDisplayText(String(f.leader_hint).trim()) : "",
@@ -889,7 +895,7 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
     rawEvidence,
     label,
     summary: finalSummary,
-    suggestion,
+    suggestion: withReplayWarning(code, suggestion),
     code,
     known,
     leader_hint: f?.leader_hint ? redactSensitiveDisplayText(String(f.leader_hint).trim()) : "",

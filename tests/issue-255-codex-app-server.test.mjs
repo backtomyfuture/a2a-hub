@@ -155,7 +155,8 @@ const send = (obj) => {
 
 if (args[0] === "app-server") {
   const b = readBehavior();
-  logEvent({ kind: "app_server_spawn", mode: b.mode || "ok" });
+  logEvent({ kind: "app_server_spawn", mode: b.mode || "ok",
+    taskId: process.env.AH_TASK_ID, localEnv: process.env.LOCAL_FIXTURE === "kept" && !!process.env.HOME && !process.env.AH_TEST_PRIVATE });
 
   let curThreadId = "";
   let curTurnId = "";
@@ -1457,7 +1458,7 @@ test("PR6-B 8: AH_NATIVE_CODEX=0 热关仅影响下一轮、旧 Hub/低版本降
     hubUrl: rt.url,
     token: devReg.token,
     homeDir,
-    env: makeIsolatedEnv(homeDir, binDir),
+    env: makeIsolatedEnv(homeDir, binDir, { LOCAL_FIXTURE: "kept", AH_TEST_PRIVATE: "fixture" }),
     client: devClient,
     heartbeatIntervalMs: 30,
     replayGuardRetryDelaysMs: [5],
@@ -1535,6 +1536,7 @@ test("PR6-B 8: AH_NATIVE_CODEX=0 热关仅影响下一轮、旧 Hub/低版本降
     await owner.post(`/api/v1/tasks/${t1.id}/steer`, { text: "热关后老任务仍原生" });
     await exec1;
     assert.equal(rt.store.getTask(t1.id).receipt?.text, "STEERED_FINAL:热关后老任务仍原生");
+    assert.equal(readJsonLines(logFile).find(e => e.kind === "app_server_spawn" && e.taskId === t1.id)?.localEnv, true);
 
     // 任务 2 在 AH_NATIVE_CODEX=0 下走冷执行
     const t2 = (await owner.dispatchTask({ to: "dev-p6b8--codex", context_id: "ctx_hot_2", title: "Hot2", input_text: "go" })).tasks[0];

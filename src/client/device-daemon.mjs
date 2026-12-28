@@ -77,6 +77,11 @@ import {
   resolveCodexAppServerPolicy,
 } from "../core/codex-app-server-transport.mjs";
 import {
+  CLAUDE_STREAM_PROTOCOL,
+  createClaudeStreamAdapter,
+  resolveClaudeStreamEligibility,
+} from "../core/claude-stream-transport.mjs";
+import {
   addFinalCompareKeys,
   createEchoExclusionMatcher,
   createStreamTranscriptCollector,
@@ -105,6 +110,7 @@ import {
 import {
   checkNativeReceiptSchemaCompatibility,
   checkVerifiedCliVersion,
+  CLAUDE_VERIFIED_MIN_VERSION,
   CODEX_VERIFIED_MIN_VERSION,
   extractStructuredReceiptFromText,
   isNativeSchemaDisabled,
@@ -1037,6 +1043,16 @@ function createT3PulseController({
   };
 }
 
+// 原生适配器接收完整的子进程环境。保留本机 CLI 的登录目录、代理与 PATH，
+// Hub 私有变量不继承，任务标识只能来自本轮装配。
+function nativeTaskEnv(cliEnv, taskEnv) {
+  const env = { ...cliEnv };
+  for (const key of Object.keys(env)) {
+    if (/^AH_/i.test(key)) delete env[key];
+  }
+  return Object.assign(env, taskEnv);
+}
+
 function extractBinFromCommand(command) {
   return extractLeadingCommandToken(command)?.value || "";
 }
@@ -1198,6 +1214,7 @@ export class DeviceDaemon {
     fetchImpl = globalThis.fetch,
     t3McpTransportFactory = createT3McpTransport,
     codexAppServerTransportFactory = createCodexAppServerAdapter,
+    claudeStreamTransportFactory = createClaudeStreamAdapter,
     probeCodexAppServerModelsFn = undefined,
     logger = console,
   } = {}) {
@@ -1264,6 +1281,8 @@ export class DeviceDaemon {
       typeof t3McpTransportFactory === "function" ? t3McpTransportFactory : createT3McpTransport;
     this.codexAppServerTransportFactory =
       typeof codexAppServerTransportFactory === "function" ? codexAppServerTransportFactory : createCodexAppServerAdapter;
+    this.claudeStreamTransportFactory =
+      typeof claudeStreamTransportFactory === "function" ? claudeStreamTransportFactory : createClaudeStreamAdapter;
     this.logger = logger;
     // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
     // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
@@ -1343,6 +1362,7 @@ export class DeviceDaemon {
     this._pendingConfigProbeReason = "";
     this._pendingConfigWorkerKeys = new Set();
     this._pendingCodexVersionProbe = false;
+    this._pendingClaudeVersionProbe = false;
     // 单实例本机 Loopback 上报代理：仅向冷执行 CLI 子进程下发降权短效 token，绝不暴露 claim_token。
     this._reportServer = null;
     this._reportUrl = "";
@@ -1460,27 +1480,29 @@ export class DeviceDaemon {
   }
 
   _getCachedCliVersion(resolvedBin) {
-    const key = this._cliVersionCacheKey(resolvedBin);
-    return key ? (this._cliVersionCache.get(key) || "") : "";
+    const cached = this._cliVersionCache.get(resolvedBin);
+    return cached && cached.key === this._cliVersionCacheKey(resolvedBin) ? cached.version : "";
   }
 
   async _probeAndCacheCliVersion(resolvedBin, { cliEnv = null, signal = null } = {}) {
     if (!resolvedBin) return "";
     const cacheKey = this._cliVersionCacheKey(resolvedBin);
-    if (cacheKey && this._cliVersionCache.has(cacheKey)) {
-      return this._cliVersionCache.get(cacheKey);
-    }
-    let probed = "";
-    try {
-      probed = String(
-        (await this.probeCliVersionFn(resolvedBin, { env: cliEnv || this._effectiveCliEnv(), signal })) || ""
-      ).trim();
-    } catch {
-      probed = "";
-    }
-    // 严禁缓存取消、失败或空结果，避免瞬态故障永久禁用原生能力。
-    if (probed && !signal?.aborted && cacheKey) {
-      this._cliVersionCache.set(cacheKey, probed);
+    const cached = this._cliVersionCache.get(resolvedBin);
+    if (cached?.key === cacheKey) return cached.version || cached.pending;
+    // 启动探测与首单可能并发，只启动一次 --version。同步读取方只看已完成的版本。
+    const pending = Promise.resolve()
+      .then(() => this.probeCliVersionFn(resolvedBin, { env: cliEnv || this._effectiveCliEnv(), signal }))
+      .then(value => String(value || "").trim())
+      .catch(() => "");
+    const entry = { key: cacheKey, version: "", pending };
+    this._cliVersionCache.set(resolvedBin, entry);
+    const probed = await pending;
+    if (this._cliVersionCache.get(resolvedBin) !== entry) return "";
+    if (probed && !signal?.aborted) {
+      entry.version = probed;
+      entry.pending = null;
+    } else {
+      this._cliVersionCache.delete(resolvedBin);
     }
     return probed;
   }
@@ -1524,6 +1546,48 @@ export class DeviceDaemon {
       ready: true,
       reason: "ok",
       policy,
+      binPath,
+      version: verCheck.cliVersion || version,
+    };
+  }
+
+  _evaluateClaudeStreamSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
+    const deny = (reason, eligibility = null, binPath = "", version = "") => ({
+      ready: false,
+      reason,
+      eligibility,
+      binPath,
+      version,
+    });
+    if (!worker || typeof worker !== "object") return deny("invalid_worker");
+    if (this.runner !== runDetachedCommand && this.claudeStreamTransportFactory === createClaudeStreamAdapter) {
+      return deny("custom_runner");
+    }
+    if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
+    if (!this.nativeClaudeEnabled) return deny("native_claude_disabled");
+    const explicitSteer = String(worker.steer_mode || "").trim().toLowerCase();
+    if (explicitSteer && explicitSteer !== "native") return deny("explicit_steer_override");
+    const spec = cliSpec || resolveWorkerCliSpec(worker);
+    if (!spec || spec.key !== "claude") return deny("not_claude");
+    const eligibility = resolveClaudeStreamEligibility(
+      activeTpl ? { ...worker, command: activeTpl } : worker,
+      { cliSpec: spec, platform: this.platform }
+    );
+    if (!eligibility.supported) {
+      return deny(eligibility.reason || "unsupported_policy", eligibility);
+    }
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const binPath = this._resolveCodexBinary(worker, spec, effEnv);
+    if (!binPath) return deny("missing_bin", eligibility);
+    const version = this._getCachedCliVersion(binPath);
+    const verCheck = checkVerifiedCliVersion("claude", version, CLAUDE_VERIFIED_MIN_VERSION);
+    if (!verCheck.ok) {
+      return deny(verCheck.reason, eligibility, binPath, version);
+    }
+    return {
+      ready: true,
+      reason: "ok",
+      eligibility,
       binPath,
       version: verCheck.cliVersion || version,
     };
@@ -2302,9 +2366,13 @@ export class DeviceDaemon {
         const codexAppServerReady = !wIsT3 && spec?.key === "codex"
           ? this._evaluateCodexAppServerSupport(w, { cliSpec: spec, cliEnv }).ready
           : false;
+        const claudeStreamReady = !wIsT3 && spec?.key === "claude"
+          ? this._evaluateClaudeStreamSupport(w, { cliSpec: spec, cliEnv }).ready
+          : false;
         const nativeSyncOpts = {
           ...(t3McpStatus ? { t3McpStatus } : {}),
           ...(codexAppServerReady ? { codexAppServerReady: true } : {}),
+          ...(claudeStreamReady ? { claudeStreamReady: true } : {}),
         };
         if (this._transientCardErrorKeys.has(w.key)) {
           return enrichWorkerSyncEntry(w, {
@@ -2695,6 +2763,9 @@ export class DeviceDaemon {
     if (this._appEnvInitialized === true && prevNativeCodex === false && this.nativeCodexEnabled === true) {
       this._pendingCodexVersionProbe = true;
     }
+    if (this._appEnvInitialized === true && prevNativeClaude === false && this.nativeClaudeEnabled === true) {
+      this._pendingClaudeVersionProbe = true;
+    }
     this._appEnvInitialized = true;
     if (changed) {
       this._pendingConfigSync = true;
@@ -2842,6 +2913,25 @@ export class DeviceDaemon {
         for (const k of codexKeys) this._pendingConfigWorkerKeys.add(k);
       }
     }
+    if (this._pendingClaudeVersionProbe) {
+      this._pendingClaudeVersionProbe = false;
+      const claudeKeys = this.workers
+        .filter((w) => {
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          const spec = resolveWorkerCliSpec(w);
+          if (spec?.key !== "claude") return false;
+          return resolveClaudeStreamEligibility(w, { cliSpec: spec, platform: this.platform }).supported;
+        })
+        .map((w) => w.key);
+      if (claudeKeys.length > 0) {
+        if (!this._pendingConfigProbeReason || this._pendingConfigProbeReason === "cli_config_changed") {
+          this._pendingConfigProbeReason = "claude_native_enabled";
+        } else if (this._pendingConfigProbeReason === "codex_native_enabled") {
+          this._pendingConfigProbeReason = "native_enabled";
+        }
+        for (const k of claudeKeys) this._pendingConfigWorkerKeys.add(k);
+      }
+    }
     if (!this._pendingConfigSync && !this._pendingConfigProbeReason) return false;
 
     const forceSync = this._pendingConfigForceSync;
@@ -2859,7 +2949,11 @@ export class DeviceDaemon {
       this._pendingConfigProbeReason = "";
       this._pendingConfigWorkerKeys.clear();
       const targetOpts =
-        (probeReason === "cli_config_changed" || probeReason === "codex_native_enabled") && changedKeys.length > 0
+        (probeReason === "cli_config_changed" ||
+          probeReason === "codex_native_enabled" ||
+          probeReason === "claude_native_enabled" ||
+          probeReason === "native_enabled") &&
+        changedKeys.length > 0
           ? (changedKeys.length === 1 ? { workerKey: changedKeys[0] } : { workerKeys: changedKeys })
           : { workerKey: "" };
       void this.refreshCapabilities({ reason: probeReason, ...targetOpts }).catch(() => {});
@@ -2939,7 +3033,8 @@ export class DeviceDaemon {
             isExplicitRefresh ||
             reason === "startup" ||
             reason === "workers_changed" ||
-            reason === "codex_native_enabled";
+            reason === "codex_native_enabled" ||
+            reason === "native_enabled";
           const builtinMatch = isStandardBuiltinWorkerTemplate(w, {
             commandTemplate: w.command,
             cliSpec: spec,
@@ -3022,6 +3117,36 @@ export class DeviceDaemon {
             if (reason === "cli_config_changed" && !this._codexCacheRetryCounts.has(w.key)) {
               this._codexCacheRetryCounts.set(w.key, 2);
             }
+          }
+          return;
+        }
+        if (spec.key === "claude") {
+          const isExplicitRefresh = reason === "remote" || reason === "manual";
+          const shouldProbeVersion =
+            isExplicitRefresh ||
+            reason === "startup" ||
+            reason === "workers_changed" ||
+            reason === "claude_native_enabled" ||
+            reason === "native_enabled";
+          const eligibility = resolveClaudeStreamEligibility(w, { cliSpec: spec, platform: this.platform });
+          const canUseClaudeStreamForWorker = Boolean(
+            eligibility.supported &&
+            this.nativeClaudeEnabled &&
+            this._canUseProtectedNativeExecution()
+          );
+          const binPath = canUseClaudeStreamForWorker ? this._resolveCodexBinary(w, spec, cliEnv) : "";
+          // 仅对标准内置非旧版模板且允许原生双向流时探测版本，严禁在 5 秒/周期巡检或未注入 probe 的 mock runner 下调用真实 CLI。
+          if (
+            canUseClaudeStreamForWorker &&
+            shouldProbeVersion &&
+            binPath &&
+            (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)
+          ) {
+            await this._probeAndCacheCliVersion(binPath, { cliEnv, signal: this._pollAbort.signal });
+          }
+          const card = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+          if (card && isExplicitCapabilityCard(card)) {
+            this._capabilityCards.set(w.key, card);
           }
           return;
         }
@@ -3614,11 +3739,25 @@ export class DeviceDaemon {
     const effectiveResumeCmd = worker.resume_command || cliSpec?.resumeCommand || "";
     const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
     const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
-    const codexSupport = !isT3 && specKey === "codex"
-      ? this._evaluateCodexAppServerSupport(worker, { cliSpec, cliEnv, activeTpl: worker.command })
+    const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };
+    let codexSupport = !isT3 && specKey === "codex"
+      ? this._evaluateCodexAppServerSupport(worker, supportOpts)
       : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
+    let claudeSupport = !isT3 && specKey === "claude"
+      ? this._evaluateClaudeStreamSupport(worker, supportOpts)
+      : { ready: false, reason: "not_claude", eligibility: null, binPath: "", version: "" };
+    // 只在派单时补齐启动中或本机升级失效的版本，周期巡检不启动 CLI。
+    const support = specKey === "codex" ? codexSupport : claudeSupport;
+    if (support.reason === "cli_version_unknown" && !support.version && support.binPath &&
+        (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn) &&
+        (this._running || this._cliVersionCache.has(support.binPath))) {
+      await this._probeAndCacheCliVersion(support.binPath, { cliEnv, signal: this._taskAbort.signal });
+      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(worker, supportOpts);
+      else claudeSupport = this._evaluateClaudeStreamSupport(worker, supportOpts);
+    }
     const codexAppServerReady = Boolean(codexSupport.ready);
-    let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady);
+    const claudeStreamReady = Boolean(claudeSupport.ready);
+    let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady || claudeStreamReady);
     const coldBaseSteerMode = resolveWorkerSteerMode({
       ...worker,
       warm_protocol: "",
@@ -3633,13 +3772,14 @@ export class DeviceDaemon {
     const initWarmWillSkip = Boolean(
       !t3McpReady &&
       !codexAppServerReady &&
+      !claudeStreamReady &&
       initWarmProtocol &&
       (!this.warmPool?.enabled ||
         this.runner !== runDetachedCommand ||
         requestedIsolation === "worktree" ||
         Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)))
     );
-    let workerSteerMode = codexAppServerReady
+    let workerSteerMode = (codexAppServerReady || claudeStreamReady)
       ? "native"
       : (initWarmWillSkip
           ? coldBaseSteerMode
@@ -3666,6 +3806,7 @@ export class DeviceDaemon {
     let currentExecution = null;
     let usedT3Mcp = false;
     let usedCodexAppServer = false;
+    let usedClaudeStream = false;
     let steerDrainOpen = true;
     const inflightSteerIds = new Set();
     const preExecSteerQueue = [];
@@ -3688,7 +3829,7 @@ export class DeviceDaemon {
       stage: "running",
       detail: "",
       execution_mode: normalizeActualExecutionMode(
-        t3McpReady ? "t3_mcp" : (codexAppServerReady ? "codex_app_server" : "cold_cli"),
+        t3McpReady ? "t3_mcp" : (codexAppServerReady ? "codex_app_server" : (claudeStreamReady ? "claude_stream" : "cold_cli")),
         "cold_cli"
       ),
       actual_steer_mode: normalizeActualSteerMode(workerSteerMode, "none"),
@@ -3842,9 +3983,9 @@ export class DeviceDaemon {
     const isProtectedNativeExecution = (exec) => {
       if (exec) {
         const m = exec.getActualMode();
-        if (m === "codex_app_server" || m === "t3_mcp") return true;
+        if (m === "codex_app_server" || m === "claude_stream" || m === "t3_mcp") return true;
       }
-      return Boolean(t3McpReady || usedT3Mcp || usedCodexAppServer);
+      return Boolean(t3McpReady || usedT3Mcp || usedCodexAppServer || usedClaudeStream);
     };
     const handleNativeSteerResult = (sid, stext, deliveredRes, { allowRestart = false } = {}) => {
       inflightSteerIds.delete(sid);
@@ -3939,7 +4080,7 @@ export class DeviceDaemon {
       }
     };
     const applySteers = (steers, { flushAck = false } = {}) => {
-      if (!Array.isArray(steers) || steers.length === 0) return false;
+      if (!Array.isArray(steers) || steers.length === 0 || !hb.checkLease()) return false;
       let handledAny = false;
       for (const s of steers) {
         const sid = String(s?.steer_id || "").trim();
@@ -4022,7 +4163,8 @@ export class DeviceDaemon {
     const runParsedCache = new WeakMap();
     const effectiveOutputModeFor = (runRes, tpl = lastExecutedTpl) =>
       (runRes?.warm && runRes?.protocol === "claude-stream-json") ||
-      runRes?.protocol === CODEX_APP_SERVER_PROTOCOL
+      runRes?.protocol === CODEX_APP_SERVER_PROTOCOL ||
+      runRes?.protocol === CLAUDE_STREAM_PROTOCOL
         ? "jsonl"
         : resolveWorkerOutputMode(worker, { commandTemplate: tpl, cliSpec });
     const buildParseOpts = (runRes, tpl = lastExecutedTpl) => ({
@@ -4034,7 +4176,10 @@ export class DeviceDaemon {
       ...(runRes.stdoutTruncation ? { stdoutTruncation: runRes.stdoutTruncation } : {}),
     });
     const parseRunOutput = (runRes, tpl = lastExecutedTpl) => {
-      if (runRes?.protocol === CODEX_APP_SERVER_PROTOCOL && runRes.parsed) {
+      if (
+        (runRes?.protocol === CODEX_APP_SERVER_PROTOCOL || runRes?.protocol === CLAUDE_STREAM_PROTOCOL) &&
+        runRes.parsed
+      ) {
         return runRes.parsed;
       }
       if (runRes && runParsedCache.has(runRes)) {
@@ -4408,6 +4553,7 @@ export class DeviceDaemon {
           const safeActualSteerMode = liveProgress.actual_steer_mode
             ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
             : "";
+          const sentAt = Date.now();
           const res = await this.client.heartbeat(task.id, {
             claimToken,
             leaseSec: taskLivenessLeaseSec(),
@@ -4457,6 +4603,10 @@ export class DeviceDaemon {
             );
           }
           replayGuardArmed = true;
+          hb.trackLease(res.task, sentAt);
+          if (!hb.checkLease()) {
+            throw makeGuardBlockErr("lease_expired", { code: "lease_expired", silent: true });
+          }
           return { ok: true, protected: true };
         } catch (err) {
           if (err?._replayGuardBlocked) throw err;
@@ -4783,7 +4933,7 @@ export class DeviceDaemon {
             sessionId: resumeSessionId,
             outputSchema: nativeReceiptSchemaForCli || null,
             timeoutSec,
-            env: taskEnv,
+            env: nativeTaskEnv(cliEnv, taskEnv),
             platform: this.platform,
             fsImpl: this.fsImpl,
             signal: runSignal,
@@ -4995,6 +5145,241 @@ export class DeviceDaemon {
           }
         }
       }
+      if (!isRepair && !isSteerRestart && claudeStreamReady && !warmProtocol) {
+        const roundExcludedSteers = [...appliedSteerTexts];
+        const buildClaudeEchoInputs = () => ({
+          primaryInputs: [task.input_text, ...roundExcludedSteers],
+          promptInputs: [stdinBody],
+        });
+        let curTurn = null;
+        let collector = null;
+        let claudeStreamTainted = false;
+        const markClaudeStreamTainted = (reason = "stream_taint") => {
+          claudeStreamTainted = true;
+          curTurn?.close({ cancel: true, reason: reason || "stream_taint" });
+          curTurn?.clearUnconfirmed?.();
+          collector?.markTainted?.(reason);
+          delete liveProgress.counts;
+        };
+        const refreshClaudeCounts = () => {
+          if (!collector || activeStreamCollector !== collector) return;
+          if (claudeStreamTainted) {
+            delete liveProgress.counts;
+            return;
+          }
+          const nextCounts = collector.getSafeCounts();
+          if (nextCounts) liveProgress.counts = nextCounts;
+          else delete liveProgress.counts;
+        };
+        const resetClaudeTranscriptRound = ({ steerTexts = [] } = {}) => {
+          streamedOutputRing.clear();
+          if (Array.isArray(steerTexts) && steerTexts.length > 0) {
+            for (const txt of steerTexts) {
+              if (typeof txt === "string" && txt.trim()) roundExcludedSteers.push(txt);
+            }
+          }
+          curTurn?.close({ cancel: true, reason: "turn_replaced" });
+          curTurn?.clearUnconfirmed?.();
+          collector?.stopAndClear?.();
+          activeStreamTurn = null;
+          activeStreamCollector = null;
+          lastRunTranscriptSnap = null;
+          delete liveProgress.counts;
+          const effEchoInputs = buildClaudeEchoInputs();
+          const echoMatcher = createEchoExclusionMatcher(effEchoInputs);
+          curTurn = createStreamMilestoneTurn(echoMatcher);
+          activeStreamTurn = curTurn;
+          const canCollect = !milestoneStopped && !claudeStreamTainted && this._isTranscriptEnabledForWorker(worker.key, worker);
+          collector = createStreamTranscriptCollector({
+            source: "claude",
+            enabled: canCollect,
+            maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+            maxChars: T3_TRANSCRIPT_MAX_CHARS,
+            excludedInputs: effEchoInputs,
+            onMilestones: (batch) => curTurn?.enqueue(batch),
+          });
+          activeStreamCollector = collector;
+        };
+
+        activeStreamTurn?.close({ cancel: true, reason: "turn_replaced" });
+        activeStreamTurn?.clearUnconfirmed?.();
+        activeStreamCollector?.stopAndClear?.();
+        resetClaudeTranscriptRound();
+
+        let fellBackBeforeSend = false;
+        usedClaudeStream = true;
+        setExecutionModeProgress("claude_stream", "native");
+        const claudeExec = startExecution({
+          taskId: task.id,
+          mode: "claude_stream",
+          steerMode: "native",
+          signal: runSignal,
+          logger: this.logger,
+          onSessionId: (sid) => {
+            if (sid) streamedSessionId = sid;
+          },
+          onRunId: (rid) => {
+            if (rid) recordCliRunId(rid);
+          },
+          onProgress: (prog) => {
+            updateLiveProgress(prog, { strictStream: true });
+          },
+          onModeChange: ({ executionMode, actualSteerMode }) => {
+            setExecutionModeProgress(executionMode, actualSteerMode);
+            if (executionMode === "cold_cli") {
+              fellBackBeforeSend = true;
+              usedClaudeStream = false;
+              expectingNativeExecution = false;
+              workerSteerMode = actualSteerMode;
+              settlePreExecSteers("failed", "fallback_to_cold");
+            }
+          },
+          adapter: this.claudeStreamTransportFactory({
+            worker: workerForRender,
+            commandTemplate: worker.command,
+            promptText: stdinBody,
+            cwd: execCwd,
+            homeDir: this.homeDir,
+            model: requestedModel,
+            thinkingLevel: effectiveThinking || rawThinking,
+            sessionId: resumeSessionId,
+            outputSchema: nativeReceiptSchemaForCli || null,
+            hasReceiptSchema: Boolean(rawReceiptSchema),
+            timeoutSec,
+            env: nativeTaskEnv(cliEnv, taskEnv),
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+            signal: runSignal,
+            coldSteerMode: coldBaseSteerMode,
+            logger: this.logger,
+            confirmReplayGuard: runReplayGuardOnce
+              ? async () => {
+                  await runReplayGuardOnce();
+                  guardCheckedInWarm = true;
+                }
+              : null,
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+            },
+            onRoundReset: ({ steerTexts }) => {
+              resetClaudeTranscriptRound({ steerTexts });
+            },
+            onStreamTaint: (reason) => {
+              markClaudeStreamTainted(reason || "stream_taint");
+            },
+            onTranscriptEvent: (ev, classified, meta) => {
+              if (!milestoneStopped && !this._isTranscriptEnabledForWorker(worker.key, worker)) {
+                stopWorkingMilestones({ byToggle: true });
+              }
+              if (classified?.mixedProtocol) {
+                markClaudeStreamTainted("mixed_protocol");
+                return;
+              }
+              collector?.pushEvent(ev, classified, meta);
+              refreshClaudeCounts();
+            },
+          }),
+        });
+        currentExecution = claudeExec;
+        flushPreExecSteersToExecution(claudeExec);
+        try {
+          const claudeRes = await claudeExec.result;
+          const claudeParsed = claudeRes?.parsed || null;
+          if (claudeParsed?.sawTool) sawToolExecution = true;
+          if (claudeParsed?.lineOverflow) sawLineOverflow = true;
+          if (claudeParsed?.sessionId) streamedSessionId = claudeParsed.sessionId;
+          const finishedSnap = collector?.finish({
+            finalReplyTexts: claudeParsed?.text ? [claudeParsed.text] : [],
+            streamSnapshot: claudeParsed
+              ? {
+                  corruptJsonl: claudeParsed.corruptJsonl,
+                  mixedProtocol: claudeParsed.mixedProtocol,
+                  sawLineOverflow: claudeParsed.lineOverflow,
+                  sawFinalOverflow: false,
+                  lateFinalAnswer: claudeParsed.lateFinalAnswer,
+                }
+              : null,
+          });
+          if (finishedSnap?.tainted) {
+            markClaudeStreamTainted("stream_taint");
+          }
+          if (activeStreamCollector === collector) {
+            lastRunTranscriptSnap = finishedSnap;
+            if (claudeStreamTainted) delete liveProgress.counts;
+            else refreshClaudeCounts();
+            activeStreamCollector = null;
+          }
+          return claudeRes;
+        } catch (err) {
+          if (err?._replayGuardBlocked) {
+            curTurn?.close({ cancel: true, reason: "replay_guard_blocked" });
+            collector?.stopAndClear?.();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            throw err;
+          }
+          if (
+            (fellBackBeforeSend || err?.preSendFallback) &&
+            !claudeExec.hasAttemptedBusinessSend() &&
+            !hb.isAborted() &&
+            !runSignal?.aborted
+          ) {
+            curTurn?.close({ cancel: true, reason: "fallback_to_cold" });
+            curTurn?.clearUnconfirmed?.();
+            collector?.stopAndClear?.();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            currentExecution = null;
+            usedClaudeStream = false;
+            expectingNativeExecution = false;
+            streamedOutputRing.clear();
+            workerSteerMode = coldBaseSteerMode;
+            setExecutionModeProgress("cold_cli", coldBaseSteerMode);
+            settlePreExecSteers("failed", "fallback_to_cold");
+            this.logger.warn?.(
+              `[device-daemon] Claude 双向流启动前不可用 (${err?.code || "fallback"})，已安全降级冷执行 (${worker.key})`
+            );
+            // fall through to cold CLI below
+          } else {
+            curTurn?.close({ cancel: true, reason: "claude_stream_failed" });
+            collector?.stopAndClear?.();
+            if (activeStreamCollector === collector) activeStreamCollector = null;
+            if (claudeExec.hasAttemptedBusinessSend()) {
+              return {
+                code: 1,
+                signal: null,
+                timedOut: false,
+                stdout: "",
+                stderr: String(err?.message || "claude stream failed"),
+                sessionId: streamedSessionId || resumeSessionId,
+                protocol: CLAUDE_STREAM_PROTOCOL,
+                writeAttempted: true,
+                sawBusinessProgress: true,
+                parsed: {
+                  structured: true,
+                  hasFinalResult: false,
+                  hasExtractedText: false,
+                  text: String(err?.message || "claude stream failed"),
+                  stageText: "",
+                  sessionId: streamedSessionId || resumeSessionId,
+                  runId: "",
+                  actualModel: "",
+                  usage: null,
+                  isError: true,
+                  needsInput: false,
+                  sawTool: sawToolExecution,
+                  errorMeta: null,
+                  lineOverflow: sawLineOverflow,
+                  corruptJsonl: false,
+                  invalidJsonl: false,
+                  invalidJson: false,
+                  mixedProtocol: false,
+                  lateFinalAnswer: false,
+                },
+              };
+            }
+            throw err;
+          }
+        }
+      }
       // 仅对冷执行 CLI 子进程注入本机降权上报环境变量；WarmWorkerPool 跨任务复用，绝不注入 AH_REPORT_TOKEN。
       let coldTaskEnv = taskEnv;
       if (typeof this.client?.reportActivity === "function") {
@@ -5047,7 +5432,10 @@ export class DeviceDaemon {
           runnerOpts: coldTracker.isStrict ? { stdoutMaxLineBytes: WARM_STDOUT_MAX_LINE_BYTES } : null,
           signal: runSignal,
           steerMode: coldActualSteerMode,
-          confirmReplayGuard: guardCheckedInWarm ? null : runReplayGuardOnce,
+          // 预检已确认但尚未发业务就降级，先用幂等确认把 Hub 路由切回本轮冷执行。
+          confirmReplayGuard: guardCheckedInWarm && replayGuardArmed
+            ? () => confirmReplayGuard({ forceCheck: true })
+            : runReplayGuardOnce,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
@@ -5214,7 +5602,7 @@ export class DeviceDaemon {
                       fsImpl: this.fsImpl,
                     }) || resolvedBin;
                 }
-                if (resolvedBin) {
+                if (resolvedBin && (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)) {
                   probedCliVersion = await this._probeAndCacheCliVersion(resolvedBin, {
                     cliEnv,
                     signal: hb.signal,

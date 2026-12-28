@@ -8,7 +8,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 
 | CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
 | --- | --- | --- | --- |
-| `claude` | Claude Code | `claude` | `-p --output-format stream-json --verbose --dangerously-skip-permissions`（stdin 单次传入，支持 `{schema_args}`、`--resume` 与防递归提示） |
+| `claude` | Claude Code | `claude` | `-p --output-format stream-json --verbose --dangerously-skip-permissions`（stdin 单次传入，支持 `{schema_args}`、`--resume` 与防递归提示；在 Hub 支持 `replay_guard`、本机 `AH_NATIVE_CLAUDE` 开启且为标准非旧版模板并验证 `>=2.1.358` 时自动走单任务双向流 `claude_stream`，纠偏按「已中断上一轮，正在按补充要求继续」合并续接，显式热池仍按原配置） |
 | `codex` | Codex CLI | `codex` | `exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {schema_args} -`（末尾 `-` stdin 传入；`exec resume` 将 `{schema_args}` 置于 `{session}` 前，原生 `--output-schema` 仅对已验证版本 `>=0.180.0` 且满足严格对象子集时注入，含防递归提示；在 Hub 支持 `replay_guard`、本机 `AH_NATIVE_CODEX` 开启且为标准非旧版模板并验证 `>=0.180.0` 时自动走 `codex app-server` 原生控制与 `turn/steer` / `turn/interrupt`，否则安全回退冷执行） |
 | `opencode` | OpenCode | `opencode` | `run --format json`，支持 `-s {session}` 续接 |
 | `gemini` | Gemini CLI | `gemini` | `-p {prompt} --yolo` |
