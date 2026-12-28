@@ -1805,13 +1805,14 @@ test("#255 PR5 审查修复：sync_requested 502、未同步直调 executeTask�
       assert.equal(rt.store.getTask(tClRo.id).state, "completed");
       await daemonClRo.stop({ graceMs: 100 });
 
-      // 渲染后二次把关：模板合法但 sessionId 含单引号导致 POSIX shellQuote 产生引号外反斜杠（无法零壳直跑），
+      // 渲染后二次把关：模板合法但 sessionId 导致渲染后无法零壳直跑（POSIX 单引号产生引号外反斜杠；Windows 双引号内含 %），
       // 必须在 confirmReplayGuard 与 runWorkerProcess 之前直接跳过执行
       fs.rmSync(counter, { force: true });
+      const badRenderSessionId = process.platform === "win32" ? "bad%sess" : "bad'sess";
       const claudeBadSessBin = writeFakeCliBinary(
         path.join(homeDir, "bin-repair-badsess"),
         "claude",
-        makeFakeClaudeScript(counter, { mode: "bad_schema_text", sessionId: "bad'sess" })
+        makeFakeClaudeScript(counter, { mode: "bad_schema_text", sessionId: badRenderSessionId })
       );
       let badSessArmCalls = 0;
       const badSessClient = Object.create(realClient);
