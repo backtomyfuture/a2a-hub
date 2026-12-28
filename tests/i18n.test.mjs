@@ -423,6 +423,14 @@ test("templates: all 16 built-in templates produce clean English metadata & onbo
     assert.equal(/\{\{\s*(base|node|role|token|interval)\s*\}\}/.test(prompt), false, `${tpl.id} EN prompt has unresolved placeholders`);
     assertNoHan(prompt, `template ${tpl.id} EN onboarding prompt`);
 
+    if (tpl.id === "doubao") {
+      assertNoHan(tpl.webhook_url_placeholder, "doubao webhook_url_placeholder");
+      assertNoHan(tpl.webhook_key_placeholder, "doubao webhook_key_placeholder");
+      assert.equal(tpl.transport, "webhook");
+      assert.ok(prompt.includes("Feishu group"));
+      assert.equal(prompt.includes("HMAC-SHA256"), false);
+    }
+
     if (tpl.id === "grok-build") {
       assertNoHan(tpl.webhook_url_placeholder, "grok-build webhook_url_placeholder");
       assertNoHan(tpl.webhook_key_placeholder, "grok-build webhook_key_placeholder");

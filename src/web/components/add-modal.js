@@ -196,6 +196,19 @@ export function renderAddModal(root, refreshFn) {
             ? tr("访问密钥（Key）", "Access Key")
             : tr("安全签名密钥（可选）", "Signing Secret (optional)");
       }
+      const webhookHelpEl = formEl.querySelector("#agent-webhook-help");
+      if (webhookHelpEl) {
+        webhookHelpEl.textContent =
+          tpl?.id === "doubao"
+            ? tr(
+                "豆包不直接收 Webhook。请填飞书多维表格自动化「接收 Webhook」网址：中台触发后表格新增一行，再由自动化把消息发到豆包订阅的飞书群。签名密钥可留空。",
+                "Doubao cannot receive webhooks directly. Paste the Feishu Base automation webhook URL: the Hub inserts a row, then automation posts to the Feishu group Doubao watches. Signing secret can stay blank."
+              )
+            : tr(
+                "可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。",
+                "You can leave this blank first. After sending the activation prompt to get the POST URL / key, fill it in under Agent Details → New Task Alerts & Advanced Connection."
+              );
+      }
     };
 
     const formatPresetHint = (tpl) => {
@@ -518,7 +531,14 @@ function renderAgentForm(templates, activeTpl) {
               <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
             </label>
           </div>
-          <div class="muted" style="font-size:12px;margin-top:6px">${tr("可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。", "You can leave this blank first. After sending the activation prompt to get the POST URL / key, fill it in under Agent Details → New Task Alerts & Advanced Connection.")}</div>
+          <div class="muted" id="agent-webhook-help" style="font-size:12px;margin-top:6px">${
+            activeTpl.id === "doubao"
+              ? tr(
+                  "豆包不直接收 Webhook。请填飞书多维表格自动化「接收 Webhook」网址：中台触发后表格新增一行，再由自动化把消息发到豆包订阅的飞书群。签名密钥可留空。",
+                  "Doubao cannot receive webhooks directly. Paste the Feishu Base automation webhook URL: the Hub inserts a row, then automation posts to the Feishu group Doubao watches. Signing secret can stay blank."
+                )
+              : tr("可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。", "You can leave this blank first. After sending the activation prompt to get the POST URL / key, fill it in under Agent Details → New Task Alerts & Advanced Connection.")
+          }</div>
         </div>
       </details>
 

@@ -94,6 +94,18 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
       }
     }
 
+    const doubaoTpl = loaded.find((t) => t.id === "doubao");
+    assert.equal(doubaoTpl.transport, "webhook");
+    assert.equal(doubaoTpl.poll_interval_min, 60);
+    const doubaoBellPrompt = buildAgentOnboardingPrompt({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "webhook", poll_interval_min: 60 },
+      token: "tok_doubao",
+    });
+    assert.ok(doubaoBellPrompt.includes("飞书群"));
+    assert.ok(doubaoBellPrompt.includes("门铃"));
+    assert.equal(doubaoBellPrompt.includes("HMAC-SHA256"), false);
+
     // 平台专属 MCP 特征校验
     const geminiPrompt = buildAgentOnboardingPrompt({
       hubUrl: "https://hub.example.test",
