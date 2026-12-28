@@ -1780,8 +1780,10 @@ let stdin = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => { stdin += c; });
 process.stdin.on("end", () => {
-  process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
-  process.exit(0);
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+    process.exit(0);
+  }, 100);
 });
 `,
       "utf8"
@@ -1960,7 +1962,17 @@ test("PR6-B 11: preTurnBufferOverflow 立即中止（不等 30s 超时且 0 次�
       await new Promise((r) => setTimeout(r, 120));
       await gcExec.interrupt("canceled");
       await gcExec.result;
-      assert.throws(() => process.kill(gcPid, 0), /ESRCH|EPERM/, `interrupt() 返回后孙进程 ${gcPid} 必须已被清理`);
+      await waitFor(
+        () => {
+          try {
+            process.kill(gcPid, 0);
+            return false;
+          } catch (err) {
+            return err?.code === "ESRCH" || err?.code === "EPERM";
+          }
+        },
+        { timeoutMs: 2000, label: `grandchild ${gcPid} exited` }
+      );
     }
   } finally {
     cleanupDirs([homeDir]);

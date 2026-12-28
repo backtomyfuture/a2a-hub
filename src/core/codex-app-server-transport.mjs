@@ -840,15 +840,16 @@ function createCodexAppServerClient({
     });
   };
 
-  const close = ({ gracefulStdin = handshakeCompleted, stdinGraceMs = 300 } = {}) => {
+  const close = ({ gracefulStdin = handshakeCompleted, stdinGraceMs = 300, interrupted = false } = {}) => {
     if (closePromise) return closePromise;
     closed = true;
     if (drainTimer) {
       clearTimeout(drainTimer);
       drainTimer = null;
     }
+    const forceGroupKill = Boolean(interrupted && platform !== "win32" && child?.pid);
     closePromise = (async () => {
-      if (exited && exitNotified && stdioClosed) {
+      if (exited && exitNotified && stdioClosed && !forceGroupKill) {
         return { exited: true, cleanupFailed };
       }
       // 仅在握手成功后才先关 stdin 等待优雅退出；握手失败/超时直接杀进程，避免兼容型 stdin 批处理替身误触发执行。
@@ -872,20 +873,47 @@ function createCodexAppServerClient({
           }
         }
       }
-      // POSIX 主进程已退出但 stdio 仍未关闭（常见于占管道的孙进程）：短排空后向进程组补发 SIGTERM -> SIGKILL。
-      if (exited && !stdioClosed) {
+      // POSIX 主进程已退出但 stdio 仍未关闭（常见于占管道的孙进程），或中断收口时即便 stdioClosed 已为 true，也尽力向进程组补发 SIGTERM -> SIGKILL。
+      if (exited && (!stdioClosed || forceGroupKill)) {
         if (platform !== "win32" && child?.pid) {
-          const shortDrainMs = Math.min(150, Math.max(50, Math.floor(killConfirmMs / 4)));
-          await waitWithTimeout(stdioClosePromise, shortDrainMs);
           if (!stdioClosed) {
+            const shortDrainMs = Math.min(150, Math.max(50, Math.floor(killConfirmMs / 4)));
+            await waitWithTimeout(stdioClosePromise, shortDrainMs);
+          }
+          if (!stdioClosed || forceGroupKill) {
             const termSent = killEntryProcess(child, "SIGTERM", { exited: true, platform });
             if (termSent) {
-              await waitWithTimeout(stdioClosePromise, Math.min(400, Math.max(100, Math.floor(killConfirmMs / 2))));
+              const termWaitMs = Math.min(400, Math.max(100, Math.floor(killConfirmMs / 2)));
+              if (!stdioClosed) {
+                await waitWithTimeout(stdioClosePromise, termWaitMs);
+              } else {
+                const deadline = Date.now() + termWaitMs;
+                while (Date.now() < deadline) {
+                  let alive = false;
+                  try {
+                    process.kill(-child.pid, 0);
+                    alive = true;
+                  } catch (err) {
+                    alive = err?.code === "EPERM";
+                  }
+                  if (!alive) break;
+                  await new Promise((r) => setTimeout(r, 25));
+                }
+              }
             }
           }
-          if (!stdioClosed) {
+          let needGroupKill = !stdioClosed;
+          if (!needGroupKill && forceGroupKill) {
+            try {
+              process.kill(-child.pid, 0);
+              needGroupKill = true;
+            } catch (err) {
+              needGroupKill = err?.code === "EPERM";
+            }
+          }
+          if (needGroupKill) {
             const killSent = killEntryProcess(child, "SIGKILL", { exited: true, platform });
-            if (killSent) {
+            if (killSent && !stdioClosed) {
               await waitWithTimeout(stdioClosePromise, Math.min(600, killConfirmMs));
             }
           }
@@ -1838,7 +1866,7 @@ export function createCodexAppServerAdapter({
             }
             closing = true;
             if (client) {
-              await client.close({ stdinGraceMs: 300 });
+              await client.close({ stdinGraceMs: 300, interrupted: Boolean(interrupted) });
             }
             if (client?.exited) {
               ctrl.markChildExited();
@@ -1919,7 +1947,7 @@ export function createCodexAppServerAdapter({
         if (!client || client.exited) {
           resolveDone();
           if (client) {
-            await client.close({ gracefulStdin: false, stdinGraceMs: 0 });
+            await client.close({ gracefulStdin: false, stdinGraceMs: 0, interrupted: true });
             if (client.exited) ctrlRef?.markChildExited();
           }
           return;
@@ -1936,6 +1964,7 @@ export function createCodexAppServerAdapter({
         await client.close({
           gracefulStdin: canSendInterrupt && (turnCompleted || client.exited),
           stdinGraceMs: canSendInterrupt && turnCompleted ? 250 : 0,
+          interrupted: true,
         });
         if (client?.exited) {
           ctrlRef?.markChildExited();

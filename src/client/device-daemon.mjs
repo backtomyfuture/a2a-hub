@@ -1176,7 +1176,7 @@ export class DeviceDaemon {
     reconnectSyncMinIntervalMs = DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS,
     replayGuardRetryDelaysMs = undefined,
     probeModelsFn = probeCliModelCatalog,
-    probeCliVersionFn = probeCliVersion,
+    probeCliVersionFn = undefined,
     inspectT3ThreadFn = undefined,
     t3PulseIntervalMs = undefined,
     ensureT3ProjectFn = undefined,
@@ -1242,11 +1242,11 @@ export class DeviceDaemon {
         : DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS;
     this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
     this.probeCliVersionFn = typeof probeCliVersionFn === "function" ? probeCliVersionFn : probeCliVersion;
-    this._hasCustomProbeCliVersionFn = probeCliVersionFn !== undefined;
+    this._hasCustomProbeCliVersionFn = typeof probeCliVersionFn === "function";
     this._cliVersionCache = new Map();
     this.probeCodexAppServerModelsFn =
       typeof probeCodexAppServerModelsFn === "function" ? probeCodexAppServerModelsFn : probeCodexAppServerModels;
-    this._hasCustomProbeCodexModelsFn = probeCodexAppServerModelsFn !== undefined;
+    this._hasCustomProbeCodexModelsFn = typeof probeCodexAppServerModelsFn === "function";
     this.collectGitChangesFn = typeof collectGitChangesFn === "function" ? collectGitChangesFn : null;
     this.inspectT3ThreadFn =
       inspectT3ThreadFn !== undefined
@@ -4402,6 +4402,12 @@ export class DeviceDaemon {
           throw makeGuardBlockErr("任务已中止，跳过启动业务进程", { code: "aborted", silent: true });
         }
         try {
+          const safeExecutionMode = liveProgress.execution_mode
+            ? normalizeActualExecutionMode(liveProgress.execution_mode, "cold_cli")
+            : "";
+          const safeActualSteerMode = liveProgress.actual_steer_mode
+            ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
+            : "";
           const res = await this.client.heartbeat(task.id, {
             claimToken,
             leaseSec: taskLivenessLeaseSec(),
@@ -4410,6 +4416,8 @@ export class DeviceDaemon {
             progress: {
               stage: liveProgress.stage || "starting",
               detail: liveProgress.detail || "",
+              ...(safeExecutionMode ? { execution_mode: safeExecutionMode } : {}),
+              ...(safeActualSteerMode ? { actual_steer_mode: safeActualSteerMode } : {}),
               updated_at: Date.now(),
             },
             signal: hb.signal,
