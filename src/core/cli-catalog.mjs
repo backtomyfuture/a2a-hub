@@ -906,6 +906,13 @@ export function validateWorkerCommand(
     typeof whichFn === "function"
       ? (name) => whichFn(name, { env, homeDir, platform, fsImpl })
       : (name) => whichBinary(name, { env, homeDir, platform, fsImpl });
+  const tryRecoverBuiltin = () => {
+    const recovered = resolveBuiltinCliBinary(worker, { env, homeDir, platform, fsImpl, whichFn: effectiveWhich });
+    if (recovered?.relocated && recovered.resolvedBin) {
+      return { ok: true, blocking: false, resolved: recovered.resolvedBin, relocated: true, stale_configured_path: true, code: "relocated" };
+    }
+    return null;
+  };
 
   if (!rawHead) {
     return {
@@ -949,6 +956,10 @@ export function validateWorkerCommand(
     } catch {
       existsAsFile = false;
     }
+    if (!existsAsFile) {
+      const recovered = tryRecoverBuiltin();
+      if (recovered) return recovered;
+    }
     const suggestedBin = findWinSibling(cmdHead, { env, fsImpl });
     const hint = suggestedBin ? `，同目录存在可用入口 ${suggestedBin}` : "";
     return {
@@ -965,6 +976,8 @@ export function validateWorkerCommand(
 
   const resolved = effectiveWhich(cmdHead);
   if (!resolved) {
+    const recovered = tryRecoverBuiltin();
+    if (recovered) return recovered;
     return {
       ok: false,
       blocking: isWin,
@@ -2356,6 +2369,71 @@ export function isStandardBuiltinWorkerTemplate(
   };
 }
 
+function isPathMissing(filePath, fsImpl = fs) {
+  try {
+    // statSync 解引用软链：覆盖文件不存在与悬空软链，保留存在的非可执行文件/权限错误不改定位。
+    fsImpl.statSync(filePath);
+    return false;
+  } catch (err) {
+    return err?.code === "ENOENT" || err?.code === "ENOTDIR";
+  }
+}
+
+function matchStandardBuiltinWorker(worker, { cliSpec = null, platform = process.platform } = {}) {
+  const spec = cliSpec || resolveWorkerCliSpec(worker);
+  if (!spec || (spec.key !== "codex" && spec.key !== "claude")) return null;
+  const cmdMatch = isStandardBuiltinWorkerTemplate(worker, { commandTemplate: worker?.command, cliSpec: spec, platform });
+  if (!cmdMatch.matched) return null;
+  if (String(worker?.resume_command || "").trim()) {
+    const resMatch = isStandardBuiltinWorkerTemplate(worker, { commandTemplate: worker.resume_command, cliSpec: spec, platform });
+    if (!resMatch.matched) return null;
+  }
+  return { spec, cmdMatch };
+}
+
+// 统一解析确定内置 Codex/Claude 模板的可执行文件（同时校验 command 与 resume_command）：
+// - 非内置、手改 resume、带分隔符相对路径（./codex）或仍存在但不可执行的绝对路径返回 null，交由原 spawn 处理；
+// - 有效路径原样保留（source: "configured"），绝不查别处；
+// - 仅确定缺失的绝对路径（ENOENT/ENOTDIR）及裸名/{bin} 经 resolveSpecBinary/whichBinary 解析。
+export function resolveBuiltinCliBinary(
+  worker,
+  { cliSpec = null, env = process.env, homeDir = os.homedir(), platform = process.platform, fsImpl = fs, whichFn = null } = {}
+) {
+  const hit = matchStandardBuiltinWorker(worker, { cliSpec, platform });
+  if (!hit) return null;
+  const { spec, cmdMatch } = hit;
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+  const effectiveWhich = typeof whichFn === "function" ? whichFn : (name) => whichBinary(name, { env, homeDir, platform, fsImpl });
+  const rawBin = String(cmdMatch.binToken || "").trim();
+  const isPlaceholder = !rawBin || rawBin === "{bin}";
+  const expanded = isPlaceholder ? rawBin : expandHomePath(rawBin, homeDir, isWin);
+  const hasDirSep = !isPlaceholder && (expanded.includes("/") || (isWin && expanded.includes("\\")));
+  if (hasDirSep && !pApi.isAbsolute(expanded)) return null;
+
+  if (!hasDirSep) {
+    const resolvedBin = (isPlaceholder ? "" : effectiveWhich(expanded)) || resolveSpecBinary(spec, effectiveWhich, fsImpl) || "";
+    return { resolvedBin, source: resolvedBin ? "resolved" : "missing", stalePath: false, relocated: false };
+  }
+  const directHit = effectiveWhich(expanded) || "";
+  if (directHit) {
+    return { resolvedBin: directHit, source: "configured", stalePath: false, relocated: false };
+  }
+  if (!isPathMissing(expanded, fsImpl)) return null;
+  const resolvedBin = resolveSpecBinary(spec, effectiveWhich, fsImpl) || "";
+  return { resolvedBin, source: resolvedBin ? "resolved" : "missing", stalePath: true, relocated: Boolean(resolvedBin) };
+}
+
+// 仅替换模板的首个可执行 token，逐字节保留后续参数与引号格式。
+export function applyResolvedBuiltinBinary(commandTemplate, resolvedBin, { platform = process.platform } = {}) {
+  const tpl = String(commandTemplate || "");
+  const bin = String(resolvedBin || "").trim();
+  if (!tpl || !bin) return tpl;
+  const parts = extractLeadingCommandToken(tpl);
+  if (!parts) return tpl;
+  return `${quoteCliPathToken(bin, platform === "win32")}${parts.rest}`;
+}
+
 function formatTemplateWithBinary(template, rawBinToken) {
   const tpl = String(template || "");
   if (!tpl) return "";
@@ -2873,6 +2951,15 @@ export function resolveT3TranscriptExcerptsEnabled(worker) {
   return resolveTranscriptExcerptsEnabled(worker);
 }
 
+// 共用谓词：标准内置 Codex/Claude（command 与存在时的 resume_command 均标准）且未显式配置热池协议。
+export function isGatedBuiltinCliWorker(workerOrAgent, { cliSpec = null, platform = process.platform } = {}) {
+  if (!workerOrAgent || typeof workerOrAgent !== "object") return false;
+  const meta = workerOrAgent.metadata && typeof workerOrAgent.metadata === "object" ? workerOrAgent.metadata : {};
+  const warmProto = workerOrAgent.warm_protocol ?? workerOrAgent.transport_mode ?? meta.warm_protocol ?? meta.transport_mode ?? "";
+  if (String(warmProto).trim()) return false;
+  return Boolean(matchStandardBuiltinWorker(workerOrAgent, { cliSpec, platform }));
+}
+
 // 按能力分档解析 Worker 运行中 steer 能力：
 // - native：热流协议或已就绪的 T3 MCP 原生通道，可向运行中执行注入纠偏；
 // - restart：本地进程型 CLI 可中断当前执行并在同一会话上以纠偏内容续跑；
@@ -2993,10 +3080,13 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
       delete baseMeta.codex_app_server_ready;
       delete baseMeta.claude_stream_ready;
       const explicitSteer = normalizeSteerMode(worker.steer_mode);
-      if (spec?.key === "codex" && codexAppServerReady === true && !explicitSteer) {
+      const gated = isGatedBuiltinCliWorker(worker, { cliSpec: spec, platform });
+      const nativeReady = spec?.key === "codex" ? codexAppServerReady === true : (spec?.key === "claude" ? claudeStreamReady === true : false);
+      if (gated && nativeReady && !explicitSteer) {
         baseMeta.steer_mode = "native";
-      } else if (spec?.key === "claude" && claudeStreamReady === true && !explicitSteer) {
-        baseMeta.steer_mode = "native";
+      } else if (gated && explicitSteer === "native" && !nativeReady) {
+        // 显式 native 未过门控时以 steer_mode: "" 屏蔽 metadata.steer_mode 回退推导。
+        baseMeta.steer_mode = resolveWorkerSteerMode({ ...worker, steer_mode: "" });
       } else {
         baseMeta.steer_mode = resolveWorkerSteerMode(worker);
       }

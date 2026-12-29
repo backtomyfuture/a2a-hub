@@ -758,8 +758,10 @@ test("5. Stale-session 重建支持 cancel/steer + 晚到 steer 持久化新 ses
 
       const cancelAt = Date.now();
       await owner.cancelTask(staleTaskId, "abort_rebuilt_proc");
-      assert.equal(await waitUntil(() => rebuildAborted, 1500, 10), true, "重建子进程必须被 cancel 立即中止");
-      assert.ok(Date.now() - cancelAt < 500, "重建子进程中止延迟应 < 500ms");
+      // Windows CI 调度延迟较高，仍要求在有限时间内传递中止信号。
+      const cancelDeadlineMs = process.platform === "win32" ? 3000 : 500;
+      assert.equal(await waitUntil(() => rebuildAborted, cancelDeadlineMs, 10), true, "重建子进程必须被 cancel 中止");
+      assert.ok(Date.now() - cancelAt < cancelDeadlineMs, `重建子进程中止延迟应 < ${cancelDeadlineMs}ms`);
       assert.equal(daemon.sessionStore.get(ctxStale, "cli"), null, "旧失效会话应已被清除");
 
       // 等待上一任务完全退出后运行 5b

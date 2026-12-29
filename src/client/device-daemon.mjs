@@ -11,13 +11,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
+  applyResolvedBuiltinBinary,
   clampTimeoutSec,
   enrichWorkerSyncEntry,
   expandWorkerCwdPath,
   extractLeadingCommandToken,
   findCliSpec,
+  resolveBuiltinCliBinary,
   resolveWorkerCliSpec,
   getCliConfigPathsForWorker,
+  isGatedBuiltinCliWorker,
   isStandardBuiltinWorkerTemplate,
   loadConfigJson,
   loadWorkersJson,
@@ -149,6 +152,7 @@ import { normalizeThinkingLevel } from "../core/thinking.mjs";
 import { WARM_STDOUT_MAX_LINE_BYTES, WarmWorkerPool } from "../core/worker-transport.mjs";
 import { collectDoctorReport } from "../cli/doctor.mjs";
 import { sanitizeDoctorReport, validateRemoteDeviceSettingsPatch } from "../core/device-settings.mjs";
+import { isEnLocale } from "../core/i18n.mjs";
 import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
 import {
   mutateWorkersJson,
@@ -1053,6 +1057,48 @@ function nativeTaskEnv(cliEnv, taskEnv) {
   return Object.assign(env, taskEnv);
 }
 
+const NATIVE_DOCTOR_TEXT = Object.freeze({
+  ok: ["原生通道已就绪", "Native transport ready"],
+  hub_no_replay_guard: ["Hub 不支持 replay_guard，已回退冷执行；请升级 Hub", "Hub lacks replay_guard; using cold CLI (upgrade Hub)"],
+  native_codex_disabled: ["已关闭 AH_NATIVE_CODEX，已回退冷执行", "AH_NATIVE_CODEX disabled; using cold CLI"],
+  native_claude_disabled: ["已关闭 AH_NATIVE_CLAUDE，已回退冷执行", "AH_NATIVE_CLAUDE disabled; using cold CLI"],
+  explicit_steer_override: ["已显式覆盖 steer_mode，未启用原生通道", "steer_mode explicitly overridden; native skipped"],
+  legacy_template: ["旧版内置模板，已回退冷执行；请更新为标准模板", "Legacy template; using cold CLI (update template)"],
+  nonstandard_template: ["非标准或自定义模板，未启用原生通道", "Custom/non-standard template; native skipped"],
+  unsupported_local_flags: ["含暂不支持的本地标志，未启用原生通道", "Unsupported local flags; native skipped"],
+  output_mode_conflict: ["output_mode 与原生通道冲突（需 jsonl）", "output_mode conflicts with native (needs jsonl)"],
+  explicit_warm_protocol: ["已显式配置热池协议，跳过内置原生通道", "Explicit warm protocol; built-in native skipped"],
+  binary_mismatch: ["command/resume 可执行文件不一致或非内置", "command/resume binaries differ or non-builtin"],
+  policy_mismatch: ["command/resume 权限策略不一致", "command/resume permission policies differ"],
+  missing_bin: ["未找到可执行文件；请确认已安装并核对 workers.json 路径", "Executable not found; check install and workers.json"],
+  cli_version_unknown: ["暂无法确认 CLI 版本，已回退冷执行；请检查版本输出", "CLI version unknown; using cold CLI"],
+  cli_version_unverified: ["CLI 版本未验证或低于门槛，已回退冷执行；请升级", "CLI version unverified/outdated; upgrade CLI"],
+  custom_runner: ["当前使用自定义 runner，跳过原生通道", "Custom runner active; native skipped"],
+});
+
+function formatNativeDoctorCheck({ workerKey, cli, support, binInfo, env = process.env }) {
+  const en = isEnLocale(env?.AH_LOCALE);
+  const safeKey = /^[A-Za-z0-9._-]{1,64}$/.test(String(workerKey || "").trim())
+    ? String(workerKey).trim()
+    : (cli === "codex" ? "Codex CLI" : "Claude Code");
+  const code = String(support?.reason || (support?.ready ? "ok" : "unknown"));
+  const pair = NATIVE_DOCTOR_TEXT[code] || ["暂无法确认原生通道状态", "Unable to confirm native transport status"];
+  const stalePath = Boolean(binInfo?.stalePath);
+  const relocated = stalePath && Boolean(binInfo?.relocated);
+  const suffix = stalePath
+    ? (relocated
+        ? (en ? "; stale path recovered, update workers.json" : "；原路径已失效并已自动找回，建议更新 workers.json 路径")
+        : (en ? "; stale path not recovered, update workers.json" : "；原路径已失效且未找回，请更新 workers.json 路径"))
+    : "";
+  const level = support?.ready && !stalePath
+    ? "OK"
+    : (code === "explicit_steer_override" || code === "explicit_warm_protocol" ? "INFO" : "WARN");
+  const message = en
+    ? `${safeKey} native (${code}): ${pair[1]}${suffix}`
+    : `${safeKey} 原生通道（${code}）：${pair[0]}${suffix}`;
+  return { level, category: "native", message };
+}
+
 function extractBinFromCommand(command) {
   return extractLeadingCommandToken(command)?.value || "";
 }
@@ -1438,24 +1484,18 @@ export class DeviceDaemon {
     } catch {}
   }
 
+  _resolveBuiltinCliBinary(worker, { cliSpec = null, cliEnv = null } = {}) {
+    return resolveBuiltinCliBinary(worker, {
+      cliSpec: cliSpec || resolveWorkerCliSpec(worker),
+      env: cliEnv || this._effectiveCliEnv(),
+      homeDir: this.homeDir,
+      platform: this.platform,
+      fsImpl: this.fsImpl,
+    });
+  }
+
   _resolveCodexBinary(worker, cliSpec = null, cliEnv = null) {
-    const spec = cliSpec || resolveWorkerCliSpec(worker);
-    const effEnv = cliEnv || this._effectiveCliEnv();
-    const cmdParts = extractLeadingCommandToken(worker?.command || "");
-    const rawBinTok = cmdParts?.value || "";
-    let resolvedBin = rawBinTok === "{bin}" || !rawBinTok
-      ? ((spec && resolveSpecBinary(spec, (name) => whichBinary(name, { env: effEnv, homeDir: this.homeDir, platform: this.platform, fsImpl: this.fsImpl }))) || "")
-      : rawBinTok;
-    if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
-      resolvedBin =
-        whichBinary(resolvedBin, {
-          env: effEnv,
-          homeDir: this.homeDir,
-          platform: this.platform,
-          fsImpl: this.fsImpl,
-        }) || resolvedBin;
-    }
-    return resolvedBin || "";
+    return this._resolveBuiltinCliBinary(worker, { cliSpec, cliEnv })?.resolvedBin || "";
   }
 
   _resolveWorkerProbeCwd(worker, cliEnv = null) {
@@ -1507,6 +1547,11 @@ export class DeviceDaemon {
     return probed;
   }
 
+  _isExplicitSteerOverride(worker) {
+    const explicitSteer = String(worker?.steer_mode || "").trim().toLowerCase();
+    return Boolean(explicitSteer && explicitSteer !== "native");
+  }
+
   _evaluateCodexAppServerSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
     const deny = (reason, policy = null, binPath = "", version = "") => ({
       ready: false,
@@ -1516,10 +1561,13 @@ export class DeviceDaemon {
       version,
     });
     if (!worker || typeof worker !== "object") return deny("invalid_worker");
+    // 与 Claude 对称：使用 fake runner 且未注入 codex 传输工厂时，避免 relocating 后误拉起宿主机真实 codex app-server。
+    if (this.runner !== runDetachedCommand && this.codexAppServerTransportFactory === createCodexAppServerAdapter) {
+      return deny("custom_runner");
+    }
     if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
     if (!this.nativeCodexEnabled) return deny("native_codex_disabled");
-    const explicitSteer = String(worker.steer_mode || "").trim().toLowerCase();
-    if (explicitSteer && explicitSteer !== "native") return deny("explicit_steer_override");
+    if (this._isExplicitSteerOverride(worker)) return deny("explicit_steer_override");
     const spec = cliSpec || resolveWorkerCliSpec(worker);
     if (!spec || spec.key !== "codex") return deny("not_codex");
     const builtinMatch = isStandardBuiltinWorkerTemplate(worker, {
@@ -1565,8 +1613,7 @@ export class DeviceDaemon {
     }
     if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
     if (!this.nativeClaudeEnabled) return deny("native_claude_disabled");
-    const explicitSteer = String(worker.steer_mode || "").trim().toLowerCase();
-    if (explicitSteer && explicitSteer !== "native") return deny("explicit_steer_override");
+    if (this._isExplicitSteerOverride(worker)) return deny("explicit_steer_override");
     const spec = cliSpec || resolveWorkerCliSpec(worker);
     if (!spec || spec.key !== "claude") return deny("not_claude");
     const eligibility = resolveClaudeStreamEligibility(
@@ -2662,18 +2709,50 @@ export class DeviceDaemon {
     await this.syncNow();
   }
 
+  async _collectNativeSupportDoctorChecks({ cliEnv = null, signal = null, requestId = "" } = {}) {
+    const effEnv = cliEnv || this._effectiveCliEnv();
+    const checks = [];
+    const allowNewProbe = requestId !== "startup" && (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn);
+    for (const w of this.workers) {
+      if (!w || w.enabled === false || isScriptWorker(w) || isT3Worker(w)) continue;
+      const spec = resolveWorkerCliSpec(w);
+      if (!spec || (spec.key !== "codex" && spec.key !== "claude")) continue;
+      const cli = spec.key;
+      const evalFn = cli === "codex"
+        ? (worker, opts) => this._evaluateCodexAppServerSupport(worker, opts)
+        : (worker, opts) => this._evaluateClaudeStreamSupport(worker, opts);
+      const opts = { cliSpec: spec, cliEnv: effEnv, activeTpl: w.command };
+      let support = evalFn(w, opts);
+      if (support.reason === "cli_version_unknown" && !support.version && support.binPath && !signal?.aborted) {
+        // 启动期仅等待已在途的 pending 版本探测，避免串行拉起新 CLI；手动重检允许按需补探。
+        const inFlight = this._cliVersionCache.get(support.binPath)?.pending;
+        if (inFlight) {
+          await inFlight.catch(() => {});
+          support = evalFn(w, opts);
+        } else if (allowNewProbe) {
+          await this._probeAndCacheCliVersion(support.binPath, { cliEnv: effEnv, signal });
+          support = evalFn(w, opts);
+        }
+      }
+      const binInfo = this._resolveBuiltinCliBinary(w, { cliSpec: spec, cliEnv: effEnv });
+      checks.push(formatNativeDoctorCheck({ workerKey: w.key, cli, support, binInfo, env: effEnv }));
+    }
+    return checks;
+  }
+
   // 收集本机只读 doctor 自检报告并脱敏上报给 Hub（单飞去重，避免并发重复探测）。
   async _runAndReportDoctor({ requestId = "" } = {}) {
     if (this._doctorInFlight) return await this._doctorInFlight;
     const run = (async () => {
       try {
+        const cliEnv = this._effectiveCliEnv();
         const effectiveProbeLoginFn =
           this.probeLoginFn !== undefined
             ? this.probeLoginFn
             : (this.runner !== runDetachedCommand ? null : undefined);
         const raw = await this.collectDoctorReportFn({
           configDir: this.configDir,
-          env: this._effectiveCliEnv(),
+          env: cliEnv,
           homeDir: this.homeDir,
           platform: this.platform,
           fsImpl: this.fsImpl,
@@ -2681,7 +2760,18 @@ export class DeviceDaemon {
           requestId,
           ...(effectiveProbeLoginFn !== undefined ? { probeLoginFn: effectiveProbeLoginFn } : {}),
         });
-        const sanitized = sanitizeDoctorReport({ ...(raw || {}), request_id: requestId });
+        const nativeChecks = await this._collectNativeSupportDoctorChecks({
+          cliEnv,
+          signal: this._pollAbort?.signal || null,
+          requestId,
+        });
+        const baseChecks = Array.isArray(raw?.checks) ? raw.checks : [];
+        // 原生通道检查置前，避免超过 MAX_DOCTOR_CHECKS（50）时被截断。
+        const sanitized = sanitizeDoctorReport({
+          ...(raw || {}),
+          checks: [...nativeChecks, ...baseChecks],
+          request_id: requestId,
+        });
         if (typeof this.client?.reportDoctorReport === "function") {
           await this.client.reportDoctorReport(this.deviceId, sanitized);
         }
@@ -2892,7 +2982,7 @@ export class DeviceDaemon {
       this._pendingCodexVersionProbe = false;
       const codexKeys = this.workers
         .filter((w) => {
-          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w) || this._isExplicitSteerOverride(w)) return false;
           const spec = resolveWorkerCliSpec(w);
           if (spec?.key !== "codex") return false;
           const bm = isStandardBuiltinWorkerTemplate(w, {
@@ -2917,7 +3007,7 @@ export class DeviceDaemon {
       this._pendingClaudeVersionProbe = false;
       const claudeKeys = this.workers
         .filter((w) => {
-          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w) || this._isExplicitSteerOverride(w)) return false;
           const spec = resolveWorkerCliSpec(w);
           if (spec?.key !== "claude") return false;
           return resolveClaudeStreamEligibility(w, { cliSpec: spec, platform: this.platform }).supported;
@@ -3044,6 +3134,7 @@ export class DeviceDaemon {
             ? resolveCodexAppServerPolicy(w, { cliSpec: spec, platform: this.platform })
             : { supported: false, isStandardBuiltin: false };
           const canUseAppServerForWorker = Boolean(
+            !this._isExplicitSteerOverride(w) &&
             builtinMatch.matched &&
             !builtinMatch.isLegacy &&
             codexPolicy.supported &&
@@ -3130,6 +3221,7 @@ export class DeviceDaemon {
             reason === "native_enabled";
           const eligibility = resolveClaudeStreamEligibility(w, { cliSpec: spec, platform: this.platform });
           const canUseClaudeStreamForWorker = Boolean(
+            !this._isExplicitSteerOverride(w) &&
             eligibility.supported &&
             this.nativeClaudeEnabled &&
             this._canUseProtectedNativeExecution()
@@ -3525,7 +3617,7 @@ export class DeviceDaemon {
     this._refreshAppEnvState();
     const claimToken = task.claim_token || undefined;
     const claimTokenOpt = claimToken ? { claimToken } : {};
-    const worker = this._findWorkerByAgentId(task.to_agent_id);
+    let worker = this._findWorkerByAgentId(task.to_agent_id);
     if (!worker) {
       await this.client.fail(task.id, {
         error: `本地未找到 Worker 配置: ${task.to_agent_id}`,
@@ -3669,6 +3761,40 @@ export class DeviceDaemon {
     const resumeAfterQuestion = canResume && prevSess.last_task_id === task.id && hasNewAnswers;
     const resumeAfterReclaim = isT3 && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
 
+    const isRealRunner = this.runner === runDetachedCommand;
+    const builtinBinInfo = !isT3 && (specKey === "codex" || specKey === "claude")
+      ? this._resolveBuiltinCliBinary(worker, { cliSpec, cliEnv })
+      : null;
+    if (isRealRunner && builtinBinInfo?.source === "missing") {
+      const cliLabel = specKey === "codex" ? "Codex CLI" : "Claude Code";
+      const failReason = builtinBinInfo.stalePath ? "binary_path_stale" : "binary_not_found";
+      const failErr = builtinBinInfo.stalePath
+        ? `${failReason}: 未找到已配置的 ${cliLabel} 可执行文件（原配置路径已失效，且在 PATH 与常用目录中均未找到）；请更新本机 workers.json 中的路径`
+        : `${failReason}: 未在 PATH 或常用目录中找到 ${cliLabel} 可执行文件；请确认本机已安装并核对 workers.json 路径`;
+      this.logger.warn?.(`[device-daemon] 任务 ${task.id}（Worker ${worker.key}）启动前失败：${failReason}`);
+      await this.client.fail(task.id, {
+        error: failErr,
+        retryable: false,
+        error_class: "task_error",
+        data: { worker_key: worker.key, cli: specKey, reason: failReason, stale_path: builtinBinInfo.stalePath },
+        ...claimTokenOpt,
+      });
+      return;
+    }
+    if (isRealRunner && builtinBinInfo?.resolvedBin && builtinBinInfo.source !== "configured") {
+      worker = {
+        ...worker,
+        command: applyResolvedBuiltinBinary(worker.command, builtinBinInfo.resolvedBin, { platform: this.platform }),
+        ...(worker.resume_command
+          ? { resume_command: applyResolvedBuiltinBinary(worker.resume_command, builtinBinInfo.resolvedBin, { platform: this.platform }) }
+          : {}),
+      };
+      if (builtinBinInfo.relocated) {
+        this.logger.warn?.(
+          `[device-daemon] Worker「${worker.key}」原配置路径已失效，已自动找回可用内置 ${specKey === "codex" ? "Codex" : "Claude"} CLI（建议更新 workers.json 路径）`
+        );
+      }
+    }
     const activeTpl = canResume ? worker.resume_command : worker.command;
     const requiresReplayGuard = this._isReplayProtectedWorker(worker, activeTpl, { cliSpec, specKey });
     if (requiresReplayGuard && this._hubSupportsReplayGuard === false) {
@@ -3736,15 +3862,20 @@ export class DeviceDaemon {
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
     // 提前在附件下载前开启心跳，避免大文件下载超过 120s 触发误回收。
-    const effectiveResumeCmd = worker.resume_command || cliSpec?.resumeCommand || "";
+    const rawFallbackResumeCmd = cliSpec?.resumeCommand || "";
+    const resolvedFallbackResumeCmd =
+      isRealRunner && builtinBinInfo?.resolvedBin && rawFallbackResumeCmd
+        ? applyResolvedBuiltinBinary(rawFallbackResumeCmd, builtinBinInfo.resolvedBin, { platform: this.platform })
+        : rawFallbackResumeCmd;
+    const effectiveResumeCmd = worker.resume_command || resolvedFallbackResumeCmd || "";
     const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
     const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
     const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };
     let codexSupport = !isT3 && specKey === "codex"
-      ? this._evaluateCodexAppServerSupport(worker, supportOpts)
+      ? this._evaluateCodexAppServerSupport(workerForRender, supportOpts)
       : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
     let claudeSupport = !isT3 && specKey === "claude"
-      ? this._evaluateClaudeStreamSupport(worker, supportOpts)
+      ? this._evaluateClaudeStreamSupport(workerForRender, supportOpts)
       : { ready: false, reason: "not_claude", eligibility: null, binPath: "", version: "" };
     // 只在派单时补齐启动中或本机升级失效的版本，周期巡检不启动 CLI。
     const support = specKey === "codex" ? codexSupport : claudeSupport;
@@ -3752,20 +3883,25 @@ export class DeviceDaemon {
         (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn) &&
         (this._running || this._cliVersionCache.has(support.binPath))) {
       await this._probeAndCacheCliVersion(support.binPath, { cliEnv, signal: this._taskAbort.signal });
-      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(worker, supportOpts);
-      else claudeSupport = this._evaluateClaudeStreamSupport(worker, supportOpts);
+      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(workerForRender, supportOpts);
+      else claudeSupport = this._evaluateClaudeStreamSupport(workerForRender, supportOpts);
     }
     const codexAppServerReady = Boolean(codexSupport.ready);
     const claudeStreamReady = Boolean(claudeSupport.ready);
     let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady || claudeStreamReady);
-    const coldBaseSteerMode = resolveWorkerSteerMode({
+    const gatedBuiltin = isGatedBuiltinCliWorker(worker, { cliSpec, platform: this.platform });
+    const coldCandidate = {
       ...worker,
       warm_protocol: "",
       transport_mode: "",
       native_transport: "",
       native_steer: false,
       ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
-    });
+    };
+    if (gatedBuiltin && String(worker?.steer_mode ?? worker?.metadata?.steer_mode ?? "").trim().toLowerCase() === "native") {
+      coldCandidate.steer_mode = "";
+    }
+    const coldBaseSteerMode = resolveWorkerSteerMode(coldCandidate);
     const initWarmProtocol = String(
       worker.warm_protocol || (worker.transport_mode === "ndjson-stdio" ? "ndjson-stdio" : "")
     ).trim();
@@ -3781,7 +3917,7 @@ export class DeviceDaemon {
     );
     let workerSteerMode = (codexAppServerReady || claudeStreamReady)
       ? "native"
-      : (initWarmWillSkip
+      : (initWarmWillSkip || gatedBuiltin
           ? coldBaseSteerMode
           : resolveWorkerSteerMode({
               ...worker,
@@ -4689,14 +4825,7 @@ export class DeviceDaemon {
       const bypassWarmForSchema = Boolean(rawReceiptSchema);
       let guardCheckedInWarm = false;
       if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
-        const coldSteerMode = resolveWorkerSteerMode({
-          ...worker,
-          warm_protocol: "",
-          transport_mode: "",
-          native_transport: "",
-          native_steer: false,
-          ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
-        });
+        const coldSteerMode = coldBaseSteerMode;
         const warmTracker = createRunStreamTracker({
           warmMode: warmProtocol === "claude-stream-json",
           resumeSessionId,
@@ -5589,19 +5718,11 @@ export class DeviceDaemon {
               if (!builtinMatch.matched) {
                 skipReason = builtinMatch.reason || "nonstandard_template";
               } else {
-                const rawBinTok = builtinMatch.binToken;
-                let resolvedBin = rawBinTok === "{bin}" || !rawBinTok
-                  ? ((cliSpec && resolveSpecBinary(cliSpec)) || "")
-                  : rawBinTok;
-                if (resolvedBin && !resolvedBin.includes("/") && !resolvedBin.includes("\\")) {
-                  resolvedBin =
-                    whichBinary(resolvedBin, {
-                      env: cliEnv,
-                      homeDir: this.homeDir,
-                      platform: this.platform,
-                      fsImpl: this.fsImpl,
-                    }) || resolvedBin;
-                }
+                const resolvedBin =
+                  builtinBinInfo?.resolvedBin ||
+                  (!isRealRunner && this._hasCustomProbeCliVersionFn && builtinMatch.binToken && builtinMatch.binToken !== "{bin}"
+                    ? builtinMatch.binToken
+                    : "");
                 if (resolvedBin && (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn)) {
                   probedCliVersion = await this._probeAndCacheCliVersion(resolvedBin, {
                     cliEnv,

@@ -1098,7 +1098,8 @@ test("PR3 probeCliLoginStatus: 主进程响应 SIGTERM 先 close 时仍清理忽
     const res = await probeCliLoginStatus("claude", fakeOrphan, {
       env: { PATH: dir },
       homeDir: dir,
-      timeoutMs: 500,
+      // Node 24/26 首次拉起假脚本约需 615ms，给足创建孙进程 PID 文件的余量。
+      timeoutMs: 1000,
     });
     const elapsedMs = Date.now() - t0;
     assert.deepEqual(res, { code: "unknown" });
