@@ -127,7 +127,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 ## Core Capabilities
 
 - **28+ Auto-Discovered Local CLIs**: Claude Code, Codex, Gemini, Cursor, OpenCode, Copilot, Amp, Droid, Grok, Qwen, Kimi, and more with a real concurrency pool (`maxConcurrent = 4` default) and per-`(context_id, worker_key)` `--resume` serialization. See [`docs/ecosystem.md`](docs/ecosystem.md).
-- **16 Cloud & Desktop Presets**: 10 pure-MCP presets and 6 HTTP/CLI presets with single-track onboarding prompts.
+- **16 Cloud & Desktop Presets**: 9 pure-MCP presets and 7 HTTP/CLI presets with single-track onboarding prompts.
 - **19 Native MCP Tools + Attachments**: Role-filtered Streamable HTTP MCP with OAuth 2.1 PKCE, strict `outputSchema` validation, multi-leader watermark isolation, and `hub://files/<id>` end-to-end file attachments. See [`docs/mcp.md`](docs/mcp.md).
 - **Zero-Token Scheduled Tasks**: Run recurring Hub-dispatched workflows or report external cron/bot runs (`ah schedule run` / `POST /api/v1/schedules/<id>/runs`) with failure/miss alerts.
 - **Strict Security Boundaries**: Command/data separation rejects `command`/`cwd`/`env` injection (`HTTP 400`); workspace sandboxing enforces `realpath` containment; `auth-required` tasks require verified owner approval before execution. See [`SECURITY.md`](SECURITY.md).

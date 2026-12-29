@@ -12,10 +12,10 @@ import {
   resolveTemplateConnectMode,
 } from "../src/templates/index.mjs";
 
-const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "doubao"];
-const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "xiaodou", "lingguang", "qwen", "generic-http"];
+const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"];
+const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
 
-test("Template Library: 16 套单轨模板契约、10 套纯 MCP 与 6 套 HTTP/CLI 各自唯一路径", () => {
+test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
@@ -32,12 +32,12 @@ test("Template Library: 16 套单轨模板契约、10 套纯 MCP 与 6 套 HTTP/
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "mcp").map((t) => t.id),
       MCP_TEMPLATE_IDS,
-      "10 套纯 MCP 模板应准确声明 connect_mode=mcp"
+      "9 套纯 MCP 模板应准确声明 connect_mode=mcp"
     );
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),
       HTTP_TEMPLATE_IDS,
-      "6 套 HTTP/CLI 模板应准确声明 connect_mode=http"
+      "7 套 HTTP/CLI 模板应准确声明 connect_mode=http"
     );
 
     for (const tpl of DEFAULT_AGENT_TEMPLATES) {
@@ -93,8 +93,8 @@ test("Template Library: 16 套单轨模板契约、10 套纯 MCP 与 6 套 HTTP/
 
     const doubaoTpl = loaded.find((t) => t.id === "doubao");
     assert.equal(doubaoTpl.transport, "webhook");
-    assert.equal(doubaoTpl.poll_interval_min, 60);
-    assert.equal(doubaoTpl.connect_mode, "mcp");
+    assert.equal(doubaoTpl.poll_interval_min, undefined);
+    assert.equal(doubaoTpl.connect_mode, "http");
     const doubaoBellPrompt = buildAgentOnboardingPrompt({
       hubUrl: "https://hub.example.test",
       agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "webhook", poll_interval_min: 60 },
@@ -102,10 +102,10 @@ test("Template Library: 16 套单轨模板契约、10 套纯 MCP 与 6 套 HTTP/
     });
     assert.ok(doubaoBellPrompt.includes("飞书群"));
     assert.ok(doubaoBellPrompt.includes("门铃"));
-    assert.ok(doubaoBellPrompt.includes("a2a_register"));
-    assert.ok(doubaoBellPrompt.includes("a2a_poll_inbox"));
-    assert.equal(doubaoBellPrompt.includes("tok_doubao"), false);
-    assert.equal(/\bcurl\b/i.test(doubaoBellPrompt), false);
+    assert.ok(doubaoBellPrompt.includes("/api/v1/agents/register"));
+    assert.ok(doubaoBellPrompt.includes("/agents/doubao/poll?timeout=0"));
+    assert.equal(doubaoBellPrompt.includes("tok_doubao"), true);
+    assert.equal(/\bcurl\b/i.test(doubaoBellPrompt), true);
     assert.equal(doubaoBellPrompt.includes("HMAC-SHA256"), false);
 
     // 平台专属 MCP 特征校验

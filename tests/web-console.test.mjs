@@ -257,7 +257,7 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "chatgpt-dot" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "doubao" && t.transport === "webhook" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "doubao" && t.transport === "webhook" && !t.poll_interval_min && t.connect_mode === "http" && !t.mcp_auth_style));
   for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
@@ -374,12 +374,13 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
     agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "poll", poll_interval_min: 60 },
     token: "ah_ag_db_tok",
   });
-  assert.ok(doubaoPrompt.includes("60 分钟"));
-  assert.ok(doubaoPrompt.includes("a2a_register"));
-  assert.ok(doubaoPrompt.includes("a2a_poll_inbox"));
-  assert.equal(doubaoPrompt.includes("ah_ag_db_tok"), false);
-  assert.equal(/\bcurl\b/i.test(doubaoPrompt), false);
-  assert.equal(doubaoPrompt.includes("/home/user/.a2a/token"), false);
+  assert.match(doubaoPrompt, /飞书群门铃/);
+  assert.doesNotMatch(doubaoPrompt, /60 分钟|定时|兜底/);
+  assert.ok(doubaoPrompt.includes("/api/v1/agents/register"));
+  assert.ok(doubaoPrompt.includes("/agents/doubao/poll?timeout=0"));
+  assert.equal(doubaoPrompt.includes("ah_ag_db_tok"), true);
+  assert.equal(/\bcurl\b/i.test(doubaoPrompt), true);
+  assert.equal(doubaoPrompt.includes("/home/user/.a2a/token"), true);
   assert.ok(!doubaoPrompt.includes('state = "submitted"'));
 
   const doubaoBellPrompt = buildAgentOnboardingPrompt({
@@ -389,13 +390,13 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   });
   assert.ok(doubaoBellPrompt.includes("飞书群"));
   assert.ok(doubaoBellPrompt.includes("门铃"));
-  assert.ok(doubaoBellPrompt.includes("60 分钟"));
-  assert.ok(doubaoBellPrompt.includes("a2a_register"));
-  assert.ok(doubaoBellPrompt.includes("a2a_poll_inbox"));
+  assert.doesNotMatch(doubaoBellPrompt, /60 分钟|定时|兜底/);
+  assert.ok(doubaoBellPrompt.includes("/api/v1/agents/register"));
+  assert.ok(doubaoBellPrompt.includes("/agents/doubao/poll?timeout=0"));
   assert.ok(doubaoBellPrompt.includes("不要把任务结果"));
-  assert.equal(doubaoBellPrompt.includes("ah_ag_db_tok"), false);
-  assert.equal(/\bcurl\b/i.test(doubaoBellPrompt), false);
-  assert.equal(doubaoBellPrompt.includes("/home/user/.a2a/token"), false);
+  assert.equal(doubaoBellPrompt.includes("ah_ag_db_tok"), true);
+  assert.equal(/\bcurl\b/i.test(doubaoBellPrompt), true);
+  assert.equal(doubaoBellPrompt.includes("/home/user/.a2a/token"), true);
   assert.equal(doubaoBellPrompt.includes("HMAC-SHA256"), false);
   assert.ok(!doubaoBellPrompt.includes('state = "submitted"'));
 
@@ -2070,13 +2071,15 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   const doubaoPendingHtml = renderResultStep({
     kind: "agent",
     title: "助手「豆包」已添加",
-    copyText: "MCP 激活说明",
+    copyText: "curl 接入说明",
     platform: "doubao",
-    connectMode: "mcp",
-    mcpOnboarding: { mcp_url: "https://hub.example.test/api/v1/mcp", mcp_prompt: "MCP 激活说明", connect_mode: "mcp" },
+    connectMode: "http",
+    mcpOnboarding: null,
     webhookPending: true,
   });
   assert.ok(doubaoPendingHtml.includes("飞书多维表格"));
+  assert.ok(doubaoPendingHtml.includes("尚未接通飞书群即时唤醒"));
+  assert.doesNotMatch(doubaoPendingHtml, /兜底|60 分钟/);
   assert.equal(doubaoPendingHtml.includes("POST to / key"), false);
   const grokPendingHtml = renderResultStep({
     kind: "agent",
@@ -2901,6 +2904,7 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
         open: false,
         placeholder: "",
         classList: { toggle() {} },
+        closest() { return { classList: { toggle: (_, hidden) => { this.labelHidden = hidden; } } }; },
         addEventListener(type, fn) { listeners.set(`${tag}:${type}`, fn); },
       });
       const tplSelectEl = mkEl("tplSelect");
@@ -2952,6 +2956,20 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
       assert.equal(webhookSecretEl.placeholder, gbTpl.webhook_key_placeholder);
       assert.equal(webhookSecretLabelEl.textContent, loc === "en" ? "Access Key" : "访问密钥（Key）");
       assert.equal(detailsEl.open, true);
+      tplSelectEl.value = "doubao";
+      listeners.get("tplSelect:change")();
+      assert.equal(webhookUrlEl.required, true);
+      assert.equal(transportSelectEl.value, "webhook");
+      assert.doesNotMatch(hintEl.textContent, /定时|轮询|兜底|fallback|polling/i);
+      for (const field of [transportSelectEl, pollInputEl]) {
+        assert.equal(field.disabled, true);
+        assert.equal(field.labelHidden, true);
+      }
+      tplSelectEl.value = "grok-build";
+      listeners.get("tplSelect:change")();
+      assert.equal(webhookUrlEl.required, false);
+      assert.equal(transportSelectEl.disabled, false);
+      assert.equal(pollInputEl.labelHidden, false);
       if (loc === "en") {
         assert.equal(/[\u4e00-\u9fff]/.test(gbTpl.name + gbTpl.webhook_url_placeholder + gbTpl.webhook_key_placeholder + webhookSecretLabelEl.textContent), false);
       }
@@ -5717,4 +5735,13 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
     resetDispatchModalState();
     setState(prevStore);
   }
+});
+
+test("豆包详情固定飞书群即时唤醒，旧配置缺少接收网址时展开提示", async () => {
+  const { resolveAgentNotifySectionState } = await import("../src/web/components/agent-drawer.js");
+  const old = resolveAgentNotifySectionState({ platform: "doubao", transport: "poll" });
+  assert.equal(old.mode, "webhook");
+  assert.equal(old.defaultOpen, true);
+  assert.equal(old.showWebhookFields, true);
+  assert.equal(old.showMcpEventsOption, false);
 });

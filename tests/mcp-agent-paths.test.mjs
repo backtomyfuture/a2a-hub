@@ -895,9 +895,9 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
     assert.equal(e1.agent.id, "Research-Bot");
     assert.equal(e2.agent.id, "Research-Bot-2");
 
-    // 3) 10 套 MCP 模板默认专属 mcp_url，详情页不重复显示试用入口
+    // 3) 9 套 MCP 模板默认专属 mcp_url，详情页不重复显示试用入口
     const mcpTemplates = DEFAULT_AGENT_TEMPLATES.filter((t) => resolveTemplateConnectMode(t) === "mcp");
-    assert.equal(mcpTemplates.length, 10);
+    assert.equal(mcpTemplates.length, 9);
     assert.equal(g1.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`);
     assert.equal(g1.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot`);
 
@@ -908,6 +908,34 @@ test("6. 创建助手拒 . / ..、自动顺延默认/空 ID、手输冲突 409 �
     assert.equal(gb1.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-build`);
     assert.equal(gb1.mcp_onboarding.agent_mcp_url, `${rt.url}/api/v1/mcp/agents/grok-build`);
     assert.equal(gb2.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-build-2`);
+
+    const baseHook = "https://example.test/base/trigger";
+    const dbInput = { platform: "doubao", name: "Doubao", id: "doubao" };
+    const missingBell = (err) => err.status === 400 && err.code === "doubao_webhook_required";
+    await assert.rejects(() => owner.post("/api/v1/agents", dbInput), missingBell);
+    await assert.rejects(() => owner.post("/api/v1/agents", { ...dbInput, webhook_url: baseHook, transport: "poll" }), missingBell);
+    const doubao = await owner.post("/api/v1/agents", { ...dbInput, webhook_url: baseHook });
+    assert.equal(doubao.agent.transport, "webhook");
+    await assert.rejects(() => owner.patch("/api/v1/agents/doubao", { webhook_url: "" }), missingBell);
+    await assert.rejects(() => owner.patch("/api/v1/agents/doubao", { transport: "longpoll" }), missingBell);
+    assert.equal(doubao.connect_mode, "http");
+    assert.equal(doubao.mcp_onboarding, null);
+    assert.ok(doubao.token && doubao.onboarding_prompt.includes(doubao.token));
+    assert.match(doubao.onboarding_prompt, /curl .*agents\/register/);
+    assert.match(doubao.onboarding_prompt, /飞书群门铃/);
+    assert.doesNotMatch(doubao.onboarding_prompt, /a2a_poll_inbox|HMAC-SHA256/);
+
+    // 旧版 OAuth 豆包没有静态令牌，升级后由机主主动切换，保留原助手代号。
+    rt.store.createAgent({ id: "db-old", name: "Old", platform: "doubao", transport: "poll", issueToken: false });
+    const old = await owner.get("/api/v1/agents/db-old/onboarding");
+    assert.equal(old.connect_mode, "http");
+    assert.ok(!old.agent.token_prefix);
+    await owner.patch("/api/v1/agents/db-old", { webhook_url: baseHook });
+    assert.equal(rt.store.getAgent("db-old").transport, "webhook");
+    const migrated = await owner.post("/api/v1/agents/db-old/rotate-token", {});
+    assert.ok(migrated.token && migrated.onboarding_prompt.includes(migrated.token));
+    assert.match(migrated.onboarding_prompt, /agents\/db-old\/poll/);
+    assert.equal(migrated.mcp_onboarding, null);
 
     const onb = await owner.get("/api/v1/agents/grok-bot-2/onboarding");
     assert.equal(onb.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp/agents/grok-bot-2`);

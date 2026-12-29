@@ -19,6 +19,18 @@ export function resetAddModalState(defaultTab = "agent") {
   createdResult = null;
 }
 
+function webhookHelp(tpl) {
+  return tpl?.id === "doubao"
+    ? tr(
+        "① 新建飞书多维表格，添加「接收 Webhook」自动化。② 添加「发送 HTTP 请求」动作，向指定群发送固定提醒，启用自动化。③ 这里填自动化的接收网址，签名密钥可留空。④ 让豆包订阅该群的新消息，再测试门铃。",
+        "1. Create a Feishu Base automation triggered by an incoming webhook. 2. Add a Send HTTP Request action to post a fixed alert to a designated group and enable it. 3. Paste the automation’s incoming URL here. Signing secret is optional. 4. Have Doubao subscribe to new group messages, then test the bell."
+      )
+    : tr(
+        "可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。",
+        "You can leave this blank first. After sending the activation prompt to get the POST URL / key, fill it in under Agent Details → New Task Alerts & Advanced Connection."
+      );
+}
+
 function getFallbackTemplates() {
   return [
     {
@@ -174,6 +186,12 @@ export function renderAddModal(root, refreshFn) {
       isMcpEventsPreferredTpl(tpl) ? "mcp_events" : (tpl?.transport || "poll");
 
     const syncWebhookVisibility = (tpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl) => {
+      const groupOnly = tpl?.id === "doubao";
+      for (const field of [transportSelect, pollInput]) {
+        if (!field) continue;
+        field.disabled = groupOnly;
+        field.closest("label")?.classList.toggle("hidden", groupOnly);
+      }
       const isWh = transportSelect?.value === "webhook";
       const isIm = transportSelect?.value === "wake_imessage";
       const isEv = transportSelect?.value === "mcp_events";
@@ -182,7 +200,11 @@ export function renderAddModal(root, refreshFn) {
       if (mcpEventsBox) mcpEventsBox.classList.toggle("hidden", !isEv);
       if (webhookUrlInput) {
         // 允许先留空创建拿提示词（例如 Grok Bot 需先用提示词建 routine 再回填 POST to），服务端已支持空 URL。
-        webhookUrlInput.required = false;
+        webhookUrlInput.required = groupOnly;
+        const label = formEl.querySelector("#agent-webhook-url-label");
+        if (label) label.textContent = groupOnly
+          ? tr("飞书多维表格接收网址（必填）", "Feishu Base webhook URL (required)")
+          : tr("通知接收网址（Webhook URL，可先留空）", "Webhook URL (optional for now)");
         webhookUrlInput.placeholder =
           tpl?.webhook_url_placeholder ||
           tr("https://...（可先留空，稍后在详情补填）", "https://... (optional for now; can fill in later)");
@@ -198,16 +220,7 @@ export function renderAddModal(root, refreshFn) {
       }
       const webhookHelpEl = formEl.querySelector("#agent-webhook-help");
       if (webhookHelpEl) {
-        webhookHelpEl.textContent =
-          tpl?.id === "doubao"
-            ? tr(
-                "豆包不直接收 Webhook。请填飞书多维表格自动化「接收 Webhook」网址：中台触发后表格新增一行，再由自动化把消息发到豆包订阅的飞书群。签名密钥可留空。",
-                "Doubao cannot receive webhooks directly. Paste the Feishu Base automation webhook URL: the Hub inserts a row, then automation posts to the Feishu group Doubao watches. Signing secret can stay blank."
-              )
-            : tr(
-                "可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。",
-                "You can leave this blank first. After sending the activation prompt to get the POST URL / key, fill it in under Agent Details → New Task Alerts & Advanced Connection."
-              );
+        webhookHelpEl.textContent = webhookHelp(tpl);
       }
     };
 
@@ -317,7 +330,7 @@ export function renderAddModal(root, refreshFn) {
           ...(isDefaultAgentId ? { id_is_default: true } : {}),
           role: String(fd.get("role") || curTpl.role),
           transport: actualTransport,
-          poll_interval_min: Number(fd.get("poll_interval_min") || curTpl.poll_interval_min || 5),
+          ...(curTpl.id === "doubao" ? {} : { poll_interval_min: Number(fd.get("poll_interval_min") || curTpl.poll_interval_min || 5) }),
           summary: String(fd.get("summary") || "").trim(),
           webhook_url: String(fd.get("webhook_url") || "").trim(),
           webhook_secret: String(fd.get("webhook_secret") || "").trim(),
@@ -459,7 +472,7 @@ function renderAgentForm(templates, activeTpl) {
               <option value="worker" ${activeTpl.role !== "leader" ? "selected" : ""}>${tr("执行 Agent（专注完成任务）", "Worker Agent (executes assigned tasks)")}</option>
             </select>
           </label>
-          <label class="field">
+          <label class="field ${activeTpl.id === "doubao" ? "hidden" : ""}">
             <span>${tr("有新任务时怎么通知它", "How to notify it of new tasks")}</span>
             <select name="transport">
               <option value="mcp_events" ${isEvTpl ? "selected" : ""}>${tr("MCP Events 实时事件（客户端自动订阅 · 推荐）", "MCP Events (client auto-subscribes · Recommended)")}</option>
@@ -469,7 +482,7 @@ function renderAgentForm(templates, activeTpl) {
               <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>${tr("实时保持在线", "Stay connected (long-poll)")}</option>
             </select>
           </label>
-          <label class="field">
+          <label class="field ${activeTpl.id === "doubao" ? "hidden" : ""}">
             <span>${tr("检查频率 / 兜底自检 (分钟)", "Check / fallback interval (min)")}</span>
             <input type="number" name="poll_interval_min" min="1" max="1440" value="${Number(activeTpl.poll_interval_min || 5)}" />
           </label>
@@ -523,7 +536,7 @@ function renderAgentForm(templates, activeTpl) {
         <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="margin-top:10px">
           <div class="dispatch-grid-2" style="align-items:end">
             <label class="field">
-              <span>${tr("通知接收网址（Webhook URL，可先留空）", "Webhook URL (optional for now)")}</span>
+              <span id="agent-webhook-url-label">${tr("通知接收网址（Webhook URL，可先留空）", "Webhook URL (optional for now)")}</span>
               <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || tr("https://...（可先留空，稍后在详情补填）", "https://... (optional for now; can fill in later)"))}" />
             </label>
             <label class="field">
@@ -532,12 +545,7 @@ function renderAgentForm(templates, activeTpl) {
             </label>
           </div>
           <div class="muted" id="agent-webhook-help" style="font-size:12px;margin-top:6px">${
-            activeTpl.id === "doubao"
-              ? tr(
-                  "豆包不直接收 Webhook。请填飞书多维表格自动化「接收 Webhook」网址：中台触发后表格新增一行，再由自动化把消息发到豆包订阅的飞书群。签名密钥可留空。",
-                  "Doubao cannot receive webhooks directly. Paste the Feishu Base automation webhook URL: the Hub inserts a row, then automation posts to the Feishu group Doubao watches. Signing secret can stay blank."
-                )
-              : tr("可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。", "You can leave this blank first. After sending the activation prompt to get the POST URL / key, fill it in under Agent Details → New Task Alerts & Advanced Connection.")
+            webhookHelp(activeTpl)
           }</div>
         </div>
       </details>
@@ -619,8 +627,8 @@ export function renderResultStep(res) {
           ? `<div class="muted card" style="padding:8px 12px;font-size:12px;background:var(--bg)">${
               res.platform === "doubao"
                 ? tr(
-                    "提示：尚未填写飞书多维表格「接收 Webhook」网址。把下方 MCP 说明发给豆包完成接入，再点开该助手详情的「高级连接与运行设置」补填该网址，即可让群消息即时唤醒（补填前可先靠 60 分钟兜底接单）。",
-                    "Note: The Feishu Base webhook URL is not set yet. Send the MCP guide below to Doubao, then fill the URL under Agent Details → Advanced Connection & Runtime so group messages can wake it (the 60-minute fallback works in the meantime)."
+                    "尚未接通飞书群即时唤醒。请在助手详情填写飞书多维表格自动化的接收网址，并让豆包订阅指定群。",
+                    "Instant alerts are not connected. Add the incoming Feishu Base webhook URL in Agent Details and have Doubao subscribe to the group."
                   )
                 : tr(
                     "提示：尚未填写 Webhook 门铃地址。先把下方说明发给对方拿到 POST to / key，再点开该助手详情的「高级连接与运行设置」补填即可启用即时唤醒（补填前可先靠定时兜底接单）。",
