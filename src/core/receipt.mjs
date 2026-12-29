@@ -578,7 +578,15 @@ function normalizeBoundedResetsAt(raw) {
 
 function extractCodexErrorInfoAndReset(ev) {
   if (!ev || typeof ev !== "object") return { codexErrorInfo: "", resetsAt: undefined };
-  const sources = [ev.error, ev.response?.error, ev.item?.error, ev];
+  const sources = [
+    ev.error,
+    ev.response?.error,
+    ev.item?.error,
+    ev.failure,
+    ev.resultRun?.failure,
+    ev.thread?.failure,
+    ev,
+  ];
   let codexErrorInfo = "";
   let resetsAt;
   for (const src of sources) {
@@ -610,8 +618,22 @@ function buildErrorMetaFromEvent(ev) {
   const subtype = typeof ev?.subtype === "string" ? ev.subtype.trim().slice(0, 80) : "";
   const assistantError = ev?.type === "assistant" && typeof ev?.error === "string" ? ev.error.trim().slice(0, 80) : "";
   const errors = extractErrorArray(ev?.errors);
+  let failureCode = "";
+  let failureClass = "";
+  for (const src of [ev?.failure, ev?.resultRun?.failure, ev?.thread?.failure]) {
+    if (!isPlainJsonObject(src)) continue;
+    if (!failureCode && typeof src.code === "string" && src.code.trim()) {
+      failureCode = src.code.trim().slice(0, 80);
+    }
+    const rawCls = src.class ?? src.error_class;
+    if (!failureClass && typeof rawCls === "string" && rawCls.trim()) {
+      failureClass = rawCls.trim().toLowerCase().slice(0, 64);
+    }
+  }
   const meta = {};
   if (codexErrorInfo) meta.codex_error_info = codexErrorInfo;
+  if (failureCode) meta.failure_code = failureCode;
+  if (failureClass) meta.error_class = failureClass;
   if (resetsAt !== undefined && resetsAt !== null && resetsAt !== "") meta.resets_at = resetsAt;
   if (subtype) meta.subtype = subtype;
   if (assistantError) meta.assistant_error = assistantError;
@@ -2478,13 +2500,28 @@ export function parseT3ThreadShowOutput(stdout, opts = {}) {
     ? (confirmedList.length > 0 ? items.filter(matchesConfirmedRun) : [])
     : sliceT3CurrentTurn(items, targetRunId);
   const entries = [...currentItems, ...currentMessages];
-  const entryText = (m) =>
-    (extractErrorDetail(m?.text ?? m?.content ?? m?.message ?? m?.error) || extractContentText(m?.text ?? m?.content ?? "")).trim();
+  const entryText = (m, isErr = false) => {
+    if (isErr) {
+      const title = typeof m?.title === "string" ? m.title.trim() : "";
+      let body = "";
+      for (const cand of [m?.text, m?.content, m?.message, m?.failure?.message, m?.error]) {
+        const extracted = extractErrorDetail(cand);
+        if (extracted) {
+          body = extracted;
+          break;
+        }
+      }
+      if (title && body) {
+        return body.toLowerCase().includes(title.toLowerCase()) ? body : `${title}: ${body}`;
+      }
+      return title || body || "";
+    }
+    return (extractErrorDetail(m?.text ?? m?.content ?? m?.message ?? m?.error) || extractContentText(m?.text ?? m?.content ?? "")).trim();
+  };
   let lastAssistantText = "";
   let lastAssistantRunId = "";
   let lastErrorText = "";
   let lastSystemOrWarnText = "";
-  let lastAnyNonUserText = "";
   for (let i = currentMessages.length - 1; i >= 0; i--) {
     const m = currentMessages[i];
     if (!m || typeof m !== "object") continue;
@@ -2502,9 +2539,10 @@ export function parseT3ThreadShowOutput(stdout, opts = {}) {
     if (!m || typeof m !== "object") continue;
     const role = String(m.role || "").trim().toLowerCase();
     const type = String(m.type || "").trim().toLowerCase();
-    const txt = entryText(m);
+    const isErrEntry = type === "error" || role === "error";
+    const txt = entryText(m, isErrEntry);
     if (!txt) continue;
-    if (!lastErrorText && (type === "error" || role === "error")) {
+    if (!lastErrorText && isErrEntry) {
       lastErrorText = txt;
     } else if (!lastSystemOrWarnText && (type === "system" || type === "warning" || role === "system" || role === "warning")) {
       lastSystemOrWarnText = txt;
@@ -2512,16 +2550,13 @@ export function parseT3ThreadShowOutput(stdout, opts = {}) {
       lastAssistantText = txt;
       lastAssistantRunId = String(m.runId || m.run_id || "").trim();
     }
-    if (!lastAnyNonUserText && role !== "user" && type !== "user" && type !== "user_message") {
-      lastAnyNonUserText = txt;
-    }
   }
   if (!lastErrorText) {
     const threadErrorTrusted =
       !strictRunId || (Boolean(targetRunId) && confirmedList.some((allowed) => runIdsMatch(targetRunId, allowed)));
     lastErrorText = (threadErrorTrusted ? extractErrorDetail(thread.error) : "") || extractErrorDetail(parsed.error) || "";
   }
-  const lastFallbackText = lastErrorText || lastSystemOrWarnText || lastAssistantText || lastAnyNonUserText || "";
+  const lastFallbackText = lastErrorText || lastSystemOrWarnText || "";
   const providerInstanceId = String(thread.providerInstanceId || "").trim();
   const model = String(thread.model || "").trim();
   const actualModel = providerInstanceId && model ? `${providerInstanceId}/${model}` : model;
@@ -2807,18 +2842,30 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting, o
     !isError && parsedJson.structured_output !== undefined && parsedJson.structured_output !== null;
   const structuredOutText = hasStructuredOut ? formatStructuredOutputValue(parsedJson.structured_output) : "";
   const errorMeta = isError ? buildErrorMetaFromEvent(parsedJson) : null;
-  const candidateKeys = [
-    "result",
-    "response",
-    "output",
-    "text",
-    "message",
-    "content",
-    "summary",
-    "reply",
-    ...(needsInput ? ["question", "prompt"] : []),
-    "error",
-  ];
+  // 失败态优先提取 error 且绝不把普通助手 reply 当作错误原文，避免遮蔽真实错误或跳过 T3 兜底回查。
+  const candidateKeys = isError
+    ? [
+        "error",
+        "result",
+        "response",
+        "output",
+        "text",
+        "message",
+        "content",
+        "summary",
+      ]
+    : [
+        "result",
+        "response",
+        "output",
+        "text",
+        "message",
+        "content",
+        "summary",
+        "reply",
+        ...(needsInput ? ["question", "prompt"] : []),
+        "error",
+      ];
   let candidate;
   let candidateKey = "";
   let hasCandidate = false;

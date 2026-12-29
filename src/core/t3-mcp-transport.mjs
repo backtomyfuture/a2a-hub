@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { normalizeSteerResultReason, runIdsMatch, safeDecodeRunId } from "./receipt.mjs";
+import { isBareWrapperErrorText } from "./failure-classify.mjs";
 import { normalizeThinkingLevel, parseT3ModelSelection } from "./thinking.mjs";
 import {
   createT3CausalTracker,
@@ -559,31 +560,76 @@ function lastAssistantEntry(readRes, { strictRunId = false, confirmedRunIds = []
   return { text: "", runId: "" };
 }
 
-function lastErrorText(readRes) {
-  const items = Array.isArray(readRes?.items) ? readRes.items : [];
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    const type = String(item?.type || "").toLowerCase();
-    const role = String(item?.role || "").toLowerCase();
-    if (type === "error" || role === "error") {
-      const text = extractErrorText(item?.text ?? item?.content ?? item?.message ?? item?.error);
-      if (text) return text;
+function extractSafeFailureMeta(...sources) {
+  let code = "";
+  let cls = "";
+  let resetAt;
+  for (const src of sources) {
+    if (!src || typeof src !== "object" || Array.isArray(src)) continue;
+    if (!code && typeof src.code === "string" && src.code.trim()) {
+      code = src.code.trim().slice(0, 80);
+    }
+    if (!cls && typeof src.class === "string" && src.class.trim()) {
+      cls = src.class.trim().slice(0, 64);
+    }
+    if (!cls && typeof src.error_class === "string" && src.error_class.trim()) {
+      cls = src.error_class.trim().slice(0, 64);
+    }
+    if (resetAt === undefined) {
+      const rawReset = src.resetAt ?? src.reset_at ?? src.resetsAt ?? src.resets_at;
+      if (typeof rawReset === "number" && Number.isFinite(rawReset) && rawReset > 0) {
+        resetAt = Math.trunc(rawReset);
+      } else if (typeof rawReset === "string") {
+        const trimmed = rawReset.trim();
+        if (trimmed && trimmed.length <= 128) resetAt = trimmed;
+      }
     }
   }
-  const messages = Array.isArray(readRes?.messages) ? readRes.messages : [];
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i];
-    const type = String(m?.type || "").toLowerCase();
-    const role = String(m?.role || "").toLowerCase();
-    if (type === "error" || role === "error") {
-      const text = extractErrorText(m?.text ?? m?.content ?? m?.message ?? m?.error);
-      if (text) return text;
-    }
-  }
-  return "";
+  const meta = {};
+  if (code) meta.code = code;
+  if (cls) meta.class = cls;
+  if (resetAt !== undefined) meta.resetAt = resetAt;
+  return Object.keys(meta).length > 0 ? meta : null;
 }
 
-// 失败兜底按 error > system/warning > assistant_message/assistant 优先级提取人话文本。
+function formatErrorEntryText(item) {
+  if (!item || typeof item !== "object") return "";
+  const title = typeof item.title === "string" ? item.title.trim() : "";
+  let body = "";
+  for (const cand of [item.text, item.content, item.message, item.failure?.message, item.error]) {
+    const extracted = extractErrorText(cand);
+    if (extracted) {
+      body = extracted;
+      break;
+    }
+  }
+  if (title && body) {
+    return body.toLowerCase().includes(title.toLowerCase()) ? body : `${title}: ${body}`;
+  }
+  return title || body || "";
+}
+
+function lastErrorEntry(readRes) {
+  const entries = [
+    ...(Array.isArray(readRes?.messages) ? readRes.messages : []),
+    ...(Array.isArray(readRes?.items) ? readRes.items : []),
+  ];
+  let fallbackFailure = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i];
+    if (!item || typeof item !== "object") continue;
+    const type = String(item?.type || "").toLowerCase();
+    const role = String(item?.role || "").toLowerCase();
+    if (type !== "error" && role !== "error") continue;
+    const failure = extractSafeFailureMeta(item?.failure);
+    if (!fallbackFailure && failure) fallbackFailure = failure;
+    const text = formatErrorEntryText(item);
+    if (text) return { text, failure: failure || fallbackFailure };
+  }
+  return { text: "", failure: fallbackFailure };
+}
+
+// 失败兜底仅按 error > system/warning 优先级提取人话文本，严禁将普通 assistant_message 冒充为报错。
 function lastFallbackText(readRes) {
   const entries = [
     ...(Array.isArray(readRes?.items) ? readRes.items : []),
@@ -591,23 +637,20 @@ function lastFallbackText(readRes) {
   ];
   let errTxt = "";
   let sysTxt = "";
-  let asstTxt = "";
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const item = entries[i];
     if (!item || typeof item !== "object") continue;
     const type = String(item?.type || "").toLowerCase();
     const role = String(item?.role || "").toLowerCase();
-    const text = extractErrorText(item?.text ?? item?.content ?? item?.message ?? item?.error);
-    if (!text) continue;
     if (!errTxt && (type === "error" || role === "error")) {
-      errTxt = text;
+      const text = formatErrorEntryText(item);
+      if (text) errTxt = text;
     } else if (!sysTxt && (type === "system" || type === "warning" || role === "system" || role === "warning")) {
-      sysTxt = text;
-    } else if (!asstTxt && (type === "assistant_message" || type === "assistant" || role === "assistant")) {
-      asstTxt = text;
+      const text = extractErrorText(item?.text ?? item?.content ?? item?.message ?? item?.error);
+      if (text) sysTxt = text;
     }
   }
-  return errTxt || sysTxt || asstTxt || "";
+  return errTxt || sysTxt || "";
 }
 
 function extractItemIds(item) {
@@ -2006,30 +2049,57 @@ export class T3McpTransport {
       const statusLower = status.toLowerCase();
       const isNonCompletedFailure =
         Boolean(statusLower) && statusLower !== "completed" && statusLower !== "waiting" && statusLower !== "needs_input";
-      // 失败态按优先级提取人话原文：本轮 error -> waited error -> 本轮 error/system/warning/assistant 兜底（严格尊重 runId 隔离，绝不误借旧轮正文/错误）。
-      const errText =
-        lastErrorText(terminal) ||
-        extractErrorText(waited?.resultRun?.error) ||
-        extractErrorText(waited?.error) ||
-        (isNonCompletedFailure ? lastFallbackText(terminal) : "");
+      const msgErrEntry = lastErrorEntry(terminal);
+      const rawWaitedErrText = extractErrorText(waited?.resultRun?.error) || extractErrorText(waited?.error);
+      const waitedErrText = rawWaitedErrText && !isBareWrapperErrorText(rawWaitedErrText) ? rawWaitedErrText : "";
+      let errText = msgErrEntry.text || waitedErrText;
+      let activityTerminal = null;
+      let activityErrEntry = { text: "", failure: null };
+      // T3 view=messages 不含 type="error" 项；仅在失败且未拿到真实报错时按需补读一次 activity 尾部（严禁影响 completed/waiting）。
+      if (isNonCompletedFailure && !errText) {
+        const activityReadRes = await this.client.callTool(
+          "t3_thread_read",
+          { threadId, view: "activity", limit: 20, maxCharsPerItem: 4000, runLimit: 1 },
+          { signal: AbortSignal.timeout(10_000) }
+        ).catch(() => null);
+        activityTerminal = terminalMessages(activityReadRes, finalRunId);
+        activityErrEntry = lastErrorEntry(activityTerminal);
+        errText = activityErrEntry.text;
+      }
+      // 失败兜底只取本轮 error / system / warning，绝不把普通 assistant_message 冒充成报错。
+      if (isNonCompletedFailure && !errText) {
+        errText = lastFallbackText(terminal) || lastFallbackText(activityTerminal);
+      }
+      const isPlainObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+      const failureMeta = isNonCompletedFailure
+        ? extractSafeFailureMeta(
+            msgErrEntry.failure,
+            activityErrEntry.failure,
+            waited?.resultRun?.failure,
+            waited?.failure,
+            isPlainObj(waited?.resultRun?.error) ? waited.resultRun.error : null,
+            isPlainObj(waited?.error) ? waited.error : null
+          )
+        : null;
       const actualModel =
         thread.providerInstanceId && thread.model
           ? `${thread.providerInstanceId}/${thread.model}`
           : String(thread.model || "");
+      const needsInput = Boolean(waited?.needsInput) || statusLower === "waiting" || statusLower === "needs_input";
+      const failed = !needsInput && Boolean(statusLower) && statusLower !== "completed";
       const payload = {
         threadId,
         runId: finalRunId,
         status,
         reply: reply || undefined,
-        error: statusLower !== "completed" && statusLower !== "waiting" && statusLower !== "needs_input" ? errText || undefined : undefined,
+        error: failed ? errText || undefined : undefined,
+        ...(failed && failureMeta ? { failure: failureMeta } : {}),
         threadLink: thread.link || "",
         actualModel,
         providerInstanceId: thread.providerInstanceId || "",
         model: thread.model || "",
         ...(waited?.output !== undefined ? { output: waited.output } : {}),
       };
-      const needsInput = Boolean(waited?.needsInput) || statusLower === "waiting" || statusLower === "needs_input";
-      const failed = !needsInput && Boolean(statusLower) && statusLower !== "completed";
       const transcriptReadRes = readRes && !this._transcriptStopped
         ? this._mergeTerminalWithCachedItems(readRes)
         : (this._cachedAssistantItems.size && !this._transcriptStopped ? this._mergeTerminalWithCachedItems(null) : null);
