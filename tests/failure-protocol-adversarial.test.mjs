@@ -11,6 +11,7 @@ import { saveWorkersJson } from "../src/core/config.mjs";
 import {
   classifyFailure,
   isBareWrapperErrorText,
+  normalizeCliFailureMeta,
   parseResetAt,
   presentTaskFailure,
   sanitizeFailureText,
@@ -722,4 +723,199 @@ test("[P1] 9.7 T3 CLI：续接线程里上一轮的额度报错不得归给本�
     });
     assert.equal(task.receipt.meta.error_class, "provider_error", task.receipt.meta.error_text);
   });
+});
+
+test("[P1] 9.8 失败态 reply/lastAssistantText 绝不得冒充错误原文或遮蔽真实 error/兜底文案", async () => {
+  const noErr = parseCliOutput(
+    JSON.stringify({
+      threadId: "thr_reply_only",
+      runId: "run_1",
+      status: "failed",
+      reply: "正常进度播报",
+      threadLink: "https://t3.local/t/reply_only",
+      actualModel: "codex/gpt-6.3-astra",
+    }),
+    "failed"
+  );
+  assert.equal(noErr.isError, true);
+  assert.equal(noErr.hasExtractedText, false);
+
+  const withErr = parseCliOutput(
+    JSON.stringify({
+      threadId: "thr_both",
+      runId: "run_1",
+      status: "failed",
+      reply: "正常进度播报",
+      error: "Usage limit reached: Add credits",
+    })
+  );
+  assert.equal(withErr.isError, true);
+  assert.equal(withErr.hasExtractedText, true);
+  assert.equal(withErr.text, "Usage limit reached: Add credits");
+
+  const showAssistantOnly = parseT3ThreadShowOutput(
+    JSON.stringify({
+      thread: { threadId: "thr_asst", status: "failed" },
+      messages: [
+        { role: "user", runId: "r1", text: "go" },
+        { role: "assistant", runId: "r1", text: "正常进度播报" },
+      ],
+    })
+  );
+  assert.equal(showAssistantOnly.lastErrorText, "");
+  assert.equal(showAssistantOnly.lastFallbackText, "");
+
+  const showTitledErr = parseT3ThreadShowOutput(
+    JSON.stringify({
+      thread: { threadId: "thr_tit", status: "failed" },
+      items: [
+        { type: "error", runId: "r1", title: "Usage limit reached", text: "Your workspace is out of credits." },
+      ],
+    })
+  );
+  assert.equal(showTitledErr.lastErrorText, "Usage limit reached: Your workspace is out of credits.");
+
+  const showDedupErr = parseT3ThreadShowOutput(
+    JSON.stringify({
+      thread: { threadId: "thr_dup", status: "failed" },
+      items: [
+        { type: "error", runId: "r1", title: "Usage limit reached", text: "Plan usage limit reached for workspace" },
+      ],
+    })
+  );
+  assert.equal(showDedupErr.lastErrorText, "Plan usage limit reached for workspace");
+
+  await withHub(async ({ rt, owner }) => {
+    let inspectCalls = 0;
+    const { task } = await runViaDaemon({
+      rt,
+      owner,
+      worker: { key: "t3", command: "mock-t3 thread start {prompt}" },
+      runner: async () => ({
+        code: 1,
+        stdout: JSON.stringify({
+          threadId: "thr_only_prog",
+          runId: "run_1",
+          status: "failed",
+          reply: "正常进度播报",
+          threadLink: "https://t3.local/t/only_prog",
+          actualModel: "codex/gpt-6.3-astra",
+        }),
+        stderr: "failed",
+      }),
+      inspect: async () => {
+        inspectCalls += 1;
+        return {
+          threadId: "thr_only_prog",
+          status: "failed",
+          lastErrorText: "",
+          lastFallbackText: "",
+          lastAssistantText: "正常进度播报",
+        };
+      },
+    });
+    assert.equal(inspectCalls, 1);
+    assert.equal(task.receipt?.meta?.error_class, "unknown");
+    assert.equal(task.error_message, "执行失败（上游未返回具体错误详情）");
+    assert.equal(task.error_message.includes("正常进度播报"), false);
+  });
+});
+
+test("[P1] 9.9 T3 MCP activity 补读严格隔离 finalRunId，并合并 title+text 与忽略大小写去重", async () => {
+  const runCur = "run:thread:thr_iso:ordinal:2";
+  const tOldOnly = new T3McpTransport({
+    client: {
+      async callTool(name, args = {}) {
+        if (name === "t3_project_list") return { projects: [{ id: "p1", workspaceRoot: "/tmp/ws" }], nextCursor: null };
+        if (name === "t3_thread_launch") return { threadId: "thr_iso", runId: runCur };
+        if (name === "t3_thread_wait") return { threadId: "thr_iso", runId: runCur, status: "failed", timedOut: false };
+        if (name === "t3_thread_read" && args.view === "messages") {
+          return {
+            thread: { threadId: "thr_iso", status: "failed" },
+            items: [{ runId: runCur, type: "assistant_message", text: "进度中" }],
+          };
+        }
+        return {
+          thread: { threadId: "thr_iso", status: "failed", latestRunId: runCur },
+          items: [
+            { runId: "run:thread:thr_iso:ordinal:1", type: "error", title: "Usage limit reached", text: "Old run quota" },
+          ],
+        };
+      },
+    },
+  });
+  const resOldOnly = await tOldOnly.executeTask({
+    task: { id: "tsk_iso" },
+    promptText: "go",
+    workspaceDir: "/tmp/ws",
+    timeoutSec: 10,
+  });
+  assert.equal(JSON.parse(resOldOnly.stdout).error, undefined);
+  assert.equal(resOldOnly.stderr, "failed");
+
+  const tDedup = new T3McpTransport({
+    client: {
+      async callTool(name, args = {}) {
+        if (name === "t3_project_list") return { projects: [{ id: "p1", workspaceRoot: "/tmp/ws" }], nextCursor: null };
+        if (name === "t3_thread_launch") return { threadId: "thr_dedup", runId: runCur };
+        if (name === "t3_thread_wait") return { threadId: "thr_dedup", runId: runCur, status: "failed", timedOut: false };
+        if (name === "t3_thread_read" && args.view === "messages") {
+          return { thread: { threadId: "thr_dedup", status: "failed" }, items: [] };
+        }
+        return {
+          thread: { threadId: "thr_dedup", status: "failed", latestRunId: runCur },
+          items: [
+            { runId: runCur, type: "error", title: "Rate Limit", text: "Hit rate limit on model" },
+          ],
+        };
+      },
+    },
+  });
+  const resDedup = await tDedup.executeTask({
+    task: { id: "tsk_dedup" },
+    promptText: "go",
+    workspaceDir: "/tmp/ws",
+    timeoutSec: 10,
+  });
+  assert.equal(JSON.parse(resDedup.stdout).error, "Hit rate limit on model");
+
+  // waited.error 为裸包装（如 "failed"）时仍须补读 activity；且 T3 原生 failure.class="usage_limit" 无 code 也能归一化为 quota_exhausted。
+  const tBareWait = new T3McpTransport({
+    client: {
+      async callTool(name, args = {}) {
+        if (name === "t3_project_list") return { projects: [{ id: "p1", workspaceRoot: "/tmp/ws" }], nextCursor: null };
+        if (name === "t3_thread_launch") return { threadId: "thr_bare", runId: runCur };
+        if (name === "t3_thread_wait") return { threadId: "thr_bare", runId: runCur, status: "failed", error: "failed", timedOut: false };
+        if (name === "t3_thread_read" && args.view === "messages") {
+          return {
+            thread: { threadId: "thr_bare", status: "failed", providerInstanceId: "codex", model: "gpt-6.3-astra" },
+            items: [{ runId: runCur, type: "assistant_message", text: "进度中" }],
+          };
+        }
+        return {
+          thread: { threadId: "thr_bare", status: "failed", latestRunId: runCur },
+          items: [
+            {
+              runId: runCur,
+              type: "error",
+              title: "Temporarily paused",
+              text: "Workspace paused",
+              failure: { class: "usage_limit", resetAt: "2026-12-29T04:23:41.000Z" },
+            },
+          ],
+        };
+      },
+    },
+  });
+  const resBareWait = await tBareWait.executeTask({
+    task: { id: "tsk_bare_wait" },
+    promptText: "go",
+    workspaceDir: "/tmp/ws",
+    timeoutSec: 10,
+  });
+  const parsedBareWait = parseCliOutput(resBareWait.stdout, resBareWait.stderr);
+  assert.equal(parsedBareWait.text, "Temporarily paused: Workspace paused");
+  const normBareMeta = normalizeCliFailureMeta(parsedBareWait.errorMeta);
+  assert.equal(normBareMeta.errorClass, "quota_exhausted");
+  assert.equal(normBareMeta.resetAt, "2026-12-29T04:23:41.000Z");
 });

@@ -6781,7 +6781,7 @@ export class DeviceDaemon {
         });
         const t3ErrorText = isT3 ? String(threadInfo?.lastErrorText || "").trim() : "";
         const t3FallbackError = isT3
-          ? String(threadInfo?.lastFallbackText || threadInfo?.lastAssistantText || "").trim()
+          ? String(threadInfo?.lastFallbackText || "").trim()
           : "";
         const t3MsgFallback = t3ErrorText || t3FallbackError;
         const parsedHumanText = finalParsed.hasExtractedText ? String(finalParsed.text || "").trim() : "";

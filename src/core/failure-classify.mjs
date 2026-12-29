@@ -197,12 +197,14 @@ const CODEX_ERROR_INFO_CLASS_MAP = new Map([
 
 const CLAUDE_ASSISTANT_ERROR_CLASS_MAP = new Map([
   ["rate_limit", "rate_limited"],
+  ["usage_limit", "quota_exhausted"],
   ["billing_error", "quota_exhausted"],
   ["authentication_failed", "auth_expired"],
+  ["auth_error", "auth_expired"],
   ["server_error", "provider_error"],
 ]);
 
-// 归一化 Codex/Claude 结构化错误元信息（仅读取允许的标量字段，严禁透传整帧原始事件）。
+// 归一化 Codex/Claude/T3 结构化错误元信息（仅读取允许的标量字段，严禁透传整帧原始事件）。
 export function normalizeCliFailureMeta(errorMeta) {
   if (!errorMeta || typeof errorMeta !== "object" || Array.isArray(errorMeta)) {
     return { errorClass: "", resetAt: "", errorText: "" };
@@ -211,11 +213,21 @@ export function normalizeCliFailureMeta(errorMeta) {
   const explicitClass = typeof errorMeta.error_class === "string" ? errorMeta.error_class.trim().toLowerCase() : "";
   if (explicitClass && FAILURE_CLASS_SET.has(explicitClass)) {
     errorClass = explicitClass;
+  } else if (explicitClass && CLAUDE_ASSISTANT_ERROR_CLASS_MAP.has(explicitClass)) {
+    errorClass = CLAUDE_ASSISTANT_ERROR_CLASS_MAP.get(explicitClass);
   }
   if (!errorClass && typeof errorMeta.codex_error_info === "string") {
     const key = errorMeta.codex_error_info.trim().toLowerCase();
     if (CODEX_ERROR_INFO_CLASS_MAP.has(key)) {
       errorClass = CODEX_ERROR_INFO_CLASS_MAP.get(key);
+    }
+  }
+  if (!errorClass && typeof errorMeta.failure_code === "string") {
+    const key = errorMeta.failure_code.trim().toLowerCase();
+    if (CODEX_ERROR_INFO_CLASS_MAP.has(key)) {
+      errorClass = CODEX_ERROR_INFO_CLASS_MAP.get(key);
+    } else if (CLAUDE_ASSISTANT_ERROR_CLASS_MAP.has(key)) {
+      errorClass = CLAUDE_ASSISTANT_ERROR_CLASS_MAP.get(key);
     }
   }
   if (!errorClass && typeof errorMeta.assistant_error === "string") {

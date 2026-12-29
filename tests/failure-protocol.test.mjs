@@ -28,6 +28,7 @@ import {
   redactSensitiveText,
 } from "../src/core/receipt.mjs";
 import { T3McpTransport } from "../src/core/t3-mcp-transport.mjs";
+import { writeT3McpCredential } from "../src/core/t3-mcp-auth.mjs";
 import { CapabilityTelemetry, computeGoalEfficiencyMetrics } from "../src/core/telemetry.mjs";
 import { hashToken } from "../src/store/db.mjs";
 import { buildThreadListItem, buildThreadViewModel } from "../src/web/thread-view-model.js";
@@ -102,7 +103,7 @@ test("1. 提取层补强：T3 MCP URL 编码 runId 与多形态错误提取、CL
   assert.equal(t3Res.stderr, "You've hit your usage limit. Try again in 2h 15m.");
   assert.equal(t3Payload.error.includes("旧轮文本"), false);
 
-  // 1b) T3 MCP：无 error 项时回退本轮 system / warning，再回退 assistant_message
+  // 1b) T3 MCP：无 error 项时回退本轮 system / warning（不再降级抓取 assistant_message）
   const { transport: sysTransport } = createMockT3Transport({
     t3_project_list: async () => ({ projects: [{ id: "p1", workspaceRoot: "/tmp/ws" }], nextCursor: null }),
     t3_thread_launch: async () => ({ threadId: "thr_sys", runId: "run_sys" }),
@@ -816,5 +817,295 @@ test("5. DeviceDaemon T3 基础路径补拉 + 全链路读面/MCP/线程计红/�
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });
     fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
+
+test("6. T3 MCP 真实契约：messages 无 error 时按需补读 activity 尾部并端到端归类/冷却/禁串轮/禁进度冒充报错", async () => {
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3act-hub-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3act-dev-"));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3act-home-"));
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "owner_tok_t3act" },
+    withDeviceDaemon: false,
+  });
+
+  const userdataDir = path.join(homeDir, ".t3", "userdata");
+  fs.mkdirSync(userdataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(userdataDir, "server-runtime.json"),
+    JSON.stringify({ version: 1, pid: process.pid, origin: "http://127.0.0.1:19999", port: 19999, serverVersion: "0.1.16" })
+  );
+  writeT3McpCredential(devDir, {
+    base_dir: path.join(homeDir, ".t3"),
+    access_token: "tok_t3_contract_test",
+    scope: "orchestration:operate",
+    client_id: "cli_contract",
+    issued_at: Date.now(),
+    expires_at: Date.now() + 86400_000,
+  });
+  saveWorkersJson(devDir, [
+    {
+      key: "t3",
+      name: "T3",
+      summary: "T3 MCP",
+      command: "mock-t3 thread start {model_args} {prompt}",
+      cwd: homeDir,
+      approval_policy: "never",
+    },
+  ]);
+
+  const owner = new GatewayClient(rt.url, { token: "owner_tok_t3act" });
+  const devReg = await owner.post("/api/v1/devices", { id: "mbp-t3act", name: "MBP-T3" });
+  const realHome = fs.realpathSync(homeDir);
+  const futureResetIso = new Date(Math.ceil((Date.now() + 3 * 3600_000) / 3600_000) * 3600_000).toISOString();
+
+  async function runDaemonWithMock(handlers, { inspectT3ThreadFn, model = "codex/gpt-6.3-astra" } = {}) {
+    const calls = [];
+    const transport = new T3McpTransport({
+      client: {
+        async callTool(name, args = {}) {
+          calls.push({ name, args });
+          if (handlers[name]) return await handlers[name](args);
+          throw new Error(`unexpected tool: ${name}`);
+        },
+      },
+    });
+    let inspectCalls = 0;
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "mbp-t3act",
+      hubUrl: rt.url,
+      token: devReg.token,
+      homeDir,
+      env: {},
+      t3McpTransportFactory: () => transport,
+      runner: async () => {
+        throw new Error("should not fall back to CLI");
+      },
+      inspectT3ThreadFn: async (...args) => {
+        inspectCalls += 1;
+        return inspectT3ThreadFn ? await inspectT3ThreadFn(...args) : null;
+      },
+    });
+    await daemon.syncNow();
+    const disp = await owner.dispatchTask({
+      to: "mbp-t3act--t3",
+      model,
+      title: "t3-activity-contract",
+      input_text: "execute",
+      max_retries: 2,
+    });
+    const tid = disp.tasks[0].id;
+    await daemon.runOnce();
+    await Promise.all([...daemon._activeTasks.values()]);
+    return {
+      calls,
+      inspectCalls,
+      task: (await owner.getTask(tid)).task,
+    };
+  }
+
+  try {
+    // 6a) 现场实证形态：messages 只有 assistant_message 进度播报，activity 含 title + text 的 type:"error"
+    const runId1 = "run:thread:thr_quota:ordinal:1";
+    const r1 = await runDaemonWithMock({
+      t3_project_list: async () => ({ projects: [{ id: "p1", workspaceRoot: realHome }], nextCursor: null }),
+      t3_thread_launch: async () => ({ threadId: "thr_quota", runId: runId1 }),
+      t3_thread_wait: async () => ({ threadId: "thr_quota", runId: runId1, status: "failed", timedOut: false }),
+      t3_thread_read: async (args) => {
+        if (args.view === "messages") {
+          return {
+            thread: {
+              threadId: "thr_quota",
+              status: "failed",
+              providerInstanceId: "codex",
+              model: "gpt-6.3-astra",
+              link: "https://t3.local/t/thr_quota",
+            },
+            items: [
+              { position: 10, runId: runId1, type: "user_message", text: "execute" },
+              { position: 109, runId: runId1, type: "assistant_message", text: "正在运行全量测试，稍候汇报" },
+            ],
+          };
+        }
+        return {
+          thread: { threadId: "thr_quota", status: "failed", latestRunId: runId1 },
+          items: [
+            {
+              position: 109,
+              runId: runId1,
+              type: "assistant_message",
+              text: "正在运行全量测试，稍候汇报",
+            },
+            {
+              position: 110,
+              runId: runId1,
+              type: "error",
+              status: "failed",
+              title: "Usage limit reached",
+              text: "Your workspace is out of credits. Add credits to continue.",
+            },
+          ],
+        };
+      },
+    });
+    const readCalls1 = r1.calls.filter((c) => c.name === "t3_thread_read");
+    const msgIdx1 = readCalls1.findIndex((c) => c.args.view === "messages");
+    assert.ok(msgIdx1 >= 0, "必须读取 view=messages");
+    const postMsgReads1 = readCalls1.slice(msgIdx1);
+    assert.deepEqual(
+      postMsgReads1.map((c) => c.args.view),
+      ["messages", "activity"],
+      "messages 无 error 时必须且仅补读一次 activity 尾部"
+    );
+    assert.deepEqual(
+      {
+        limit: postMsgReads1[1].args.limit,
+        maxCharsPerItem: postMsgReads1[1].args.maxCharsPerItem,
+        runLimit: postMsgReads1[1].args.runLimit,
+      },
+      { limit: 20, maxCharsPerItem: 4000, runLimit: 1 }
+    );
+    assert.equal(r1.inspectCalls, 0, "activity 已拿齐真实报错及元信息，不需再调 inspectT3ThreadFn");
+    assert.equal(r1.task.state, "failed");
+    assert.equal(r1.task.retry_count, 0);
+    assert.equal(r1.task.receipt?.meta?.error_class, "quota_exhausted");
+    assert.equal(r1.task.receipt?.meta?.error_provider, "codex");
+    assert.equal(
+      r1.task.receipt?.meta?.error_text,
+      "Usage limit reached: Your workspace is out of credits. Add credits to continue."
+    );
+    assert.ok(r1.task.error_message.includes("额度已用完（codex）"), r1.task.error_message);
+    assert.equal(r1.task.error_message.includes("正在运行全量测试"), false);
+    const cds1 = rt.telemetry.getAgentProviderCooldowns("mbp-t3act--t3");
+    assert.equal(cds1.length, 1);
+    assert.equal(cds1[0].provider, "codex");
+    assert.equal(cds1[0].error_class, "quota_exhausted");
+
+    // 6b) activity 中仅携带 failure 结构化元数据（含非白名单原始字段）也能透出并解析 reset_at，且不泄露 rawDebug
+    const runId2 = "run:thread:thr_meta:ordinal:1";
+    const r2 = await runDaemonWithMock({
+      t3_project_list: async () => ({ projects: [{ id: "p1", workspaceRoot: realHome }], nextCursor: null }),
+      t3_thread_launch: async () => ({ threadId: "thr_meta", runId: runId2 }),
+      t3_thread_wait: async () => ({ threadId: "thr_meta", runId: runId2, status: "failed", timedOut: false }),
+      t3_thread_read: async (args) => {
+        if (args.view === "messages") {
+          return {
+            thread: { threadId: "thr_meta", status: "failed", providerInstanceId: "codex", model: "gpt-6.3-astra", link: "https://t3.local/t/thr_meta" },
+            items: [{ runId: runId2, type: "assistant_message", text: "准备执行" }],
+          };
+        }
+        return {
+          thread: { threadId: "thr_meta", status: "failed", latestRunId: runId2 },
+          items: [
+            {
+              runId: runId2,
+              type: "error",
+              text: "",
+              failure: {
+                code: "usageLimitExceeded",
+                resetAt: futureResetIso,
+                message: "Workspace credits exhausted",
+                rawDebug: "DO_NOT_LEAK_RAW_FRAME",
+              },
+            },
+          ],
+        };
+      },
+    });
+    assert.equal(r2.task.receipt?.meta?.error_class, "quota_exhausted");
+    assert.equal(r2.task.receipt?.meta?.reset_at, futureResetIso);
+    assert.equal(r2.task.receipt?.meta?.error_text, "Workspace credits exhausted");
+    assert.equal(JSON.stringify(r2.task).includes("DO_NOT_LEAK_RAW_FRAME"), false);
+
+    // 6c) messages 与 activity 均无 error/system/warning 时，payload.error 为空、stderr 不含进度播报，并触发 inspectT3ThreadFn 兜底
+    const runId3 = "run:thread:thr_fb:ordinal:1";
+    const { transport: noErrTransport } = createMockT3Transport({
+      t3_project_list: async () => ({ projects: [{ id: "p1", workspaceRoot: realHome }], nextCursor: null }),
+      t3_thread_launch: async () => ({ threadId: "thr_fb", runId: runId3 }),
+      t3_thread_wait: async () => ({ threadId: "thr_fb", runId: runId3, status: "failed", timedOut: false }),
+      t3_thread_read: async (args) => ({
+        thread: { threadId: "thr_fb", status: "failed", providerInstanceId: "codex", model: "gpt-6.3-astra", link: "https://t3.local/t/thr_fb", latestRunId: runId3 },
+        items:
+          args.view === "activity"
+            ? [
+                { runId: "run:thread:thr_fb:ordinal:0", type: "error", title: "Old quota", text: "You've hit your usage limit" },
+                { runId: runId3, type: "assistant_message", text: "正常进度播报" },
+              ]
+            : [{ runId: runId3, type: "assistant_message", text: "正常进度播报" }],
+      }),
+    });
+    const rawNoErrRes = await noErrTransport.executeTask({
+      task: { id: "tsk_noerr" },
+      promptText: "execute",
+      workspaceDir: realHome,
+      timeoutSec: 10,
+    });
+    const noErrPayload = JSON.parse(rawNoErrRes.stdout);
+    assert.equal(rawNoErrRes.code, 1);
+    assert.equal(noErrPayload.reply, "正常进度播报");
+    assert.equal(noErrPayload.error, undefined, "不得将普通 assistant_message 冒充 payload.error");
+    assert.equal(rawNoErrRes.stderr.includes("正常进度播报"), false, "stderr 不得包含进度播报");
+    assert.equal(rawNoErrRes.stderr.includes("Old quota"), false, "不得串取其他 runId 的 error");
+    const parsedNoErr = parseCliOutput(rawNoErrRes.stdout, rawNoErrRes.stderr);
+    assert.equal(parsedNoErr.isError, true);
+    assert.equal(parsedNoErr.hasExtractedText, false);
+
+    const r3 = await runDaemonWithMock(
+      {
+        t3_project_list: async () => ({ projects: [{ id: "p1", workspaceRoot: realHome }], nextCursor: null }),
+        t3_thread_launch: async () => ({ threadId: "thr_fb2", runId: runId3 }),
+        t3_thread_wait: async () => ({ threadId: "thr_fb2", runId: runId3, status: "failed", timedOut: false }),
+        t3_thread_read: async () => ({
+          thread: { threadId: "thr_fb2", status: "failed", providerInstanceId: "codex", model: "gpt-6.3-astra", link: "https://t3.local/t/thr_fb2", latestRunId: runId3 },
+          items: [{ runId: runId3, type: "assistant_message", text: "正常进度播报" }],
+        }),
+      },
+      {
+        inspectT3ThreadFn: async () => ({
+          threadId: "thr_fb2",
+          status: "failed",
+          actualModel: "codex/gpt-6.3-astra",
+          link: "https://t3.local/t/thr_fb2",
+          lastErrorText: "Usage limit reached: Add credits to continue.",
+          lastFallbackText: "",
+          lastAssistantText: "正常进度播报",
+        }),
+      }
+    );
+    assert.equal(r3.inspectCalls, 1, "缺真实错误时 DeviceDaemon 必须继续调用 inspectT3ThreadFn 兜底");
+    assert.equal(r3.task.receipt?.meta?.error_class, "quota_exhausted");
+    assert.equal(r3.task.receipt?.meta?.error_text, "Usage limit reached: Add credits to continue.");
+
+    // 6d) 正常 completed 与 waiting 任务绝对不触发额外 view:"activity" 读取
+    for (const [caseStatus, extraWait] of [
+      ["completed", {}],
+      ["waiting", { needsInput: true }],
+    ]) {
+      const { calls: okCalls, transport: okTransport } = createMockT3Transport({
+        t3_project_list: async () => ({ projects: [{ id: "p1", workspaceRoot: realHome }], nextCursor: null }),
+        t3_thread_launch: async () => ({ threadId: `thr_${caseStatus}`, runId: `run_${caseStatus}` }),
+        t3_thread_wait: async () => ({ threadId: `thr_${caseStatus}`, runId: `run_${caseStatus}`, status: caseStatus, ...extraWait }),
+        t3_thread_read: async () => ({
+          thread: { threadId: `thr_${caseStatus}`, status: caseStatus },
+          items: [{ runId: `run_${caseStatus}`, type: "assistant_message", text: "done" }],
+        }),
+      });
+      await okTransport.executeTask({
+        task: { id: `tsk_${caseStatus}` },
+        promptText: "execute",
+        workspaceDir: realHome,
+        timeoutSec: 10,
+      });
+      const views = okCalls.filter((c) => c.name === "t3_thread_read").map((c) => c.args.view);
+      assert.deepEqual(views, ["messages"], `${caseStatus} 路径不得多发 activity 读取`);
+    }
+  } finally {
+    await rt.stop();
+    fs.rmSync(hubDir, { recursive: true, force: true });
+    fs.rmSync(devDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });
