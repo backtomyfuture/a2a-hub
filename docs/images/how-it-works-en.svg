@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" role="img" aria-labelledby="hiw-title hiw-desc">
+  <title id="hiw-title">How a2a-hub Turns Your Personal AI Assistants Into One Team in 3 Steps</title>
+  <desc id="hiw-desc">Step 1: Talk to one lead assistant like Muse. Step 2: a2a-hub coordinates cloud assistants and your local computers in parallel. Step 3: Results land in one thread and risky actions wait for your 1-tap approval.</desc>
+  <defs>
+    <style>
+      svg {
+        --bg: #faf9f6;
+        --card: #ffffff;
+        --subcard: #f4f3ef;
+        --ink: #18181b;
+        --muted: #64646f;
+        --line: #e4e2dc;
+        --accent: #4f46e5;
+        --accent-soft: #eef2ff;
+        --accent-line: rgba(79, 70, 229, 0.28);
+        --ok: #059669;
+        --ok-soft: #ecfdf5;
+        --ok-line: rgba(5, 150, 105, 0.28);
+        --warn: #dc2626;
+        --warn-soft: #fef2f2;
+        --warn-line: rgba(220, 38, 38, 0.26);
+        --quote-bg: #f8f7ff;
+      }
+      @media (prefers-color-scheme: dark) {
+        svg {
+          --bg: #09090b;
+          --card: #111115;
+          --subcard: #18181e;
+          --ink: #f4f4f5;
+          --muted: #a1a1aa;
+          --line: #27272f;
+          --accent: #818cf8;
+          --accent-soft: rgba(99, 102, 241, 0.14);
+          --accent-line: rgba(129, 140, 248, 0.34);
+          --ok: #34d399;
+          --ok-soft: rgba(16, 185, 129, 0.12);
+          --ok-line: rgba(52, 211, 153, 0.32);
+          --warn: #f87171;
+          --warn-soft: rgba(239, 68, 68, 0.12);
+          --warn-line: rgba(248, 113, 113, 0.32);
+          --quote-bg: rgba(99, 102, 241, 0.10);
+        }
+      }
+      text {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        fill: var(--ink);
+      }
+      .hdr { font-size: 17px; font-weight: 700; }
+      .sub { font-size: 12.5px; fill: var(--muted); }
+      .step-num { font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .card-t { font-size: 14.5px; font-weight: 700; }
+      .item-t { font-size: 12.5px; font-weight: 700; }
+      .item-s { font-size: 10.5px; fill: var(--muted); }
+      .pill-accent { font-size: 11px; font-weight: 600; fill: var(--accent); }
+      .pill-ok { font-size: 11px; font-weight: 600; fill: var(--ok); }
+      .quote { font-size: 12px; font-weight: 600; fill: var(--accent); }
+    </style>
+    <linearGradient id="hubGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6D5BFF"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1 L9 5 L0 9 z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="390" rx="18" fill="var(--bg)" stroke="var(--line)" stroke-width="1.2"/>
+
+  <!-- Top title bar -->
+  <text x="480" y="38" text-anchor="middle" class="hdr">Zero Orchestration Code — Turn Your AI Tools Into One Team in 3 Steps</text>
+  <text x="480" y="59" text-anchor="middle" class="sub">Stop copy-pasting between 5 AI windows — pick 1 Chief of Staff and let your cloud &amp; local tools work together</text>
+
+  <!-- Connector Arrows -->
+  <path d="M306 218 H332" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr)"/>
+  <path d="M626 218 H652" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- ==================== STEP 1 ==================== -->
+  <rect x="24" y="80" width="280" height="284" rx="16" fill="var(--card)" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="42" y="98" width="54" height="22" rx="11" fill="var(--accent)"/>
+  <text x="69" y="113" text-anchor="middle" class="step-num">STEP 1</text>
+  <text x="106" y="114" class="card-t">Talk to 1 Lead Assistant</text>
+
+  <!-- User chat bubble -->
+  <rect x="42" y="136" width="244" height="68" rx="12" fill="var(--quote-bg)" stroke="var(--accent-line)" stroke-width="1.2"/>
+  <text x="56" y="157" class="item-t">Give one plain-English goal:</text>
+  <text x="56" y="176" class="quote">"Research AI trends, update my site,</text>
+  <text x="56" y="193" class="quote"> and draft our release post."</text>
+
+  <!-- Leader box -->
+  <rect x="42" y="218" width="244" height="82" rx="12" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <rect x="54" y="230" width="32" height="32" rx="9" fill="url(#hubGrad)"/>
+  <text x="70" y="251" text-anchor="middle" style="font-size:15px;font-weight:800;fill:#fff">M</text>
+  <text x="96" y="244" class="item-t">Your Chief of Staff (Leader)</text>
+  <text x="96" y="261" class="item-s">Muse · AutoClaw · Claude · Cursor</text>
+  <text x="56" y="286" class="item-s">Plans steps &amp; routes work to specialists</text>
+
+  <!-- Bottom note -->
+  <rect x="42" y="314" width="244" height="32" rx="8" fill="var(--accent-soft)"/>
+  <text x="164" y="334" text-anchor="middle" class="pill-accent">Keep using the AI app you already love</text>
+
+  <!-- ==================== STEP 2 ==================== -->
+  <rect x="338" y="80" width="286" height="284" rx="16" fill="var(--card)" stroke="var(--accent-line)" stroke-width="1.6"/>
+  <rect x="356" y="98" width="54" height="22" rx="11" fill="var(--accent)"/>
+  <text x="383" y="113" text-anchor="middle" class="step-num">STEP 2</text>
+  <text x="420" y="114" class="card-t">Parallel Execution via Hub</text>
+
+  <!-- Worker 1 -->
+  <rect x="356" y="136" width="250" height="54" rx="10" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <circle cx="376" cy="163" r="10" fill="var(--accent-soft)" stroke="var(--accent-line)"/>
+  <circle cx="376" cy="163" r="4" fill="var(--accent)"/>
+  <text x="394" y="159" class="item-t">Cloud Assistants (16 Presets)</text>
+  <text x="394" y="177" class="item-s">ChatGPT, Grok, Gemini research &amp; write</text>
+
+  <!-- Worker 2 -->
+  <rect x="356" y="198" width="250" height="54" rx="10" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <circle cx="376" cy="225" r="10" fill="var(--ok-soft)" stroke="var(--ok-line)"/>
+  <circle cx="376" cy="225" r="4" fill="var(--ok)"/>
+  <text x="394" y="221" class="item-t">Your Computers (28+ Local CLIs)</text>
+  <text x="394" y="239" class="item-s">Mac / Win · Claude Code, Codex &amp; Cursor</text>
+
+  <!-- Worker 3 -->
+  <rect x="356" y="260" width="250" height="44" rx="10" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <circle cx="376" cy="282" r="10" fill="var(--accent-soft)" stroke="var(--accent-line)"/>
+  <circle cx="376" cy="282" r="4" fill="var(--accent)"/>
+  <text x="394" y="278" class="item-t">Automations &amp; Local Shortcuts</text>
+  <text x="394" y="295" class="item-s">Scheduled briefings &amp; fixed scripts</text>
+
+  <!-- Bottom note -->
+  <rect x="356" y="314" width="250" height="32" rx="8" fill="var(--ok-soft)"/>
+  <text x="481" y="334" text-anchor="middle" class="pill-ok">Outbound-only — zero firewall / port setup</text>
+
+  <!-- ==================== STEP 3 ==================== -->
+  <rect x="658" y="80" width="278" height="284" rx="16" fill="var(--card)" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="676" y="98" width="54" height="22" rx="11" fill="var(--accent)"/>
+  <text x="703" y="113" text-anchor="middle" class="step-num">STEP 3</text>
+  <text x="740" y="114" class="card-t">1 Thread · You Approve</text>
+
+  <!-- Unified Thread card -->
+  <rect x="676" y="136" width="242" height="72" rx="12" fill="var(--ok-soft)" stroke="var(--ok-line)" stroke-width="1.2"/>
+  <text x="690" y="158" class="item-t" style="fill:var(--ok)">✓ Every step lands in one thread</text>
+  <text x="690" y="177" class="item-s">Results &amp; files hand off automatically</text>
+  <text x="690" y="194" class="item-s">Follow up anytime with full context</text>
+
+  <!-- Owner Approval Gate card -->
+  <rect x="676" y="220" width="242" height="84" rx="12" fill="var(--warn-soft)" stroke="var(--warn-line)" stroke-width="1.2"/>
+  <text x="690" y="242" class="item-t" style="fill:var(--warn)">! Risky steps wait for YOUR tap</text>
+  <text x="690" y="261" class="item-s">Deploys &amp; sensitive actions pause safely</text>
+  <rect x="690" y="271" width="68" height="22" rx="6" fill="var(--accent)"/>
+  <text x="724" y="286" text-anchor="middle" style="font-size:11px;font-weight:700;fill:#fff">Approve</text>
+  <text x="768" y="286" class="item-s">Web · 1-time link · Feishu</text>
+
+  <!-- Bottom note -->
+  <rect x="676" y="314" width="242" height="32" rx="8" fill="var(--accent-soft)"/>
+  <text x="797" y="334" text-anchor="middle" class="pill-accent">Only you can approve high-risk runs</text>
+</svg>

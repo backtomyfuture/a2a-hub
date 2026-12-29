@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" role="img" aria-labelledby="hiw-title hiw-desc">
+  <title id="hiw-title">3 步看懂 a2a-hub 如何让你的所有 AI 助手自动协作</title>
+  <desc id="hiw-desc">第一步你只跟一个总管助手说话，第二步中台自动分派给云端助手与你的电脑并行干活，第三步结果汇集在一页、高危操作由你点一下批准才执行</desc>
+  <defs>
+    <style>
+      svg {
+        --bg: #faf9f6;
+        --card: #ffffff;
+        --subcard: #f4f3ef;
+        --ink: #18181b;
+        --muted: #64646f;
+        --line: #e4e2dc;
+        --accent: #4f46e5;
+        --accent-soft: #eef2ff;
+        --accent-line: rgba(79, 70, 229, 0.28);
+        --ok: #059669;
+        --ok-soft: #ecfdf5;
+        --ok-line: rgba(5, 150, 105, 0.28);
+        --warn: #dc2626;
+        --warn-soft: #fef2f2;
+        --warn-line: rgba(220, 38, 38, 0.26);
+        --quote-bg: #f8f7ff;
+      }
+      @media (prefers-color-scheme: dark) {
+        svg {
+          --bg: #09090b;
+          --card: #111115;
+          --subcard: #18181e;
+          --ink: #f4f4f5;
+          --muted: #a1a1aa;
+          --line: #27272f;
+          --accent: #818cf8;
+          --accent-soft: rgba(99, 102, 241, 0.14);
+          --accent-line: rgba(129, 140, 248, 0.34);
+          --ok: #34d399;
+          --ok-soft: rgba(16, 185, 129, 0.12);
+          --ok-line: rgba(52, 211, 153, 0.32);
+          --warn: #f87171;
+          --warn-soft: rgba(239, 68, 68, 0.12);
+          --warn-line: rgba(248, 113, 113, 0.32);
+          --quote-bg: rgba(99, 102, 241, 0.10);
+        }
+      }
+      text {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+        fill: var(--ink);
+      }
+      .hdr { font-size: 17px; font-weight: 700; }
+      .sub { font-size: 12.5px; fill: var(--muted); }
+      .step-num { font-size: 12px; font-weight: 700; fill: #ffffff; }
+      .card-t { font-size: 15px; font-weight: 700; }
+      .card-s { font-size: 12px; fill: var(--muted); }
+      .item-t { font-size: 12.5px; font-weight: 700; }
+      .item-s { font-size: 10.6px; fill: var(--muted); }
+      .pill-accent { font-size: 11px; font-weight: 600; fill: var(--accent); }
+      .pill-ok { font-size: 11px; font-weight: 600; fill: var(--ok); }
+      .pill-warn { font-size: 11px; font-weight: 600; fill: var(--warn); }
+      .quote { font-size: 12px; font-weight: 600; fill: var(--accent); }
+    </style>
+    <linearGradient id="hubGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6D5BFF"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1 L9 5 L0 9 z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="390" rx="18" fill="var(--bg)" stroke="var(--line)" stroke-width="1.2"/>
+
+  <!-- Top title bar -->
+  <text x="480" y="38" text-anchor="middle" class="hdr">不用懂代码，3 步把你手头所有的 AI 助手变成一支团队</text>
+  <text x="480" y="59" text-anchor="middle" class="sub">告别在 5 个聊天窗口之间反复复制粘贴 —— 挑 1 个当总管，其余云端助手与家里电脑全部自动配合</text>
+
+  <!-- Connector Arrows between 3 cards -->
+  <path d="M306 218 H332" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr)"/>
+  <path d="M626 218 H652" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- ==================== STEP 1 ==================== -->
+  <rect x="24" y="80" width="280" height="284" rx="16" fill="var(--card)" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="42" y="98" width="54" height="22" rx="11" fill="var(--accent)"/>
+  <text x="69" y="113" text-anchor="middle" class="step-num">STEP 1</text>
+  <text x="106" y="114" class="card-t">你只跟 1 个总管说话</text>
+
+  <!-- User chat bubble -->
+  <rect x="42" y="136" width="244" height="68" rx="12" fill="var(--quote-bg)" stroke="var(--accent-line)" stroke-width="1.2"/>
+  <text x="56" y="158" class="item-t">你发一句自然语言目标：</text>
+  <text x="56" y="177" class="quote">“帮我调研竞品动态、更新官网</text>
+  <text x="56" y="194" class="quote"> 页面，并整理一篇中文发布文章”</text>
+
+  <!-- Leader box -->
+  <rect x="42" y="218" width="244" height="82" rx="12" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <rect x="54" y="230" width="32" height="32" rx="9" fill="url(#hubGrad)"/>
+  <text x="70" y="251" text-anchor="middle" style="font-size:15px;font-weight:800;fill:#fff">M</text>
+  <text x="96" y="244" class="item-t">你的 AI 总管（Leader）</text>
+  <text x="96" y="261" class="item-s">Muse / AutoClaw / Claude / Cursor</text>
+  <text x="56" y="286" class="item-s">自动拆解任务 · 挑最擅长的助手并行派单</text>
+
+  <!-- Bottom note -->
+  <rect x="42" y="314" width="244" height="32" rx="8" fill="var(--accent-soft)"/>
+  <text x="164" y="334" text-anchor="middle" class="pill-accent">保留你最习惯的聊天入口，零学习负担</text>
+
+  <!-- ==================== STEP 2 ==================== -->
+  <rect x="338" y="80" width="286" height="284" rx="16" fill="var(--card)" stroke="var(--accent-line)" stroke-width="1.6"/>
+  <rect x="356" y="98" width="54" height="22" rx="11" fill="var(--accent)"/>
+  <text x="383" y="113" text-anchor="middle" class="step-num">STEP 2</text>
+  <text x="420" y="114" class="card-t">a2a-hub 并行分工协作</text>
+
+  <!-- Worker 1: Cloud AI -->
+  <rect x="356" y="136" width="250" height="54" rx="10" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <circle cx="376" cy="163" r="10" fill="var(--accent-soft)" stroke="var(--accent-line)"/>
+  <circle cx="376" cy="163" r="4" fill="var(--accent)"/>
+  <text x="394" y="159" class="item-t">云端 AI 助手（16 套现成预设）</text>
+  <text x="394" y="177" class="item-s">豆包 / ChatGPT / Grok / Gemini 联网写稿</text>
+
+  <!-- Worker 2: Local Computers -->
+  <rect x="356" y="198" width="250" height="54" rx="10" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <circle cx="376" cy="225" r="10" fill="var(--ok-soft)" stroke="var(--ok-line)"/>
+  <circle cx="376" cy="225" r="4" fill="var(--ok)"/>
+  <text x="394" y="221" class="item-t">你家里 / 公司的电脑（28+ 工具）</text>
+  <text x="394" y="239" class="item-s">Mac / Win 跑 Claude Code、Codex 干活</text>
+
+  <!-- Worker 3: Shortcuts & Schedules -->
+  <rect x="356" y="260" width="250" height="44" rx="10" fill="var(--subcard)" stroke="var(--line)" stroke-width="1"/>
+  <circle cx="376" cy="282" r="10" fill="var(--accent-soft)" stroke="var(--accent-line)"/>
+  <circle cx="376" cy="282" r="4" fill="var(--accent)"/>
+  <text x="394" y="278" class="item-t">定时简报 &amp; 本地快捷命令</text>
+  <text x="394" y="295" class="item-s">零 Token 定时触发 · 固定脚本稳准快</text>
+
+  <!-- Bottom note -->
+  <rect x="356" y="314" width="250" height="32" rx="8" fill="var(--ok-soft)"/>
+  <text x="481" y="334" text-anchor="middle" class="pill-ok">纯出站连接 · 家里电脑不用开任何公网端口</text>
+
+  <!-- ==================== STEP 3 ==================== -->
+  <rect x="658" y="80" width="278" height="284" rx="16" fill="var(--card)" stroke="var(--line)" stroke-width="1.3"/>
+  <rect x="676" y="98" width="54" height="22" rx="11" fill="var(--accent)"/>
+  <text x="703" y="113" text-anchor="middle" class="step-num">STEP 3</text>
+  <text x="740" y="114" class="card-t">一页收口，高危你拍板</text>
+
+  <!-- Unified Thread card -->
+  <rect x="676" y="136" width="242" height="72" rx="12" fill="var(--ok-soft)" stroke="var(--ok-line)" stroke-width="1.2"/>
+  <text x="690" y="158" class="item-t" style="fill:var(--ok)">✓ 全部进展汇入同一条任务记录</text>
+  <text x="690" y="177" class="item-s">调研、改稿、本地改动自动交接</text>
+  <text x="690" y="194" class="item-s">超长内容自动打包成附件，不怕漏</text>
+
+  <!-- Owner Approval Gate card -->
+  <rect x="676" y="220" width="242" height="84" rx="12" fill="var(--warn-soft)" stroke="var(--warn-line)" stroke-width="1.2"/>
+  <text x="690" y="242" class="item-t" style="fill:var(--warn)">! 敏感动作暂停，等你点一下批准</text>
+  <text x="690" y="261" class="item-s">发布上线 / 发通知 / 删文件前自动拦截</text>
+  <rect x="690" y="271" width="76" height="22" rx="6" fill="var(--accent)"/>
+  <text x="728" y="286" text-anchor="middle" style="font-size:11px;font-weight:700;fill:#fff">批准执行</text>
+  <text x="776" y="286" class="item-s">网页 / 短链 / 飞书卡片</text>
+
+  <!-- Bottom note -->
+  <rect x="676" y="314" width="242" height="32" rx="8" fill="var(--accent-soft)"/>
+  <text x="797" y="334" text-anchor="middle" class="pill-accent">权限只在你手里，放心交给 AI 干活</text>
+</svg>
