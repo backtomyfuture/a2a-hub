@@ -1906,6 +1906,128 @@ export class WorkflowService {
     }
   }
 
+  _looksLikeRawJsonText(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s || (!s.startsWith("{") && !s.startsWith("["))) return false;
+    try {
+      const parsed = JSON.parse(s);
+      return parsed !== null && typeof parsed === "object";
+    } catch {
+      return /^\{\s*"[^"\r\n]+"\s*:/.test(s) || /^\[\s*\{\s*"[^"\r\n]+"\s*:/.test(s);
+    }
+  }
+
+  _buildSilentNoopSummary({ earlyStopped = false, stepStates = [], sinkTasks = [], notifyEval = null } = {}) {
+    const firstNonJson = (...candidates) => {
+      for (const c of candidates) {
+        if (typeof c !== "string" && typeof c !== "number") continue;
+        const text = String(c).trim();
+        if (!text || this._looksLikeRawJsonText(text)) continue;
+        const flat = sanitizeAlertDetail(text, 160);
+        if (flat) return flat;
+      }
+      return "";
+    };
+    const primaryReceipt = sinkTasks[0]?.receipt || null;
+    const dataReason =
+      typeof primaryReceipt?.data?.reason === "string" ? primaryReceipt.data.reason.trim() : "";
+
+    if (earlyStopped) {
+      const gateSkipped = (Array.isArray(stepStates) ? stepStates : []).find(
+        (st) => st?.status === "skipped" && st?.skipped_by_gate && st?.skip_reason
+      );
+      return (
+        firstNonJson(
+          gateSkipped?.skip_reason,
+          primaryReceipt?.summary,
+          notifyEval?.body,
+          notifyEval?.title,
+          dataReason
+        ) || "早停跳过（无新动作）"
+      );
+    }
+    if (notifyEval?.mode === "receipt") {
+      const title = String(notifyEval?.title || "").trim();
+      const body = String(notifyEval?.body || "").trim();
+      const joined = title && body ? (body === title || body.startsWith(title) ? body : `${title} · ${body}`) : (body || title);
+      return firstNonJson(joined, dataReason, primaryReceipt?.summary) || "静默空跑（urgency=none）";
+    }
+    return (
+      firstNonJson(primaryReceipt?.summary, dataReason, notifyEval?.reason) || "静默空跑（未命中通知规则）"
+    );
+  }
+
+  _resolveSilentNoopCompaction({
+    run,
+    sch,
+    stepStates,
+    completedIndices,
+    sinkTasks,
+    earlyStopped,
+    notifyEval,
+  }) {
+    if (!run || !sch || sch.driver !== "hub" || !notifyEval || notifyEval.matched) return null;
+    // 仅折叠自动触发的 Hub 定时/事件运行，保留机主或 Agent 手动 trigger 的记录便于排查调试
+    if (run.from_node !== "hub:cron" && run.from_node !== "hub:event") return null;
+    if (sch.context_mode === "rolling" || (sch.pinned_context_id && sch.pinned_context_id === run.context_id)) {
+      return null;
+    }
+    if (run.error_message) return null;
+    if (Array.isArray(run.attachments) && run.attachments.length > 0) return null;
+
+    const steps = Array.isArray(run.steps) ? run.steps : [];
+    const taskIdSet = new Set();
+    for (let i = 0; i < stepStates.length; i++) {
+      const st = stepStates[i];
+      if (!st) return null;
+      const isCleanCompleted = st.status === "completed";
+      const isGateSkipped = st.status === "skipped" && st.skipped_by_gate === true;
+      if (!isCleanCompleted && !isGateSkipped) return null;
+      if (st.error || Boolean(st.confirm_note) || Boolean(st.feedback)) return null;
+      if (Array.isArray(st.skipped_failed) && st.skipped_failed.length > 0) return null;
+      if (isCleanCompleted) {
+        if (steps[i]?.confirm_after === true) return null;
+        if (Number(st.round || 0) > 1) return null;
+      }
+      for (const tid of Array.isArray(st.task_ids) ? st.task_ids : []) {
+        if (tid) taskIdSet.add(String(tid));
+      }
+      for (const tid of Array.isArray(st.all_task_ids) ? st.all_task_ids : []) {
+        if (tid) taskIdSet.add(String(tid));
+      }
+    }
+
+    const isEarlyStopNoop = Boolean(earlyStopped && !notifyEval.matched);
+    const isReceiptQuietNoop =
+      notifyEval.mode === "receipt" &&
+      notifyEval.suppressed === true &&
+      completedIndices.length === 1;
+    const isRuleMissNoop =
+      notifyEval.mode === "rule" &&
+      !notifyEval.matched &&
+      !String(notifyEval.reason || "").startsWith("[notify_rule]") &&
+      completedIndices.length === 1;
+    if (!isEarlyStopNoop && !isReceiptQuietNoop && !isRuleMissNoop) return null;
+
+    const candidateTaskIds = [...taskIdSet];
+    if (!candidateTaskIds.length) return null;
+    for (const tid of candidateTaskIds) {
+      const t = this.store.getTask(tid);
+      if (!t || t.state !== "completed" || t.error_message) return null;
+      if (Array.isArray(t.attachments) && t.attachments.length > 0) return null;
+      if (Array.isArray(t.receipt?.attachments) && t.receipt.attachments.length > 0) return null;
+      if (Array.isArray(t.receipt?.deliverables) && t.receipt.deliverables.length > 0) return null;
+      if (Array.isArray(t.deliverables) && t.deliverables.length > 0) return null;
+      if (Array.isArray(t.receipt?.artifacts) && t.receipt.artifacts.length > 0) return null;
+      if (collectTaskDeliverables(t).length > 0) return null;
+    }
+
+    return {
+      taskIds: candidateTaskIds,
+      summary: this._buildSilentNoopSummary({ earlyStopped, stepStates, sinkTasks, notifyEval }),
+    };
+  }
+
   _completeRun(run, stepStates, { now = Date.now(), earlyStopped = false } = {}) {
     // 幂等防重入守卫：若协作流已处于 completed 终态（如重启连续对账），绝不二次结算或重复发送外部推送
     if (!run || run.status === "completed") {
@@ -1938,18 +2060,17 @@ export class WorkflowService {
     }
     const finalSummary = summaryParts.join("\n\n");
 
-    const seq = this.store.nextSeq();
-    let notifyExtra = {};
-    let notifyAudit = null;
+    let sch = null;
+    let notifyEval = null;
     if (run.schedule_id) {
-      const sch = findHubScheduleById(this.store, run.schedule_id);
+      sch = findHubScheduleById(this.store, run.schedule_id);
       const allCompletedTasks = [];
       for (let ci = completedIndices.length - 1; ci >= 0; ci -= 1) {
         const st = stepStates[completedIndices[ci]];
         const tasks = (st?.task_ids || []).map((id) => this.store.getTask(id)).filter(Boolean);
         allCompletedTasks.push(...tasks);
       }
-      const notifyEval = evaluateScheduleNotification({
+      notifyEval = evaluateScheduleNotification({
         schedule: sch,
         sinkTasks,
         allTasks: allCompletedTasks,
@@ -1958,6 +2079,38 @@ export class WorkflowService {
         store: this.store,
         logger: this.logger,
       });
+
+      const compaction = this._resolveSilentNoopCompaction({
+        run,
+        sch,
+        stepStates,
+        completedIndices,
+        sinkTasks,
+        earlyStopped,
+        notifyEval,
+      });
+      if (compaction && typeof this.store.compactSilentScheduleNoop === "function") {
+        const durationMs = run.created_at ? Math.max(0, Math.trunc(now - Number(run.created_at))) : null;
+        const tickEntry = { at: now, outcome: "noop", duration_ms: durationMs, summary: compaction.summary };
+        const compactRes = this.store.compactSilentScheduleNoop({
+          scheduleAgentId: sch.agent_id,
+          scheduleId: sch.id,
+          runId: run.id,
+          contextId: run.context_id,
+          taskIds: compaction.taskIds,
+          tickEntry,
+          now,
+        });
+        if (compactRes?.compacted) {
+          return { run: null, compacted: true, schedule_id: sch.id, tick: compactRes.tick || tickEntry, tasks: [] };
+        }
+      }
+    }
+
+    const seq = this.store.nextSeq();
+    let notifyExtra = {};
+    let notifyAudit = null;
+    if (run.schedule_id && notifyEval) {
       notifyExtra = notifyEval.notifyExtra || {};
       notifyAudit = {
         mode: notifyEval.mode,

@@ -3555,7 +3555,9 @@ export class ScheduleService {
 
   handleRunTerminalEvent(event) {
     if (this._stopped || !event || !event.scheduleId) return;
-    if (!RUN_TERMINAL_EVENTS.has(event.type)) return;
+    const isCompactedNoop =
+      event.type === "schedule.ticked" && event.outcome === "noop" && event.compacted === true;
+    if (!RUN_TERMINAL_EVENTS.has(event.type) && !isCompactedNoop) return;
     const scheduleId = String(event.scheduleId).trim();
     if (!scheduleId) return;
     setImmediate(() => {

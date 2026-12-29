@@ -2986,6 +2986,187 @@ export class HubStore {
     return Number(res.changes || 0);
   }
 
+  // 原子折叠自动定时运行的纯静默空跑：先显式删除 messages/tasks 以保证 FTS5 触发器生效，再清理 workflow_runs 并回写调度 tick 状态。
+  compactSilentScheduleNoop({
+    scheduleAgentId,
+    scheduleId,
+    runId,
+    contextId,
+    taskIds = [],
+    tickEntry = null,
+    now = Date.now(),
+  } = {}) {
+    const cleanAgentId = String(scheduleAgentId || "").trim();
+    const cleanScheduleId = String(scheduleId || "").trim();
+    const cleanRunId = String(runId || "").trim();
+    const cleanContextId = String(contextId || "").trim();
+    const cleanTaskIds = [...new Set((Array.isArray(taskIds) ? taskIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    if (!cleanAgentId || !cleanScheduleId || !cleanRunId || !cleanContextId || !cleanTaskIds.length) {
+      return { compacted: false, reason: "invalid_args" };
+    }
+    const ts = sqlInt(now, Date.now());
+    const taskIdSet = new Set(cleanTaskIds);
+
+    return this.transaction(() => {
+      const schRow = this.stmt("SELECT * FROM schedules WHERE agent_id = ? AND id = ? AND driver = 'hub'").get(
+        cleanAgentId,
+        cleanScheduleId
+      );
+      if (!schRow) return { compacted: false, reason: "schedule_not_found" };
+      if (schRow.context_mode === "rolling" || (schRow.pinned_context_id && schRow.pinned_context_id === cleanContextId)) {
+        return { compacted: false, reason: "rolling_context" };
+      }
+
+      const runRow = this.stmt(
+        "SELECT id, schedule_id, context_id FROM workflow_runs WHERE id = ?"
+      ).get(cleanRunId);
+      if (!runRow || runRow.schedule_id !== cleanScheduleId || runRow.context_id !== cleanContextId) {
+        return { compacted: false, reason: "run_mismatch" };
+      }
+
+      const extraRun = this.stmt(
+        "SELECT 1 FROM workflow_runs WHERE context_id = ? AND id != ? LIMIT 1"
+      ).get(cleanContextId, cleanRunId);
+      if (extraRun) return { compacted: false, reason: "extra_workflow_runs" };
+
+      const ph = cleanTaskIds.map(() => "?").join(",");
+      const relatedTasks = this.stmtForIn(
+        `SELECT id FROM tasks WHERE context_id = ? OR run_id = ? OR parent_task_id IN (${ph})`,
+        cleanTaskIds.length
+      ).all(cleanContextId, cleanRunId, ...cleanTaskIds);
+      if (relatedTasks.length !== cleanTaskIds.length || relatedTasks.some((r) => !taskIdSet.has(String(r.id)))) {
+        return { compacted: false, reason: "extra_tasks" };
+      }
+
+      const hasFileLink = this.stmtForIn(
+        `SELECT 1 FROM file_links WHERE context_id = ? OR task_id IN (${ph}) LIMIT 1`,
+        cleanTaskIds.length
+      ).get(cleanContextId, ...cleanTaskIds);
+      if (hasFileLink) return { compacted: false, reason: "has_file_links" };
+
+      const hasActivity = this.stmtForIn(
+        `SELECT 1 FROM task_activities WHERE context_id = ? OR task_id IN (${ph}) LIMIT 1`,
+        cleanTaskIds.length
+      ).get(cleanContextId, ...cleanTaskIds);
+      if (hasActivity) return { compacted: false, reason: "has_activities" };
+
+      const badMsg = this.stmtForIn(
+        `SELECT 1 FROM messages
+         WHERE (context_id = ? OR task_id IN (${ph}))
+           AND (kind NOT IN ('dispatch', 'status', 'receipt') OR task_id NOT IN (${ph}))
+         LIMIT 1`,
+        cleanTaskIds.length * 2
+      ).get(cleanContextId, ...cleanTaskIds, ...cleanTaskIds);
+      if (badMsg) return { compacted: false, reason: "extra_messages" };
+
+      // 显式先删 messages 再删 tasks，避免 SQLite 默认 recursive_triggers=OFF 下级联删除跳过 trg_messages_fts_ad。
+      this.stmtForIn(`DELETE FROM messages WHERE task_id IN (${ph})`, cleanTaskIds.length).run(...cleanTaskIds);
+      this.stmtForIn(`DELETE FROM tasks WHERE id IN (${ph})`, cleanTaskIds.length).run(...cleanTaskIds);
+      this.stmt("DELETE FROM workflow_runs WHERE id = ?").run(cleanRunId);
+
+      const prevTicks = parseJson(schRow.recent_ticks_json, []);
+      const safeTicks = Array.isArray(prevTicks) ? prevTicks : [];
+      const nextTick = {
+        at: sqlInt(tickEntry?.at, ts),
+        outcome: "noop",
+        duration_ms:
+          tickEntry?.duration_ms !== undefined && tickEntry?.duration_ms !== null && Number.isFinite(Number(tickEntry.duration_ms))
+            ? Math.max(0, Math.trunc(Number(tickEntry.duration_ms)))
+            : null,
+        summary: String(tickEntry?.summary || "").slice(0, 300),
+      };
+      const nextTicks = [...safeTicks, nextTick].slice(-20);
+
+      let nextLastTaskId = schRow.last_task_id ?? null;
+      let nextLastRunAt = schRow.last_run_at ?? null;
+      let nextLastDurationMs = schRow.last_duration_ms ?? null;
+
+      if (!nextLastTaskId || taskIdSet.has(String(nextLastTaskId))) {
+        const prevWf = this.stmt(
+          "SELECT id, step_states_json, created_at, completed_at FROM workflow_runs WHERE schedule_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).get(cleanScheduleId);
+        const hubPred = this._hubTaskSqlPredicate();
+        const prevTask = this.stmt(
+          `SELECT id, created_at, completed_at FROM tasks WHERE schedule_id = ? AND ${hubPred} ORDER BY created_at DESC, rowid DESC LIMIT 1`
+        ).get(cleanScheduleId);
+
+        if (prevWf && (!prevTask || Number(prevWf.created_at || 0) >= Number(prevTask.created_at || 0))) {
+          const wfPrimaryTask = this.stmt(
+            "SELECT id FROM tasks WHERE run_id = ? ORDER BY step_index ASC, created_at ASC, rowid ASC LIMIT 1"
+          ).get(String(prevWf.id));
+          let fallbackWfTaskId = null;
+          if (!wfPrimaryTask) {
+            const wfStates = parseJson(prevWf.step_states_json, []);
+            if (Array.isArray(wfStates)) {
+              for (const st of wfStates) {
+                if (Array.isArray(st?.task_ids) && st.task_ids[0]) {
+                  fallbackWfTaskId = String(st.task_ids[0]);
+                  break;
+                }
+              }
+            }
+          }
+          nextLastTaskId = wfPrimaryTask?.id ?? fallbackWfTaskId ?? prevTask?.id ?? null;
+          nextLastRunAt = prevWf.created_at !== null && prevWf.created_at !== undefined ? Number(prevWf.created_at) : null;
+          nextLastDurationMs =
+            prevWf.completed_at !== null && prevWf.completed_at !== undefined && nextLastRunAt !== null
+              ? Math.max(0, Number(prevWf.completed_at) - nextLastRunAt)
+              : null;
+        } else if (prevTask) {
+          nextLastTaskId = String(prevTask.id);
+          nextLastRunAt = prevTask.created_at !== null && prevTask.created_at !== undefined ? Number(prevTask.created_at) : null;
+          nextLastDurationMs =
+            prevTask.completed_at !== null && prevTask.completed_at !== undefined && nextLastRunAt !== null
+              ? Math.max(0, Number(prevTask.completed_at) - nextLastRunAt)
+              : null;
+        } else {
+          nextLastTaskId = null;
+          nextLastRunAt = null;
+          nextLastDurationMs = nextTick.duration_ms;
+        }
+      }
+
+      this.stmt(`
+        UPDATE schedules
+        SET last_tick_at = ?,
+            last_run_at = ?,
+            last_duration_ms = ?,
+            last_outcome = 'noop',
+            last_task_id = ?,
+            alerted_missed_at = NULL,
+            recent_ticks_json = ?,
+            updated_at = ?
+        WHERE agent_id = ? AND id = ?
+      `).run(
+        ts,
+        nextLastRunAt,
+        nextLastDurationMs,
+        nextLastTaskId,
+        JSON.stringify(nextTicks),
+        ts,
+        cleanAgentId,
+        cleanScheduleId
+      );
+
+      const seq = this.nextSeq();
+      this.emitChange({
+        type: "schedule.ticked",
+        seq,
+        scheduleId: cleanScheduleId,
+        outcome: "noop",
+        compacted: true,
+        at: ts,
+      });
+
+      return {
+        compacted: true,
+        deleted_task_ids: cleanTaskIds,
+        deleted_run_id: cleanRunId,
+        tick: nextTick,
+      };
+    });
+  }
+
   // ---- OAuth 2.1 客户端与授权连接 ----
 
   createOAuthClient({
