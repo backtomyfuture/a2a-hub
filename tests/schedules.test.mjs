@@ -20,7 +20,7 @@ import {
 } from "../src/core/cron.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
-import { ScheduleService } from "../src/core/schedules.mjs";
+import { ScheduleService, resolveScheduleRunDisplaySummary } from "../src/core/schedules.mjs";
 import { TaskService, normalizeFlowAction } from "../src/core/task-service.mjs";
 import { HubStore, hashToken } from "../src/store/db.mjs";
 
@@ -3212,6 +3212,314 @@ test("Edge schedule: retry-then-cancel 产生 canceled 任务后，/ack 必须�
     sch = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "mail-watch");
     assert.equal(sch.health, "healthy");
     assert.ok(sch.last_run?.resolved_at);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #261 阶段 2: 历史定时 JSON final_summary 与 Edge 裸 JSON 在 SQL 投影和卡片/抽屉均展示人话", async () => {
+  // 1) resolveScheduleRunDisplaySummary 纯函数矩阵
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '{"status":"ok","items":[1,2',
+      taskRow: {
+        receipt_notify_title: "巡检完成",
+        receipt_notify_body: "发现 2 条待跟进项",
+        receipt_summary: '{"status":"ok"}',
+        receipt_text_head: '{"status":"ok"}',
+      },
+    }),
+    "巡检完成\n发现 2 条待跟进项"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '### 来自「脚本」(s1) 的结果\n{"ok":true}',
+      taskRow: {
+        receipt_summary: "[已完成] 今日无异常",
+        receipt_text_head: '{"ok":true}',
+      },
+    }),
+    "[已完成] 今日无异常"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "普通非 JSON 汇总结论",
+      taskRow: { receipt_notify_title: "不应覆盖" },
+    }),
+    "普通非 JSON 汇总结论"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '{"only":"data"}',
+      taskRow: { receipt_summary: "(执行完成)", receipt_text_head: '{"only":"data"}' },
+    }),
+    '{"only":"data"}'
+  );
+  // P2-4: 复合摘要不受成员排列顺序影响（人话在前+JSON在后 / JSON在前+人话在后）
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '### 来自「甲」(a1) 的结果\n今日一切正常\n\n### 来自「乙」(b1) 的结果\n{"only":42}',
+      taskRow: { receipt_summary: '{"only":42}' },
+    }),
+    "### 来自「甲」(a1) 的结果\n今日一切正常"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '### 来自「乙」(b1) 的结果\n{"only":42}\n\n### 来自「甲」(a1) 的结果\n今日一切正常',
+      taskRow: { receipt_summary: '{"only":42}' },
+    }),
+    "### 来自「甲」(a1) 的结果\n今日一切正常"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '### 来自「甲」(a1) 的结果\n{"a":1}\n\n### 来自「乙」(b1) 的结果\n{"b":2}',
+      taskRow: { receipt_notify_title: "全 JSON 回退标题", receipt_notify_body: "已汇总完成" },
+    }),
+    "全 JSON 回退标题\n已汇总完成"
+  );
+  // P2-4 复审补充：JSON 段附带人工意见、交付物行、跳过注记，以及 [1,2] 数组前缀与截断 JSON
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "### 甲\n{\"n\":1}\n人工复核通过\n\n### 乙\n意见乙",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "### 甲\n人工复核通过\n\n### 乙\n意见乙"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "### 甲\n{\"n\":1}\n交付物：报告(https://example.com/a)\n> 注：本步存在跳过未完成的节点（b）。\n\n### 乙\n意见乙",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "### 甲\n交付物：报告(https://example.com/a)\n> 注：本步存在跳过未完成的节点（b）。\n\n### 乙\n意见乙"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "[1,2]\n交付物：报告(https://example.com/a)",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "交付物：报告(https://example.com/a)"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "### 甲\n[1,2]\n交付物：报告(https://example.com/a)\n\n### 乙\n意见乙",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "### 甲\n交付物：报告(https://example.com/a)\n\n### 乙\n意见乙"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: '### 甲\n{"a":"x \\"y\\" } z"}\n人工备注\n\n### 乙\n意见乙',
+    }),
+    "### 甲\n人工备注\n\n### 乙\n意见乙"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "### 甲\n{\"a\":1,\"long\":\"xxxx\n...(内容较长已节选)\n交付物：报告(https://example.com/a)\n> 注：本步存在跳过未完成的节点（b）。\n\n### 乙\n意见乙",
+    }),
+    "### 甲\n交付物：报告(https://example.com/a)\n> 注：本步存在跳过未完成的节点（b）。\n\n### 乙\n意见乙"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: "[1] 参考文献说明",
+    }),
+    "[1] 参考文献说明"
+  );
+  // R3 扩测边界：18001 字符截断数字数组、连续 9 个 JSON 对象/数组 + 人工意见、### 后 16000 空格线性耗时
+  const longNumericArr = `[${Array.from({ length: 4000 }, (_, i) => i).join(",")}]`;
+  assert.ok(longNumericArr.length > 18000);
+  const truncNumericArrSummary = `${longNumericArr.slice(0, 16000)}\n...(内容较长已节选)\n交付物：报告(https://example.com/a)\n> 注：本步存在跳过未完成的节点（b）。`;
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: truncNumericArrSummary,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "交付物：报告(https://example.com/a)\n> 注：本步存在跳过未完成的节点（b）。"
+  );
+  const nineJsonObjects = Array.from({ length: 9 }, (_, i) => JSON.stringify({ idx: i + 1 })).join("\n");
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: `### 甲\n${nineJsonObjects}\n人工意见保留\n\n### 乙\n意见乙`,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "### 甲\n人工意见保留\n\n### 乙\n意见乙"
+  );
+  const nineJsonArrays = Array.from({ length: 9 }, (_, i) => JSON.stringify([i + 1, i + 2])).join("\n");
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: `### 甲\n${nineJsonArrays}\n人工意见保留\n\n### 乙\n意见乙`,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "### 甲\n人工意见保留\n\n### 乙\n意见乙"
+  );
+  // R4/R5 验收回归：统一 1MB 解析预算内均走严格 JSON.parse，精确剥离 70KB/300KB 数组与空键名对象，拒绝非法未加引号值
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: JSON.stringify(Array(35000).fill(1)) + "\n人工意见",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "人工意见"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: JSON.stringify(Array(150000).fill(1)) + "\n超大数组后的人工意见",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "超大数组后的人工意见"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: `{"pad":"${"x".repeat(70_000)}"}\n必须保留的人工意见`,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "必须保留的人工意见"
+  );
+  assert.equal(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: JSON.stringify({ "": "a".repeat(280_000) }) + "\n人工意见",
+      taskRow: { receipt_notify_title: "不应回退" },
+    }),
+    "人工意见"
+  );
+  assert.ok(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: `{"note":${"a".repeat(280_000)}}\n人工意见`,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }).startsWith('{"note":aaaa'),
+    "非法 JSON（值未加引号）不应被误判剥离，应保留原文前缀"
+  );
+  // 预算耗尽与非 JSON 保护：超 1MB 解析预算或非 JSON 前缀仍保守保留剩余文本，绝不误吞人工意见
+  const overScanLimitJson = `{"pad":"${"x".repeat(1_100_000)}"}\n必须保留的人工意见`;
+  assert.ok(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: overScanLimitJson,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }).startsWith('{"pad":"'),
+    "超 1MB 解析预算时应保守保留原始剩余文本而非误判为截断 JSON 回退覆盖"
+  );
+  const overUtf8BudgetJson = JSON.stringify(["中".repeat(400_000)]) + "\n人工意见";
+  assert.ok(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: overUtf8BudgetJson,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }).startsWith('["中中中中'),
+    "多字节字符 UTF-8 超 1MB 预算时应触发预算上限并保守保留原文本前缀"
+  );
+  const oversizeNonJson = `[普通非JSON前缀 ${"x".repeat(300_000)}]\n人工意见`;
+  assert.ok(
+    resolveScheduleRunDisplaySummary({
+      finalSummary: oversizeNonJson,
+      taskRow: { receipt_notify_title: "不应回退" },
+    }).startsWith("[普通非JSON前缀 "),
+    "非 JSON 文本仍应保守保留原文"
+  );
+  // ### 后接 16000 个空格无换行必须保持线性耗时 (< 50ms)
+  const manySpacesHead = `### ${" ".repeat(16000)}尾文本`;
+  const t0 = performance.now();
+  const manySpacesOut = resolveScheduleRunDisplaySummary({ finalSummary: manySpacesHead });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `预期线性耗时 < 50ms，实际 ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(manySpacesOut, manySpacesHead.slice(0, 300));
+
+  // 2) 真实 HubStore SQL 查询提取 receipt_notify_title / receipt_notify_body + ScheduleService.listWithStatus
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-sch-stage2-"));
+  const ownerToken = "ah_sch_stage2_owner_tok";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken },
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const botRes = await owner.post("/api/v1/agents", { id: "script-bot", name: "打卡脚本", kind: "agent", role: "worker", platform: "generic-http" });
+    const bot = new GatewayClient(rt.url, { token: botRes.token });
+
+    // Hub 历史旧 workflow_run（final_summary 为截断 JSON）
+    const hubSch = await owner.post("/api/v1/schedules", {
+      id: "legacy-hub-json",
+      name: "历史打卡",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      task_template: { to: ["script-bot"], input_text: "执行打卡" },
+    });
+    const legacyWfId = "wf_legacy_json_1";
+    const legacyCtx = "ctx_legacy_json_1";
+    const legacyData = { ok: true, detail: "x".repeat(400), notify: { urgency: "none", title: "非工作日", body: "今日无需打卡" } };
+    const legacyText = JSON.stringify(legacyData, null, 2);
+    const now = Date.now();
+    const legacyTask = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["script-bot"],
+      title: "历史打卡",
+      inputText: "执行打卡",
+      contextId: legacyCtx,
+      runId: legacyWfId,
+      stepIndex: 0,
+      source: "workflow",
+      scheduleId: hubSch.schedule.id,
+    }).tasks[0];
+    rt.store.db.prepare(
+      "UPDATE tasks SET state = 'completed', receipt_json = ?, completed_at = ?, updated_at = ? WHERE id = ?"
+    ).run(
+      JSON.stringify({ summary: legacyText.slice(0, 240), text: legacyText, data: legacyData }),
+      now,
+      now,
+      legacyTask.id
+    );
+    rt.store.createWorkflowRun({
+      id: legacyWfId,
+      context_id: legacyCtx,
+      schedule_id: hubSch.schedule.id,
+      from_node: "owner",
+      title: "历史打卡",
+      goal_text: "执行打卡",
+      status: "completed",
+      current_step_index: 0,
+      steps: [{ key: "s1", name: "打卡", agents: ["script-bot"] }],
+      step_states: [{ index: 0, key: "s1", name: "打卡", status: "completed", task_ids: [legacyTask.id] }],
+      now,
+    });
+    rt.store.updateWorkflowRun(legacyWfId, {
+      status: "completed",
+      final_summary: legacyText.slice(0, 240),
+      completed_at: now,
+    });
+
+    // Edge 历史旧任务（receipt.text 为 JSON + urgency: "none" 的 notify）
+    await bot.post("/api/v1/schedules/edge-json/runs", { name: "Edge 巡检", every: "60m", noop: true, summary: "初始化" });
+    const edgeTask = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["script-bot"],
+      title: "Edge 巡检",
+      inputText: "巡检",
+      contextId: "ctx_edge_json_1",
+      source: "schedule",
+      scheduleId: "edge-json",
+    }).tasks[0];
+    rt.store.db.prepare(
+      "UPDATE tasks SET state = 'completed', receipt_json = ?, completed_at = ?, updated_at = ? WHERE id = ?"
+    ).run(
+      JSON.stringify({ summary: legacyText.slice(0, 240), text: legacyText, data: legacyData }),
+      now,
+      now,
+      edgeTask.id
+    );
+
+    const hubRows = rt.store.listRecentTasksByScheduleIds([hubSch.schedule.id], 10);
+    assert.equal(hubRows[0].receipt_notify_title, "非工作日");
+    assert.equal(hubRows[0].receipt_notify_body, "今日无需打卡");
+    const edgeRows = rt.store.listRecentScheduleTasks("script-bot", 10);
+    assert.equal(edgeRows[0].receipt_notify_title, "非工作日");
+    assert.equal(edgeRows[0].receipt_notify_body, "今日无需打卡");
+
+    const listed = (await owner.get("/api/v1/schedules")).schedules;
+    const hubItem = listed.find((s) => s.id === "legacy-hub-json");
+    const edgeItem = listed.find((s) => s.id === "edge-json");
+    assert.equal(hubItem.last_run.summary, "非工作日\n今日无需打卡");
+    assert.equal(hubItem.recent_runs[0].summary, "非工作日\n今日无需打卡");
+    assert.equal(edgeItem.last_run.summary, "非工作日\n今日无需打卡");
+    assert.equal(edgeItem.recent_runs.find((r) => r.id === edgeTask.id)?.summary, "非工作日\n今日无需打卡");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

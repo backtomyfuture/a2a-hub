@@ -36,6 +36,7 @@ import {
 import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
+  projectTaskReadableText,
   reviewReceiptData,
   formatDeliverablesLine,
   resolveEffectiveFlowAction,
@@ -60,6 +61,7 @@ import {
   MAX_STEP_ROUNDS,
   normalizeReviewRef,
   normalizeStrictStepIndex,
+  resolveWorkflowFinalStepIndices,
 } from "./workflow-review.mjs";
 import {
   formatReceiptTransferLines,
@@ -230,6 +232,60 @@ export class WorkflowService {
     const parts = [];
     for (const t of validTasks) {
       const body = this._formatTaskHandoffBody(t, { maxPerTask, preferTransfer, includeReceiptData });
+      const label = this._agentDisplayName(t.to_agent_id);
+      if (validTasks.length <= 1) {
+        if (body) parts.push(body);
+      } else {
+        parts.push(`### 来自「${label}」(${t.to_agent_id}) 的结果\n${body || "(无正文)"}`);
+      }
+    }
+    return parts.join("\n\n");
+  }
+
+  // 独立于步骤交接的终态人话格式化：仅在裸 JSON 回声且存在可读 notify/summary 时替换正文，不改落库回执或下游交接。
+  _formatFinalTaskOutput(t, { maxPerTask = 16000 } = {}) {
+    if (!t) return "";
+    const rawText = String(t.receipt?.text || "").trim();
+    const rawSummary = String(t.receipt?.summary || "").trim();
+    const transfer =
+      t.state === "completed"
+        ? normalizeReceiptTransfer(t.receipt?.transfer, { strict: false })
+        : null;
+    if (transfer) {
+      const transferLines = formatReceiptTransferLines(transfer, {
+        agentId: t.to_agent_id,
+        taskId: t.id,
+      });
+      const delivLine = formatDeliverablesLine(t);
+      const fullTextLen = rawText.length;
+      const parts = [];
+      if (rawSummary) parts.push(`摘要：${rawSummary}`);
+      parts.push(...transferLines);
+      if (delivLine) parts.push(delivLine);
+      if (fullTextLen > 0) {
+        parts.push(
+          `> 完整原文已存档（task_id: \`${t.id}\`，共 ${fullTextLen} 字），需要逐字细节时可按 task_id 回查。`
+        );
+      }
+      return parts.join("\n");
+    }
+    const reading = projectTaskReadableText(t);
+    // 裸 JSON 回声或无 receipt.text 时，优先提取可读的 notify / summary 作为终态正文。
+    const useReadable =
+      (reading.isJsonEcho || !rawText) &&
+      (reading.source === "notify" || reading.source === "summary") &&
+      Boolean(reading.text);
+    const raw = useReadable ? reading.text : (rawText || rawSummary);
+    const text = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
+    // 保留精确自动交付物行，确保 notification-rules.mjs always 模式去重与长度预算 100% 兼容。
+    return [text, formatDeliverablesLine(t)].filter(Boolean).join("\n");
+  }
+
+  _formatFinalTasksOutput(tasks, { maxPerTask = 16000 } = {}) {
+    const validTasks = tasks.filter((t) => t && t.state === "completed" && evaluateReceiptQuality(t) !== "empty");
+    const parts = [];
+    for (const t of validTasks) {
+      const body = this._formatFinalTaskOutput(t, { maxPerTask });
       const label = this._agentDisplayName(t.to_agent_id);
       if (validTasks.length <= 1) {
         if (body) parts.push(body);
@@ -1861,16 +1917,7 @@ export class WorkflowService {
       if (stepStates[i]?.status === "completed") completedIndices.push(i);
     }
     // 终态汇总结论取「无任何已完成下游依赖」的末端已完成步骤（通常为 DAG 汇合点、线性末步或早停节点）
-    const hasCompletedDependent = new Set();
-    for (const i of completedIndices) {
-      for (const depKey of this._getEffectiveStepDeps(run, i)) {
-        hasCompletedDependent.add(depKey);
-      }
-    }
-    let sinkIndices = completedIndices.filter((i) => !hasCompletedDependent.has(steps[i]?.key));
-    if (!sinkIndices.length && completedIndices.length) {
-      sinkIndices = [completedIndices[completedIndices.length - 1]];
-    }
+    const sinkIndices = resolveWorkflowFinalStepIndices(run, stepStates);
 
     const summaryParts = [];
     const sinkTasks = [];
@@ -1878,7 +1925,7 @@ export class WorkflowService {
       const st = stepStates[idx];
       const tasks = (st?.task_ids || []).map((id) => this.store.getTask(id)).filter(Boolean);
       sinkTasks.push(...tasks);
-      let out = this._formatTasksOutput(tasks, { maxPerTask: 16000 }) || st?.summary || "";
+      let out = this._formatFinalTasksOutput(tasks, { maxPerTask: 16000 }) || st?.summary || "";
       if (Array.isArray(st?.skipped_failed) && st.skipped_failed.length) {
         const skippedList = st.skipped_failed
           .map((x) => `${x.name || this._agentDisplayName(x.agent_id)} (${x.agent_id})`)

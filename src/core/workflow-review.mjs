@@ -100,6 +100,50 @@ export function getEffectiveStepDeps(run, stepIndex) {
   return prevKey ? [prevKey] : [];
 }
 
+// 统一权威的工作流末端步骤选择：取「无任何已完成下游依赖」的已完成步骤（DAG 汇合点/多末端、线性末步或早停节点）。
+export function resolveWorkflowFinalStepIndices(run, stepStates = run?.step_states) {
+  const states = Array.isArray(stepStates) ? stepStates : [];
+  const steps = Array.isArray(run?.steps) ? run.steps : [];
+  const completedIndices = [];
+  for (let i = 0; i < states.length; i += 1) {
+    if (states[i]?.status === "completed") completedIndices.push(i);
+  }
+  if (!completedIndices.length) return [];
+  // 线性流程天然串行，直接取最后一个已完成步骤（兼容缺少 step.key 的旧快照与中间跳过场景）。
+  if (!isDagWorkflowRun(run)) {
+    return [completedIndices[completedIndices.length - 1]];
+  }
+  const hasCompletedDependent = new Set();
+  for (const i of completedIndices) {
+    for (const depKey of getEffectiveStepDeps(run, i)) {
+      hasCompletedDependent.add(depKey);
+    }
+  }
+  const sinkIndices = completedIndices.filter((i) => !hasCompletedDependent.has(steps[i]?.key));
+  if (!sinkIndices.length) return [completedIndices[completedIndices.length - 1]];
+  return sinkIndices;
+}
+
+// 依据权威末端步骤收集保序去重的任务 ID（供线程详情附件角色与只读 final_task_ids 共用）。
+export function resolveWorkflowFinalTaskIds(run, stepStates = run?.step_states) {
+  const states = Array.isArray(stepStates) ? stepStates : [];
+  const sinkIndices = resolveWorkflowFinalStepIndices(run, states);
+  const out = [];
+  const seen = new Set();
+  for (const idx of sinkIndices) {
+    const rawIds = states[idx]?.task_ids;
+    if (!Array.isArray(rawIds)) continue;
+    for (const rawId of rawIds) {
+      if (typeof rawId !== "string") continue;
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 export function collectTransitiveDownstreamIndices(run, rootStepIndex) {
   const steps = Array.isArray(run?.steps) ? run.steps : [];
   const downstream = new Set();

@@ -1207,7 +1207,14 @@ test("6. 独立 workflow.final_summary 不可吞掉末步回执正文、交付�
   assert.ok(wfExpandedHtml.includes("FINAL_STEP_UNIQUE_DETAIL_9981"), "展开末步节点时绝不得被独立 workflow.final_summary 吞掉末步正文");
   assert.ok(wfExpandedHtml.includes("https://example.com/wf-step2-pr"), "末步交付物链接应保持可见");
   assert.ok(wfExpandedHtml.includes("/api/v1/files/f200000000000002"), "末步附件应保持可见");
-  assert.ok(wfExpandedHtml.includes("42"), "末步结构化字段应保持可见");
+  const wfTree = parseMiniHtml(wfExpandedHtml);
+  const wfDepth1Html = wfTree.querySelector("[data-result-section]")?.outerHtml || "";
+  assert.ok(!wfDepth1Html.includes("checks_passed") && !wfDepth1Html.includes("tr-structured") && !/\b42\b/.test(wfDepth1Html), "Depth 1 不得展示末步结构化字段");
+  const wfSubfolds = wfTree.querySelector('[data-node-detail="tsk_wf_s2"] .tr-detail-subfolds');
+  const wfStructFold = wfSubfolds?.querySelector("details.tr-subfold.tr-structured-fold");
+  assert.ok(wfStructFold, "Depth 2 .tr-detail-subfolds 必须包含默认折叠的原始数据块");
+  assert.equal(Object.prototype.hasOwnProperty.call(wfStructFold.attrs, "open"), false, "Depth 2 原始数据块默认必须折叠");
+  assert.ok(wfStructFold.textContent.includes("原始数据") && wfStructFold.textContent.includes("42"), "末步结构化字段应在 Depth 2 原始数据折叠块中保持可见");
 
   // 6B. 单步工作流 + 独立 final_summary（最容易误触发“单节点去重”而吞末步的高危形态）
   const singleStepWfDetail = {

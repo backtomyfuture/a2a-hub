@@ -179,46 +179,270 @@ export function redactSensitiveDisplayText(input) {
     .replace(REDACT_ZH_BARE_RE, (m, key, sep, val) => (REDACT_HTTP_URL_RE.test(val) ? m : `${key}${sep}[REDACTED]`));
 }
 
-// 仅提取具有业务含义的回执结构化字段（剔除运行元数据键），保护无正文但有结构化结果的完成任务。
+const TRANSFER_FIELDS = ["decisions", "files", "commands", "conclusions"];
+const SUMMARY_PLACEHOLDERS = new Set(["(执行完成)", "(执行完成，无输出文本)"]);
+const RECEIPT_TEXT_TRUNCATE_SUFFIX = "\n...(内容较长已节选)";
+const JSON_OBJECT_KEY_START_RE = /^\{\s*"[^"\r\n]+"\s*:/;
+const JSON_ARRAY_OBJECT_START_RE = /^\[\s*\{\s*"[^"\r\n]+"\s*:/;
+
+function isPlainObjectVM(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+// 判定无 Schema 回执对象中的执行器元键（绝不把 notify / flow_action 纳入黑名单）。
+function isExecutorMetaEntry(k, v, data, { hasDeclaredSchema = false } = {}) {
+  if (hasDeclaredSchema) return false;
+  if (RECEIPT_META_DATA_KEYS.has(k)) return true;
+  if (data?.worker_key === "t3" && (k === "thread_link" || k === "thread_status")) return true;
+  if (k === "worker_kind" && (v === "script" || v === "agent")) return true;
+  return false;
+}
+
+// 对齐后端 receipt-schema.mjs 的 transfer 字段（decisions/files/commands/conclusions），并向后兼容旧字段。
+export function hasMeaningfulTransfer(transfer) {
+  if (!isPlainObjectVM(transfer)) return false;
+  for (const field of TRANSFER_FIELDS) {
+    const val = transfer[field];
+    if (
+      Array.isArray(val) &&
+      val.some((item) => {
+        if (item === undefined || item === null) return false;
+        if (typeof item === "string") return item.trim().length > 0;
+        return typeof item === "number" || typeof item === "boolean" || typeof item === "object";
+      })
+    ) {
+      return true;
+    }
+  }
+  if (String(transfer.summary || "").trim()) return true;
+  if (Array.isArray(transfer.artifacts) && transfer.artifacts.length > 0) return true;
+  if (Array.isArray(transfer.open_questions) && transfer.open_questions.length > 0) return true;
+  if (isPlainObjectVM(transfer.data) && Object.keys(transfer.data).length > 0) return true;
+  return false;
+}
+
+function stripMetaKeysFromObject(data, { hasDeclaredSchema = false } = {}) {
+  const entries = [];
+  let removed = 0;
+  for (const [k, v] of Object.entries(data)) {
+    if (isExecutorMetaEntry(k, v, data, { hasDeclaredSchema })) {
+      removed += 1;
+      continue;
+    }
+    entries.push([k, v]);
+  }
+  // 使用 Object.fromEntries 保留 "__proto__" 等普通自有业务键。
+  return { out: Object.fromEntries(entries), removed };
+}
+
+function safeJsonStringify(value, space) {
+  try {
+    return JSON.stringify(value, null, space);
+  } catch {
+    return undefined;
+  }
+}
+
+function jsonEqualBounded(a, b, depth, isRoot, state, maxDepth, maxNodes, { hasDeclaredSchema = false } = {}) {
+  state.nodes += 1;
+  if (state.nodes > maxNodes || depth > maxDepth) return false;
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  if (aIsArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonEqualBounded(a[i], b[i], depth + 1, false, state, maxDepth, maxNodes, { hasDeclaredSchema })) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!jsonEqualBounded(a[k], b[k], depth + 1, false, state, maxDepth, maxNodes, { hasDeclaredSchema })) return false;
+  }
+  for (const k of keysB) {
+    if (Object.prototype.hasOwnProperty.call(a, k)) continue;
+    // 仅在未声明 Schema 时忽略根层只存在于 data 一侧的执行器运行元键，避免吞掉同名业务字段。
+    if (isRoot && !hasDeclaredSchema && isExecutorMetaEntry(k, b[k], b, { hasDeclaredSchema: false })) continue;
+    return false;
+  }
+  return true;
+}
+
+// 判定回执正文是否为同源 receipt.data 的裸 JSON 回声（支持超长节选前缀与有界结构等价比较）。
+export function isReceiptJsonEcho(text, data, { maxChars = 200000, hasDeclaredSchema = false } = {}) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) return false;
+  if (data === null || typeof data !== "object") return false;
+
+  let strippedData = data;
+  let hasStripped = false;
+  if (Array.isArray(data)) {
+    if (data.length === 0) return false;
+  } else if (hasDeclaredSchema) {
+    if (Object.keys(data).length === 0) return false;
+  } else {
+    const res = stripMetaKeysFromObject(data, { hasDeclaredSchema: false });
+    if (Object.keys(res.out).length === 0) return false;
+    if (res.removed > 0) {
+      strippedData = res.out;
+      hasStripped = true;
+    }
+  }
+
+  const candidates = [];
+  for (const target of hasStripped ? [data, strippedData] : [data]) {
+    const compact = safeJsonStringify(target);
+    const pretty = safeJsonStringify(target, 2);
+    if (compact !== undefined) candidates.push(compact);
+    if (pretty !== undefined && pretty !== compact) candidates.push(pretty);
+  }
+  for (const c of candidates) {
+    if (trimmed === c) return true;
+  }
+
+  if (trimmed.endsWith(RECEIPT_TEXT_TRUNCATE_SUFFIX)) {
+    const prefix = trimmed.slice(0, -RECEIPT_TEXT_TRUNCATE_SUFFIX.length);
+    if (prefix.length >= 64) {
+      for (const c of candidates) {
+        if (c.startsWith(prefix)) return true;
+      }
+    }
+  }
+
+  if (trimmed.length > maxChars) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object") return false;
+  if (Array.isArray(parsed) !== Array.isArray(data)) return false;
+  return jsonEqualBounded(parsed, data, 0, true, { nodes: 0 }, 16, 5000, { hasDeclaredSchema });
+}
+
+function pickNotifyTextPart(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
+function isJsonLikeSummary(summary, data) {
+  if (!summary.startsWith("{") && !summary.startsWith("[")) return false;
+  try {
+    const parsed = JSON.parse(summary);
+    if (parsed !== null && typeof parsed === "object") return true;
+  } catch {
+    // 截断的半截 JSON 继续走前缀与键形态检查
+  }
+  if (data !== null && typeof data === "object") {
+    const prefixLen = Math.min(summary.length, 48);
+    if (prefixLen > 0) {
+      const compact = safeJsonStringify(data);
+      const pretty = safeJsonStringify(data, 2);
+      if (compact && summary.slice(0, prefixLen) === compact.slice(0, prefixLen)) return true;
+      if (pretty && summary.slice(0, prefixLen) === pretty.slice(0, prefixLen)) return true;
+    }
+  }
+  if (JSON_OBJECT_KEY_START_RE.test(summary) || JSON_ARRAY_OBJECT_START_RE.test(summary)) return true;
+  return false;
+}
+
+// 从回执中提取最可读的人话摘要：优先 notify（不按 urgency 过滤），其次过滤占位符与 JSON 形态后的 summary。
+export function selectReadableSummary(receipt, { data } = {}) {
+  const notify = receipt?.data?.notify;
+  if (isPlainObjectVM(notify)) {
+    const title = pickNotifyTextPart(notify.title);
+    const body = pickNotifyTextPart(notify.body);
+    if (title && body) {
+      const text = body === title || body.startsWith(title) ? body : `${title}\n${body}`;
+      return { text, source: "notify" };
+    }
+    if (title) return { text: title, source: "notify" };
+    if (body) return { text: body, source: "notify" };
+  }
+
+  const summary = String(receipt?.summary ?? "").trim();
+  if (summary && !SUMMARY_PLACEHOLDERS.has(summary)) {
+    const effectiveData = data !== undefined ? data : receipt?.data;
+    if (!isJsonLikeSummary(summary, effectiveData)) {
+      return { text: summary, source: "summary" };
+    }
+  }
+
+  return { text: "", source: "none" };
+}
+
+// 仅提取具有业务含义的回执字段：声明 Schema 时保真标量/null 与同名键；无 Schema 时剔除运行元键与 worker_kind。
 export function extractStructuredReceiptVM(task) {
   const r = task?.receipt || {};
   const hasDeclaredSchema = Boolean(task?.params?.receipt_schema && typeof task.params.receipt_schema === "object");
-  let businessData = null;
-  if (Array.isArray(r.data) && r.data.length > 0) {
+  let hasData = false;
+  let businessData;
+  if (hasDeclaredSchema && r.data !== undefined) {
+    if (hasMeaningfulReceiptData(r.data, { hasDeclaredSchema: true })) {
+      hasData = true;
+      businessData = r.data;
+    }
+  } else if (Array.isArray(r.data) && r.data.length > 0) {
+    hasData = true;
     businessData = r.data;
-  } else if (r.data && typeof r.data === "object") {
-    const filtered = {};
-    let count = 0;
+  } else if (isPlainObjectVM(r.data)) {
+    const entries = [];
     for (const [k, v] of Object.entries(r.data)) {
-      if (RECEIPT_META_DATA_KEYS.has(k) || (!hasDeclaredSchema && r.data.worker_key === "t3" && ["thread_link", "thread_status"].includes(k))) continue;
+      if (isExecutorMetaEntry(k, v, r.data, { hasDeclaredSchema: false })) continue;
       if (v === undefined || v === null) continue;
       if (typeof v === "string" && !v.trim()) continue;
       if (Array.isArray(v) && v.length === 0) continue;
-      if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0) continue;
-      filtered[k] = v;
-      count += 1;
+      if (isPlainObjectVM(v) && Object.keys(v).length === 0) continue;
+      entries.push([k, v]);
     }
-    if (count > 0) businessData = filtered;
-  } else if (hasDeclaredSchema && r.data !== undefined) {
-    businessData = r.data;
+    if (entries.length > 0) {
+      hasData = true;
+      // 使用 Object.fromEntries 保留 "__proto__" 等普通自有业务键。
+      businessData = Object.fromEntries(entries);
+    }
   }
 
-  const transfer =
-    r.transfer &&
-    typeof r.transfer === "object" &&
-    !Array.isArray(r.transfer) &&
-    (String(r.transfer.summary || "").trim() ||
-      (Array.isArray(r.transfer.artifacts) && r.transfer.artifacts.length > 0) ||
-      (Array.isArray(r.transfer.open_questions) && r.transfer.open_questions.length > 0) ||
-      (r.transfer.data && typeof r.transfer.data === "object" && Object.keys(r.transfer.data).length > 0))
-      ? r.transfer
-      : null;
-
-  if (businessData === null && !transfer) return null;
+  const transfer = hasMeaningfulTransfer(r.transfer) ? r.transfer : null;
+  if (!hasData && !transfer) return null;
   return {
-    ...(businessData !== null ? { data: businessData } : {}),
+    hasData,
+    ...(hasData ? { data: businessData } : {}),
     ...(transfer ? { transfer } : {}),
   };
+}
+
+// 单任务统一阅读投影：供 Depth 1 / Depth 2 / 节点摘要与局部产出共享同一套判定，消灭回声搬家。
+export function projectReceiptReading(task) {
+  if (!task || FAILED_STATES.has(task.state)) {
+    return { body: "", bodySource: "none", shortText: "", structuredResult: null, isJsonEcho: false };
+  }
+  const structuredResult = extractStructuredReceiptVM(task);
+  const rawText = getTaskReceiptText(task);
+  const hasDeclaredSchema = Boolean(task?.params?.receipt_schema && typeof task.params.receipt_schema === "object");
+  const jsonEcho = Boolean(
+    rawText &&
+    structuredResult?.hasData &&
+    isReceiptJsonEcho(rawText, task?.receipt?.data, { hasDeclaredSchema })
+  );
+  let body = "";
+  let bodySource = "none";
+  if (rawText && !jsonEcho) {
+    body = rawText;
+    bodySource = "text";
+  } else {
+    const picked = selectReadableSummary(task?.receipt, { data: task?.receipt?.data });
+    body = picked.text;
+    bodySource = picked.source;
+  }
+  const firstLine = body ? body.split(/\r?\n/).find((line) => line.trim()) || body : "";
+  const shortText = firstLine.replace(/\s+/g, " ").trim();
+  return { body, bodySource, shortText, structuredResult, isJsonEcho: jsonEcho };
 }
 
 // 明确旧错误码 → 通俗说明与建议。严格不猜测 #218 额度/限流/登录失效/恢复时间。
@@ -489,14 +713,309 @@ export function getReliableWorkflowStepTotal(wf) {
   return null;
 }
 
+function getWorkflowEffectiveStepDepsVM(run, stepIndex) {
+  const steps = Array.isArray(run?.steps) ? run.steps : [];
+  const idx = Math.trunc(Number(stepIndex));
+  if (!Number.isInteger(idx) || idx < 0 || idx >= steps.length) return [];
+  const isDag = steps.some((s) => Array.isArray(s?.depends_on));
+  if (isDag) {
+    return Array.isArray(steps[idx]?.depends_on) ? steps[idx].depends_on : [];
+  }
+  if (idx === 0) return [];
+  const prevKey = steps[idx - 1]?.key;
+  return prevKey ? [prevKey] : [];
+}
+
+function resolveWorkflowFinalStepIndicesVM(run, stepStates = run?.step_states) {
+  const states = Array.isArray(stepStates) ? stepStates : [];
+  const steps = Array.isArray(run?.steps) ? run.steps : [];
+  const completedIndices = [];
+  for (let i = 0; i < states.length; i += 1) {
+    if (states[i]?.status === "completed") completedIndices.push(i);
+  }
+  if (!completedIndices.length) return [];
+  // 线性流程天然串行，直接取最后一个已完成步骤（兼容缺少 step.key 的旧快照与中间跳过场景）。
+  const isDag = steps.some((s) => Array.isArray(s?.depends_on));
+  if (!isDag) {
+    return [completedIndices[completedIndices.length - 1]];
+  }
+  const hasCompletedDependent = new Set();
+  for (const i of completedIndices) {
+    for (const depKey of getWorkflowEffectiveStepDepsVM(run, i)) {
+      hasCompletedDependent.add(depKey);
+    }
+  }
+  const sinkIndices = completedIndices.filter((i) => !hasCompletedDependent.has(steps[i]?.key));
+  return sinkIndices.length ? sinkIndices : [completedIndices[completedIndices.length - 1]];
+}
+
+function resolveWorkflowFinalTaskIdsVM(run) {
+  if (Array.isArray(run?.final_task_ids)) {
+    const out = [];
+    const seen = new Set();
+    for (const rawId of run.final_task_ids) {
+      if (typeof rawId !== "string") continue;
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+  const states = Array.isArray(run?.step_states) ? run.step_states : [];
+  const sinkIndices = resolveWorkflowFinalStepIndicesVM(run, states);
+  const out = [];
+  const seen = new Set();
+  for (const idx of sinkIndices) {
+    for (const rawId of Array.isArray(states[idx]?.task_ids) ? states[idx].task_ids : []) {
+      if (typeof rawId !== "string") continue;
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function escapeRegExpVM(str) {
+  return String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function formatDeliverablesLineVM(task) {
+  const clean = (v, n) =>
+    String(v ?? "")
+      .replace(/[\r\n\t\x00-\x1f\x7f`]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, n);
+  const fromRec = Array.isArray(task?.receipt?.deliverables) ? task.receipt.deliverables : [];
+  const fromTask = Array.isArray(task?.deliverables) ? task.deliverables : [];
+  if (!fromRec.length && !fromTask.length) return "";
+  const byUrl = new Map();
+  for (const d of [...fromRec, ...fromTask]) {
+    if (!d || typeof d !== "object") continue;
+    const url = String(d.url || d.uri || "").trim();
+    if (!url) continue;
+    byUrl.set(url, d);
+    if (byUrl.size >= 20) break;
+  }
+  const list = [...byUrl.values()];
+  return list.length ? `交付物：${list.map((d) => `${clean(d.title || d.type, 80)}(${clean(d.url, 300)})`).join("、")}` : "";
+}
+
+function matchRawTaskOutputBodyVM(candidate, task, reading) {
+  const trimmed = String(candidate ?? "").trim();
+  if (!trimmed || !task) return { ok: false };
+  const delivLine = formatDeliverablesLineVM(task);
+  let hasDeliv = false;
+  let bodyPart = trimmed;
+  if (delivLine && trimmed === delivLine) {
+    return {
+      ok: true,
+      isEcho: Boolean(reading?.isJsonEcho),
+      bodyPart: "",
+      hasDeliv: true,
+      delivLine,
+    };
+  }
+  if (delivLine && trimmed.endsWith(`\n${delivLine}`)) {
+    hasDeliv = true;
+    bodyPart = trimmed.slice(0, -(delivLine.length + 1)).trim();
+  }
+  if (!bodyPart) return { ok: false };
+  const rawText = String(task.receipt?.text || "").trim();
+  const rawSummary = String(task.receipt?.summary || "").trim();
+  const trunc16000 = rawText.length > 16000 ? `${rawText.slice(0, 16000)}\n...(内容较长已节选)` : "";
+  const readingBody = String(reading?.body || "").trim();
+  const readingTrunc16000 = readingBody.length > 16000 ? `${readingBody.slice(0, 16000)}\n...(内容较长已节选)` : "";
+  const hasDeclaredSchema = Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object");
+  if (reading?.isJsonEcho) {
+    // 支持原始 JSON（含任意缩进的 16000 字截断）与后端 _formatFinalTaskOutput 已投影的人话段。
+    if (
+      isReceiptJsonEcho(bodyPart, task.receipt?.data, { hasDeclaredSchema }) ||
+      (rawText && bodyPart === rawText) ||
+      (trunc16000 && bodyPart === trunc16000)
+    ) {
+      return { ok: true, isEcho: true, isProjected: false, bodyPart, hasDeliv, delivLine };
+    }
+    const projectedPool = [readingBody, readingTrunc16000].filter(Boolean);
+    if (projectedPool.includes(bodyPart)) {
+      return { ok: true, isEcho: false, isProjected: true, bodyPart, hasDeliv, delivLine };
+    }
+    return { ok: false };
+  }
+  const exactPool = [rawText, rawSummary, trunc16000, readingBody, readingTrunc16000].filter(Boolean);
+  if (exactPool.includes(bodyPart)) {
+    return { ok: true, isEcho: false, isProjected: false, bodyPart, hasDeliv, delivLine };
+  }
+  return { ok: false };
+}
+
+function matchExactStepOutputVM(stepCandidate, stepTasks, stepState, { getReading }) {
+  const validTasks = (Array.isArray(stepTasks) ? stepTasks : []).filter(
+    (t) => t && t.state === "completed" && evaluateReceiptQualityVM(t) !== "empty"
+  );
+  if (!validTasks.length) return null;
+
+  let skippedFooter = "";
+  let remaining = String(stepCandidate ?? "").trim();
+  const skippedList = Array.isArray(stepState?.skipped_failed) ? stepState.skipped_failed : [];
+  if (skippedList.length > 0) {
+    const footerRe = /\n\n(> 注：本步存在跳过未完成的节点（[\s\S]+?）。)$/;
+    const fm = footerRe.exec(remaining);
+    if (fm && skippedList.every((x) => !x?.agent_id || fm[1].includes(String(x.agent_id)))) {
+      skippedFooter = fm[1];
+      remaining = remaining.slice(0, fm.index).trim();
+    }
+  }
+
+  if (validTasks.length === 1) {
+    const t = validTasks[0];
+    const r = getReading(t);
+    const matched = matchRawTaskOutputBodyVM(remaining, t, r);
+    if (!matched.ok) return null;
+    const bodyText = matched.isEcho
+      ? [r.body, matched.delivLine].filter(Boolean).join("\n")
+      : [matched.bodyPart, matched.delivLine].filter(Boolean).join("\n");
+    const text = [bodyText, skippedFooter].filter(Boolean).join("\n\n").trim();
+    return {
+      text,
+      echoedCount: matched.isEcho ? 1 : 0,
+      sourceTaskIds: [t.id],
+      hasWrapper: Boolean(skippedFooter || matched.hasDeliv),
+    };
+  }
+
+  // 多成员块：按真实任务顺序与 agent_id 锚点精确切分并逐段核验来源，绝不对非同源正文做正则剥离。
+  const parseBlocks = (idx, pos) => {
+    if (idx >= validTasks.length) return null;
+    const t = validTasks[idx];
+    const headerRe = new RegExp(
+      `^### 来自「[^\\r\\n]+」\\(${escapeRegExpVM(t.to_agent_id)}\\) 的结果\\r?\\n`
+    );
+    const sliceFromPos = remaining.slice(pos);
+    const hm = headerRe.exec(sliceFromPos);
+    if (!hm) return null;
+    const headerText = hm[0];
+    const bodyStart = pos + headerText.length;
+    const r = getReading(t);
+    if (idx === validTasks.length - 1) {
+      const bodyCand = remaining.slice(bodyStart);
+      const matched = matchRawTaskOutputBodyVM(bodyCand, t, r);
+      if (!matched.ok) return null;
+      return [{ task: t, reading: r, headerText, matched }];
+    }
+    const nextTask = validTasks[idx + 1];
+    const nextSepRe = new RegExp(
+      `\\r?\\n\\r?\\n(?=### 来自「[^\\r\\n]+」\\(${escapeRegExpVM(nextTask.to_agent_id)}\\) 的结果\\r?\\n)`,
+      "g"
+    );
+    nextSepRe.lastIndex = bodyStart;
+    let sep;
+    while ((sep = nextSepRe.exec(remaining)) !== null) {
+      const bodyCand = remaining.slice(bodyStart, sep.index);
+      const matched = matchRawTaskOutputBodyVM(bodyCand, t, r);
+      if (!matched.ok) continue;
+      const tail = parseBlocks(idx + 1, sep.index + sep[0].length);
+      if (tail) return [{ task: t, reading: r, headerText, matched }, ...tail];
+    }
+    return null;
+  };
+
+  const parsed = parseBlocks(0, 0);
+  if (!parsed) return null;
+  let echoedCount = 0;
+  const kept = [];
+  for (const item of parsed) {
+    if (item.matched.isEcho) echoedCount += 1;
+    const bodyText = item.matched.isEcho
+      ? [item.reading.body, item.matched.delivLine].filter(Boolean).join("\n")
+      : [item.matched.bodyPart, item.matched.delivLine].filter(Boolean).join("\n");
+    if (!bodyText && item.matched.isEcho) continue;
+    kept.push(`${item.headerText}${bodyText || "(无正文)"}`);
+  }
+  const joined = kept.join("\n\n");
+  const text = [joined, skippedFooter].filter(Boolean).join("\n\n").trim();
+  return {
+    text,
+    echoedCount,
+    sourceTaskIds: validTasks.map((t) => t.id),
+    hasWrapper: true,
+  };
+}
+
+// 严格同源重构历史 final_summary：仅当整段可精确证明源自末端任务（含 JSON 回声、### 来自/步骤标题、交付物与跳过注记）时重组人话；
+// 任何一段无法证明同源均返回 null，确保独立手写/汇总 final_summary 100% 保持原样且不吞末步。
+function tryReconstructHistoricalWorkflowSummary(wfSummary, sinkEntries, { getReading }) {
+  const raw = String(wfSummary ?? "").trim();
+  if (!raw || !Array.isArray(sinkEntries) || !sinkEntries.length) return null;
+  const hasAnyEcho = sinkEntries.some((entry) => entry.tasks.some((t) => getReading(t).isJsonEcho));
+  if (!hasAnyEcho) return null;
+
+  if (sinkEntries.length === 1) {
+    const entry = sinkEntries[0];
+    const res = matchExactStepOutputVM(raw, entry.tasks, entry.stepState, { getReading });
+    if (!res || res.echoedCount === 0) return null;
+    const singleTask = res.sourceTaskIds.length === 1
+      ? entry.tasks.find((t) => t.id === res.sourceTaskIds[0])
+      : null;
+    const singleBody = singleTask ? getReading(singleTask).body : "";
+    const exactSingleSourceId = !res.hasWrapper && singleTask && res.text && res.text === singleBody
+      ? singleTask.id
+      : "";
+    return { text: res.text, fullTextSourceTaskId: exactSingleSourceId };
+  }
+
+  const parseSteps = (idx, pos) => {
+    if (idx >= sinkEntries.length) return null;
+    const entry = sinkEntries[idx];
+    const stepTitle = entry.stepState?.name || entry.stepName || `第 ${entry.index + 1} 步`;
+    const header = `### ${stepTitle}\n`;
+    if (!raw.startsWith(header, pos)) return null;
+    const bodyStart = pos + header.length;
+    if (idx === sinkEntries.length - 1) {
+      const inner = raw.slice(bodyStart);
+      const res = matchExactStepOutputVM(inner, entry.tasks, entry.stepState, { getReading });
+      if (!res) return null;
+      return [{ header, res }];
+    }
+    const nextEntry = sinkEntries[idx + 1];
+    const nextTitle = nextEntry.stepState?.name || nextEntry.stepName || `第 ${nextEntry.index + 1} 步`;
+    const nextSep = `\n\n### ${nextTitle}\n`;
+    let searchFrom = bodyStart;
+    while (searchFrom <= raw.length) {
+      const sepIdx = raw.indexOf(nextSep, searchFrom);
+      if (sepIdx < 0) break;
+      const inner = raw.slice(bodyStart, sepIdx);
+      const res = matchExactStepOutputVM(inner, entry.tasks, entry.stepState, { getReading });
+      if (res) {
+        const tail = parseSteps(idx + 1, sepIdx + 2);
+        if (tail) return [{ header, res }, ...tail];
+      }
+      searchFrom = sepIdx + 1;
+    }
+    return null;
+  };
+
+  const parsedSteps = parseSteps(0, 0);
+  if (!parsedSteps) return null;
+  const totalEchoed = parsedSteps.reduce((sum, s) => sum + s.res.echoedCount, 0);
+  if (totalEchoed === 0) return null;
+  const kept = parsedSteps.filter((s) => Boolean(s.res.text)).map((s) => `${s.header}${s.res.text}`);
+  return { text: kept.join("\n\n").trim(), fullTextSourceTaskId: "" };
+}
+
 function hasMeaningfulReceiptData(data, { hasDeclaredSchema = false } = {}) {
-  if (hasDeclaredSchema && data !== undefined && (data === null || typeof data !== "object")) {
-    return true;
+  if (hasDeclaredSchema && data !== undefined) {
+    if (data === null || typeof data !== "object") return true;
+    if (Array.isArray(data)) return data.length > 0;
+    return Object.keys(data).length > 0;
   }
   if (Array.isArray(data)) return data.length > 0;
   if (!data || typeof data !== "object") return false;
   for (const [k, v] of Object.entries(data)) {
-    if (RECEIPT_META_DATA_KEYS.has(k)) continue;
+    if (isExecutorMetaEntry(k, v, data, { hasDeclaredSchema: false })) continue;
     if (v === undefined || v === null) continue;
     if (typeof v === "string" && !v.trim()) continue;
     if (Array.isArray(v) && v.length === 0) continue;
@@ -532,15 +1051,7 @@ export function evaluateReceiptQualityVM(task) {
     (Array.isArray(r.deliverables) && r.deliverables.length > 0);
   const hasDeclaredSchema = Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object");
   const hasData = hasMeaningfulReceiptData(r.data, { hasDeclaredSchema });
-  const hasTransfer = Boolean(
-    r.transfer &&
-      typeof r.transfer === "object" &&
-      !Array.isArray(r.transfer) &&
-      (String(r.transfer.summary || "").trim() ||
-        (Array.isArray(r.transfer.artifacts) && r.transfer.artifacts.length > 0) ||
-        (Array.isArray(r.transfer.open_questions) && r.transfer.open_questions.length > 0) ||
-        (r.transfer.data && typeof r.transfer.data === "object" && Object.keys(r.transfer.data).length > 0))
-  );
+  const hasTransfer = hasMeaningfulTransfer(r.transfer);
   if (!summary && !text && !hasAtts && !hasDelivs && !hasData && !hasTransfer) return "empty";
   if (summary && !text && !hasAtts && !hasDelivs && !hasData && !hasTransfer) return "summary_only";
   return "verified";
@@ -1798,7 +2309,7 @@ export function buildNodeProcessDisplayModel(timeline = [], { isActive = false, 
   };
 }
 
-function buildProcessNode(task, { agentMap = null, controllerMap = null, activitiesByTask = null, followUps = [], triggerActivity = null, roleLabel = "", now = Date.now() } = {}) {
+function buildProcessNode(task, { agentMap = null, controllerMap = null, activitiesByTask = null, followUps = [], triggerActivity = null, roleLabel = "", reading = null, now = Date.now() } = {}) {
   const taskActs = activitiesByTask instanceof Map
     ? (activitiesByTask.get(task.id) || [])
     : (activitiesByTask?.[task.id] || []);
@@ -1820,11 +2331,12 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
   const quality = evaluateReceiptQualityVM(task);
   const cleanInput = stripProtocolNoise(task.input_text, task);
   const inputPreview = buildMarkdownPreview(cleanInput, { maxLines: 3, maxChars: 120 });
+  const taskReading = reading || projectReceiptReading(task);
   const receiptText = getTaskReceiptText(task);
   const receiptSummary = String(task.receipt?.summary || "").trim();
-  const receiptBodyFull = receiptText || receiptSummary;
-  const receiptPreview = buildMarkdownPreview(receiptBodyFull);
-  const structuredResult = extractStructuredReceiptVM(task);
+  const receiptBody = taskReading.body;
+  const receiptPreview = buildMarkdownPreview(receiptBody);
+  const structuredResult = taskReading.structuredResult;
   const progressText = formatTaskProgressText(task.progress);
   const safeProgressText = hideTechnicalPaths(progressText);
   const agObj = agentMap instanceof Map ? agentMap.get(task.to_agent_id) : agentMap?.[task.to_agent_id];
@@ -1849,15 +2361,14 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
 
   const completedFallbackResult = () => {
     const en = isEn();
-    if (receiptSummary) return receiptSummary;
-    if (receiptText) return receiptText.split(/\r?\n/)[0];
+    if (taskReading.shortText) return taskReading.shortText;
     if (receiptBusinessAttCount > 0) {
       return en ? `Returned ${receiptBusinessAttCount} attachment(s) (no text)` : `已返回 ${receiptBusinessAttCount} 个附件（无正文）`;
     }
     if (Array.isArray(task.deliverables) && task.deliverables.length > 0) {
       return en ? `Returned ${task.deliverables.length} deliverable(s) (no text)` : `已返回 ${task.deliverables.length} 项交付物（无正文）`;
     }
-    if (structuredResult) return tr("已返回结构化结果（无正文）", "Returned structured data (no text)");
+    if (structuredResult) return tr("已返回数据（无正文）", "Returned data (no text)");
     if (quality === "empty") return tr("未收到有效交付内容（空回执）", "No substantive output returned (empty receipt)");
     return tr("已完成", "Completed");
   };
@@ -1965,6 +2476,9 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     isInputLong: inputPreview.isLong,
     receiptText,
     receiptSummary,
+    receiptBody,
+    receiptBodySource: taskReading.bodySource,
+    isReceiptJsonEcho: taskReading.isJsonEcho,
     receiptPreviewText: receiptPreview.preview,
     isReceiptLong: receiptPreview.isLong,
     deliverables: Array.isArray(task.deliverables) ? task.deliverables : [],
@@ -2007,6 +2521,18 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     tasksMap.set(t.id, t);
   }
   const tasks = [...tasksMap.values()];
+  // 单任务阅读投影缓存：确保顶部成果区、节点详情、节点单行摘要与局部产出共享同一口径。
+  const readingByTaskId = new Map();
+  for (const t of tasks) {
+    readingByTaskId.set(t.id, projectReceiptReading(t));
+  }
+  const getReading = (t) => {
+    if (!t) return { body: "", bodySource: "none", shortText: "", structuredResult: null, isJsonEcho: false };
+    if (readingByTaskId.has(t.id)) return readingByTaskId.get(t.id);
+    const r = projectReceiptReading(t);
+    if (t.id) readingByTaskId.set(t.id, r);
+    return r;
+  };
   const coordinators = Array.isArray(detail?.coordinators) && detail.coordinators.length
     ? detail.coordinators
     : (detail?.coordinator ? [detail.coordinator] : []);
@@ -2439,8 +2965,9 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
           const delivs = collectUniqueDeliverables([t]);
           const attBundle = collectResultAttachmentsWithSources([t], delivs);
-          const structuredResult = extractStructuredReceiptVM(t);
+          const reading = getReading(t);
           const isFailed = FAILED_STATES.has(t.state);
+          const structuredResult = isFailed ? null : reading.structuredResult;
           const failureInfo = isFailed
             ? resolveTaskFailureInfo(t, {
                 agent: agObj,
@@ -2448,7 +2975,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
                 schemaValidation: t.receipt_schema_validation || t.progress?.receipt_schema_validation || null,
               })
             : null;
-          const opText = isFailed ? "" : String(getTaskReceiptText(t) || t.receipt?.summary || "").trim();
+          const opText = isFailed ? "" : reading.body;
           const opPreview = buildMarkdownPreview(opText);
           return {
             taskId: t.id,
@@ -2510,16 +3037,19 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         partialDeliverables,
         partialAttachments: partialAttBundle.attachments,
         partialAttachmentSourceRefs: partialAttBundle.sourceRefs,
-        partialOutputs: completedTasks.slice(-3).map((t) => ({
-          taskId: t.id,
-          agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
-          summary: String(
-            t.receipt?.summary ||
-            getTaskReceiptText(t) ||
-            (collectResultAttachments([t], collectUniqueDeliverables([t])).length ? tr("已返回附件（无正文）", "Returned attachment(s) (no text)") : "") ||
-            (extractStructuredReceiptVM(t) ? tr("已返回结构化结果（无正文）", "Returned structured data (no text)") : "")
-          ).trim().slice(0, 200),
-        })),
+        partialOutputs: completedTasks.slice(-3).map((t) => {
+          const r = getReading(t);
+          return {
+            taskId: t.id,
+            agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+            summary: String(
+              r.shortText ||
+              r.body ||
+              (collectResultAttachments([t], collectUniqueDeliverables([t])).length ? tr("已返回附件（无正文）", "Returned attachment(s) (no text)") : "") ||
+              (r.structuredResult ? tr("已返回数据（无正文）", "Returned data (no text)") : "")
+            ).trim().slice(0, 200),
+          };
+        }),
       };
     } else if (threadMode === "coordinator" && latestCoordinator?.status === "completed") {
       const finalTask = (latestCoordinator.final_task_id && taskById.get(latestCoordinator.final_task_id)) ||
@@ -2535,11 +3065,12 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           limitationNotice: partialLimitationNotice,
         };
       } else {
-        const fullText = String(getTaskReceiptText(finalTask) || finalTask?.receipt?.summary || "").trim();
+        const finalReading = getReading(finalTask);
+        const fullText = finalReading.body;
         const preview = buildMarkdownPreview(fullText);
         const deliverables = collectUniqueDeliverables(finalTask ? [finalTask] : []);
         const attBundle = collectResultAttachmentsWithSources(finalTask ? [finalTask] : [], deliverables);
-        const structuredResult = finalTask ? extractStructuredReceiptVM(finalTask) : null;
+        const structuredResult = finalReading.structuredResult;
         resultSection = {
           mode: "orchestrated_final",
           authorName,
@@ -2557,20 +3088,119 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         };
       }
     } else if (threadMode === "workflow" && workflowRun?.status === "completed") {
-      const lastStep = workflowRun.step_states?.[workflowRun.step_states.length - 1];
-      const finalTasks = [...new Set(lastStep?.task_ids || [])].map((id) => taskById.get(id)).filter(Boolean);
-      const primaryTask = finalTasks[0] || [...tasks].reverse().find((t) => t.state === "completed");
-      const targetTasks = finalTasks.length ? finalTasks : (primaryTask ? [primaryTask] : []);
+      const finalTaskIdsList = resolveWorkflowFinalTaskIdsVM(workflowRun);
+      const finalTasks = finalTaskIdsList
+        .map((id) => taskById.get(id))
+        .filter((t) => t && t.state === "completed");
+      // 分页切片导致声明的末端任务尚未加载时，不跨 workflow 错选也不误报空回执。
+      const hasDeclaredFinalIds = finalTaskIdsList.length > 0;
+      const finalTasksUnloaded = hasDeclaredFinalIds && finalTasks.length === 0;
+      const fallbackRunTask = !hasDeclaredFinalIds
+        ? [...tasks].reverse().find((t) => t.state === "completed" && (!workflowRun.id || t.run_id === workflowRun.id))
+        : null;
+      const targetTasks = finalTasks.length ? finalTasks : (fallbackRunTask ? [fallbackRunTask] : []);
+      const primaryTask = targetTasks[0] || null;
+      const primaryReading = getReading(primaryTask);
       const wfSummary = String(workflowRun.final_summary || "").trim();
-      const primaryReceiptBody = String(getTaskReceiptText(primaryTask) || primaryTask?.receipt?.summary || "").trim();
-      const isIndependentSummary = Boolean(wfSummary && wfSummary !== primaryReceiptBody);
-      const fullText = wfSummary || primaryReceiptBody;
+
+      // 为历史复合 final_summary 严格同源重构准备按末端步骤分组的已完成任务视图。
+      const sinkIndicesForWf = resolveWorkflowFinalStepIndicesVM(workflowRun, workflowRun.step_states);
+      const sinkEntries = sinkIndicesForWf
+        .map((idx) => {
+          const stepState = workflowRun.step_states?.[idx] || null;
+          const stepTasks = (Array.isArray(stepState?.task_ids) ? stepState.task_ids : [])
+            .map((id) => taskById.get(id))
+            .filter((t) => t && t.state === "completed");
+          return {
+            index: idx,
+            stepState,
+            stepName: workflowRun.steps?.[idx]?.name || "",
+            tasks: stepTasks,
+          };
+        })
+        .filter((entry) => entry.tasks.length > 0);
+      const effectiveSinkEntries = sinkEntries.length
+        ? sinkEntries
+        : (finalTasks.length ? [{ index: 0, stepState: null, stepName: "", tasks: finalTasks }] : []);
+
+      const primaryHasDeclaredSchema = Boolean(primaryTask?.params?.receipt_schema && typeof primaryTask.params.receipt_schema === "object");
+      const wfSummaryIsSimpleEcho = Boolean(
+        wfSummary &&
+        primaryTask &&
+        primaryReading.structuredResult?.hasData &&
+        isReceiptJsonEcho(wfSummary, primaryTask.receipt?.data, { hasDeclaredSchema: primaryHasDeclaredSchema })
+      );
+      const reconstructedWf = !wfSummaryIsSimpleEcho && wfSummary && effectiveSinkEntries.length
+        ? tryReconstructHistoricalWorkflowSummary(wfSummary, effectiveSinkEntries, { getReading })
+        : null;
+
+      // 历史简单 JSON 或可严格证明同源的复合 final_summary 改用人话重构；其余独立 final_summary 100% 保持原样且不吞末步。
+      let fullText = "";
+      let fullTextSourceTaskId = "";
+      if (finalTasksUnloaded) {
+        fullText = wfSummary;
+        fullTextSourceTaskId = "";
+      } else if (wfSummaryIsSimpleEcho) {
+        fullText = primaryReading.body;
+        fullTextSourceTaskId = primaryReading.body ? (primaryTask?.id || "") : "";
+      } else if (reconstructedWf) {
+        fullText = reconstructedWf.text;
+        fullTextSourceTaskId = reconstructedWf.fullTextSourceTaskId;
+      } else if (wfSummary && wfSummary !== primaryReading.body) {
+        fullText = wfSummary;
+        fullTextSourceTaskId = "";
+      } else {
+        fullText = primaryReading.body;
+        fullTextSourceTaskId = primaryReading.body ? (primaryTask?.id || "") : "";
+      }
       const preview = buildMarkdownPreview(fullText);
       const deliverables = collectUniqueDeliverables(targetTasks);
       const attBundle = collectResultAttachmentsWithSources(targetTasks, deliverables);
-      const structuredResult = primaryTask ? extractStructuredReceiptVM(primaryTask) : null;
+
+      // 多末端 / 末步多成员纯数据兜底：确保任何仅含纯数据回执的末端任务都不被静默丢弃，并按 taskId 精确登记 topPresented。
+      let structuredResult = null;
+      const additionalStructuredResults = [];
+      if (targetTasks.length === 1) {
+        structuredResult = primaryReading.structuredResult;
+      } else if (targetTasks.length > 1) {
+        const primaryDelivs = collectUniqueDeliverables(primaryTask ? [primaryTask] : []);
+        const primaryAtts = collectResultAttachmentsWithSources(primaryTask ? [primaryTask] : [], primaryDelivs).attachments;
+        const primaryIsPureData = Boolean(
+          primaryReading.structuredResult && !primaryReading.body && !primaryDelivs.length && !primaryAtts.length
+        );
+        if (!fullText && !deliverables.length && !attBundle.attachments.length && primaryReading.structuredResult) {
+          structuredResult = primaryReading.structuredResult;
+        } else if (primaryIsPureData) {
+          additionalStructuredResults.push({
+            taskId: primaryTask.id,
+            agentName: getActorDisplayName(primaryTask.to_agent_id, agentMap, controllerMap),
+            structuredResult: primaryReading.structuredResult,
+          });
+        }
+        for (const t of targetTasks.slice(1)) {
+          const r = getReading(t);
+          if (!r.structuredResult) continue;
+          const tDelivs = collectUniqueDeliverables([t]);
+          const tAtts = collectResultAttachmentsWithSources([t], tDelivs).attachments;
+          if (!r.body && !tDelivs.length && !tAtts.length) {
+            additionalStructuredResults.push({
+              taskId: t.id,
+              agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+              structuredResult: r.structuredResult,
+            });
+          }
+        }
+      }
+
       const authorName = getWorkflowDisplayName(workflowRun, { fallback: "" }) || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
-      if (!fullText && !deliverables.length && !attBundle.attachments.length && !structuredResult) {
+      if (
+        !finalTasksUnloaded &&
+        !fullText &&
+        !deliverables.length &&
+        !attBundle.attachments.length &&
+        !structuredResult &&
+        !additionalStructuredResults.length
+      ) {
         resultSection = {
           mode: "empty_receipt",
           authorName,
@@ -2584,7 +3214,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           authorName,
           taskId: primaryTask?.id || "",
           // 独立 workflow.final_summary 不可吞掉原任务回执；仅在真正回退展示 primaryTask 回执时记录来源
-          fullTextSourceTaskId: isIndependentSummary ? "" : (primaryTask?.id || ""),
+          fullTextSourceTaskId,
           receiptQuality: primaryTask ? evaluateReceiptQualityVM(primaryTask) : "verified",
           fullText,
           previewText: preview.preview,
@@ -2593,7 +3223,10 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           resultAttachments: attBundle.attachments,
           resultAttachmentSourceRefs: attBundle.sourceRefs,
           structuredResult,
-          limitationNotice: "",
+          ...(additionalStructuredResults.length ? { additionalStructuredResults } : {}),
+          limitationNotice: finalTasksUnloaded && !wfSummary
+            ? tr("末端步骤记录尚未加载，请加载更多历史查看完整结果。", "Final step tasks are not loaded yet; load more history to view the full output.")
+            : "",
         };
       }
     } else {
@@ -2610,11 +3243,12 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             limitationNotice: "",
           };
         } else {
-          const fullText = String(getTaskReceiptText(latestCompleted) || latestCompleted.receipt?.summary || "").trim();
+          const reading = getReading(latestCompleted);
+          const fullText = reading.body;
           const preview = buildMarkdownPreview(fullText);
           const deliverables = collectUniqueDeliverables([latestCompleted]);
           const attBundle = collectResultAttachmentsWithSources([latestCompleted], deliverables);
-          const structuredResult = extractStructuredReceiptVM(latestCompleted);
+          const structuredResult = reading.structuredResult;
           resultSection = {
             mode: "direct_reply",
             authorName,
@@ -2671,6 +3305,11 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       if (ref?.taskId && ref?.key) topPresented.attKeys.add(`${ref.taskId}|${ref.key}`);
     }
   };
+  const willRenderDepth1Structured = (text, delivs, atts, structured) =>
+    Boolean(structured) &&
+    !String(text || "").trim() &&
+    !(Array.isArray(delivs) && delivs.length > 0) &&
+    !(Array.isArray(atts) && atts.length > 0);
   if (resultSection) {
     if (resultSection.mode === "direct_reply" || resultSection.mode === "orchestrated_final") {
       if (resultSection.fullTextSourceTaskId && resultSection.fullText) {
@@ -2678,8 +3317,24 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       }
       recordDeliverablesPresented(resultSection.deliverables);
       recordAttRefsPresented(resultSection.resultAttachmentSourceRefs);
-      if (resultSection.structuredResult && resultSection.taskId) {
+      // 仅在 Depth 1 实际渲染了「返回数据」块时才登记，避免 Depth 2 误吞未展示的原始数据。
+      if (
+        resultSection.taskId &&
+        willRenderDepth1Structured(
+          resultSection.fullText,
+          resultSection.deliverables,
+          resultSection.resultAttachments,
+          resultSection.structuredResult
+        )
+      ) {
         topPresented.structuredTaskIds.add(resultSection.taskId);
+      }
+      if (Array.isArray(resultSection.additionalStructuredResults)) {
+        for (const extra of resultSection.additionalStructuredResults) {
+          if (extra?.taskId && extra.structuredResult) {
+            topPresented.structuredTaskIds.add(extra.taskId);
+          }
+        }
       }
     } else if (resultSection.mode === "fanout_opinions") {
       for (const op of resultSection.opinions || []) {
@@ -2689,7 +3344,11 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         }
         recordDeliverablesPresented(op.deliverables);
         recordAttRefsPresented(op.resultAttachmentSourceRefs);
-        if (!isFailedOp && op.structuredResult && op.taskId) {
+        if (
+          !isFailedOp &&
+          op.taskId &&
+          willRenderDepth1Structured(op.text, op.deliverables, op.resultAttachments, op.structuredResult)
+        ) {
           topPresented.structuredTaskIds.add(op.taskId);
         }
       }
@@ -2820,6 +3479,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           controllerMap,
           activitiesByTask,
           roleLabel: tr("负责人", "Leader"),
+          reading: getReading(rt),
           now,
         });
 
@@ -2835,6 +3495,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             triggerActivity: triggerAct,
             followUps: children,
             roleLabel: triggerAct ? tr("线索追派", "Finding Follow-up") : tr("执行成员", "Worker"),
+            reading: getReading(subTask),
             now,
           });
         };
@@ -2878,7 +3539,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             kind: "direct",
             label: tr("后续任务", "Follow-up Tasks"),
             leaderNode: null,
-            workerNodes: extraTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
+            workerNodes: extraTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, reading: getReading(t), now })),
           },
         ],
       });
@@ -2910,7 +3571,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         stepStatus: ss.status || "pending",
         skipReason: ss.skip_reason || "",
         leaderNode: null,
-        workerNodes: stepTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
+        workerNodes: stepTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, reading: getReading(t), now })),
       };
     });
     const extraWfTasks = tasks.filter((t) => !seenWfTaskIds.has(t.id));
@@ -2920,7 +3581,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         kind: "direct",
         label: tr("补充任务", "Additional Tasks"),
         leaderNode: null,
-        workerNodes: extraWfTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
+        workerNodes: extraWfTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, reading: getReading(t), now })),
       });
     }
     chains.push({
@@ -2948,7 +3609,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           kind: "direct",
           label: threadMode === "fanout" ? tr("成员独立执行", "Parallel Runs") : tr("执行步骤", "Execution Steps"),
           leaderNode: null,
-          workerNodes: tasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
+          workerNodes: tasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, reading: getReading(t), now })),
         },
       ],
     });

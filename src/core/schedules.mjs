@@ -15,7 +15,7 @@ import {
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { normalizeGateRule } from "./gate-rules.mjs";
-import { LEGACY_WORKFLOW_START_FIELDS } from "./workflow-review.mjs";
+import { LEGACY_WORKFLOW_START_FIELDS, resolveWorkflowFinalTaskIds } from "./workflow-review.mjs";
 import { normalizeWorkflowSteps } from "./workflow-steps.mjs";
 import {
   normalizeNotifyRule,
@@ -78,6 +78,482 @@ import {
 } from "./http-check.mjs";
 
 export const HUB_SCHEDULE_OWNER = "__hub__";
+
+const SCH_SUMMARY_PLACEHOLDERS = new Set(["(执行完成)", "(执行完成，无输出文本)"]);
+const SCH_JSON_OBJECT_KEY_START_RE = /^\{\s*"[^"\r\n]+"\s*:/;
+const SCH_JSON_ARRAY_OBJECT_START_RE = /^\[\s*\{\s*"[^"\r\n]+"\s*:/;
+const SCH_TRAILING_SKIP_NOTE_RE = /\r?\n{1,2}(> 注：本步存在跳过未完成的节点（[^\r\n]+）。)$/;
+const SCH_TRAILING_DELIVERABLE_RE = /\r?\n(交付物：[^\r\n]+)$/;
+const SCH_TRUNC_MARKER_RE = /\r?\n\.\.\.\(内容较长已节选\)\s*$/;
+const MAX_JSON_PREFIX_PARSE_BUDGET = 1024 * 1024;
+const MAX_JSON_PREFIX_DEPTH = 256;
+const TRUNCATED_ARRAY_MIN_LEN = 16;
+
+function pickSchNotifyText(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
+function isSchJsonWs(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function skipJsonString(s, start) {
+  for (let i = start + 1; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '"') return { ok: true, closed: true, next: i + 1 };
+    if (ch.charCodeAt(0) < 0x20) return { ok: false };
+    if (ch === "\\") {
+      i += 1;
+      if (i >= s.length) return { ok: true, closed: false, next: s.length };
+      const esc = s[i];
+      if (esc === "u") {
+        for (let k = 0; k < 4; k += 1) {
+          if (i + 1 >= s.length) return { ok: true, closed: false, next: s.length };
+          const hx = s[i + 1];
+          const isHex = (hx >= "0" && hx <= "9") || (hx >= "a" && hx <= "f") || (hx >= "A" && hx <= "F");
+          if (!isHex) return { ok: false };
+          i += 1;
+        }
+      } else if (!'"\\/bfnrt'.includes(esc)) {
+        return { ok: false };
+      }
+    }
+  }
+  return { ok: true, closed: false, next: s.length };
+}
+
+function skipJsonNumber(s, start) {
+  let i = start;
+  if (s[i] === "-") {
+    i += 1;
+    if (i >= s.length) return { ok: true, complete: false, next: i };
+  }
+  if (s[i] === "0") {
+    i += 1;
+  } else if (s[i] >= "1" && s[i] <= "9") {
+    while (i < s.length && s[i] >= "0" && s[i] <= "9") i += 1;
+  } else {
+    return { ok: false };
+  }
+  if (i < s.length && s[i] === ".") {
+    i += 1;
+    if (i >= s.length) return { ok: true, complete: false, next: i };
+    if (!(s[i] >= "0" && s[i] <= "9")) return { ok: false };
+    while (i < s.length && s[i] >= "0" && s[i] <= "9") i += 1;
+  }
+  if (i < s.length && (s[i] === "e" || s[i] === "E")) {
+    i += 1;
+    if (i >= s.length) return { ok: true, complete: false, next: i };
+    if (s[i] === "+" || s[i] === "-") {
+      i += 1;
+      if (i >= s.length) return { ok: true, complete: false, next: i };
+    }
+    if (!(s[i] >= "0" && s[i] <= "9")) return { ok: false };
+    while (i < s.length && s[i] >= "0" && s[i] <= "9") i += 1;
+  }
+  return { ok: true, complete: true, next: i };
+}
+
+function skipJsonLiteral(s, start, lit) {
+  const avail = Math.min(lit.length, s.length - start);
+  for (let k = 0; k < avail; k += 1) {
+    if (s[start + k] !== lit[k]) return { ok: false };
+  }
+  if (avail < lit.length) return { ok: true, complete: false, next: s.length };
+  return { ok: true, complete: true, next: start + lit.length };
+}
+
+// 严格线性 O(n) 校验截断 JSON 数组前缀（允许末尾停在任意合法 token/结构中间，绝不放行 `[1] 参考文献` 或 `[已完成] 任务结束`）。
+function isValidTruncatedJsonArrayPrefix(raw) {
+  const s = String(raw ?? "").trim();
+  if (s.length < 2 || s[0] !== "[") return false;
+  const stack = [{ type: "arr", expect: "value_or_end" }];
+  let i = 1;
+  let seenValue = false;
+
+  while (i < s.length) {
+    while (i < s.length && isSchJsonWs(s[i])) i += 1;
+    if (i >= s.length) break;
+    if (stack.length === 0) return false;
+    const top = stack[stack.length - 1];
+    const ch = s[i];
+
+    if (top.type === "arr") {
+      if (top.expect === "comma_or_end") {
+        if (ch === ",") {
+          top.expect = "value";
+          i += 1;
+        } else if (ch === "]") {
+          stack.pop();
+          i += 1;
+        } else {
+          return false;
+        }
+        continue;
+      }
+      if (ch === "]") {
+        if (top.expect !== "value_or_end") return false;
+        stack.pop();
+        i += 1;
+        continue;
+      }
+    } else {
+      if (top.expect === "comma_or_end") {
+        if (ch === ",") {
+          top.expect = "key";
+          i += 1;
+        } else if (ch === "}") {
+          stack.pop();
+          i += 1;
+        } else {
+          return false;
+        }
+        continue;
+      }
+      if (top.expect === "key_or_end" || top.expect === "key") {
+        if (ch === "}" && top.expect === "key_or_end") {
+          stack.pop();
+          i += 1;
+          continue;
+        }
+        if (ch !== '"') return false;
+        const keyRes = skipJsonString(s, i);
+        if (!keyRes.ok) return false;
+        if (!keyRes.closed) return keyRes.next === s.length && (seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1);
+        top.expect = "colon";
+        i = keyRes.next;
+        continue;
+      }
+      if (top.expect === "colon") {
+        if (ch !== ":") return false;
+        top.expect = "value";
+        i += 1;
+        continue;
+      }
+    }
+
+    // 读取当前 value
+    if (ch === "{") {
+      if (stack.length >= MAX_JSON_PREFIX_DEPTH) return false;
+      top.expect = "comma_or_end";
+      stack.push({ type: "obj", expect: "key_or_end" });
+      i += 1;
+    } else if (ch === "[") {
+      if (stack.length >= MAX_JSON_PREFIX_DEPTH) return false;
+      top.expect = "comma_or_end";
+      stack.push({ type: "arr", expect: "value_or_end" });
+      i += 1;
+    } else if (ch === '"') {
+      const strRes = skipJsonString(s, i);
+      if (!strRes.ok) return false;
+      if (!strRes.closed) return strRes.next === s.length && (seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1);
+      seenValue = true;
+      top.expect = "comma_or_end";
+      i = strRes.next;
+    } else if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      const numRes = skipJsonNumber(s, i);
+      if (!numRes.ok) return false;
+      if (!numRes.complete) return numRes.next === s.length && (seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1);
+      seenValue = true;
+      top.expect = "comma_or_end";
+      i = numRes.next;
+    } else if (ch === "t") {
+      const litRes = skipJsonLiteral(s, i, "true");
+      if (!litRes.ok) return false;
+      if (!litRes.complete) return litRes.next === s.length && (seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1);
+      seenValue = true;
+      top.expect = "comma_or_end";
+      i = litRes.next;
+    } else if (ch === "f") {
+      const litRes = skipJsonLiteral(s, i, "false");
+      if (!litRes.ok) return false;
+      if (!litRes.complete) return litRes.next === s.length && (seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1);
+      seenValue = true;
+      top.expect = "comma_or_end";
+      i = litRes.next;
+    } else if (ch === "n") {
+      const litRes = skipJsonLiteral(s, i, "null");
+      if (!litRes.ok) return false;
+      if (!litRes.complete) return litRes.next === s.length && (seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1);
+      seenValue = true;
+      top.expect = "comma_or_end";
+      i = litRes.next;
+    } else {
+      return false;
+    }
+  }
+
+  return stack.length === 0 || seenValue || s.length >= TRUNCATED_ARRAY_MIN_LEN || stack.length > 1;
+}
+
+function isRawOrTruncatedJsonText(text, { allowTruncatedArrayPrefix = false } = {}) {
+  const s = String(text ?? "").trim();
+  if (!s || (!s.startsWith("{") && !s.startsWith("["))) return false;
+  try {
+    const parsed = JSON.parse(s);
+    if (parsed !== null && typeof parsed === "object") return true;
+  } catch {
+    // 截断的半截 JSON 继续走键形态与线性前缀校验
+  }
+  if (SCH_JSON_OBJECT_KEY_START_RE.test(s) || SCH_JSON_ARRAY_OBJECT_START_RE.test(s)) {
+    return true;
+  }
+  return Boolean(allowTruncatedArrayPrefix && s.startsWith("[") && isValidTruncatedJsonArrayPrefix(s));
+}
+
+// 线性时间、有界扫描顶层 {...} / [...] 闭合位置，按 UTF-8 字节累计预算并正确处理字符串引号、转义与代理对。
+function findLeadingJsonEnd(raw, maxBytes = MAX_JSON_PREFIX_PARSE_BUDGET) {
+  const s = String(raw ?? "");
+  if (!s) return { end: -1, reason: "not_json_start", bytes: 0 };
+  const first = s[0];
+  if (first !== "{" && first !== "[") return { end: -1, reason: "not_json_start", bytes: 0 };
+  if (maxBytes <= 0) return { end: -1, reason: "budget_exceeded", bytes: 0 };
+  const stack = [first === "{" ? "}" : "]"];
+  let inString = false;
+  let escaped = false;
+  let bytes = 1;
+  for (let i = 1; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) {
+      return { end: -1, reason: "budget_exceeded", bytes };
+    }
+    const ch = s[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack[stack.length - 1] !== ch) return { end: -1, reason: "invalid_json", bytes };
+      stack.pop();
+      if (stack.length === 0) return { end: i + 1, reason: "ok", bytes };
+    }
+  }
+  return { end: -1, reason: "unclosed", bytes };
+}
+
+function stripLeadingJsonBlock(text, maxBytes = MAX_JSON_PREFIX_PARSE_BUDGET) {
+  const s = String(text ?? "");
+  if (!s || (s[0] !== "{" && s[0] !== "[")) {
+    return { stripped: false, reason: "not_json_start" };
+  }
+  if (maxBytes <= 0) {
+    return { stripped: false, reason: "budget_exceeded" };
+  }
+  const scan = findLeadingJsonEnd(s, maxBytes);
+  if (scan.end <= 0) {
+    return { stripped: false, reason: scan.reason };
+  }
+  const prefix = s.slice(0, scan.end);
+  let parsed;
+  try {
+    parsed = JSON.parse(prefix);
+  } catch {
+    return { stripped: false, reason: "invalid_json" };
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    return { stripped: false, reason: "not_object" };
+  }
+  const restRaw = s.slice(scan.end);
+  if (!restRaw.trim()) {
+    return { stripped: true, consumed: s.length, consumedBytes: scan.bytes, rest: "" };
+  }
+  // 完整 JSON 对象/数组后跟换行（如 {"n":1}\n人工意见、[1,2]\n交付物：...）时剥离；
+  // 顶层数组若同行紧跟普通文字（如 [1] 参考文献），保留原文避免误伤。
+  const hasNewlineBoundary = /^[ \t]*\r?\n/.test(restRaw);
+  const hasObjectSpaceBoundary = s[0] === "{" && /^[ \t]+/.test(restRaw);
+  if (!hasNewlineBoundary && !hasObjectSpaceBoundary) {
+    return { stripped: false, reason: "no_boundary" };
+  }
+  return { stripped: true, consumed: scan.end, consumedBytes: scan.bytes, rest: restRaw.trim() };
+}
+
+function peelTrailingScheduleFooters(text) {
+  let core = String(text ?? "").trim();
+  const footers = [];
+  for (let i = 0; i < 4; i += 1) {
+    let m = SCH_TRAILING_SKIP_NOTE_RE.exec(core);
+    if (m) {
+      footers.unshift(m[1].trim());
+      core = core.slice(0, m.index).trim();
+      continue;
+    }
+    m = SCH_TRAILING_DELIVERABLE_RE.exec(core);
+    if (m) {
+      footers.unshift(m[1].trim());
+      core = core.slice(0, m.index).trim();
+      continue;
+    }
+    break;
+  }
+  return { core, footers };
+}
+
+function stripLeadingJsonFromSectionBody(body) {
+  let cur = String(body ?? "").trim();
+  if (!cur) return { isJson: false, keptBody: "" };
+
+  let strippedAny = false;
+  let lastReason = "not_json_start";
+  let remainingBudget = MAX_JSON_PREFIX_PARSE_BUDGET;
+  while (cur && (cur[0] === "{" || cur[0] === "[")) {
+    const step = stripLeadingJsonBlock(cur, remainingBudget);
+    if (!step.stripped) {
+      lastReason = step.reason;
+      break;
+    }
+    strippedAny = true;
+    remainingBudget = Math.max(0, remainingBudget - step.consumedBytes);
+    cur = step.rest;
+    if (!cur) return { isJson: true, keptBody: "" };
+  }
+
+  // 若触发预算上限而提前停止，保守保留全部剩余文本，绝不把未扫完的尾巴误判为截断 JSON。
+  if (lastReason === "budget_exceeded") {
+    return { isJson: strippedAny, keptBody: cur };
+  }
+
+  // 仅在确实未闭合（unclosed）且剥离尾部已知注记/交付物行后，判定是否为截断 JSON（含截断数字/标量数组）。
+  if (lastReason === "unclosed" && (cur[0] === "{" || cur[0] === "[")) {
+    const { core, footers } = peelTrailingScheduleFooters(cur);
+    const hadTruncMarker = SCH_TRUNC_MARKER_RE.test(core);
+    const coreNoTrunc = hadTruncMarker ? core.replace(SCH_TRUNC_MARKER_RE, "").trim() : core;
+    if (
+      isRawOrTruncatedJsonText(coreNoTrunc, {
+        allowTruncatedArrayPrefix: hadTruncMarker || coreNoTrunc.length >= TRUNCATED_ARRAY_MIN_LEN,
+      })
+    ) {
+      return { isJson: true, keptBody: footers.join("\n").trim() };
+    }
+  }
+
+  return { isJson: strippedAny, keptBody: cur };
+}
+
+function isSchSectionHeaderLine(line) {
+  return (line.startsWith("### ") || line.startsWith("###\t")) && line.length > 4 && line.slice(3).trim().length > 0;
+}
+
+// 严格线性 O(n) 按行扫描切分 `### ` 多段（无回溯正则），`### ` 后接超长空格无换行时也保持 <1ms。
+function splitCompositeSections(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || !s.includes("\n")) return null;
+  const lines = s.split("\n");
+  if (lines.length < 2) return null;
+  const stripCr = (line) => (line.endsWith("\r") ? line.slice(0, -1) : line);
+  const firstLine = stripCr(lines[0]);
+  if (!isSchSectionHeaderLine(firstLine)) return null;
+
+  const sections = [];
+  let curHeader = firstLine.trim();
+  let curBodyLines = [];
+  let prevBlank = false;
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = stripCr(lines[i]);
+    if (prevBlank && i + 1 < lines.length && isSchSectionHeaderLine(line)) {
+      while (curBodyLines.length > 0 && curBodyLines[curBodyLines.length - 1].trim() === "") {
+        curBodyLines.pop();
+      }
+      sections.push({ header: curHeader, body: curBodyLines.join("\n") });
+      curHeader = line.trim();
+      curBodyLines = [];
+      prevBlank = false;
+      continue;
+    }
+    curBodyLines.push(line);
+    prevBlank = line.trim() === "";
+  }
+  sections.push({ header: curHeader, body: curBodyLines.join("\n") });
+  return sections;
+}
+
+// 按 `### ` 多段（及无标题单段）剥离段首确认的 JSON 块：保留全部人工意见、交付物行与跳过注记。
+function stripJsonSectionsFromCompositeSummary(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const sections = splitCompositeSections(s);
+  if (!sections) {
+    const single = stripLeadingJsonFromSectionBody(s);
+    if (!single.isJson) return null;
+    return {
+      allJson: !single.keptBody,
+      keptText: single.keptBody,
+    };
+  }
+  const parsed = sections.map((sec) => {
+    const res = stripLeadingJsonFromSectionBody(sec.body);
+    return { header: sec.header, body: res.keptBody, isJson: res.isJson };
+  });
+  if (!parsed.some((sec) => sec.isJson)) return null;
+  const kept = parsed.filter((sec) => Boolean(sec.body));
+  return {
+    allJson: kept.length === 0,
+    keptText: kept.map((sec) => (sec.header ? `${sec.header}\n${sec.body}` : sec.body)).join("\n\n").trim(),
+  };
+}
+
+// 定时运行摘要人话投影：剥离段首 JSON 保留人话/交付物/跳过注记；纯 JSON 时优先替换为 notify/summary。
+export function resolveScheduleRunDisplaySummary({ finalSummary = "", taskRow = null } = {}) {
+  const trimmedFinal = String(finalSummary ?? "").trim();
+  if (trimmedFinal) {
+    const composite = stripJsonSectionsFromCompositeSummary(trimmedFinal);
+    if (composite && !composite.allJson && composite.keptText) {
+      return composite.keptText.slice(0, 300);
+    }
+    if (!composite) {
+      return trimmedFinal.slice(0, 300);
+    }
+  }
+  if (taskRow && typeof taskRow === "object") {
+    const title = pickSchNotifyText(taskRow.receipt_notify_title);
+    const body = pickSchNotifyText(taskRow.receipt_notify_body);
+    if (title && body) {
+      const text = body === title || body.startsWith(title) ? body : `${title}\n${body}`;
+      return text.slice(0, 300);
+    }
+    if (title) return title.slice(0, 300);
+    if (body) return body.slice(0, 300);
+
+    const recSum = String(taskRow.receipt_summary ?? "").trim();
+    if (recSum && !SCH_SUMMARY_PLACEHOLDERS.has(recSum) && !isRawOrTruncatedJsonText(recSum, { allowTruncatedArrayPrefix: true })) {
+      return recSum.slice(0, 300);
+    }
+    const recText = String(taskRow.receipt_text_head ?? "").trim();
+    if (recText && !SCH_SUMMARY_PLACEHOLDERS.has(recText) && !isRawOrTruncatedJsonText(recText, { allowTruncatedArrayPrefix: true })) {
+      return recText.slice(0, 300);
+    }
+  }
+  return String(finalSummary || taskRow?.receipt_summary || taskRow?.receipt_text_head || "").trim().slice(0, 300);
+}
 export const LEADER_MIN_INTERVAL_MIN = 30;
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 export const MAX_EDGE_SCHEDULES_PER_AGENT = 20;
@@ -901,7 +1377,14 @@ export class ScheduleService {
       } else {
         state = "completed";
         completedAt = wfRun.completed_at ?? lastTask?.completed_at ?? null;
-        summary = String(wfRun.final_summary || lastTask?.receipt_summary || lastTask?.receipt_text_head || "").slice(0, 300);
+        const wfFinalIds = resolveWorkflowFinalTaskIds(wfRun, wfRun.step_states);
+        const wfFinalTask = wfFinalIds.length
+          ? (tasksAsc.find((t) => wfFinalIds.includes(t.id) && t.state === "completed") || lastTask)
+          : lastTask;
+        summary = resolveScheduleRunDisplaySummary({
+          finalSummary: wfRun.final_summary || "",
+          taskRow: wfFinalTask,
+        });
       }
 
       const endAt = completedAt || (state === "working" ? now : null);
@@ -978,7 +1461,7 @@ export class ScheduleService {
         state = "completed";
         const finalTask = chainTasks.find((t) => t.id === rootCoord.final_task_id) || latestRoundTask;
         completedAt = rootCoord.finished_at ?? finalTask?.completed_at ?? null;
-        summary = String(finalTask?.receipt_summary || finalTask?.receipt_text_head || "").slice(0, 300);
+        summary = resolveScheduleRunDisplaySummary({ taskRow: finalTask });
       } else if (coordStatus === "stopped") {
         state = "canceled";
         completedAt = rootCoord.finished_at ?? rootCoord.stopped_at ?? latestRoundTask?.completed_at ?? null;
@@ -1124,7 +1607,7 @@ export class ScheduleService {
         state: t.state,
         source: t.source || "",
         title: t.title || "",
-        summary: String(t.receipt_summary || t.receipt_text_head || "").slice(0, 300),
+        summary: resolveScheduleRunDisplaySummary({ taskRow: t }),
         error_message: t.error_message || "",
         created_at: Number(t.created_at),
         completed_at: t.completed_at ?? null,
@@ -1230,7 +1713,14 @@ export class ScheduleService {
               state: explicitTask.state,
               source: explicitTask.source || "",
               title: explicitTask.title,
-              summary: String(explicitTask.receipt?.summary || explicitTask.receipt?.text || "").slice(0, 300),
+              summary: resolveScheduleRunDisplaySummary({
+                taskRow: {
+                  receipt_notify_title: explicitTask.receipt?.data?.notify?.title,
+                  receipt_notify_body: explicitTask.receipt?.data?.notify?.body,
+                  receipt_summary: explicitTask.receipt?.summary,
+                  receipt_text_head: explicitTask.receipt?.text,
+                },
+              }),
               error_message: explicitTask.error_message || "",
               created_at: Number(explicitTask.created_at),
               completed_at: explicitTask.completed_at,

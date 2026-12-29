@@ -71,8 +71,11 @@ export function reviewReceiptData(task) {
 }
 
 function hasMeaningfulReceiptData(data, { hasDeclaredSchema = false } = {}) {
-  if (hasDeclaredSchema && data !== undefined && (data === null || typeof data !== "object")) {
-    return true;
+  // 声明 receipt_schema 时与 reviewReceiptData 保持一致，不跳过与运行元数据同名的业务键。
+  if (hasDeclaredSchema && data !== undefined) {
+    if (data === null || typeof data !== "object") return true;
+    if (Array.isArray(data)) return data.length > 0;
+    return Object.keys(data).length > 0;
   }
   if (Array.isArray(data)) return data.length > 0;
   if (!data || typeof data !== "object") return false;
@@ -85,6 +88,229 @@ function hasMeaningfulReceiptData(data, { hasDeclaredSchema = false } = {}) {
     return true;
   }
   return false;
+}
+
+const FAILED_READING_STATES = new Set(["failed", "rejected"]);
+const SUMMARY_PLACEHOLDERS = new Set(["(执行完成)", "(执行完成，无输出文本)"]);
+const RECEIPT_TEXT_TRUNCATE_SUFFIX = "\n...(内容较长已节选)";
+const JSON_OBJECT_KEY_START_RE = /^\{\s*"[^"\r\n]+"\s*:/;
+const JSON_ARRAY_OBJECT_START_RE = /^\[\s*\{\s*"[^"\r\n]+"\s*:/;
+
+function isPlainObjectTP(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+// 仅用于回声识别与可读摘要投影（与前端 thread-view-model.js 同口径，不改 RECEIPT_META_DATA_KEYS 质检口径）。
+function isExecutorMetaEntryTP(k, v, data, { hasDeclaredSchema = false } = {}) {
+  if (hasDeclaredSchema) return false;
+  if (RECEIPT_META_DATA_KEYS.has(k)) return true;
+  if (data?.worker_key === "t3" && (k === "thread_link" || k === "thread_status")) return true;
+  if (k === "worker_kind" && (v === "script" || v === "agent")) return true;
+  return false;
+}
+
+function stripMetaKeysFromObjectTP(data, { hasDeclaredSchema = false } = {}) {
+  const entries = [];
+  let removed = 0;
+  for (const [k, v] of Object.entries(data)) {
+    if (isExecutorMetaEntryTP(k, v, data, { hasDeclaredSchema })) {
+      removed += 1;
+      continue;
+    }
+    entries.push([k, v]);
+  }
+  // 使用 Object.fromEntries 保留 "__proto__" 等普通自有业务键。
+  return { out: Object.fromEntries(entries), removed };
+}
+
+function safeJsonStringifyTP(value, space) {
+  try {
+    return JSON.stringify(value, null, space);
+  } catch {
+    return undefined;
+  }
+}
+
+function jsonEqualBoundedTP(a, b, depth, isRoot, state, maxDepth, maxNodes, { hasDeclaredSchema = false } = {}) {
+  state.nodes += 1;
+  if (state.nodes > maxNodes || depth > maxDepth) return false;
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  if (aIsArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonEqualBoundedTP(a[i], b[i], depth + 1, false, state, maxDepth, maxNodes, { hasDeclaredSchema })) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!jsonEqualBoundedTP(a[k], b[k], depth + 1, false, state, maxDepth, maxNodes, { hasDeclaredSchema })) return false;
+  }
+  for (const k of keysB) {
+    if (Object.prototype.hasOwnProperty.call(a, k)) continue;
+    // 仅在未声明 Schema 时忽略根层只存在于 data 一侧的执行器运行元键，避免吞掉同名业务字段。
+    if (isRoot && !hasDeclaredSchema && isExecutorMetaEntryTP(k, b[k], b, { hasDeclaredSchema: false })) continue;
+    return false;
+  }
+  return true;
+}
+
+// 判定回执正文是否为同源 receipt.data 的裸 JSON 回声（支持超长节选前缀与有界结构等价比较）。
+export function isReceiptJsonEcho(text, data, { maxChars = 200000, hasDeclaredSchema = false } = {}) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) return false;
+  if (data === null || typeof data !== "object") return false;
+
+  let strippedData = data;
+  let hasStripped = false;
+  if (Array.isArray(data)) {
+    if (data.length === 0) return false;
+  } else if (hasDeclaredSchema) {
+    if (Object.keys(data).length === 0) return false;
+  } else {
+    const res = stripMetaKeysFromObjectTP(data, { hasDeclaredSchema: false });
+    if (Object.keys(res.out).length === 0) return false;
+    if (res.removed > 0) {
+      strippedData = res.out;
+      hasStripped = true;
+    }
+  }
+
+  const candidates = [];
+  for (const target of hasStripped ? [data, strippedData] : [data]) {
+    const compact = safeJsonStringifyTP(target);
+    const pretty = safeJsonStringifyTP(target, 2);
+    if (compact !== undefined) candidates.push(compact);
+    if (pretty !== undefined && pretty !== compact) candidates.push(pretty);
+  }
+  for (const c of candidates) {
+    if (trimmed === c) return true;
+  }
+
+  if (trimmed.endsWith(RECEIPT_TEXT_TRUNCATE_SUFFIX)) {
+    const prefix = trimmed.slice(0, -RECEIPT_TEXT_TRUNCATE_SUFFIX.length);
+    if (prefix.length >= 64) {
+      for (const c of candidates) {
+        if (c.startsWith(prefix)) return true;
+      }
+    }
+  }
+
+  if (trimmed.length > maxChars) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object") return false;
+  if (Array.isArray(parsed) !== Array.isArray(data)) return false;
+  return jsonEqualBoundedTP(parsed, data, 0, true, { nodes: 0 }, 16, 5000, { hasDeclaredSchema });
+}
+
+function pickNotifyTextPartTP(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
+function isJsonLikeSummaryTP(summary, data) {
+  if (!summary.startsWith("{") && !summary.startsWith("[")) return false;
+  try {
+    const parsed = JSON.parse(summary);
+    if (parsed !== null && typeof parsed === "object") return true;
+  } catch {
+    // 截断的半截 JSON 继续走前缀与键形态检查
+  }
+  if (data !== null && typeof data === "object") {
+    const prefixLen = Math.min(summary.length, 48);
+    if (prefixLen > 0) {
+      const compact = safeJsonStringifyTP(data);
+      const pretty = safeJsonStringifyTP(data, 2);
+      if (compact && summary.slice(0, prefixLen) === compact.slice(0, prefixLen)) return true;
+      if (pretty && summary.slice(0, prefixLen) === pretty.slice(0, prefixLen)) return true;
+    }
+  }
+  if (JSON_OBJECT_KEY_START_RE.test(summary) || JSON_ARRAY_OBJECT_START_RE.test(summary)) return true;
+  return false;
+}
+
+// 从回执中提取最可读的人话摘要：优先 notify（不按 urgency 过滤），其次过滤占位符与 JSON 形态后的 summary。
+export function selectReadableReceiptSummary(receipt, { data } = {}) {
+  const notify = receipt?.data?.notify;
+  if (isPlainObjectTP(notify)) {
+    const title = pickNotifyTextPartTP(notify.title);
+    const body = pickNotifyTextPartTP(notify.body);
+    if (title && body) {
+      const text = body === title || body.startsWith(title) ? body : `${title}\n${body}`;
+      return { text, source: "notify" };
+    }
+    if (title) return { text: title, source: "notify" };
+    if (body) return { text: body, source: "notify" };
+  }
+
+  const summary = String(receipt?.summary ?? "").trim();
+  if (summary && !SUMMARY_PLACEHOLDERS.has(summary)) {
+    const effectiveData = data !== undefined ? data : receipt?.data;
+    if (!isJsonLikeSummaryTP(summary, effectiveData)) {
+      return { text: summary, source: "summary" };
+    }
+  }
+
+  return { text: "", source: "none" };
+}
+
+function taskHasBusinessDataForEcho(task) {
+  const r = task?.receipt || {};
+  const hasDeclaredSchema = Boolean(task?.params?.receipt_schema && typeof task.params.receipt_schema === "object");
+  if (hasDeclaredSchema && r.data !== undefined) {
+    return hasMeaningfulReceiptData(r.data, { hasDeclaredSchema: true });
+  }
+  if (Array.isArray(r.data)) return r.data.length > 0;
+  if (!isPlainObjectTP(r.data)) return false;
+  for (const [k, v] of Object.entries(r.data)) {
+    if (isExecutorMetaEntryTP(k, v, r.data, { hasDeclaredSchema: false })) continue;
+    if (v === undefined || v === null) continue;
+    if (typeof v === "string" && !v.trim()) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (isPlainObjectTP(v) && Object.keys(v).length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
+function getTaskReceiptTextTP(task) {
+  const direct = String(task?.receipt?.text || "").trim();
+  if (direct) return direct;
+  const msgs = Array.isArray(task?.messages) ? task.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (m?.kind === "receipt" && String(m.body || "").trim()) {
+      return String(m.body).trim();
+    }
+  }
+  return "";
+}
+
+// 后端与前端同口径的单任务可读正文投影（零依赖，供工作流终态汇总与防漂移测试使用）。
+export function projectTaskReadableText(task) {
+  if (!task || FAILED_READING_STATES.has(task.state)) {
+    return { text: "", source: "none", isJsonEcho: false };
+  }
+  const hasData = taskHasBusinessDataForEcho(task);
+  const rawText = getTaskReceiptTextTP(task);
+  const hasDeclaredSchema = Boolean(task?.params?.receipt_schema && typeof task.params.receipt_schema === "object");
+  const jsonEcho = Boolean(rawText && hasData && isReceiptJsonEcho(rawText, task?.receipt?.data, { hasDeclaredSchema }));
+  if (rawText && !jsonEcho) {
+    return { text: rawText, source: "text", isJsonEcho: false };
+  }
+  const picked = selectReadableReceiptSummary(task?.receipt, { data: task?.receipt?.data });
+  return { text: picked.text, source: picked.source, isJsonEcho: jsonEcho };
 }
 
 export function normalizeDeliverables(rawList, { strict = false } = {}) {
