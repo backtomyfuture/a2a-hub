@@ -5,7 +5,13 @@ import {
   resolveAgentCatalogMode,
   resolveCliThinkingFallbackLevels,
 } from "../core/capability-card.mjs";
-import { DAEMON_VERSION, loadWorkersJsonCached, resolveWorkerCliSpec, resolveWorkerSteerMode } from "../core/config.mjs";
+import {
+  DAEMON_VERSION,
+  isGatedBuiltinCliWorker,
+  loadWorkersJsonCached,
+  resolveWorkerCliSpec,
+  resolveWorkerSteerMode,
+} from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { buildOwnerReviewContext, decorateWorkflowRunForOwnerReview } from "../core/workflow-review.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
@@ -14,6 +20,17 @@ import { hydrateTaskMessages } from "../core/task-present.mjs";
 import { isScriptWorker, normalizeScriptApprovalPolicy } from "../core/script-worker.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
 import { parseJson, serializeMessage, serializeTaskSummary, TASK_SUMMARY_SELECT_COLS, serializeWorkflowRun } from "../store/serialize.mjs";
+
+function resolveLocalWorkerSteerMode(agent, localCfg) {
+  if (!agent?.device_id) return "none";
+  if (!localCfg) return resolveWorkerSteerMode(agent);
+  const localExplicit = String(localCfg.steer_mode || "").trim().toLowerCase();
+  if (localExplicit === "native" && isGatedBuiltinCliWorker(localCfg)) {
+    const syncedMode = agent.metadata && typeof agent.metadata === "object" ? agent.metadata.steer_mode : "";
+    return resolveWorkerSteerMode({ ...agent, ...localCfg, steer_mode: syncedMode === "native" ? "native" : "" });
+  }
+  return resolveWorkerSteerMode({ ...agent, ...localCfg });
+}
 
 const THREAD_SNAPSHOT_CAP = 200;
 const PENDING_ACTION_PER_STATE_CAP = 100;
@@ -636,9 +653,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       queue_depth: Number(queueMap.get(a.id) || 0),
       supports_resume: Boolean(cliSpec?.resumeCommand),
       // 非设备托管节点没有本机 steer 消费通道，与 task-service 鉴权口径一致固定为 none。
-      steer_mode: a.device_id
-        ? resolveWorkerSteerMode(localCfg ? { ...a, ...localCfg } : a)
-        : "none",
+      steer_mode: resolveLocalWorkerSteerMode(a, localCfg),
       device_load: deviceLoad,
       telemetry: agentTelemetry,
       provider_cooldowns: providerCooldowns,
