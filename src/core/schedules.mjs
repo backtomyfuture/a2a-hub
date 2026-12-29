@@ -1762,6 +1762,7 @@ export class ScheduleService {
           completed_at: Number(tk.at || 0),
           resolved_at: tk.resolved_at ?? null,
           duration_ms: tk.duration_ms ?? null,
+          ...(tk.compacted === true ? { compacted: true } : {}),
         };
       });
 
@@ -1769,7 +1770,6 @@ export class ScheduleService {
         .filter((x) => x.created_at > 0)
         .sort((a, b) => a.created_at - b.created_at || (a.completed_at || 0) - (b.completed_at || 0));
 
-      const mergedTimeline = mergedChronological.slice(-10);
       const substantiveNewestFirst = [...mergedChronological]
         .reverse()
         .filter(
@@ -1781,8 +1781,22 @@ export class ScheduleService {
             x.state !== "deduped"
         );
 
+      let mergedTimeline;
+      if (mergedChronological.length <= 10 || substantiveNewestFirst.length === 0) {
+        mergedTimeline = mergedChronological.slice(-10);
+      } else {
+        // 高频空跑折叠场景下，为最近最多 5 条实质运行保留展示名额，避免 recent_runs 被连续 noop 挤空。
+        const keptSet = new Set(substantiveNewestFirst.slice(0, 5));
+        for (let i = mergedChronological.length - 1; i >= 0 && keptSet.size < 10; i -= 1) {
+          keptSet.add(mergedChronological[i]);
+        }
+        mergedTimeline = mergedChronological.filter((x) => keptSet.has(x));
+      }
+
       const lastRun = substantiveNewestFirst[0] || null;
       const latestTaskRun = taskRunsNewestFirst[0] || null;
+      const latestCompactedNoop =
+        [...mergedChronological].reverse().find((x) => x.state === "noop" && x.compacted === true) || null;
       const lastRunAt = sch.last_run_at || lastRun?.created_at || null;
       const lastTickAt = Math.max(Number(sch.last_tick_at || 0), Number(lastRunAt || 0)) || null;
       const effectiveGraceSec = this._effectiveGraceSec(sch);
@@ -1812,8 +1826,11 @@ export class ScheduleService {
       const missed = Boolean(canCheckMissed && now > Number(nextExpectedAt) + graceMs);
       const overdueMs = missed && nextExpectedAt ? Math.max(0, now - Number(nextExpectedAt)) : 0;
 
-      const terminalRuns = substantiveNewestFirst.filter((r) => TERMINAL_ALL_STATES.has(r.state)).slice(0, 10);
-      const okRuns = terminalRuns.filter((r) => TERMINAL_OK_STATES.has(r.state));
+      const terminalRuns = [...mergedChronological]
+        .reverse()
+        .filter((r) => TERMINAL_ALL_STATES.has(r.state) || (r.state === "noop" && r.compacted === true))
+        .slice(0, 10);
+      const okRuns = terminalRuns.filter((r) => TERMINAL_OK_STATES.has(r.state) || (r.state === "noop" && r.compacted === true));
       const successRate = terminalRuns.length > 0 ? Math.round((okRuns.length / terminalRuns.length) * 100) : null;
 
       const lastState = activeTaskState || lastRun?.state || sch.last_outcome || null;
@@ -1825,6 +1842,13 @@ export class ScheduleService {
           sch.last_task_id === lastRun.id ||
           (Array.isArray(lastRun.targets_summary) && lastRun.targets_summary.some((ts) => ts.task_id === sch.last_task_id)))
       );
+      const lastFailRecoveredByCompactedNoop = Boolean(
+        lastRun &&
+        TERMINAL_FAIL_STATES.has(lastRun.state) &&
+        sch.last_outcome !== "failed" &&
+        latestCompactedNoop &&
+        latestCompactedNoop.created_at > Math.max(Number(lastRun.completed_at || 0), Number(lastRun.created_at || 0))
+      );
       let health = "idle";
       if (!sch.enabled) health = "paused";
       else if (latestTaskRun?.workflow_status === "waiting_confirm" || activeTaskState === "input-required" || activeTaskState === "auth-required") health = "attention";
@@ -1832,7 +1856,7 @@ export class ScheduleService {
       else if (missed) health = "missed";
       else if (
         (sch.last_outcome === "failed" && !lastFailResolved) ||
-        (lastRun && TERMINAL_FAIL_STATES.has(lastRun.state) && !lastRun.resolved_at)
+        (lastRun && TERMINAL_FAIL_STATES.has(lastRun.state) && !lastRun.resolved_at && !lastFailRecoveredByCompactedNoop)
       ) {
         health = "failing";
       } else if (lastTickAt || lastRunAt) {

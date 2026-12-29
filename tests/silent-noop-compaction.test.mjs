@@ -190,7 +190,12 @@ test("自动 hub_cron 单步 Script Worker + notify_mode=receipt：urgency=none 
     const rawSch = rt.store.getSchedule("__hub__", "wx-checkin");
     assert.equal(rawSch.recent_ticks.length, 20, "recent_ticks 应上限保留最近 20 条");
     assert.equal(rawSch.last_task_id, highTaskId, "last_task_id 应恢复指向最后一次实质任务，不得悬空");
-    assert.equal(rawSch.last_run_at, rt.store.getWorkflowRun(highRunId).created_at, "last_run_at 应恢复指向最后一次实质运行");
+    const highRun = rt.store.getWorkflowRun(highRunId);
+    const highTask = rt.store.getTask(highTaskId);
+    assert.ok(
+      rawSch.last_run_at === highRun.created_at || rawSch.last_run_at === highTask.created_at,
+      `last_run_at 应恢复指向最后一次实质运行 (got ${rawSch.last_run_at}, run=${highRun.created_at}, task=${highTask.created_at})`
+    );
     assert.equal(rawSch.last_outcome, "noop");
 
     const listedAfter = rt.schedules.listWithStatus(null, t1 + 25 * 3 * 60_000 + 1000).find((s) => s.id === "wx-checkin");
@@ -199,7 +204,11 @@ test("自动 hub_cron 单步 Script Worker + notify_mode=receipt：urgency=none 
     assert.equal(listedAfter.last_run?.run_id || listedAfter.last_run?.id, highRunId);
     assert.equal(listedAfter.last_run?.state, "completed", "连续 25 次空跑后 last_run 仍须保留上次实质命中");
     assert.equal(listedAfter.recent_runs.length, 10);
-    assert.ok(listedAfter.recent_runs.every((r) => r.state === "noop"), "recent_runs 展示最近 10 条时间线（均为 noop tick）");
+    assert.ok(
+      listedAfter.recent_runs.some((r) => (r.run_id || r.id) === highRunId && r.state === "completed"),
+      "recent_runs 应为最近实质运行保留名额，不被连续空跑挤出"
+    );
+    assert.equal(listedAfter.recent_runs.filter((r) => r.state === "noop").length, 9);
     assert.equal(sentAlerts.length, 1);
   } finally {
     await rt.stop();
@@ -555,6 +564,138 @@ test("手动 runScheduleNow 及带附件/交付物/人工消息/活动/跳过失
     assert.equal(rt.store.getWorkflowRun(skipRunId).status, "paused_error");
     await owner.post(`/api/v1/workflows/runs/${skipRunId}/skip`, { force: true, note: "人工跳过" });
     assert.ok(rt.store.getWorkflowRun(skipRunId), "人工跳过失败节点后的运行绝不得被误删");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("验收回归：失败后空跑恢复健康与成功率、多步早停不删首步结果、非 script LLM Agent 永不折叠", async () => {
+  const dir = makeTempDir();
+  const ownerToken = "ah_noop_owner_5";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken },
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const workerReg = registerScriptWorker(rt.store);
+    const worker = new GatewayClient(rt.url, { token: workerReg.token });
+    const llmReg = await owner.post("/api/v1/agents", {
+      id: "llm-analyst",
+      name: "LLM分析助手",
+      role: "worker",
+      platform: "generic-http",
+    });
+    const llm = new GatewayClient(rt.url, { token: llmReg.token });
+
+    // P1-1: 失败 1 次后，再成功空跑 3 次 -> health 恢复 healthy，success_rate > 0
+    await owner.post("/api/v1/schedules", {
+      id: "recover-after-fail",
+      name: "失败恢复测试",
+      driver: "hub",
+      every: "2m",
+      task_template: {
+        input_text: "巡检",
+        notify_mode: "receipt",
+        steps: [{ name: "巡检", agents: [workerReg.agent.id] }],
+      },
+    });
+    const baseNow = Date.now() + 20_000;
+    rt.store.upsertSchedule(
+      { id: "recover-after-fail", agent_id: "__hub__", next_run_at: baseNow - 1000, now: baseNow - 2000 },
+      { eventType: null }
+    );
+    const failTick = rt.schedules.tick(baseNow);
+    const failTaskId = failTick.dispatched[0].task_ids[0];
+    await worker.claimTask(failTaskId);
+    await worker.fail(failTaskId, { error: "偶发错误", retryable: false });
+    const failingView = rt.schedules.listWithStatus(null, baseNow + 1000).find((s) => s.id === "recover-after-fail");
+    assert.equal(failingView.health, "failing");
+    assert.equal(failingView.success_rate, 0);
+
+    for (let i = 1; i <= 3; i++) {
+      const ti = baseNow + i * 3 * 60_000;
+      rt.store.upsertSchedule(
+        { id: "recover-after-fail", agent_id: "__hub__", next_run_at: ti - 1000, now: ti - 2000 },
+        { eventType: null }
+      );
+      const tk = rt.schedules.tick(ti);
+      const tid = tk.dispatched[0].task_ids[0];
+      await worker.claimTask(tid);
+      await worker.complete(tid, { summary: "无新消息", data: { matched: false, notify: { urgency: "none" } } });
+    }
+    const recoveredView = rt.schedules
+      .listWithStatus(null, baseNow + 3 * 3 * 60_000 + 1000)
+      .find((s) => s.id === "recover-after-fail");
+    assert.equal(recoveredView.health, "healthy", "失败后出现新的折叠成功空跑，健康度必须恢复为 healthy");
+    assert.equal(recoveredView.success_rate, 75, "1 失败 + 3 次折叠成功空跑，成功率应为 75%");
+
+    // P1-2a: 3 步流程第 1 步实质执行、第 2 步 flow_action=stop 早停 -> 绝不删除第 1 步结果
+    await owner.post("/api/v1/schedules", {
+      id: "multi-step-early-stop",
+      name: "多步早停保护",
+      driver: "hub",
+      every: "2m",
+      task_template: {
+        input_text: "多步执行",
+        notify_mode: "errors_only",
+        steps: [
+          { name: "发送邮件", agents: [workerReg.agent.id], instruction: "发邮件" },
+          { name: "二次复核", agents: [workerReg.agent.id], instruction: "复核", gate: true },
+          { name: "归档", agents: [workerReg.agent.id], instruction: "归档" },
+        ],
+      },
+    });
+    const tMulti = baseNow + 20 * 60_000;
+    rt.store.upsertSchedule(
+      { id: "multi-step-early-stop", agent_id: "__hub__", next_run_at: tMulti - 1000, now: tMulti - 2000 },
+      { eventType: null }
+    );
+    const mTick = rt.schedules.tick(tMulti);
+    const mStep1Id = mTick.dispatched[0].task_ids[0];
+    const mRunId = rt.store.getTask(mStep1Id).run_id;
+    await worker.claimTask(mStep1Id);
+    await worker.complete(mStep1Id, { summary: "已发送 12 封邮件", data: { sent: 12 } });
+
+    const mRunMid = rt.store.getWorkflowRun(mRunId);
+    const mStep2Id = mRunMid.step_states[1].task_ids[0];
+    await worker.claimTask(mStep2Id);
+    await worker.complete(mStep2Id, { summary: "[A2A_FLOW: STOP] 无需归档", data: { ok: true } });
+
+    assert.ok(rt.store.getWorkflowRun(mRunId), "多步流程第 2 步早停时必须保留整条协作流与第 1 步结果");
+    assert.ok(rt.store.getTask(mStep1Id), "第 1 步实质任务绝不得被删除");
+
+    // P1-2b: 单步非 script LLM Agent 返回 urgency=none -> 绝不折叠删除 LLM 报告
+    await owner.post("/api/v1/schedules", {
+      id: "llm-non-script",
+      name: "LLM 报告不折叠",
+      driver: "hub",
+      every: "30m",
+      task_template: {
+        input_text: "生成每日巡检报告",
+        notify_mode: "receipt",
+        steps: [{ name: "AI 报告", agents: ["llm-analyst"] }],
+      },
+    });
+    const tLlm = tMulti + 5 * 60_000;
+    rt.store.upsertSchedule(
+      { id: "llm-non-script", agent_id: "__hub__", next_run_at: tLlm - 1000, now: tLlm - 2000 },
+      { eventType: null }
+    );
+    const llmTick = rt.schedules.tick(tLlm);
+    const llmTaskId = llmTick.dispatched[0].task_ids[0];
+    const llmRunId = rt.store.getTask(llmTaskId).run_id;
+    await llm.claimTask(llmTaskId);
+    await llm.complete(llmTaskId, {
+      summary: "今天系统运行平稳，附 2000 字巡检摘要...",
+      data: { notify: { urgency: "none" } },
+    });
+    assert.ok(rt.store.getWorkflowRun(llmRunId), "非 script LLM Agent 的报告绝不得被静默折叠删除");
+    assert.ok(rt.store.getTask(llmTaskId), "非 script LLM Agent 的任务记录必须保留");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

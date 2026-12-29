@@ -1997,16 +1997,16 @@ export class WorkflowService {
       }
     }
 
+    if (completedIndices.length !== 1) return null;
+
     const isEarlyStopNoop = Boolean(earlyStopped && !notifyEval.matched);
     const isReceiptQuietNoop =
       notifyEval.mode === "receipt" &&
-      notifyEval.suppressed === true &&
-      completedIndices.length === 1;
+      notifyEval.suppressed === true;
     const isRuleMissNoop =
       notifyEval.mode === "rule" &&
       !notifyEval.matched &&
-      !String(notifyEval.reason || "").startsWith("[notify_rule]") &&
-      completedIndices.length === 1;
+      !String(notifyEval.reason || "").startsWith("[notify_rule]");
     if (!isEarlyStopNoop && !isReceiptQuietNoop && !isRuleMissNoop) return null;
 
     const candidateTaskIds = [...taskIdSet];
@@ -2014,6 +2014,8 @@ export class WorkflowService {
     for (const tid of candidateTaskIds) {
       const t = this.store.getTask(tid);
       if (!t || t.state !== "completed" || t.error_message) return null;
+      const targetAg = t.to_agent_id ? this.store.getAgent(t.to_agent_id) : null;
+      if (!isScriptWorker(targetAg)) return null;
       if (Array.isArray(t.attachments) && t.attachments.length > 0) return null;
       if (Array.isArray(t.receipt?.attachments) && t.receipt.attachments.length > 0) return null;
       if (Array.isArray(t.receipt?.deliverables) && t.receipt.deliverables.length > 0) return null;

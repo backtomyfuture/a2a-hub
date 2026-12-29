@@ -3069,6 +3069,7 @@ export class HubStore {
       const nextTick = {
         at: sqlInt(tickEntry?.at, ts),
         outcome: "noop",
+        compacted: true,
         duration_ms:
           tickEntry?.duration_ms !== undefined && tickEntry?.duration_ms !== null && Number.isFinite(Number(tickEntry.duration_ms))
             ? Math.max(0, Math.trunc(Number(tickEntry.duration_ms)))
