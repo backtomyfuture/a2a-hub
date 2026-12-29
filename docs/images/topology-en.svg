@@ -52,7 +52,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <!-- 1. Hub Layer -->
 <rect class="core" x="150" y="24" width="760" height="94" rx="16"/>
 <text x="530" y="52" class="ct" text-anchor="middle">a2a-hub v2.0 Multi-Agent Orchestration Hub</text>
-<text x="530" y="72" class="cs" text-anchor="middle">Local Host (Tailscale / Cloudflare) or 24/7 Cloud (Docker / Railway Official) · MCP OAuth 2.1 (19 Tools)</text>
+<text x="530" y="72" class="cs" text-anchor="middle">Local Host (Tailscale / Cloudflare) or 24/7 Cloud (Docker / Railway Official) · MCP OAuth 2.1 (20 Tools)</text>
 <rect class="chip" x="174" y="84" width="166" height="24" rx="6"/>
 <text x="257" y="100" class="cn" text-anchor="middle">SQLite WAL Single DB</text>
 <rect class="chip" x="352" y="84" width="176" height="24" rx="6"/>
@@ -88,7 +88,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <rect class="plug-hi" x="738" y="162" width="194" height="74" rx="12"/>
 <text x="835" y="188" class="sn" style="font-size:13px" text-anchor="middle">Cloud / Standalone Agents</text>
 <text x="835" y="207" class="sd" text-anchor="middle">16 Presets (9 MCP + 7 HTTP)</text>
-<text x="835" y="224" class="mono" text-anchor="middle">MCP OAuth 2.1 (19 Tools)</text>
+<text x="835" y="224" class="mono" text-anchor="middle">MCP OAuth 2.1 (20 Tools)</text>
 
 <!-- Node to Worker connectors -->
 <path class="flow" d="M205 236V272"/>
