@@ -221,18 +221,22 @@ export function resolveAgentNotifySectionState(agent, { isMcpTemplate = false, m
   const evh = agent?.mcp_events_health && typeof agent.mcp_events_health === "object" ? agent.mcp_events_health : null;
   const hasMcpEventsActive = Boolean(evh?.enabled);
   const hasMcpEventsNotice = Boolean(evh?.status && evh.status !== "none");
-  const showMcpEventsOption = Boolean(hasMcpEventsNotice || isMcpTemplate || mcpEventsPreferred);
+  const groupOnly = agent?.platform === "doubao";
+  const showMcpEventsOption = !groupOnly && Boolean(hasMcpEventsNotice || isMcpTemplate || mcpEventsPreferred);
   const wakeHealth = agent?.wake_health || null;
 
   let mode = "poll";
-  if (hasImessageWake) mode = "wake";
+  if (groupOnly) mode = "webhook";
+  else if (hasImessageWake) mode = "wake";
   else if (hasMcpEventsActive || (mcpEventsPreferred && !hasWebhook)) mode = "mcp_events";
 
   const showWebhookFields = Boolean(hasWebhook || mode !== "mcp_events");
 
   let summaryBadge = tr("定时检查", "Scheduled polling");
   let summaryTone = "var(--muted)";
-  if (hasMcpEventsActive) {
+  if (groupOnly) {
+    summaryBadge = hasWebhook ? tr("飞书群即时唤醒", "Feishu group alerts") : tr("待填写飞书接收网址", "Feishu webhook required");
+  } else if (hasMcpEventsActive) {
     if (evh.status === "degraded") {
       summaryBadge = tr("MCP Events 异常", "MCP Events degraded");
       summaryTone = "var(--warn, #b26a00)";
@@ -266,7 +270,8 @@ export function resolveAgentNotifySectionState(agent, { isMcpTemplate = false, m
   }
 
   const defaultOpen = Boolean(
-    hasImessageWake ||
+    (groupOnly && !hasWebhook) ||
+      hasImessageWake ||
       wakeHealth?.status === "degraded" ||
       evh?.status === "degraded" ||
       evh?.status === "expired"
@@ -632,6 +637,7 @@ export function renderAgentDrawer(root, refreshFn) {
                       const curVia = String(curWake?.via || (candidateDevices[0] ? `device:${candidateDevices[0].id}` : ""));
                       const mcpEventsCardHtml = renderMcpEventsStatusCard(agent);
                       return `
+                ${initialNotifyMode === "webhook" ? "" : `
                 <label class="field">
                   <span>${tr("有新任务时怎么通知它", "How to notify this agent of new tasks")}</span>
                   <select name="wake_mode" id="drawer-wake-mode">
@@ -706,11 +712,16 @@ export function renderAgentDrawer(root, refreshFn) {
                       : ""
                   }
                 </div>
+                `}
                 <div id="drawer-webhook-fields" class="stack-sm ${showWebhookFields ? "" : "hidden"}">
                   <label class="field">
-                    <span>${tr("新任务通知网址（Webhook URL，可选）", "New task notification URL (Webhook URL, optional)")}</span>
-                    <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
+                    <span>${agent.platform === "doubao" ? tr("飞书多维表格接收网址（必填）", "Feishu Base webhook URL (required)") : tr("新任务通知网址（Webhook URL，可选）", "New task notification URL (Webhook URL, optional)")}</span>
+                    <input type="url" name="webhook_url" ${agent.platform === "doubao" ? "required" : ""} value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
                   </label>
+                  ${agent.platform === "doubao" ? `<div class="muted">${tr(
+                    "填飞书多维表格自动化的「接收 Webhook」网址。群机器人地址填在自动化的「发送 HTTP 请求」动作里。启用后让豆包订阅该群的新消息。",
+                    "Paste the incoming Feishu Base webhook URL here. Put the group bot URL in the automation’s Send HTTP Request action. Enable it and have Doubao subscribe to new group messages."
+                  )}</div>` : ""}
                   <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
                     <label class="field">
                       <span>${tr("签名密钥（留空保持不变）", "Signing secret (leave blank to keep current)")}</span>
@@ -774,6 +785,10 @@ export function renderAgentDrawer(root, refreshFn) {
             </div>
           </div>
           ${isMcpTemplate ? "" : `<div class="muted mono">${tr("当前密码前缀：", "Current token prefix: ")}${escapeHtml(agent.token_prefix || tr("无", "None"))}</div>`}
+          ${agent.platform === "doubao" && !isMcpTemplate && !agent.token_prefix ? `<div class="muted">${tr(
+            "此豆包助手还没有 curl 接入密码。切换时点「重设密码」，再把新说明私发给豆包。重设会断开此助手已有的 OAuth 连接。",
+            "This Doubao agent has no token for curl yet. To switch, select Reset token and privately send the new guide to Doubao. Resetting revokes existing OAuth connections for this agent."
+          )}</div>` : ""}
           <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
           ${
             showOAuthSection

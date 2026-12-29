@@ -554,9 +554,9 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
   }
 });
 
-test("Templates Single-Track Connect: 10 套纯 MCP 模板 + 6 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
+test("Templates Single-Track Connect: 9 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES.length, 16);
-  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "doubao"]) {
+  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
     assert.equal(tpl.connect_mode, "mcp", `${mcpId} 应声明 connect_mode=mcp`);
@@ -576,6 +576,7 @@ test("Templates Single-Track Connect: 10 套纯 MCP 模板 + 6 套 HTTP/CLI 模�
   for (const httpId of [
     "muse",
     "workbuddy",
+    "doubao",
     "xiaodou",
     "lingguang",
     "qwen",
@@ -664,21 +665,6 @@ test("Templates Single-Track Connect: 10 套纯 MCP 模板 + 6 套 HTTP/CLI 模�
   assert.ok(grokBundle.mcp_prompt.includes("a2a_claim_task"));
   assert.ok(grokBundle.mcp_prompt.includes("a2a_poll_inbox"));
   assert.ok(grokBundle.mcp_prompt.includes("每 30 分钟"));
-
-  // 豆包飞书群门铃 + MCP：群消息只当门铃，取单走 MCP，提示词不含 curl / Token
-  const doubaoBundle = buildAgentMcpOnboarding({
-    hubUrl: "http://127.0.0.1:8787",
-    agent: { id: "doubao", name: "豆包", role: "worker", platform: "doubao", transport: "webhook", poll_interval_min: 60 },
-    token: "ah_ag_should_not_leak",
-  });
-  assert.equal(doubaoBundle.connect_mode, "mcp");
-  assert.equal(doubaoBundle.mcp_url, "http://127.0.0.1:8787/api/v1/mcp/agents/doubao");
-  assert.ok(!doubaoBundle.mcp_prompt.includes("curl "));
-  assert.equal(doubaoBundle.mcp_prompt.includes("ah_ag_should_not_leak"), false);
-  assert.ok(doubaoBundle.mcp_prompt.includes("飞书群"));
-  assert.ok(doubaoBundle.mcp_prompt.includes("门铃"));
-  assert.ok(doubaoBundle.mcp_prompt.includes("a2a_poll_inbox"));
-  assert.ok(doubaoBundle.mcp_prompt.includes("每 60 分钟"));
 
   // grok-build Webhook + MCP 默认直接下发专属 mcp_url
   const grokBuildBundle = buildAgentMcpOnboarding({

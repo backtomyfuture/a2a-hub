@@ -37,6 +37,14 @@ const PROTECTED_SELF_METADATA_KEYS = new Set([
   "constructor",
 ]);
 
+// 旧豆包助手允许先保留原配置，创建或修改接单方式时必须接通飞书门铃。
+function invalidDoubaoWake(body, url) {
+  const wake = body.wake !== undefined ? body.wake : body.metadata?.wake;
+  return !String(url || "").trim() ||
+    (body.transport !== undefined && body.transport !== "webhook") ||
+    (wake && wake.enabled !== false && wake.type !== "webhook");
+}
+
 function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale = "zh-CN" }) {
   const connect_mode = resolveTemplateConnectMode(template);
   const onboarding_prompt = buildAgentOnboardingPrompt({
@@ -111,6 +119,9 @@ export async function handleAgentRoutes(ctx) {
       for (let n = 2; store.getAgent(id) || store.getDevice(id); n++) id = `${base}-${n}`;
     }
     const webhookUrl = String(body.webhook_url || "").trim();
+    if (tpl.id === "doubao" && invalidDoubaoWake(body, webhookUrl)) {
+      return sendError(res, 400, "豆包仅支持飞书群即时唤醒，请填写多维表格自动化接收网址", "doubao_webhook_required");
+    }
     if (webhookUrl) {
       const chk = validateWebhookUrl(webhookUrl);
       if (!chk.ok) return sendError(res, 400, chk.error, "invalid_webhook_url");
@@ -359,6 +370,13 @@ export async function handleAgentRoutes(ctx) {
       const hasWakePatch =
         body.wake !== undefined ||
         (body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) && Object.prototype.hasOwnProperty.call(body.metadata, "wake"));
+      if (existing.platform === "doubao" && (hasWakePatch || body.webhook_url !== undefined || body.transport !== undefined)) {
+        const url = body.webhook_url === undefined ? existing.webhook_url : body.webhook_url;
+        if (invalidDoubaoWake(body, url)) {
+          return sendError(res, 400, "豆包仅支持飞书群即时唤醒，请填写多维表格自动化接收网址", "doubao_webhook_required");
+        }
+        patch.transport = "webhook";
+      }
       if (hasWakePatch) {
         const rawWake = body.wake !== undefined ? body.wake : body.metadata.wake;
         const effectiveWebhookUrl = patch.webhook_url !== undefined ? String(patch.webhook_url || "").trim() : String(existing.webhook_url || "").trim();

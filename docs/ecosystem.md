@@ -70,7 +70,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 
 ## 16 套云端 / 桌面端接入模板（单轨制）
 
-每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 10 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨，并默认下发该助手专属 MCP 地址 `/api/v1/mcp/agents/:id`；其余 6 套不支持 MCP 的平台保留 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。外部控制端仍使用通用 `/api/v1/mcp`。
+每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 9 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨，并默认下发该助手专属 MCP 地址 `/api/v1/mcp/agents/:id`；其余 7 套采用 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。外部控制端仍使用通用 `/api/v1/mcp`。
 
 | 模板 ID | 预设名称 | 角色 | 单轨协议 | 接入方式与默认节奏 | 典型定位 |
 | --- | --- | --- | --- | --- | --- |
@@ -85,10 +85,19 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `today` | Today AI（云端 MCP） | `worker` | `mcp`（OAuth 优先） | MCP 定时 15 分钟 | Today AI 云端 Agent，自定义 MCP + OAuth 接入巡检 |
 | `chatgpt-dot` | ChatGPT Dots（云端 MCP · 实时事件） | `worker` | `mcp`（OAuth 优先） | MCP Events（`inbox.task_ready`）+ 60 分钟低频保活兜底 | OpenAI ChatGPT Dot 云端主动型 Agent，零手工 Webhook 实时接单 |
 | `workbuddy` | WorkBuddy（云端定时版） | `worker` | `http` | HTTP 定时 10 分钟（新沙箱请求头） | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
-| `doubao` | 豆包（飞书群门铃 + MCP） | `worker` | `mcp`（OAuth 优先） | 飞书多维表格 Webhook → 群消息唤醒 + MCP 取单 + 60 分钟兜底 | 中文长文写作、资料总结与创意策划 |
+| `doubao` | 豆包（curl + 飞书群门铃） | `worker` | `http` | 飞书多维表格 Webhook → HTTP 发群消息 → 豆包订阅唤醒 + curl 取单 | 中文长文写作、资料总结与创意策划 |
 | `xiaodou` | 小豆（豆包工作沙箱） | `worker` | `http` | `ah` CLI + `ensure.sh` + 60 分钟定时 | 豆包工作 Linux 沙箱小时级定时接单 |
 | `lingguang` | 灵光（蚂蚁 Agent） | `worker` | `http` | HTTP 定时 60 分钟 | 中文资料整理与结构化总结 |
 | `qwen` | 千问 Go（小时级定时） | `worker` | `http` | HTTP 定时 60 分钟 | 结构化数据分析、文档翻译与代码辅助 |
 | `generic-http` | 通用 HTTP / Webhook（不支持 MCP 时用） | `worker` | `http` | HTTP poll / longpoll / webhook（5 分钟） | 不支持 MCP 的旧版客户端或自定义 Webhook 服务兜底 |
 
 老版本 Hub 的配置目录里若已有 `agent_templates.json`，升级时会保留你自定义的模板，并自动刷新未锁定的内置元数据。
+
+### 豆包云端接单
+
+1. 新建飞书多维表格，添加自动化，触发条件选「接收 Webhook」，复制生成的接收网址。
+2. 在同一自动化添加「发送 HTTP 请求」动作，向指定群的机器人地址 POST 固定提醒，启用自动化。无需新增表格记录。群里只发「中台有新任务，请查收」，不要转发原始请求、任务内容或凭据。
+3. 中台添加「豆包」，填入第一步的接收网址，签名密钥可留空。将含专用令牌的 curl 接入说明私发给豆包，指定要订阅的飞书群，确认注册和群消息订阅均已成功。
+4. 在助手详情点击「测试通知连接」，确认群内收到提醒，再派一条测试任务，确认豆包通过 curl 认领并在中台提交回执。无任务时保持静默。此流程仅由群消息唤醒，订阅中断时需恢复订阅并重新查单。
+
+旧版豆包可在助手详情补填接收网址。若原先仅用 OAuth，点击「重设密码」生成 curl 接入说明，此操作会断开已有 OAuth 连接。若此前在豆包云端设置过定时查单，请停用旧定时任务。
