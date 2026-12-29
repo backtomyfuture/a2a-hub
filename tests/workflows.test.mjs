@@ -2215,3 +2215,98 @@ test("Issue #243 PR2 契约: 交付绑定 review_ref、并发竞争、任务替�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Issue #261 阶段 2: 工作流终态人话汇总不改落库与下游交接，派生 final_task_ids 与附件角色并防越权泄露", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-wf-stage2-"));
+  const ownerToken = "ah_wf_stage2_owner_tok";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken },
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const rA = await owner.post("/api/v1/agents", { id: "script-a", name: "脚本A", kind: "agent", role: "worker", platform: "generic-http" });
+    const rB = await owner.post("/api/v1/agents", { id: "ai-b", name: "助手B", kind: "agent", role: "worker", platform: "generic-http" });
+    const rL = await owner.post("/api/v1/agents", { id: "leader-other", name: "其他总管", kind: "agent", role: "leader", platform: "generic-http" });
+    const clientA = new GatewayClient(rt.url, { token: rA.token });
+    const clientB = new GatewayClient(rt.url, { token: rB.token });
+    const leaderOther = new GatewayClient(rt.url, { token: rL.token });
+
+    const up = await clientA.post("/api/v1/files", { name: "result.txt", content: "deliverable" });
+    const fileAtt = { id: up.file.id, name: "result.txt", uri: `hub://files/${up.file.id}` };
+
+    // 1) JSON 回声任务（带 urgency: "none" 的 notify + 交付物）流转到下游再早退结束
+    const rawData = { status: "ok", count: 3, notify: { urgency: "none", title: "打卡状态", body: "今日无需打卡" } };
+    const rawJsonText = JSON.stringify(rawData, null, 2);
+    const wfRes = await owner.startWorkflow({
+      goal_text: "测试终态人话汇总与交接隔离",
+      steps: [
+        { key: "s1", name: "脚本检查", agents: ["script-a"] },
+        { key: "s2", name: "下游确认", agents: ["ai-b"] },
+      ],
+    });
+    const runId = wfRes.workflow_run.id;
+    const c1 = await clientA.claimNext("script-a");
+    await clientA.complete(c1.task.id, {
+      node_id: "script-a",
+      summary: rawJsonText.slice(0, 100),
+      text: rawJsonText,
+      data: rawData,
+      attachments: [fileAtt],
+      deliverables: [{ type: "doc", title: "报告链接", url: "https://example.com/report" }],
+      flow_action: "stop",
+    });
+
+    // receipts.receipt_json 原样保留
+    const storedTask1 = rt.store.getTask(c1.task.id);
+    assert.equal(storedTask1.receipt.text, rawJsonText, "tasks.receipt_json 落库正文绝不可被篡改");
+
+    const finished = (await owner.getWorkflow(runId)).run;
+    assert.equal(finished.status, "completed");
+    assert.ok(finished.final_summary.includes("打卡状态\n今日无需打卡"), `终态汇总应为人话 notify，实际: ${finished.final_summary}`);
+    assert.ok(!finished.final_summary.includes('"status": "ok"'), "终态汇总不得泄露裸 JSON 回声");
+    assert.ok(finished.final_summary.includes("交付物：报告链接(https://example.com/report)"), "应保留精确交付物行供 always 模式去重");
+
+    // 线程详情派生只读 final_task_ids 并正确标注早退末端附件角色
+    const ownerThread = (await owner.get(`/api/v1/threads/${wfRes.context_id}`)).thread;
+    assert.deepEqual(ownerThread.workflow_run.final_task_ids, [c1.task.id]);
+    const t1View = ownerThread.tasks.find((t) => t.id === c1.task.id);
+    assert.equal(t1View.receipt.attachments[0].attachment_role, "deliverable", "早退完成步骤附件应标为 deliverable");
+
+    // 非机主且非发起方的其他 Leader 读取线程走 summarizeWorkflowRun，不泄露 final_task_ids
+    const otherThread = (await leaderOther.get(`/api/v1/threads/${wfRes.context_id}`)).thread;
+    assert.equal(otherThread.workflow_run.final_task_ids, undefined, "无权看完整协作流的读者不得看到 final_task_ids");
+
+    // 2) 多步交接验证：上游 JSON 回声交给下游步骤时，下游收到的仍是原始 JSON 原文，不受终态人话格式化影响
+    const wfHandoff = await owner.startWorkflow({
+      goal_text: "验证下游交接原文不变",
+      steps: [
+        { key: "s1", name: "拉数", agents: ["script-a"] },
+        { key: "s2", name: "汇总", agents: ["ai-b"] },
+      ],
+    });
+    const h1 = await clientA.claimNext("script-a");
+    await clientA.complete(h1.task.id, {
+      node_id: "script-a",
+      summary: "已完成拉数",
+      text: rawJsonText,
+      data: rawData,
+    });
+    const h2 = await clientB.claimNext("ai-b");
+    assert.ok(h2.task.input_text.includes('"status": "ok"'), "下游步骤交接必须保持原始 JSON 原文不变");
+    assert.ok(!h2.task.input_text.includes("打卡状态\n今日无需打卡"), "终态人话格式化不得污染步骤交接");
+    await clientB.complete(h2.task.id, {
+      node_id: "ai-b",
+      summary: "汇总完成",
+      text: "最终结论：共处理 3 条记录。",
+    });
+    const hThread = (await owner.get(`/api/v1/threads/${wfHandoff.context_id}`)).thread;
+    assert.deepEqual(hThread.workflow_run.final_task_ids, [h2.task.id]);
+    assert.equal(hThread.workflow_run.final_summary, "最终结论：共处理 3 条记录。");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

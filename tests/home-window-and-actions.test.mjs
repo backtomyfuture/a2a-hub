@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { getLocale, setLocale } from "../src/web/i18n.js";
 import { setState, store as webStore } from "../src/web/state.js";
 import { clearHomeTransientState, renderHomeView, resetHomePagingCache } from "../src/web/views/home.js";
 
@@ -598,5 +599,367 @@ test("I7 端到端 /api/v1/state 输出 empty_receipt_count，首页渲染空回
     fs.rmSync(dir, { recursive: true, force: true });
     clearHomeTransientState();
     setState(prev);
+  }
+});
+
+test("Issue #261 阶段 3：state-views 在裁剪前为 waiting_confirm 大 JSON 回声派生 display_summary，首页渲染人话并保留原始交付核对入口", async () => {
+  const prev = {
+    state: webStore.state,
+    pollConnected: webStore.pollConnected,
+    hasSyncedOnce: webStore.hasSyncedOnce,
+    lastSyncedAt: webStore.lastSyncedAt,
+  };
+  const prevLocale = getLocale();
+  const dir = makeTempDir("ah-home-261-");
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "tok_261_owner" },
+    withDeviceDaemon: false,
+  });
+  try {
+    clearHomeTransientState();
+    rt.store.createAgent({ id: "sc1", kind: "device-worker", worker_kind: "script", name: "巡检脚本" });
+    rt.store.createAgent({ id: "w1", kind: "cloud", name: "写作助手" });
+
+    const createConfirmRun = ({ id, ctx, title, taskId, agentId, receipt, state = "completed" }) => {
+      const now = Date.now();
+      rt.store.stmt(`
+        INSERT INTO tasks (
+          id, context_id, run_id, step_index, from_node, to_agent_id, title, input_text, state, priority, source,
+          receipt_json, created_at, updated_at, completed_at, changed_seq
+        ) VALUES (?, ?, ?, 0, 'owner', ?, ?, 'go', ?, 5, 'direct', ?, ?, ?, ?, ?)
+      `).run(taskId, ctx, id, agentId, title, state, JSON.stringify(receipt), now, now, now, now % 10000);
+      rt.store.createWorkflowRun({
+        id,
+        context_id: ctx,
+        title,
+        goal_text: "g",
+        status: "waiting_confirm",
+        steps: [{ key: "s1", name: "确认步", agents: [agentId] }],
+        step_states: [{ index: 0, key: "s1", name: "确认步", status: "waiting_confirm", round: 1, task_ids: [taskId] }],
+        now,
+      });
+    };
+
+    // 1) > 2400 字且 notify 位于末尾的大 JSON 回声
+    const bigData = {
+      worker_kind: "script",
+      items: Array.from({ length: 120 }, (_, i) => ({ idx: i, detail: `row_payload_${String(i).padStart(3, "0")}_xxxxxxxxxxxxxxxxxxxx` })),
+      notify: { title: "每日巡检正常", body: "全部 120 项检查均已通过，请确认继续。" },
+    };
+    const bigJsonText = JSON.stringify(bigData);
+    assert.ok(bigJsonText.length > 2400);
+    assert.ok(bigJsonText.indexOf("每日巡检正常") > 2400, "notify 必须位于 2400 字截断点之后");
+    createConfirmRun({
+      id: "wf_261_big",
+      ctx: "ctx_261_big",
+      title: "大JSON巡检",
+      taskId: "tsk_261_big",
+      agentId: "sc1",
+      receipt: { summary: "(执行完成)", text: bigJsonText, data: bigData },
+    });
+
+    // 2) JSON 回声无 notify，但有可读 summary
+    const sumData = { count: 7, status: "ok" };
+    createConfirmRun({
+      id: "wf_261_sum",
+      ctx: "ctx_261_sum",
+      title: "摘要回声",
+      taskId: "tsk_261_sum",
+      agentId: "sc1",
+      receipt: { summary: "同步完成，共 7 条记录", text: JSON.stringify(sumData), data: sumData },
+    });
+
+    // 3) JSON 回声既无 notify 也无可读 summary
+    const bareData = { count: 3, raw: true };
+    createConfirmRun({
+      id: "wf_261_bare",
+      ctx: "ctx_261_bare",
+      title: "纯JSON无摘要",
+      taskId: "tsk_261_bare",
+      agentId: "sc1",
+      receipt: { summary: "(执行完成)", text: JSON.stringify(bareData), data: bareData },
+    });
+
+    // 4) 普通非 JSON 回声任务
+    createConfirmRun({
+      id: "wf_261_plain",
+      ctx: "ctx_261_plain",
+      title: "普通长文",
+      taskId: "tsk_261_plain",
+      agentId: "w1",
+      receipt: { summary: "普通报告", text: "这是一份正常的文字报告。".repeat(250), data: { ok: true } },
+    });
+
+    const res = await fetch(`${rt.url}/api/v1/state`, { headers: { Authorization: "Bearer tok_261_owner" } });
+    assert.equal(res.status, 200);
+    const snap = await res.json();
+
+    const findStepTask = (runId) => snap.pending_confirms.find((r) => r.id === runId)?.step_tasks?.[0];
+    const bigTask = findStepTask("wf_261_big");
+    assert.equal(bigTask.receipt.display_summary, "每日巡检正常\n全部 120 项检查均已通过，请确认继续。");
+    assert.equal(bigTask.receipt.display_summary_source, "notify");
+    assert.equal(bigTask.receipt.has_raw_data, true);
+    assert.equal(bigTask.receipt.text_truncated, true);
+    assert.equal(bigTask.receipt.text.length, 2400);
+    assert.equal("data" in bigTask.receipt, false, "首页快照严禁泄漏原始 receipt.data 对象");
+
+    const sumTask = findStepTask("wf_261_sum");
+    assert.equal(sumTask.receipt.display_summary, "同步完成，共 7 条记录");
+    assert.equal(sumTask.receipt.display_summary_source, "summary");
+    assert.equal(sumTask.receipt.has_raw_data, true);
+    assert.equal("data" in sumTask.receipt, false);
+
+    const bareTask = findStepTask("wf_261_bare");
+    assert.equal("display_summary" in bareTask.receipt, false);
+    assert.equal("display_summary_source" in bareTask.receipt, false);
+    assert.equal("has_raw_data" in bareTask.receipt, false);
+
+    const plainTask = findStepTask("wf_261_plain");
+    assert.equal("display_summary" in plainTask.receipt, false);
+    assert.equal("display_summary_source" in plainTask.receipt, false);
+    assert.equal("has_raw_data" in plainTask.receipt, false);
+    assert.equal(plainTask.receipt.text_truncated, true);
+
+    // 首页渲染：大 JSON 卡片正面展示人话、不误报「交付预览已截断」、提供折叠「查看原始交付」与唯一一个「查看完整交付 →」
+    setLocale("zh-CN", { persist: false, notify: false });
+    setState({ state: snap, pollConnected: true, hasSyncedOnce: true, lastSyncedAt: Date.now() });
+    const el = makeMockContainer();
+    renderHomeView(el, async () => {});
+
+    const sliceTodoCard = (html, runId) => {
+      const marker = `data-todo-run-id="${runId}"`;
+      const start = html.indexOf(marker);
+      assert.ok(start > -1, `missing card ${runId}`);
+      const next = html.indexOf('data-todo-run-id="', start + marker.length);
+      return html.slice(start, next > start ? next : html.length);
+    };
+
+    const bigCard = sliceTodoCard(el.innerHTML, "wf_261_big");
+    assert.ok(bigCard.includes("每日巡检正常"));
+    assert.ok(bigCard.includes("全部 120 项检查均已通过，请确认继续。"));
+    const bodyMatch = /<div class="hm-todo-body md-content">([\s\S]*?)<\/div>/.exec(bigCard);
+    assert.ok(bodyMatch);
+    assert.equal(bodyMatch[1].includes("row_payload_000"), false, "正面正文不得露裸 JSON");
+    assert.equal(bigCard.includes("交付预览已截断"), false, "原始 JSON 截断不应误标简短人话摘要为已截断");
+    assert.match(bigCard, /<details class="tr-subfold wf-full-delivery-fold">\s*<summary>查看原始交付<\/summary>/);
+    assert.equal(bigCard.includes("row_payload_000"), true, "展开原始交付可见前段原始文本");
+    assert.equal((bigCard.match(/查看完整交付 →/g) || []).length, 1, "只渲染一个跳转完整交付按钮");
+
+    // 首页普通长文待确认零回归：无「查看原始交付」折叠，保留「交付预览已截断」
+    const plainCard = sliceTodoCard(el.innerHTML, "wf_261_plain");
+    assert.equal(plainCard.includes("查看原始交付"), false);
+    assert.ok(plainCard.includes("交付预览已截断"));
+
+    // 英文模式零中文泄漏（针对英文摘要卡片）
+    const enSnap = {
+      ...snap,
+      pending_confirms: [
+        {
+          id: "wf_261_en",
+          context_id: "ctx_261_en",
+          title: "Daily check",
+          status: "waiting_confirm",
+          current_step_index: 0,
+          updated_at: Date.now(),
+          created_at: Date.now(),
+          steps: [{ key: "s1", name: "Review", agents: ["w1"] }],
+          step_states: [{ index: 0, key: "s1", name: "Review", status: "waiting_confirm", round: 1, review_ref: "ref_en", can_revise: false, task_ids: ["tsk_261_en"] }],
+          step_tasks: [
+            {
+              id: "tsk_261_en",
+              to_agent_id: "w1",
+              state: "completed",
+              receipt: {
+                summary: "",
+                text: '{"items":[1,2,3]}'.repeat(200),
+                text_truncated: true,
+                display_summary: "All 120 checks passed",
+                display_summary_source: "notify",
+                has_raw_data: true,
+              },
+            },
+          ],
+        },
+      ],
+      agents: [{ id: "w1", name: "Worker 1", kind: "cloud", status: "online" }],
+      threads: [],
+      tasks: [],
+      active_tasks: [],
+      attention_failed_tasks: [],
+      pending_actions: [],
+      schedules: [],
+      state_completeness: {
+        ...snap.state_completeness,
+        pending_confirms: {
+          waiting_confirm_total: 1, waiting_confirm_returned: 1, waiting_confirm_truncated: false, waiting_confirm_next_cursor: null,
+          paused_error_total: 0, paused_error_returned: 0, paused_error_truncated: false, paused_error_next_cursor: null,
+          total: 1, returned: 1, truncated: false, per_state_limit: 60,
+        },
+      },
+    };
+    setLocale("en", { persist: false, notify: false });
+    setState({ state: enSnap, pollConnected: true, hasSyncedOnce: true, lastSyncedAt: Date.now() });
+    const elEn = makeMockContainer();
+    renderHomeView(elEn, async () => {});
+    const enIdx = elEn.innerHTML.indexOf('data-todo-run-id="wf_261_en"');
+    const enCard = elEn.innerHTML.slice(enIdx);
+    assert.ok(enCard.includes("All 120 checks passed"));
+    assert.ok(enCard.includes("View raw delivery"));
+    assert.ok(enCard.includes("View full delivery →"));
+    assert.doesNotMatch(enCard, /[\u4e00-\u9fff]/);
+
+    // P2-7 & P2-8：无 receipt.text 仅有超长 data.notify（2450 + "TAIL"）时服务端输出 display_summary_truncated: true，首页显示截断提示且仅一个跳转按钮
+    const longNotifyBody = `${"x".repeat(2450)}TAIL`;
+    createConfirmRun({
+      id: "wf_261_long_notify",
+      ctx: "ctx_261_long_notify",
+      title: "超长通知确认",
+      taskId: "tsk_261_long_notify",
+      agentId: "w1",
+      receipt: { text: "", data: { notify: { body: longNotifyBody } } },
+    });
+    const resLong = await fetch(`${rt.url}/api/v1/state`, { headers: { Authorization: "Bearer tok_261_owner" } });
+    const snapLong = await resLong.json();
+    const longTaskSnap = snapLong.pending_confirms.find((r) => r.id === "wf_261_long_notify")?.step_tasks?.[0];
+    assert.equal(longTaskSnap.receipt.display_summary.length, 2400);
+    assert.equal(longTaskSnap.receipt.display_summary.includes("TAIL"), false);
+    assert.equal(longTaskSnap.receipt.display_summary_source, "notify");
+    assert.equal(longTaskSnap.receipt.display_summary_truncated, true);
+    assert.equal(Boolean(longTaskSnap.receipt.text_truncated), false);
+    assert.equal(longTaskSnap.receipt.has_raw_data, true);
+
+    setLocale("zh-CN", { persist: false, notify: false });
+    setState({ state: snapLong, pollConnected: true, hasSyncedOnce: true, lastSyncedAt: Date.now() });
+    const elLong = makeMockContainer();
+    renderHomeView(elLong, async () => {});
+    const longCard = sliceTodoCard(elLong.innerHTML, "wf_261_long_notify");
+    assert.ok(longCard.includes("交付预览已截断"), "超长 display_summary 必须显示截断提示");
+    assert.equal((longCard.match(/查看完整交付 →/g) || []).length, 1, "跳转按钮保持单份不重复");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+    clearHomeTransientState();
+    setLocale(prevLocale, { persist: false, notify: false });
+    setState(prev);
+  }
+});
+
+test("P1-2 回归：真实 /api/v1/state 首页计空 SQL 在合法字符串 Schema、畸形 params_json 与空白字段下不抛 malformed JSON 且计数精确", async () => {
+  const dir = makeTempDir("ah-home-p1-2-");
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "tok_p1_2_owner" },
+    withDeviceDaemon: false,
+  });
+  try {
+    rt.store.createAgent({ id: "w1", kind: "cloud", name: "Worker 1" });
+    const now = Date.now();
+    const cases = [
+      {
+        ctx: "ctx_p12_schema_str",
+        params: '{"receipt_schema":{"type":"string"}}',
+        receipt: '{"data":"正常"}',
+        expectedEmpty: 0,
+      },
+      {
+        ctx: "ctx_p12_schema_empty_str",
+        params: '{"receipt_schema":{"type":"string"}}',
+        receipt: '{"data":""}',
+        expectedEmpty: 0,
+      },
+      {
+        ctx: "ctx_p12_mal_params_empty_rec",
+        params: "{",
+        receipt: "{}",
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_mal_params_meta_key",
+        params: "{",
+        receipt: '{"data":{"worker_key":"biz"}}',
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_array_roots",
+        params: "[]",
+        receipt: "[]",
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_transfer_blank_cmd",
+        params: "{}",
+        receipt: '{"transfer":{"commands":[""]}}',
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_text_ws_only",
+        params: "{}",
+        receipt: '{"text":"\\n\\t\\r\\n"}',
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_text_fullwidth_ws",
+        params: "{}",
+        receipt: JSON.stringify({ text: "\u3000" }),
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_summary_nbsp",
+        params: "{}",
+        receipt: JSON.stringify({ summary: "\u00a0" }),
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_transfer_cmd_fullwidth_ws",
+        params: "{}",
+        receipt: JSON.stringify({ transfer: { commands: ["\u3000"] } }),
+        expectedEmpty: 1,
+      },
+      {
+        ctx: "ctx_p12_mal_coord_params",
+        source: "coordinator",
+        params: "{",
+        receipt: "{}",
+        expectedEmpty: 1,
+      },
+    ];
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i];
+      rt.store.db.prepare(
+        `INSERT INTO tasks (
+          id, context_id, from_node, to_agent_id, title, input_text, state, source,
+          params_json, receipt_json, created_at, updated_at, completed_at, changed_seq
+        ) VALUES (?, ?, 'owner', 'w1', ?, 'in', 'completed', ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        `tsk_p12_${i}`,
+        c.ctx,
+        c.ctx,
+        c.source || "direct",
+        c.params,
+        c.receipt,
+        now - 1000 + i,
+        now - 1000 + i,
+        now - 1000 + i,
+        500 + i
+      );
+    }
+
+    const res = await fetch(`${rt.url}/api/v1/state`, {
+      headers: { Authorization: "Bearer tok_p1_2_owner" },
+    });
+    assert.equal(res.status, 200);
+    const snap = await res.json();
+    assert.equal(snap.state_completeness.has_effective_completion, true);
+    for (const c of cases) {
+      const th = snap.threads.find((row) => row.context_id === c.ctx);
+      assert.ok(th, `missing thread ${c.ctx}`);
+      assert.equal(th.empty_receipt_count, c.expectedEmpty, `empty_receipt_count mismatch for ${c.ctx}`);
+    }
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

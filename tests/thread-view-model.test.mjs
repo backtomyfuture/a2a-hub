@@ -5,9 +5,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { annotateAttachmentsWithRole, classifyAttachmentRole } from "../src/core/task-present.mjs";
+import {
+  annotateAttachmentsWithRole,
+  classifyAttachmentRole,
+  evaluateReceiptQuality,
+  isReceiptJsonEcho as isReceiptJsonEchoBackend,
+  projectTaskReadableText,
+  selectReadableReceiptSummary,
+} from "../src/core/task-present.mjs";
+import { resolveWorkflowFinalStepIndices, resolveWorkflowFinalTaskIds } from "../src/core/workflow-review.mjs";
+import { WorkflowService } from "../src/core/workflow-service.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
-import { enrichStateSnapshot } from "../src/server/state-views.mjs";
+import { EFFECTIVE_RECEIPT_SQL, enrichStateSnapshot } from "../src/server/state-views.mjs";
 import { HubStore } from "../src/store/db.mjs";
 import { FileStore } from "../src/store/files.mjs";
 import { renderAgentCard } from "../src/web/components/agent-card.js";
@@ -15,16 +24,22 @@ import { renderAgentDrawer } from "../src/web/components/agent-drawer.js";
 import { renderThreadListBody } from "../src/web/components/thread-list.js";
 import { renderThreadDetailView } from "../src/web/components/thread-process.js";
 import { renderWorkflowActionControls } from "../src/web/components/workflow-actions.js";
+import { setLocale } from "../src/web/i18n.js";
 import { setState } from "../src/web/state.js";
 import {
   buildThreadListItem,
   buildThreadListModel,
   buildThreadViewModel,
+  evaluateReceiptQualityVM,
   explainFailureVM,
   extractStructuredReceiptVM,
+  hasMeaningfulTransfer,
+  isReceiptJsonEcho,
   isZeroActionProactiveTurn,
+  projectReceiptReading,
   redactSensitiveDisplayText,
   resolveTaskFailureInfo,
+  selectReadableSummary,
   splitAttachmentsByRole,
   stripProtocolNoise,
 } from "../src/web/thread-view-model.js";
@@ -1408,7 +1423,7 @@ test("PR6: 无正文但有附件/结构化结果不被抹掉，真正空回执�
   assert.equal(vmAttOnly.resultSection?.mode, "direct_reply");
   const attHtml = renderThreadDetailView(vmAttOnly, { agentMap, expandedNodeIds: new Set(["ta_1"]), expandedChainIds: new Set() });
   assert.ok(attHtml.includes("weekly.pdf"), "无正文但有附件时结果区与详情均应保留附件");
-  assert.ok(attHtml.includes("未附带正文，已返回交付附件或结构化结果。"));
+  assert.ok(attHtml.includes("未附带正文，已返回交付附件。"));
 
   // 2) 无正文但有业务 receipt.data（剔除纯 meta 键）-> verified，直接展示结构化结果
   const structuredTask = {
@@ -1878,4 +1893,1064 @@ test("PR6B + 合并回归: 结构化失败分类、无/估算 reset_at 不承诺
   });
   assert.equal((searchListHtml.match(/额度阻塞/g) || []).length, 1, "waiting_confirm 优先于额度阻塞徽章，仅纯额度阻塞显示徽章");
   assert.ok(searchListHtml.includes("需重新登录"), "搜索命中纯 auth_expired 应显示需重新登录徽章");
+});
+
+test("Issue #261 阶段 1: 任务记录阅读闭环（回声识别、notify/summary 优先级、Schema 标量保真、transfer 与三层契约）", () => {
+  const agentMap = new Map([
+    ["script-1", { id: "script-1", name: "打卡脚本", role: "worker", online: true }],
+    ["ai-1", { id: "ai-1", name: "分析助手", role: "worker", online: true }],
+    ["ai-2", { id: "ai-2", name: "核验助手", role: "worker", online: true }],
+  ]);
+
+  // 1) isReceiptJsonEcho 边界
+  const sampleData = { status: "ok", count: 3, worker_key: "checkin", worker_kind: "script" };
+  assert.equal(isReceiptJsonEcho('{"status":"ok","count":3}', sampleData), true, "忽略仅存在于 data 的元键");
+  assert.equal(isReceiptJsonEcho('{\n  "count": 3,\n  "status": "ok"\n}', sampleData), true, "忽略键顺序与格式化空白");
+  assert.equal(isReceiptJsonEcho('```json\n{"status":"ok","count":3}\n```', sampleData), false, "代码块围栏不视为裸回声");
+  assert.equal(isReceiptJsonEcho('结果如下：{"status":"ok","count":3}', sampleData), false, "夹杂文章正文不视为回声");
+  assert.equal(isReceiptJsonEcho('{"status":"ok","count":3}', undefined), false, "无同源 receipt.data 不视为回声");
+  assert.equal(isReceiptJsonEcho('{"worker_key":"t3","actual_model":"m"}', { worker_key: "t3", actual_model: "m" }), false, "仅含元键的空壳对象不视为回声");
+  assert.equal(isReceiptJsonEcho('{"status":"ok","count":3,"extra":1}', sampleData), false, "text 多出业务键不视为回声");
+  assert.equal(isReceiptJsonEcho("[2,1]", [1, 2]), false, "数组顺序不同不视为回声");
+  assert.equal(isReceiptJsonEcho("[ 1, 2 ]", [1, 2]), true, "同序数组允许空白差异");
+  assert.equal(isReceiptJsonEcho('{"b":2, "a":1}', { a: 1, b: 2 }, { maxChars: 3 }), false, "超过 maxChars 且非精确匹配保守返回 false");
+  const bigObj = { content: "x".repeat(200), flag: true };
+  const bigPrettyTrunc = `${JSON.stringify(bigObj, null, 2).slice(0, 80)}\n...(内容较长已节选)`;
+  assert.equal(isReceiptJsonEcho(bigPrettyTrunc, bigObj), true, "超长节选精确前缀 >=64 应识别为回声");
+  assert.equal(isReceiptJsonEcho(`${JSON.stringify(bigObj).slice(0, 40)}\n...(内容较长已节选)`, bigObj), false, "前缀过短 <64 不误判");
+
+  // 2) selectReadableSummary 边界
+  assert.deepEqual(
+    selectReadableSummary({ data: { notify: { urgency: "none", title: "非工作日", body: "今日无需打卡" } }, summary: '{"a":1}' }),
+    { text: "非工作日\n今日无需打卡", source: "notify" },
+    "urgency: none 也必须提取 notify"
+  );
+  assert.deepEqual(
+    selectReadableSummary({ data: { notify: { title: "今日打卡", body: "今日打卡：已完成" } } }),
+    { text: "今日打卡：已完成", source: "notify" },
+    "body 以 title 开头时去重只返回 body"
+  );
+  assert.deepEqual(
+    selectReadableSummary({ data: { notify: { title: "状态码", body: "状态码" } } }),
+    { text: "状态码", source: "notify" },
+    "body === title 时去重只返回 body"
+  );
+  assert.deepEqual(
+    selectReadableSummary({ data: { notify: { title: 200 } } }),
+    { text: "200", source: "notify" },
+    "支持有限数字 title"
+  );
+  assert.deepEqual(selectReadableSummary({ summary: "(执行完成)" }), { text: "", source: "none" });
+  assert.deepEqual(selectReadableSummary({ summary: "(执行完成，无输出文本)" }), { text: "", source: "none" });
+  assert.deepEqual(
+    selectReadableSummary({ summary: '{"title":"日报","detail":"' + "a".repeat(220) }, { data: { title: "日报", detail: "a".repeat(300) } }),
+    { text: "", source: "none" },
+    "240 字半截 JSON summary 必须过滤"
+  );
+  assert.deepEqual(
+    selectReadableSummary({ summary: '[{"id":1,"name":"foo' }),
+    { text: "", source: "none" },
+    "数组对象形态截断 JSON 必须过滤"
+  );
+  assert.deepEqual(
+    selectReadableSummary({ summary: "[已完成] 全部检查通过" }),
+    { text: "[已完成] 全部检查通过", source: "summary" },
+    "绝不误伤 [已完成] 中文文本"
+  );
+  assert.deepEqual(
+    selectReadableSummary({ summary: "[报告链接](https://example.com/r)" }),
+    { text: "[报告链接](https://example.com/r)", source: "summary" },
+    "绝不误伤 Markdown 链接文本"
+  );
+
+  // 3) JSON 模式 Script Worker + notify（urgency: none）-> Depth 1 仅人话无 JSON；Depth 2 不重复正文且 .tr-detail-subfolds 有折叠「原始数据」
+  const scriptNotifyData = {
+    worker_key: "checkin",
+    worker_kind: "script",
+    is_workday: false,
+    notify: { urgency: "none", title: "非工作日", body: "今天休息，跳过打卡检查。" },
+  };
+  const scriptNotifyTask = {
+    id: "t_script_notify",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: {
+      text: JSON.stringify(scriptNotifyData, null, 2),
+      summary: JSON.stringify(scriptNotifyData).slice(0, 120),
+      data: scriptNotifyData,
+    },
+  };
+  const vmScriptNotify = buildThreadViewModel(
+    { context_id: "ctx_sn", title: "打卡检查", tasks: [scriptNotifyTask] },
+    { agentMap }
+  );
+  const snNode = vmScriptNotify.processModel.chains[0].stages[0].workerNodes[0];
+  assert.equal(snNode.isReceiptJsonEcho, true);
+  assert.equal(snNode.receiptBodySource, "notify");
+  assert.equal(snNode.shortResult, "非工作日");
+  assert.equal(vmScriptNotify.topPresented.structuredTaskIds.has(scriptNotifyTask.id), false, "Depth 1 未渲染返回数据 block 时不得登记");
+  const snHtml = renderThreadDetailView(vmScriptNotify, {
+    agentMap,
+    expandedNodeIds: new Set([scriptNotifyTask.id]),
+    expandedChainIds: new Set(),
+  });
+  const snDepth1 = snHtml.slice(snHtml.indexOf("data-result-section"), snHtml.indexOf("data-process-section"));
+  assert.ok(snDepth1.includes("非工作日") && snDepth1.includes("今天休息，跳过打卡检查。"));
+  assert.ok(!snDepth1.includes("is_workday") && !snDepth1.includes("tr-structured"), "Depth 1 不应渲染 JSON 数据块");
+  const snDepth2 = snHtml.slice(snHtml.indexOf(`data-node-detail="${scriptNotifyTask.id}"`));
+  const snDepth2Body = snDepth2.slice(0, snDepth2.indexOf("tr-detail-subfolds"));
+  assert.ok(!snDepth2Body.includes("今天休息，跳过打卡检查。"), "Depth 2 正文区不应重复展示已在顶部展示的人话正文");
+  const snSubfolds = snDepth2.slice(snDepth2.indexOf("tr-detail-subfolds"));
+  assert.ok(snSubfolds.includes('<details class="tr-subfold tr-structured-fold"') && !snSubfolds.includes(" open>"));
+  assert.ok(snSubfolds.includes("原始数据") && snSubfolds.includes("is_workday") && !snSubfolds.includes("worker_kind"));
+
+  // 4) JSON 模式 Script Worker + summary（无 notify）-> Depth 1 展示人话
+  const scriptSumTask = {
+    id: "t_script_sum",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: {
+      text: JSON.stringify({ ok: true, checked: 5 }),
+      summary: "已核验 5 个接口，全部正常。",
+      data: { ok: true, checked: 5, worker_kind: "script" },
+    },
+  };
+  const vmScriptSum = buildThreadViewModel({ context_id: "ctx_ss", title: "接口巡检", tasks: [scriptSumTask] }, { agentMap });
+  assert.equal(vmScriptSum.resultSection.fullText, "已核验 5 个接口，全部正常。");
+  assert.equal(vmScriptSum.topPresented.structuredTaskIds.has(scriptSumTask.id), false);
+
+  // 5) 纯 JSON Script Worker（无 notify，240 字半截 JSON summary）-> Depth 1 正文为空，仅展示 1 份展开的「返回数据」，Depth 2 不重复
+  const pureJsonData = { rows: Array.from({ length: 10 }, (_, i) => ({ id: i, desc: `item-${i}-detail-value` })) };
+  const pureJsonTask = {
+    id: "t_pure_json",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: {
+      text: JSON.stringify(pureJsonData, null, 2),
+      summary: JSON.stringify(pureJsonData).slice(0, 240),
+      data: pureJsonData,
+    },
+  };
+  const vmPureJson = buildThreadViewModel({ context_id: "ctx_pj", title: "纯数据脚本", tasks: [pureJsonTask] }, { agentMap });
+  assert.equal(vmPureJson.resultSection.fullText, "");
+  assert.equal(vmPureJson.topPresented.structuredTaskIds.has(pureJsonTask.id), true);
+  assert.equal(vmPureJson.processModel.chains[0].stages[0].workerNodes[0].shortResult, "已返回数据（无正文）");
+  const pjHtml = renderThreadDetailView(vmPureJson, {
+    agentMap,
+    expandedNodeIds: new Set([pureJsonTask.id]),
+    expandedChainIds: new Set(),
+  });
+  assert.equal((pjHtml.match(/class="tr-structured-box"/g) || []).length, 1, "仅 Depth 1 展示唯一 1 份返回数据");
+  assert.ok(pjHtml.includes("返回数据") && !pjHtml.includes("未附带正文，已返回交付附件或返回数据"));
+  assert.ok(!pjHtml.includes("未附带正文，已返回交付附件。"));
+
+  // 6) 普通 AI 故意回复 JSON 示例（无同源 receipt.data）不被误吞
+  const aiJsonReply = '{"example": true, "message": "这是给你的配置样例"}';
+  const aiJsonTask = {
+    id: "t_ai_json",
+    to_agent_id: "ai-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: { text: aiJsonReply },
+  };
+  const vmAiJson = buildThreadViewModel({ context_id: "ctx_aj", title: "配置样例", tasks: [aiJsonTask] }, { agentMap });
+  assert.equal(vmAiJson.resultSection.fullText, aiJsonReply);
+
+  // 7) 普通 AI 正文 + receipt.data -> Depth 1 无数据块，Depth 2 折叠「原始数据」，Depth 3 超过 4000 字不截断
+  const longValue = "Z".repeat(4500);
+  const aiWithDataTask = {
+    id: "t_ai_data",
+    to_agent_id: "ai-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: {
+      text: "已完成深入分析，请参考摘要结论。",
+      data: { metric: 99, blob: longValue },
+      transfer: { decisions: ["采用 WAL"], files: ["src/web/thread-view-model.js"], commands: ["node --test"], conclusions: ["闭环通过"] },
+    },
+  };
+  const vmAiData = buildThreadViewModel({ context_id: "ctx_ad", title: "分析带数据", tasks: [aiWithDataTask] }, { agentMap });
+  const adHtml = renderThreadDetailView(vmAiData, { agentMap, expandedNodeIds: new Set([aiWithDataTask.id]), expandedChainIds: new Set() });
+  const adDepth1 = adHtml.slice(adHtml.indexOf("data-result-section"), adHtml.indexOf("data-process-section"));
+  assert.ok(adDepth1.includes("已完成深入分析") && !adDepth1.includes("tr-structured") && !adDepth1.includes("metric"));
+  const adDepth2 = adHtml.slice(adHtml.indexOf(`data-node-detail="${aiWithDataTask.id}"`));
+  assert.ok(adDepth2.slice(adDepth2.indexOf("tr-detail-subfolds")).includes("原始数据"));
+  const adRaw = renderThreadDetailView(vmAiData, { rawLogMode: true, agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(adRaw.includes("原始返回数据（已脱敏）") && adRaw.includes(longValue), "Depth 3 超过 4000 字 JSON 不得截断");
+  assert.ok(!adRaw.includes("完整内容请查看原始执行日志"), "Depth 3 不得出现套娃截断提示");
+  assert.ok(adRaw.includes("交接摘要数据（已脱敏）") && adRaw.includes("采用 WAL"));
+
+  // 8) text 模式 Script Worker（仅 worker_key + worker_kind: "script"）-> 判空且不泄漏 worker_kind；notify/flow_action 不被拉黑
+  const textModeMetaOnly = {
+    id: "t_script_meta",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: { data: { worker_key: "foo", worker_kind: "script", workspace: "/tmp" } },
+  };
+  assert.equal(extractStructuredReceiptVM(textModeMetaOnly), null);
+  assert.equal(evaluateReceiptQualityVM(textModeMetaOnly), "empty");
+  const keepNotifyFlow = extractStructuredReceiptVM({
+    id: "t_keep",
+    state: "completed",
+    receipt: { data: { worker_kind: "script", notify: { title: "hi" }, flow_action: "stop" } },
+  });
+  assert.deepEqual(keepNotifyFlow?.data, { notify: { title: "hi" }, flow_action: "stop" }, "禁止把 notify / flow_action 加入黑名单");
+
+  // 9) receipt_schema 标量根（null / "" / 0 / false / "null"）与同名业务键（{ worker_key: "biz" }）完整保真；{} / [] 保持空
+  const schemaDef = { type: ["object", "array", "string", "number", "boolean", "null"] };
+  for (const [val, expectedRendered] of [
+    [null, "null"],
+    ["", "&quot;&quot;"],
+    [0, "0"],
+    [false, "false"],
+    ["null", "&quot;null&quot;"],
+  ]) {
+    const t = {
+      id: `t_sc_${String(val)}`,
+      to_agent_id: "ai-1",
+      state: "completed",
+      params: { receipt_schema: schemaDef },
+      receipt: { data: val },
+    };
+    const ext = extractStructuredReceiptVM(t);
+    assert.equal(ext?.hasData, true, `Schema 标量根 ${JSON.stringify(val)} 不得判空`);
+    assert.equal(ext?.data, val);
+    assert.equal(evaluateReceiptQualityVM(t), "verified");
+    const vm = buildThreadViewModel({ context_id: `ctx_${t.id}`, title: "标量根", tasks: [t] }, { agentMap });
+    const html = renderThreadDetailView(vm, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+    assert.ok(html.includes(`<pre class="code-box tr-structured-pre">${expectedRendered}</pre>`), `Schema 根 ${JSON.stringify(val)} 渲染异常`);
+    const rawHtml = renderThreadDetailView(vm, { rawLogMode: true, agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+    assert.ok(rawHtml.includes("原始返回数据（已脱敏）") && rawHtml.includes(`<pre class="code-box tr-raw-pre">${expectedRendered}</pre>`));
+  }
+  const sameNameKeyTask = {
+    id: "t_sc_same_key",
+    to_agent_id: "ai-1",
+    state: "completed",
+    params: { receipt_schema: { type: "object", properties: { worker_key: { type: "string" } } } },
+    receipt: { data: { worker_key: "biz" } },
+  };
+  assert.deepEqual(extractStructuredReceiptVM(sameNameKeyTask), { hasData: true, data: { worker_key: "biz" } });
+  assert.equal(extractStructuredReceiptVM({ id: "t_sc_eobj", state: "completed", params: { receipt_schema: schemaDef }, receipt: { data: {} } }), null);
+  assert.equal(extractStructuredReceiptVM({ id: "t_sc_earr", state: "completed", params: { receipt_schema: schemaDef }, receipt: { data: [] } }), null);
+
+  // 10) 仅合法 transfer（decisions/files/commands/conclusions）-> 不误判空回执，Depth 1 直出「返回数据」，Depth 3 完整展示
+  for (const field of ["decisions", "files", "commands", "conclusions"]) {
+    assert.equal(hasMeaningfulTransfer({ [field]: ["entry"] }), true);
+    assert.equal(hasMeaningfulTransfer({ [field]: ["   "] }), false);
+  }
+  const transferOnlyTask = {
+    id: "t_transfer_only",
+    to_agent_id: "ai-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: { transfer: { decisions: ["保留零依赖架构"], files: ["src/web/thread-view-model.js"] } },
+  };
+  assert.equal(evaluateReceiptQualityVM(transferOnlyTask), "verified");
+  const vmTr = buildThreadViewModel({ context_id: "ctx_tr", title: "仅交接摘要", tasks: [transferOnlyTask] }, { agentMap });
+  assert.equal(vmTr.resultSection.mode, "direct_reply");
+  const trHtml = renderThreadDetailView(vmTr, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(trHtml.includes("返回数据") && trHtml.includes("保留零依赖架构"));
+  const trRawHtml = renderThreadDetailView(vmTr, { rawLogMode: true, agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(trRawHtml.includes("交接摘要数据（已脱敏）") && trRawHtml.includes("保留零依赖架构"));
+
+  // 11) fanout_opinions 失败成员不渲染 structuredResult，纯数据成员独立直出「返回数据」
+  const fanoutFail = {
+    id: "t_fo_fail",
+    to_agent_id: "ai-1",
+    state: "failed",
+    created_at: 1000,
+    completed_at: 2000,
+    error_message: "boom",
+    receipt: { data: { leak_should_hide: "SECRET_FAILED_VAL" } },
+  };
+  const fanoutData = {
+    id: "t_fo_data",
+    to_agent_id: "ai-2",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2100,
+    receipt: { data: { score: 88, ok: true } },
+  };
+  assert.equal(projectReceiptReading(fanoutFail).structuredResult, null, "失败态阅读投影必须置空 structuredResult");
+  const vmFan = buildThreadViewModel({ context_id: "ctx_fo", title: "并行对照", tasks: [fanoutFail, fanoutData] }, { agentMap });
+  assert.equal(vmFan.resultSection.mode, "fanout_opinions");
+  const foHtml = renderThreadDetailView(vmFan, { agentMap, expandedNodeIds: new Set(["t_fo_fail", "t_fo_data"]), expandedChainIds: new Set() });
+  assert.ok(!foHtml.includes("SECRET_FAILED_VAL"), "失败成员严禁在正面视图渲染 structuredResult");
+  assert.ok(foHtml.includes("返回数据") && foHtml.includes("88"));
+
+  // 12) 历史简单 JSON workflowRun.final_summary 兼容
+  const wfEchoData = { result: "done", notify: { title: "周报完成", body: "已生成本周摘要" } };
+  const wfEchoTask = {
+    id: "t_wf_echo",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: { text: JSON.stringify(wfEchoData, null, 2), data: wfEchoData },
+  };
+  const vmWfEcho = buildThreadViewModel({
+    context_id: "ctx_wf_echo",
+    title: "历史流程回声",
+    workflow_run: {
+      id: "wf_echo_1",
+      playbook_name: "周报",
+      status: "completed",
+      final_summary: JSON.stringify(wfEchoData, null, 2),
+      steps: [{ name: "生成" }],
+      step_states: [{ status: "completed", task_ids: ["t_wf_echo"] }],
+    },
+    tasks: [wfEchoTask],
+  }, { agentMap });
+  assert.equal(vmWfEcho.resultSection.fullText, "周报完成\n已生成本周摘要");
+  assert.equal(vmWfEcho.resultSection.fullTextSourceTaskId, "t_wf_echo");
+
+  // 13) 非末步纯数据节点 -> Depth 2 正文区直接展开「返回数据」
+  const vmMidPure = buildThreadViewModel({
+    context_id: "ctx_mid_pure",
+    title: "多步中间纯数据",
+    workflow_run: {
+      id: "wf_mid_1",
+      playbook_name: "多步流",
+      status: "completed",
+      steps: [{ name: "拉数" }, { name: "总结" }],
+      step_states: [
+        { status: "completed", task_ids: ["tm_1"] },
+        { status: "completed", task_ids: ["tm_2"] },
+      ],
+    },
+    tasks: [
+      { id: "tm_1", to_agent_id: "script-1", state: "completed", created_at: 1000, completed_at: 1500, receipt: { data: { fetched: 123 } } },
+      { id: "tm_2", to_agent_id: "ai-1", state: "completed", created_at: 1600, completed_at: 2000, receipt: { text: "总结完成。" } },
+    ],
+  }, { agentMap });
+  const midHtml = renderThreadDetailView(vmMidPure, { agentMap, expandedNodeIds: new Set(["tm_1"]), expandedChainIds: new Set() });
+  const midDetail = midHtml.slice(midHtml.indexOf('data-node-detail="tm_1"'));
+  assert.ok(midDetail.includes('class="tr-structured-box"') && midDetail.includes("返回数据") && midDetail.includes("123"));
+
+  // 14) 英文模式（en）零中文泄漏
+  setLocale("en");
+  try {
+    const hanRe = /[\u3400-\u9fff]/;
+    const enAgentMap = new Map([["s1", { id: "s1", name: "Script", role: "worker", online: true }]]);
+    const enVmPure = buildThreadViewModel({
+      context_id: "ctx_en_p1",
+      title: "Pure JSON Run",
+      tasks: [{
+        id: "ten_1",
+        to_agent_id: "s1",
+        state: "completed",
+        created_at: 1000,
+        completed_at: 2000,
+        receipt: { data: { ok: true, count: 4 }, transfer: { decisions: ["keep zero deps"] } },
+      }],
+    }, { agentMap: enAgentMap });
+    const enHtml = renderThreadDetailView(enVmPure, { agentMap: enAgentMap, expandedNodeIds: new Set(["ten_1"]), expandedChainIds: new Set() });
+    const enRaw = renderThreadDetailView(enVmPure, { rawLogMode: true, agentMap: enAgentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+    const enVmMixed = buildThreadViewModel({
+      context_id: "ctx_en_p2",
+      title: "Mixed Run",
+      tasks: [{
+        id: "ten_2",
+        to_agent_id: "s1",
+        state: "completed",
+        created_at: 1000,
+        completed_at: 2000,
+        receipt: { text: "All checks passed.", data: { ok: true } },
+      }],
+    }, { agentMap: enAgentMap });
+    const enMixedHtml = renderThreadDetailView(enVmMixed, { agentMap: enAgentMap, expandedNodeIds: new Set(["ten_2"]), expandedChainIds: new Set() });
+    for (const [label, html] of [["enPure", enHtml], ["enRaw", enRaw], ["enMixed", enMixedHtml]]) {
+      assert.equal(hanRe.test(html), false, `${label} must not leak Chinese: ${JSON.stringify(html.match(/[\u3400-\u9fff]+/g))}`);
+    }
+    assert.ok(enHtml.includes("Returned Data"));
+    assert.ok(enMixedHtml.includes("Raw Data"));
+    assert.ok(enRaw.includes("Raw receipt data (redacted)") && enRaw.includes("Transfer data (redacted)"));
+  } finally {
+    setLocale("zh-CN");
+  }
+});
+
+test("Issue #261 阶段 2: 前后端防漂移对照、Schema 同名键、权威末端、历史复合 final_summary 同源重构与多成员纯数据兜底", () => {
+  const agentMap = new Map([
+    ["script-1", { id: "script-1", name: "打卡脚本", role: "worker", online: true }],
+    ["script-2", { id: "script-2", name: "告警脚本", role: "worker", online: true }],
+    ["ai-1", { id: "ai-1", name: "分析助手", role: "worker", online: true }],
+    ["ai-2", { id: "ai-2", name: "汇总助手", role: "worker", online: true }],
+  ]);
+
+  // 1) 前后端防漂移对照矩阵：projectTaskReadableText vs projectReceiptReading 完全一致
+  const bigObj = { content: "x".repeat(650), flag: true };
+  const bigTrunc240 = JSON.stringify(bigObj).slice(0, 240);
+  const bigTrunc600 = JSON.stringify(bigObj).slice(0, 600);
+  const matrix = [
+    {
+      name: "紧凑 JSON + urgency:none notify",
+      task: {
+        id: "m1", state: "completed",
+        receipt: {
+          text: '{"status":"ok","count":2}',
+          summary: '{"status":"ok"}',
+          data: { status: "ok", count: 2, worker_key: "checkin", worker_kind: "script", notify: { urgency: "none", title: "非工作日", body: "今日无需打卡" } },
+        },
+      },
+    },
+    {
+      name: "pretty JSON + 键序不同 + 可读 summary",
+      task: {
+        id: "m2", state: "completed",
+        receipt: {
+          text: '{\n  "b": 2,\n  "a": 1\n}',
+          summary: "[已完成] 巡检无异常",
+          data: { a: 1, b: 2 },
+        },
+      },
+    },
+    {
+      name: "240 字截断 JSON summary",
+      task: {
+        id: "m3", state: "completed",
+        receipt: {
+          text: JSON.stringify(bigObj),
+          summary: bigTrunc240,
+          data: bigObj,
+        },
+      },
+    },
+    {
+      name: "600 字截断 JSON summary",
+      task: {
+        id: "m4", state: "completed",
+        receipt: {
+          text: JSON.stringify(bigObj),
+          summary: bigTrunc600,
+          data: bigObj,
+        },
+      },
+    },
+    {
+      name: "notify 仅 title",
+      task: {
+        id: "m5", state: "completed",
+        receipt: {
+          text: '{"ok":true}',
+          data: { ok: true, notify: { title: "仅标题" } },
+        },
+      },
+    },
+    {
+      name: "notify 仅 body",
+      task: {
+        id: "m6", state: "completed",
+        receipt: {
+          text: '{"ok":true}',
+          data: { ok: true, notify: { body: "仅正文" } },
+        },
+      },
+    },
+    {
+      name: "notify 重复 title/body",
+      task: {
+        id: "m7", state: "completed",
+        receipt: {
+          text: '{"ok":true}',
+          data: { ok: true, notify: { title: "日报", body: "日报：今日完成" } },
+        },
+      },
+    },
+    {
+      name: "普通 markdown 链接 summary 不误判为 JSON",
+      task: {
+        id: "m8", state: "completed",
+        receipt: {
+          text: '{"ok":true}',
+          summary: "[查看报告](https://example.com/report)",
+          data: { ok: true },
+        },
+      },
+    },
+    {
+      name: "占位符 summary 过滤",
+      task: {
+        id: "m9", state: "completed",
+        receipt: {
+          text: '{"ok":true}',
+          summary: "(执行完成，无输出文本)",
+          data: { ok: true },
+        },
+      },
+    },
+    {
+      name: "普通 AI 回复含 JSON 代码块不是回声",
+      task: {
+        id: "m10", state: "completed",
+        receipt: {
+          text: '```json\n{"ok":true}\n```',
+          data: { ok: true },
+        },
+      },
+    },
+    {
+      name: "Schema 标量根",
+      task: {
+        id: "m11", state: "completed",
+        params: { receipt_schema: { type: "number" } },
+        receipt: { text: "42", data: 42 },
+      },
+    },
+    {
+      name: "Schema 同名键 worker_key（正方向：精确回声）",
+      task: {
+        id: "m12", state: "completed",
+        params: { receipt_schema: { type: "object", properties: { worker_key: { type: "string" } } } },
+        receipt: { text: '{"worker_key":"biz"}', data: { worker_key: "biz" } },
+      },
+    },
+    {
+      name: "Schema 同名键 worker_key（反方向：text 缺同名业务键不得误判回声）",
+      task: {
+        id: "m12b", state: "completed",
+        params: { receipt_schema: { type: "object", properties: { worker_key: { type: "string" }, notify: { type: "object" } } } },
+        receipt: { text: '{"notify":{"title":"OK"}}', data: { worker_key: "biz", notify: { title: "OK" } } },
+      },
+    },
+    {
+      name: "仅有 data.notify 且无 receipt.text",
+      task: {
+        id: "m14", state: "completed",
+        receipt: { text: "", data: { notify: { title: "完成", body: "无 text 也有正文" } } },
+      },
+    },
+    {
+      name: "__proto__ 自有业务键保真与回声判定",
+      task: {
+        id: "m15", state: "completed",
+        receipt: { text: '{"__proto__":42}', data: JSON.parse('{"__proto__":42}') },
+      },
+    },
+    {
+      name: "失败任务统一空投影",
+      task: {
+        id: "m13", state: "failed",
+        receipt: { text: "忽略", data: { a: 1 } },
+      },
+    },
+  ];
+  for (const item of matrix) {
+    const be = projectTaskReadableText(item.task);
+    const fe = projectReceiptReading(item.task);
+    assert.equal(be.text, fe.body, `drift text on [${item.name}]`);
+    assert.equal(be.source, fe.bodySource, `drift source on [${item.name}]`);
+    assert.equal(be.isJsonEcho, fe.isJsonEcho, `drift isJsonEcho on [${item.name}]`);
+  }
+  assert.equal(isReceiptJsonEchoBackend('{"ok":true}', { ok: true }), isReceiptJsonEcho('{"ok":true}', { ok: true }));
+  assert.deepEqual(
+    selectReadableReceiptSummary({ data: { notify: { urgency: "none", title: "T", body: "B" } } }),
+    selectReadableSummary({ data: { notify: { urgency: "none", title: "T", body: "B" } } })
+  );
+
+  // 2) Schema 同名键 { worker_key: "biz" } 在后端 evaluateReceiptQuality 不被误判 empty
+  assert.equal(
+    evaluateReceiptQuality({
+      state: "completed",
+      params: { receipt_schema: { type: "object", properties: { worker_key: { type: "string" } } } },
+      receipt: { data: { worker_key: "biz" } },
+    }),
+    "verified"
+  );
+  // 无 Schema 时仍视作纯运行元键 -> empty（保证原有质检口径稳定）
+  assert.equal(
+    evaluateReceiptQuality({
+      state: "completed",
+      receipt: { data: { worker_key: "t3", actual_model: "m" } },
+    }),
+    "empty"
+  );
+
+  // 3) 权威末端步骤与 task_ids（早退跳过 / 多末端 DAG / 缺 key 线性）
+  const earlyStopRun = {
+    steps: [{ key: "s1", name: "检查" }, { key: "s2", name: "续签" }],
+    step_states: [
+      { status: "completed", task_ids: ["t_s1"] },
+      { status: "skipped", task_ids: [] },
+    ],
+  };
+  assert.deepEqual(resolveWorkflowFinalStepIndices(earlyStopRun), [0]);
+  assert.deepEqual(resolveWorkflowFinalTaskIds(earlyStopRun), ["t_s1"]);
+
+  const multiSinkDag = {
+    steps: [
+      { key: "root", name: "拉数", depends_on: [] },
+      { key: "b1", name: "分支A", depends_on: ["root"] },
+      { key: "b2", name: "分支B", depends_on: ["root"] },
+    ],
+    step_states: [
+      { status: "completed", task_ids: ["t_root"] },
+      { status: "completed", task_ids: ["t_b1", "t_b1"] },
+      { status: "completed", task_ids: ["t_b2"] },
+    ],
+  };
+  assert.deepEqual(resolveWorkflowFinalStepIndices(multiSinkDag), [1, 2]);
+  assert.deepEqual(resolveWorkflowFinalTaskIds(multiSinkDag), ["t_b1", "t_b2"]);
+
+  // 4) 历史复合 final_summary 同源重构 + 跳过注记保留 + 多末端 DAG + 独立 final_summary 不吞末步
+  const echoDataA = { ok: true, msg: "done", notify: { urgency: "none", title: "打卡", body: "今日已打卡" } };
+  const echoTextA = JSON.stringify(echoDataA, null, 2);
+  const echoTaskA = {
+    id: "ta_echo",
+    run_id: "wf_hist",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 1500,
+    receipt: {
+      text: echoTextA,
+      data: echoDataA,
+    },
+  };
+  const proseTaskB = {
+    id: "tb_prose",
+    run_id: "wf_hist",
+    to_agent_id: "ai-1",
+    state: "completed",
+    created_at: 1100,
+    completed_at: 1600,
+    receipt: { text: "风险评估：一切正常。" },
+  };
+  const histCompositeSummary =
+    `### 来自「旧名脚本」(script-1) 的结果\n${echoTextA}\n\n` +
+    '### 来自「分析助手」(ai-1) 的结果\n风险评估：一切正常。\n\n' +
+    "> 注：本步存在跳过未完成的节点（告警脚本 (script-2)）。";
+  const vmHist = buildThreadViewModel({
+    context_id: "ctx_hist_comp",
+    title: "历史复合",
+    workflow_run: {
+      id: "wf_hist",
+      playbook_name: "早间巡检",
+      status: "completed",
+      final_summary: histCompositeSummary,
+      steps: [{ key: "s1", name: "并行检查" }],
+      step_states: [
+        {
+          status: "completed",
+          task_ids: ["ta_echo", "tb_prose"],
+          skipped_failed: [{ agent_id: "script-2", name: "告警脚本" }],
+        },
+      ],
+    },
+    tasks: [echoTaskA, proseTaskB],
+  }, { agentMap });
+  assert.ok(vmHist.resultSection.fullText.includes("打卡\n今日已打卡"), "应将同源 JSON 回声重构为 notify 人话");
+  assert.ok(vmHist.resultSection.fullText.includes("风险评估：一切正常。"), "应保留同伴正常正文");
+  assert.ok(vmHist.resultSection.fullText.includes("告警脚本 (script-2)"), "应原样保留跳过节点注记");
+  assert.ok(!vmHist.resultSection.fullText.includes('"msg": "done"'), "不得继续泄露裸 JSON 回声");
+  assert.equal(vmHist.resultSection.fullTextSourceTaskId, "");
+
+  // 4B) 多末端 DAG 历史复合 final_summary（### 步骤名）同源重构
+  const multiSinkHistSummary = `### 分支A\n${echoTextA}\n\n### 分支B\n风险评估：一切正常。`;
+  const vmMultiSinkHist = buildThreadViewModel({
+    context_id: "ctx_hist_dag",
+    title: "多末端历史复合",
+    workflow_run: {
+      id: "wf_hist_dag",
+      playbook_name: "DAG 巡检",
+      status: "completed",
+      final_summary: multiSinkHistSummary,
+      steps: [
+        { key: "root", name: "拉数", depends_on: [] },
+        { key: "b1", name: "分支A", depends_on: ["root"] },
+        { key: "b2", name: "分支B", depends_on: ["root"] },
+      ],
+      step_states: [
+        { status: "completed", task_ids: ["t_root"] },
+        { status: "completed", task_ids: ["ta_echo"] },
+        { status: "completed", task_ids: ["tb_prose"] },
+      ],
+    },
+    tasks: [
+      { id: "t_root", run_id: "wf_hist_dag", to_agent_id: "ai-2", state: "completed", created_at: 900, completed_at: 950, receipt: { text: "根完成" } },
+      echoTaskA,
+      proseTaskB,
+    ],
+  }, { agentMap });
+  assert.equal(vmMultiSinkHist.resultSection.fullText, "### 分支A\n打卡\n今日已打卡\n\n### 分支B\n风险评估：一切正常。");
+  assert.equal(vmMultiSinkHist.resultSection.fullTextSourceTaskId, "");
+
+  // 独立 final_summary 即使末步是 JSON 回声也绝不可被改写或吞掉末步
+  const vmIndep = buildThreadViewModel({
+    context_id: "ctx_indep_echo",
+    title: "独立汇总",
+    workflow_run: {
+      id: "wf_indep",
+      playbook_name: "报告流",
+      status: "completed",
+      final_summary: "INDEPENDENT_HANDWRITTEN_SUMMARY",
+      steps: [{ key: "s1", name: "检查" }],
+      step_states: [{ status: "completed", task_ids: ["ta_echo"] }],
+    },
+    tasks: [echoTaskA],
+  }, { agentMap });
+  assert.equal(vmIndep.resultSection.fullText, "INDEPENDENT_HANDWRITTEN_SUMMARY");
+  assert.equal(vmIndep.resultSection.fullTextSourceTaskId, "");
+
+  // 5) 多末端 / 末步多成员纯数据兜底 + topPresented.structuredTaskIds 精确按 taskId 对应
+  const pureA = {
+    id: "tp_a",
+    run_id: "wf_pure",
+    to_agent_id: "script-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 1500,
+    receipt: { data: { metricA: 101 } },
+  };
+  const pureB = {
+    id: "tp_b",
+    run_id: "wf_pure",
+    to_agent_id: "script-2",
+    state: "completed",
+    created_at: 1100,
+    completed_at: 1600,
+    receipt: { data: { metricB: 202 } },
+  };
+  const vmAllPure = buildThreadViewModel({
+    context_id: "ctx_all_pure",
+    title: "全部纯数据",
+    workflow_run: {
+      id: "wf_pure",
+      playbook_name: "采集流",
+      status: "completed",
+      final_task_ids: ["tp_a", "tp_b"],
+      steps: [{ key: "s1", name: "采集" }],
+      step_states: [{ status: "completed", task_ids: ["tp_a", "tp_b"] }],
+    },
+    tasks: [pureA, pureB],
+  }, { agentMap });
+  assert.equal(vmAllPure.resultSection.mode, "orchestrated_final");
+  assert.ok(vmAllPure.topPresented.structuredTaskIds.has("tp_a"));
+  assert.ok(vmAllPure.topPresented.structuredTaskIds.has("tp_b"));
+  const allPureHtml = renderThreadDetailView(vmAllPure, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(allPureHtml.includes("101") && allPureHtml.includes("202"), "顶部结果区必须同时展示两个末端纯数据回执");
+
+  const vmMixedSink = buildThreadViewModel({
+    context_id: "ctx_mixed_sink",
+    title: "混杂纯数据与正文",
+    workflow_run: {
+      id: "wf_mix",
+      playbook_name: "混合流",
+      status: "completed",
+      final_task_ids: ["tp_a", "tb_prose"],
+      steps: [{ key: "s1", name: "执行" }],
+      step_states: [{ status: "completed", task_ids: ["tp_a", "tb_prose"] }],
+    },
+    tasks: [pureA, proseTaskB],
+  }, { agentMap });
+  assert.equal(vmMixedSink.topPresented.structuredTaskIds.has("tp_a"), true);
+  assert.equal(vmMixedSink.topPresented.structuredTaskIds.has("tb_prose"), false);
+  const mixedSinkHtml = renderThreadDetailView(vmMixedSink, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(mixedSinkHtml.includes("风险评估：一切正常。") && mixedSinkHtml.includes("101"));
+
+  // 6) 分页切片尚未加载末端任务时保守保留 final_summary，且不误报空回执，不跨 workflow 错选
+  const vmUnloaded = buildThreadViewModel({
+    context_id: "ctx_unloaded",
+    title: "分页未加载",
+    workflow_run: {
+      id: "wf_unloaded",
+      playbook_name: "长流",
+      status: "completed",
+      final_task_ids: ["missing_final"],
+      final_summary: "已加载摘要保留",
+      steps: [{ key: "s1", name: "第1步" }, { key: "s2", name: "第2步" }],
+      step_states: [
+        { status: "completed", task_ids: ["other_wf_task"] },
+        { status: "completed", task_ids: ["missing_final"] },
+      ],
+    },
+    tasks: [
+      { id: "other_wf_task", run_id: "wf_other", to_agent_id: "ai-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { text: "不应错选的任务" } },
+    ],
+  }, { agentMap });
+  assert.equal(vmUnloaded.resultSection.mode, "orchestrated_final");
+  assert.equal(vmUnloaded.resultSection.fullText, "已加载摘要保留");
+  assert.ok(!vmUnloaded.resultSection.fullText.includes("不应错选的任务"));
+
+  const vmUnloadedNoSum = buildThreadViewModel({
+    context_id: "ctx_unloaded_empty",
+    title: "分页未加载无摘要",
+    workflow_run: {
+      id: "wf_unloaded_2",
+      playbook_name: "长流",
+      status: "completed",
+      final_task_ids: ["missing_final_2"],
+      final_summary: "",
+      steps: [{ key: "s1", name: "第1步" }],
+      step_states: [{ status: "completed", task_ids: ["missing_final_2"] }],
+    },
+    tasks: [],
+  }, { agentMap });
+  assert.notEqual(vmUnloadedNoSum.resultSection.mode, "empty_receipt", "未加载末端任务不得误报空回执");
+});
+
+test("Issue #261 红队对抗回归：混合末端去重、三方 SQL 一致性、Schema 同名键、__proto__ 与长 4 空格 JSON/含」成员名", () => {
+  // === P1-3：Schema 同名业务字段正反方向 ===
+  const schemaWithMeta = { type: "object", properties: { worker_key: { type: "string" }, notify: { type: "object" } } };
+  assert.equal(
+    isReceiptJsonEchoBackend('{"notify":{"title":"OK"}}', { worker_key: "biz", notify: { title: "OK" } }, { hasDeclaredSchema: true }),
+    false,
+    "声明 Schema 时不得剥离 worker_key 后误判回声"
+  );
+  assert.equal(
+    isReceiptJsonEcho('{"notify":{"title":"OK"}}', { worker_key: "biz", notify: { title: "OK" } }, { hasDeclaredSchema: true }),
+    false
+  );
+  assert.equal(
+    isReceiptJsonEchoBackend('{"worker_key":"biz"}', { worker_key: "biz" }, { hasDeclaredSchema: true }),
+    true,
+    "声明 Schema 时仅含 worker_key 的同源 JSON 应判为回声"
+  );
+  assert.equal(
+    isReceiptJsonEcho('{"worker_key":"biz"}', { worker_key: "biz" }, { hasDeclaredSchema: true }),
+    true
+  );
+  const reverseTask = {
+    id: "t_rev_schema",
+    state: "completed",
+    params: { receipt_schema: schemaWithMeta },
+    receipt: { text: '{"notify":{"title":"OK"}}', data: { worker_key: "biz", notify: { title: "OK" } } },
+  };
+  assert.equal(projectTaskReadableText(reverseTask).isJsonEcho, false);
+  assert.equal(projectReceiptReading(reverseTask).isJsonEcho, false);
+
+  // === P2-5：__proto__ 自有业务键保真 ===
+  const protoData = JSON.parse('{"__proto__":42}');
+  const protoTask = {
+    id: "t_proto",
+    state: "completed",
+    receipt: { text: '{"__proto__":42}', data: protoData },
+  };
+  const extractedProto = extractStructuredReceiptVM(protoTask);
+  assert.equal(JSON.stringify(extractedProto), '{"hasData":true,"data":{"__proto__":42}}');
+  assert.equal(projectTaskReadableText(protoTask).isJsonEcho, true);
+  assert.equal(projectReceiptReading(protoTask).isJsonEcho, true);
+
+  // === P1-1 & P2-6 & P2-7：真实 WorkflowService._formatFinalTasksOutput -> buildThreadViewModel -> renderThreadDetailView ===
+  const agentMap = new Map([
+    ["ag_notify", { id: "ag_notify", name: "名字」尾巴", kind: "agent" }],
+    ["ag_json", { id: "ag_json", name: "纯数据脚本", kind: "agent" }],
+    ["ag_only_notify", { id: "ag_only_notify", name: "无正文通知", kind: "agent" }],
+  ]);
+  const wfSvc = new WorkflowService({ getAgent: (id) => agentMap.get(id) || null }, null);
+
+  const notifyData = { notify: { title: "通知已完成", body: "检查全部通过" }, count: 3 };
+  const taskA = {
+    id: "t_mix_a",
+    run_id: "wf_mix_ab",
+    to_agent_id: "ag_notify",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 1200,
+    receipt: { text: JSON.stringify(notifyData), data: notifyData },
+  };
+  const taskB = {
+    id: "t_mix_b",
+    run_id: "wf_mix_ab",
+    to_agent_id: "ag_json",
+    state: "completed",
+    created_at: 1100,
+    completed_at: 1300,
+    receipt: { text: JSON.stringify({ marker: "ONLY_42" }), data: { marker: "ONLY_42" } },
+  };
+
+  // A+B 顺序（含显示名中带 `」`）
+  const summaryAB = wfSvc._formatFinalTasksOutput([taskA, taskB], { maxPerTask: 16000 });
+  assert.ok(summaryAB.includes("来自「名字」尾巴」(ag_notify) 的结果"));
+  const vmAB = buildThreadViewModel({
+    context_id: "ctx_ab",
+    title: "混合 A+B",
+    workflow_run: {
+      id: "wf_mix_ab",
+      playbook_name: "混合流",
+      status: "completed",
+      final_summary: summaryAB,
+      steps: [{ key: "s1", name: "末步" }],
+      step_states: [{ status: "completed", task_ids: ["t_mix_a", "t_mix_b"] }],
+    },
+    tasks: [taskA, taskB],
+  }, { agentMap });
+  assert.ok(vmAB.resultSection.fullText.includes("通知已完成"), "应保留已投影的人话段");
+  assert.equal(vmAB.resultSection.fullText.includes("ONLY_42"), false, "混合重构应剥离纯 JSON 段");
+  assert.equal(vmAB.topPresented.structuredTaskIds.has("t_mix_b"), true, "Depth 2 应跳过已展示结构化数据的 B");
+  const htmlAB = renderThreadDetailView(vmAB, { agentMap, expandedNodeIds: new Set(["t_mix_b"]), expandedChainIds: new Set() });
+  const depth1AB = htmlAB.slice(0, htmlAB.indexOf('data-node-detail="t_mix_b"') > -1 ? htmlAB.indexOf('data-node-detail="t_mix_b"') : htmlAB.length);
+  assert.equal((depth1AB.match(/ONLY_42/g) || []).length, 1, "A+B: ONLY_42 在 Depth 1 必须恰好出现 1 次");
+  assert.equal((htmlAB.match(/ONLY_42/g) || []).length, 1, "A+B: Depth 2 展开 B 后 ONLY_42 仍只出现 1 次");
+
+  // B+A 顺序互换
+  const summaryBA = wfSvc._formatFinalTasksOutput([taskB, taskA], { maxPerTask: 16000 });
+  const vmBA = buildThreadViewModel({
+    context_id: "ctx_ba",
+    title: "混合 B+A",
+    workflow_run: {
+      id: "wf_mix_ba",
+      playbook_name: "混合流",
+      status: "completed",
+      final_summary: summaryBA,
+      steps: [{ key: "s1", name: "末步" }],
+      step_states: [{ status: "completed", task_ids: ["t_mix_b", "t_mix_a"] }],
+    },
+    tasks: [taskB, taskA],
+  }, { agentMap });
+  assert.ok(vmBA.resultSection.fullText.includes("通知已完成"));
+  assert.equal(vmBA.resultSection.fullText.includes("ONLY_42"), false);
+  const htmlBA = renderThreadDetailView(vmBA, { agentMap, expandedNodeIds: new Set(["t_mix_b"]), expandedChainIds: new Set() });
+  assert.equal((htmlBA.match(/ONLY_42/g) || []).length, 1, "B+A: ONLY_42 必须恰好出现 1 次");
+
+  // 多末端 DAG（Step1=A，Step2=B，以及 B 带交付物）
+  const dagSummary = `### 分支通知\n${wfSvc._formatFinalTasksOutput([taskA])}\n\n### 分支数据\n${wfSvc._formatFinalTasksOutput([taskB])}`;
+  const vmDag = buildThreadViewModel({
+    context_id: "ctx_dag_mix",
+    title: "混合 DAG",
+    workflow_run: {
+      id: "wf_dag_mix",
+      playbook_name: "DAG 流",
+      status: "completed",
+      final_summary: dagSummary,
+      steps: [
+        { key: "root", name: "根", depends_on: [] },
+        { key: "s1", name: "分支通知", depends_on: ["root"] },
+        { key: "s2", name: "分支数据", depends_on: ["root"] },
+      ],
+      step_states: [
+        { status: "completed", task_ids: ["t_root"] },
+        { status: "completed", task_ids: ["t_mix_a"] },
+        { status: "completed", task_ids: ["t_mix_b"] },
+      ],
+    },
+    tasks: [
+      { id: "t_root", run_id: "wf_dag_mix", to_agent_id: "ag_notify", state: "completed", created_at: 900, completed_at: 950, receipt: { text: "OK" } },
+      taskA,
+      taskB,
+    ],
+  }, { agentMap });
+  assert.ok(vmDag.resultSection.fullText.includes("通知已完成"));
+  assert.equal(vmDag.resultSection.fullText.includes("ONLY_42"), false);
+  const htmlDag = renderThreadDetailView(vmDag, { agentMap, expandedNodeIds: new Set(["t_mix_b"]), expandedChainIds: new Set() });
+  assert.equal((htmlDag.match(/ONLY_42/g) || []).length, 1, "多末端 DAG: ONLY_42 必须恰好出现 1 次");
+
+  // P2-6：4 空格缩进 18000 字长 JSON 历史截断重构（旧版 _formatTasksOutput 直接截断原 JSON 文本）
+  const long4Data = { marker: "LONG4_OK", items: Array.from({ length: 180 }, (_, i) => ({ idx: i, pad: "v".repeat(60) })) };
+  const long4Text = JSON.stringify(long4Data, null, 4);
+  assert.ok(long4Text.length > 18000, `expected >18000 chars, got ${long4Text.length}`);
+  const taskLong4 = {
+    id: "t_long4",
+    run_id: "wf_long4",
+    to_agent_id: "ag_json",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 1500,
+    receipt: { text: long4Text, summary: "4空格长报告摘要", data: long4Data },
+  };
+  const long4WfSummary = `${long4Text.slice(0, 16000)}\n...(内容较长已节选)`;
+  assert.ok(long4WfSummary.endsWith("\n...(内容较长已节选)"));
+  const vmLong4 = buildThreadViewModel({
+    context_id: "ctx_long4",
+    title: "4空格长JSON",
+    workflow_run: {
+      id: "wf_long4",
+      playbook_name: "长报告流",
+      status: "completed",
+      final_summary: long4WfSummary,
+      steps: [{ key: "s1", name: "生成" }],
+      step_states: [{ status: "completed", task_ids: ["t_long4"] }],
+    },
+    tasks: [taskLong4],
+  }, { agentMap });
+  assert.equal(vmLong4.resultSection.fullText, "4空格长报告摘要");
+  assert.equal(vmLong4.resultSection.fullTextSourceTaskId, "t_long4");
+
+  // P2-7：WorkflowService._formatFinalTaskOutput 覆盖无 receipt.text 仅有 data.notify
+  const onlyNotifyTask = {
+    id: "t_only_notify",
+    to_agent_id: "ag_only_notify",
+    state: "completed",
+    receipt: { text: "", data: { notify: { title: "无正文标题", body: "无正文详情" } } },
+  };
+  assert.equal(wfSvc._formatFinalTaskOutput(onlyNotifyTask), "无正文标题\n无正文详情");
+
+  // === P1-2：真实 SQLite EFFECTIVE_RECEIPT_SQL vs 后端 evaluateReceiptQuality vs 前端 evaluateReceiptQualityVM 三方一致性 ===
+  const tmpDir = makeTmpDir("ah-sql-eq-");
+  const store = new HubStore(path.join(tmpDir, "hub.db"));
+  try {
+    const schemaObj = { type: "object", properties: { worker_key: { type: "string" } } };
+    const cases = [
+      { name: "transfer.decisions", params: null, receipt: { transfer: { decisions: ["采用方案A"] } }, expected: true },
+      { name: "transfer.files", params: null, receipt: { transfer: { files: ["src/a.mjs"] } }, expected: true },
+      { name: "transfer.commands", params: null, receipt: { transfer: { commands: ["npm test"] } }, expected: true },
+      { name: "transfer.conclusions", params: null, receipt: { transfer: { conclusions: ["测试全绿"] } }, expected: true },
+      { name: "schema scalar false", params: { receipt_schema: { type: "boolean" } }, receipt: { data: false }, expected: true },
+      { name: "schema scalar 0", params: { receipt_schema: { type: "number" } }, receipt: { data: 0 }, expected: true },
+      { name: "schema scalar null", params: { receipt_schema: { type: "null" } }, receipt: { data: null }, expected: true },
+      { name: "schema scalar empty string", params: { receipt_schema: { type: "string" } }, receipt: { data: "" }, expected: true },
+      { name: "schema { worker_key: 'biz' }", params: { receipt_schema: schemaObj }, receipt: { data: { worker_key: "biz" } }, expected: true },
+      { name: "schema scalar normal string", params: { receipt_schema: { type: "string" } }, receipt: { data: "正常" }, expected: true },
+      { name: "schema empty object", params: { receipt_schema: schemaObj }, receipt: { data: {} }, expected: false },
+      { name: "schema empty array", params: { receipt_schema: { type: "array" } }, receipt: { data: [] }, expected: false },
+      { name: "no schema meta only", params: null, receipt: { data: { worker_key: "t3", actual_model: "m" } }, expected: false },
+      { name: "transfer.commands blank string", params: null, receipt: { transfer: { commands: [""] } }, expected: false },
+      { name: "transfer.decisions whitespace only", params: null, receipt: { transfer: { decisions: [" \t\r\n "] } }, expected: false },
+      { name: "transfer.files blank string", params: null, receipt: { transfer: { files: [""] } }, expected: false },
+      { name: "transfer.conclusions whitespace only", params: null, receipt: { transfer: { conclusions: ["\n\t"] } }, expected: false },
+      { name: "text whitespace only", params: null, receipt: { text: "\n\t\r\n" }, expected: false },
+      { name: "summary whitespace only", params: null, receipt: { summary: " \t\r\n " }, expected: false },
+      { name: "text fullwidth space only", params: null, receipt: { text: "\u3000" }, expected: false },
+      { name: "summary nbsp only", params: null, receipt: { summary: "\u00a0" }, expected: false },
+      { name: "transfer.commands fullwidth space", params: null, receipt: { transfer: { commands: ["\u3000"] } }, expected: false },
+      { name: "text bom and vertical tab", params: null, receipt: { text: "\ufeff\u000b\u000c\u2028\u2029\u1680\u2000\u200a\u202f\u205f" }, expected: false },
+      { name: "transfer.decisions nbsp and bom", params: null, receipt: { transfer: { decisions: ["\u00a0\ufeff"] } }, expected: false },
+      { name: "data object field fullwidth space", params: null, receipt: { data: { note: "\u3000" } }, expected: false },
+    ];
+    const checkSql = store.db.prepare(
+      `SELECT CASE WHEN (${EFFECTIVE_RECEIPT_SQL}) THEN 1 ELSE 0 END AS ok FROM tasks WHERE id = ?`
+    );
+    const now = Date.now();
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i];
+      const id = `t_eq_${i}`;
+      store.db.prepare(
+        "INSERT INTO tasks (id, context_id, from_node, to_agent_id, title, input_text, state, params_json, receipt_json, created_at, updated_at) VALUES (?, ?, 'owner', 'a1', ?, '', 'completed', ?, ?, ?, ?)"
+      ).run(id, `ctx_eq_${i}`, c.name, JSON.stringify(c.params || {}), JSON.stringify(c.receipt), now, now);
+      const sqlOk = Boolean(checkSql.get(id)?.ok);
+      const taskObj = { id, state: "completed", ...(c.params ? { params: c.params } : {}), receipt: c.receipt };
+      const beOk = evaluateReceiptQuality(taskObj) !== "empty";
+      const feOk = evaluateReceiptQualityVM(taskObj) !== "empty";
+      assert.equal(sqlOk, c.expected, `SQL mismatch on [${c.name}]`);
+      assert.equal(beOk, c.expected, `Backend mismatch on [${c.name}]`);
+      assert.equal(feOk, c.expected, `Frontend mismatch on [${c.name}]`);
+    }
+    // 畸形 JSON / 非对象根不抛 malformed JSON，且正常计空
+    const malformedCases = [
+      { id: "t_mal_1", params: "{", receipt: "{}" },
+      { id: "t_mal_2", params: "{", receipt: '{"data":{"worker_key":"biz"}}' },
+      { id: "t_mal_3", params: "[]", receipt: "[]" },
+      { id: "t_mal_4", params: "{}", receipt: "{" },
+    ];
+    for (const c of malformedCases) {
+      store.db.prepare(
+        "INSERT INTO tasks (id, context_id, from_node, to_agent_id, title, input_text, state, params_json, receipt_json, created_at, updated_at) VALUES (?, ?, 'owner', 'a1', ?, '', 'completed', ?, ?, ?, ?)"
+      ).run(c.id, `ctx_${c.id}`, c.id, c.params, c.receipt, now, now);
+      assert.equal(Boolean(checkSql.get(c.id)?.ok), false, `Malformed/non-object case [${c.id}] should count as empty`);
+    }
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

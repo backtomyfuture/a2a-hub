@@ -9,6 +9,7 @@ import {
   explainFailureVM,
   getAttachmentDedupKey,
   getWorkflowDisplayName,
+  hasMeaningfulTransfer,
   redactSensitiveDisplayText,
   resolveTaskFailureInfo,
 } from "../thread-view-model.js";
@@ -64,13 +65,15 @@ function renderRedactedEvidenceFold(rawEvidence, { label = "", foldKey = "" } = 
 }
 
 function formatStructuredJsonPreview(value, { redact = false, maxChars = 4000 } = {}) {
-  if (value === undefined || value === null) return "";
+  if (value === undefined) return "";
   let text = "";
   try {
-    text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    // 标量统一走 JSON.stringify，确保字符串根保留引号且 "" 渲染为 "" 不被吞掉。
+    text = JSON.stringify(value, null, 2);
   } catch {
     text = String(value);
   }
+  if (text === undefined) return "";
   if (redact) text = redactSensitiveDisplayText(text);
   if (text.length > maxChars) {
     return `${text.slice(0, maxChars)}\n${tr("…（内容较长已截断，完整内容请查看原始执行日志）", "… (truncated; see raw execution log for full output)")}`;
@@ -80,12 +83,17 @@ function formatStructuredJsonPreview(value, { redact = false, maxChars = 4000 } 
 
 function renderStructuredResultBox(structuredResult, { open = false, label = "", redact = false, foldKey = "" } = {}) {
   if (!structuredResult || typeof structuredResult !== "object") return "";
-  const previewText = formatStructuredJsonPreview(
-    structuredResult.data !== undefined && !structuredResult.transfer ? structuredResult.data : structuredResult,
-    { redact }
-  );
+  const hasData = Boolean(structuredResult.hasData) || structuredResult.data !== undefined;
+  const hasTransfer = Boolean(structuredResult.transfer);
+  if (!hasData && !hasTransfer) return "";
+  const payload = hasData && hasTransfer
+    ? { data: structuredResult.data, transfer: structuredResult.transfer }
+    : hasData
+      ? structuredResult.data
+      : structuredResult.transfer;
+  const previewText = formatStructuredJsonPreview(payload, { redact });
   if (!previewText) return "";
-  const effectiveLabel = label || tr("结构化结果", "Structured Result");
+  const effectiveLabel = label || (open ? tr("返回数据", "Returned Data") : tr("原始数据", "Raw Data"));
   if (open) {
     return `
       <div class="tr-structured-box">
@@ -423,7 +431,7 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
             ${
               isEmpty
                 ? `<div class="tr-failure-box is-warn">
-                    <div class="tr-failure-summary">${tr("成员标记完成，但未返回正文、附件或结构化结果。", "Marked completed, but returned no text, attachments, or structured output.")}</div>
+                    <div class="tr-failure-summary">${tr("成员标记完成，但未返回正文、附件或返回数据。", "Marked completed, but returned no text, attachments, or returned data.")}</div>
                     <div class="tr-failure-suggestion">${tr("可先核对记录确认是否有遗漏输出，再决定是否重试。", "Review the execution log for missing output before deciding whether to retry.")}</div>
                   </div>`
                 : `<div class="tr-failure-box${isCapBlocked ? " is-warn" : ""}">
@@ -663,7 +671,7 @@ function renderResultSection(vm, ctx = {}) {
         <div class="tr-section-head">
           <span class="tr-section-title">${en ? `Needs Verification · ${escapeHtml(res.authorName)}` : `结果待核实 · ${escapeHtml(res.authorName)}`}</span>
         </div>
-        <div class="tr-result-hint">${tr("未收到有效交付内容（空回执）：成员标记为已完成，但未返回正文、附件或结构化结果。", "No deliverable received (empty receipt): marked completed without text, attachments, or structured output.")}</div>
+        <div class="tr-result-hint">${tr("未收到有效交付内容（空回执）：成员标记为已完成，但未返回正文、附件或返回数据。", "No deliverable received (empty receipt): marked completed without text, attachments, or returned data.")}</div>
         ${res.limitationNotice ? `<div class="tr-limitation-notice">${escapeHtml(res.limitationNotice)}</div>` : ""}
       </section>
     `;
@@ -678,6 +686,8 @@ function renderResultSection(vm, ctx = {}) {
     const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
     const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
     const hasStructured = Boolean(res.structuredResult);
+    const additionalStructured = Array.isArray(res.additionalStructuredResults) ? res.additionalStructuredResults : [];
+    const showDepth1Structured = !shownText && !hasDelivs && !hasExtraAttachments && hasStructured;
     return `
       <section class="tr-section tr-result-section" data-result-section>
         <div class="tr-section-head">
@@ -691,15 +701,30 @@ function renderResultSection(vm, ctx = {}) {
         ${
           shownText
             ? `<div class="tr-result-body md-content">${renderReadingBody(shownText, !isExpanded && res.isLong)}</div>`
-            : `<div class="tr-result-hint muted">${
-                hasDelivs || hasExtraAttachments || hasStructured
-                  ? tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")
-                  : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
-              }</div>`
+            : showDepth1Structured || additionalStructured.length
+              ? ""
+              : res.limitationNotice
+                ? ""
+                : `<div class="tr-result-hint muted">${
+                    hasDelivs || hasExtraAttachments
+                      ? tr("未附带正文，已返回交付附件。", "No body text; attachments returned.")
+                      : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
+                  }</div>`
         }
         ${hasDelivs ? renderDeliverablesChips(res.deliverables, { scopeKey: linkScopeKey, linksExpanded }) : ""}
         ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
-        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments, foldKey: `structured:${replyKey}` }) : ""}
+        ${showDepth1Structured ? renderStructuredResultBox(res.structuredResult, { open: true, label: tr("返回数据", "Returned Data"), foldKey: `structured:${replyKey}` }) : ""}
+        ${additionalStructured
+          .map((extra) =>
+            renderStructuredResultBox(extra.structuredResult, {
+              open: true,
+              label: extra.agentName
+                ? (en ? `${extra.agentName} · Returned Data` : `${extra.agentName} · 返回数据`)
+                : tr("返回数据", "Returned Data"),
+              foldKey: `structured:result:${extra.taskId}`,
+            })
+          )
+          .join("")}
         ${res.limitationNotice ? `<div class="tr-limitation-notice">${escapeHtml(res.limitationNotice)}</div>` : ""}
       </section>
     `;
@@ -727,7 +752,8 @@ function renderResultSection(vm, ctx = {}) {
               const shownOpText = !opExpanded && op.isLong ? op.previewText : op.text;
               const hasDelivs = Array.isArray(op.deliverables) && op.deliverables.length > 0;
               const hasAtts = Array.isArray(op.resultAttachments) && op.resultAttachments.length > 0;
-              const hasStructured = Boolean(op.structuredResult);
+              const hasStructured = !isFailed && Boolean(op.structuredResult);
+              const showDepth1Structured = !isFailed && !shownOpText && !hasDelivs && !hasAtts && hasStructured;
               let bodyHtml = "";
               if (isFailed) {
                 const fInfo = op.failureInfo || explainFailureVM("", { state: op.state });
@@ -740,8 +766,10 @@ function renderResultSection(vm, ctx = {}) {
                 `;
               } else if (shownOpText) {
                 bodyHtml = `<div class="tr-opinion-body md-content">${renderReadingBody(shownOpText, !opExpanded && op.isLong)}</div>`;
-              } else if (hasDelivs || hasAtts || hasStructured) {
-                bodyHtml = `<div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div>`;
+              } else if (hasDelivs || hasAtts) {
+                bodyHtml = `<div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件。", "No body text; attachments returned.")}</div>`;
+              } else if (showDepth1Structured) {
+                bodyHtml = "";
               } else {
                 bodyHtml = `<div class="tr-result-hint muted">${tr("未收到有效交付内容", "No deliverable received")}</div>`;
               }
@@ -760,7 +788,7 @@ function renderResultSection(vm, ctx = {}) {
                   ${bodyHtml}
                   ${hasDelivs ? renderDeliverablesChips(op.deliverables, { scopeKey: opLinkKey, linksExpanded: opLinksExpanded }) : ""}
                   ${hasAtts ? renderAttachmentsBar(op.resultAttachments) : ""}
-                  ${hasStructured ? renderStructuredResultBox(op.structuredResult, { open: !op.text && !hasDelivs && !hasAtts, foldKey: `structured:${opReplyKey}` }) : ""}
+                  ${showDepth1Structured ? renderStructuredResultBox(op.structuredResult, { open: true, label: tr("返回数据", "Returned Data"), foldKey: `structured:${opReplyKey}` }) : ""}
                 </article>
               `;
             })
@@ -779,6 +807,7 @@ function renderResultSection(vm, ctx = {}) {
     const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
     const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
     const hasStructured = Boolean(res.structuredResult);
+    const showDepth1Structured = !shownText && !hasDelivs && !hasExtraAttachments && hasStructured;
     return `
       <section class="tr-section tr-result-section" data-result-section>
         <div class="tr-section-head">
@@ -792,15 +821,17 @@ function renderResultSection(vm, ctx = {}) {
         ${
           shownText
             ? `<div class="tr-result-body md-content">${renderReadingBody(shownText, !isExpanded && res.isLong)}</div>`
-            : `<div class="tr-result-hint muted">${
-                hasDelivs || hasExtraAttachments || hasStructured
-                  ? tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")
-                  : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
-              }</div>`
+            : showDepth1Structured
+              ? ""
+              : `<div class="tr-result-hint muted">${
+                  hasDelivs || hasExtraAttachments
+                    ? tr("未附带正文，已返回交付附件。", "No body text; attachments returned.")
+                    : tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")
+                }</div>`
         }
         ${hasDelivs ? renderDeliverablesChips(res.deliverables, { scopeKey: linkScopeKey, linksExpanded }) : ""}
         ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
-        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments, foldKey: `structured:${replyKey}` }) : ""}
+        ${showDepth1Structured ? renderStructuredResultBox(res.structuredResult, { open: true, label: tr("返回数据", "Returned Data"), foldKey: `structured:${replyKey}` }) : ""}
       </section>
     `;
   }
@@ -1148,7 +1179,7 @@ function renderNodeDetail(node, ctx = {}) {
 
   const timelineHtml = renderNodeTimelineSection(node, { agentMap, controllerMap, renderActivityItemFn, activityState });
 
-  const receiptBody = String(node.receiptText || node.receiptSummary || "").trim();
+  const receiptBody = String(node.receiptBody ?? "").trim();
   const top = topPresented && typeof topPresented === "object" ? topPresented : null;
   // 按来源逐项去重：仅隐藏顶部已以相同来源/内容实际呈现的项，绝不生成重复折叠全文
   const promptAlreadyShown = Boolean(
@@ -1176,7 +1207,13 @@ function renderNodeDetail(node, ctx = {}) {
     const ref = `${node.taskId}|${k}`;
     return !top.reqAttKeys?.has?.(ref) && !top.attKeys?.has?.(ref);
   });
-  const showStructured = Boolean(node.structuredResult) && !(top?.structuredTaskIds?.has?.(node.taskId));
+  const isFailedNode = node.state === "failed" || node.state === "rejected";
+  const showStructured = !isFailedNode && Boolean(node.structuredResult) && !(top?.structuredTaskIds?.has?.(node.taskId));
+  const hasAnyNodeBodyText = Boolean(receiptBody);
+  const hasAnyNodeFilesOrLinks = Boolean(node.deliverables.length || node.businessAttachments.length);
+  // 非末步纯数据节点在正文区直接展开「返回数据」；其余未上浮数据统一收进底部 .tr-detail-subfolds 折叠为「原始数据」。
+  const showStructuredOpen = showStructured && !hasAnyNodeBodyText && !hasAnyNodeFilesOrLinks;
+  const showStructuredFolded = showStructured && !showStructuredOpen;
   const hasAnyNodeOutputs = Boolean(
     visibleDeliverables.length ||
     visibleAttachments.length ||
@@ -1223,8 +1260,8 @@ function renderNodeDetail(node, ctx = {}) {
       </div>`
     : (!replyAlreadyShown && node.state === "completed" && !hasAnyNodeOutputs && node.receiptQuality === "empty"
         ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未收到有效交付内容（空回执）。", "No deliverable received (empty receipt).")}</div></div>`
-        : (!replyAlreadyShown && node.state === "completed" && (visibleDeliverables.length || visibleAttachments.length || showStructured)
-            ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件或结构化结果。", "No body text; attachments or structured output returned.")}</div></div>`
+        : (!replyAlreadyShown && node.state === "completed" && (visibleDeliverables.length || visibleAttachments.length)
+            ? `<div class="tr-detail-block"><div class="tr-result-hint muted">${tr("未附带正文，已返回交付附件。", "No body text; attachments returned.")}</div></div>`
             : ""));
 
   const nodeLinkKey = `links:node:${node.taskId}`;
@@ -1249,8 +1286,9 @@ function renderNodeDetail(node, ctx = {}) {
       ${replyBlockHtml}
       ${visibleDeliverables.length ? renderDeliverablesChips(visibleDeliverables, { scopeKey: nodeLinkKey, linksExpanded: nodeLinksExpanded }) : ""}
       ${visibleAttachments.length ? `<div class="tr-detail-block"><div class="tr-detail-label">${tr("业务附件", "Attachments")}</div>${renderAttachmentsBar(visibleAttachments)}</div>` : ""}
-      ${showStructured ? renderStructuredResultBox(node.structuredResult, { open: !receiptBody && !visibleAttachments.length && !visibleDeliverables.length, foldKey: `structured:node:${node.taskId}` }) : ""}
+      ${showStructuredOpen ? renderStructuredResultBox(node.structuredResult, { open: true, label: tr("返回数据", "Returned Data"), foldKey: `structured:node:${node.taskId}` }) : ""}
       <div class="tr-detail-subfolds">
+        ${showStructuredFolded ? renderStructuredResultBox(node.structuredResult, { open: false, label: tr("原始数据", "Raw Data"), foldKey: `structured:node:${node.taskId}` }) : ""}
         ${
           runtimeParts.length || engChipsHtml || deleteTaskBtnHtml
             ? `<details class="tr-subfold" data-fold-key="runtime:${escapeHtml(node.taskId)}">
@@ -1560,8 +1598,17 @@ function renderRawExecutionLog(vm, ctx) {
               : "";
             const safeInput = redactSensitiveDisplayText(t.input_text || "");
             const safeReceiptText = t.receipt ? redactSensitiveDisplayText(t.receipt.text || t.receipt.summary || "") : "";
-            const safeReceiptData = t.receipt?.data !== undefined && t.receipt?.data !== null
-              ? formatStructuredJsonPreview(t.receipt.data, { redact: true })
+            const hasRawReceiptData = Boolean(
+              t.receipt &&
+              Object.prototype.hasOwnProperty.call(t.receipt, "data") &&
+              t.receipt.data !== undefined
+            );
+            const safeReceiptData = hasRawReceiptData
+              ? formatStructuredJsonPreview(t.receipt.data, { redact: true, maxChars: Infinity })
+              : "";
+            const hasRawTransfer = Boolean(t.receipt && hasMeaningfulTransfer(t.receipt.transfer));
+            const safeReceiptTransfer = hasRawTransfer
+              ? formatStructuredJsonPreview(t.receipt.transfer, { redact: true, maxChars: Infinity })
               : "";
             const safeErrorText = t.error_message ? redactSensitiveDisplayText(t.error_message) : "";
             const rawFailInfo = (t.state === "failed" || t.state === "rejected")
@@ -1610,10 +1657,18 @@ function renderRawExecutionLog(vm, ctx) {
                     : ""
                 }
                 ${
-                  safeReceiptData
+                  hasRawReceiptData && safeReceiptData
                     ? `<details class="tr-subfold">
-                        <summary>${tr("结构化回执数据（已脱敏）", "Structured receipt data (redacted)")}</summary>
+                        <summary>${tr("原始返回数据（已脱敏）", "Raw receipt data (redacted)")}</summary>
                         <pre class="code-box tr-raw-pre">${escapeHtml(safeReceiptData)}</pre>
+                      </details>`
+                    : ""
+                }
+                ${
+                  hasRawTransfer && safeReceiptTransfer
+                    ? `<details class="tr-subfold">
+                        <summary>${tr("交接摘要数据（已脱敏）", "Transfer data (redacted)")}</summary>
+                        <pre class="code-box tr-raw-pre">${escapeHtml(safeReceiptTransfer)}</pre>
                       </details>`
                     : ""
                 }

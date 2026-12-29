@@ -2498,6 +2498,8 @@ export class HubStore {
       SELECT t.id, t.context_id, t.from_node, t.to_agent_id, t.source, t.schedule_id, t.state, t.title,
              CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN json_extract(t.receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
              CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN substr(json_extract(t.receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) AND json_type(t.receipt_json, '$.data.notify.title') IN ('text', 'integer', 'real') THEN substr(json_extract(t.receipt_json, '$.data.notify.title'), 1, 160) ELSE NULL END AS receipt_notify_title,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) AND json_type(t.receipt_json, '$.data.notify.body') IN ('text', 'integer', 'real') THEN substr(json_extract(t.receipt_json, '$.data.notify.body'), 1, 300) ELSE NULL END AS receipt_notify_body,
              t.error_message, t.created_at, t.completed_at, t.resolved_at
       FROM filtered f
       JOIN tasks t ON t.id = f.id
@@ -2532,6 +2534,8 @@ export class HubStore {
              json_extract(t.params_json, '$._coord_subtask') AS coord_subtask_json,
              CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN json_extract(t.receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
              CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN substr(json_extract(t.receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) AND json_type(t.receipt_json, '$.data.notify.title') IN ('text', 'integer', 'real') THEN substr(json_extract(t.receipt_json, '$.data.notify.title'), 1, 160) ELSE NULL END AS receipt_notify_title,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) AND json_type(t.receipt_json, '$.data.notify.body') IN ('text', 'integer', 'real') THEN substr(json_extract(t.receipt_json, '$.data.notify.body'), 1, 300) ELSE NULL END AS receipt_notify_body,
              t.error_message, t.created_at, t.completed_at, t.resolved_at
       FROM filtered f
       JOIN tasks t ON t.id = f.id

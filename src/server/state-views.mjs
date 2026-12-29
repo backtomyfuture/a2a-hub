@@ -16,7 +16,7 @@ import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { buildOwnerReviewContext, decorateWorkflowRunForOwnerReview } from "../core/workflow-review.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
-import { hydrateTaskMessages } from "../core/task-present.mjs";
+import { hydrateTaskMessages, projectTaskReadableText } from "../core/task-present.mjs";
 import { isScriptWorker, normalizeScriptApprovalPolicy } from "../core/script-worker.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
 import { parseJson, serializeMessage, serializeTaskSummary, TASK_SUMMARY_SELECT_COLS, serializeWorkflowRun } from "../store/serialize.mjs";
@@ -39,39 +39,152 @@ const ACTIVE_TASKS_CAP = 100;
 const ATTENTION_FAILED_CAP = 50;
 const PENDING_PAGE_MAX_LIMIT = 100;
 
-// 与 task-present.mjs / thread-view-model.js 对齐的有效回执 SQL 判定（用于 has_effective_completion 与首页 empty_receipt_count）。
-const EFFECTIVE_RECEIPT_SQL = `
-  (
-    tasks.receipt_json IS NOT NULL AND json_valid(tasks.receipt_json) AND (
-      TRIM(COALESCE(json_extract(tasks.receipt_json, '$.summary'), '')) != ''
-      OR TRIM(COALESCE(json_extract(tasks.receipt_json, '$.text'), '')) != ''
-      OR (json_type(tasks.receipt_json, '$.attachments') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.attachments')) > 0)
-      OR (json_type(tasks.receipt_json, '$.deliverables') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.deliverables')) > 0)
-      OR (json_type(tasks.receipt_json, '$.transfer') = 'object' AND (
-        TRIM(COALESCE(json_extract(tasks.receipt_json, '$.transfer.summary'), '')) != ''
-        OR (json_type(tasks.receipt_json, '$.transfer.artifacts') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.transfer.artifacts')) > 0)
-        OR (json_type(tasks.receipt_json, '$.transfer.open_questions') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.transfer.open_questions')) > 0)
-        OR (json_type(tasks.receipt_json, '$.transfer.data') = 'object' AND json_extract(tasks.receipt_json, '$.transfer.data') != '{}')
-      ))
-      OR (json_type(tasks.receipt_json, '$.data') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.data')) > 0)
-      OR (json_type(tasks.receipt_json, '$.data') = 'object' AND EXISTS (
-        SELECT 1 FROM json_each(json_extract(tasks.receipt_json, '$.data')) AS je
-        WHERE je.key NOT IN ('worker_key', 'session_id', 'requested_model', 'actual_model', 'thinking_level', 'effective_thinking', 'workspace')
-          AND je.type != 'null'
-          AND NOT (je.type = 'text' AND TRIM(CAST(je.value AS TEXT)) = '')
-          AND NOT (je.type = 'array' AND json_array_length(je.value) = 0)
-          AND NOT (je.type = 'object' AND je.value = '{}')
-      ))
-      OR (
-        json_valid(tasks.params_json)
-        AND json_type(tasks.params_json, '$.receipt_schema') = 'object'
-        AND json_type(tasks.receipt_json, '$.data') IS NOT NULL
-        AND json_type(tasks.receipt_json, '$.data') NOT IN ('object', 'array')
+const SQL_JS_WS_CHARS = "char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)";
+
+function _sqlJsonNonBlankText(col, jsonPath) {
+  return `CASE
+    WHEN json_type(${col}, '${jsonPath}') = 'text'
+      THEN length(trim(json_extract(${col}, '${jsonPath}'), ${SQL_JS_WS_CHARS})) > 0
+    WHEN json_type(${col}, '${jsonPath}') IN ('integer', 'real', 'true', 'false')
+      THEN 1
+    ELSE 0
+  END`;
+}
+
+function _sqlJsonNonEmptyArray(col, jsonPath) {
+  return `CASE
+    WHEN json_type(${col}, '${jsonPath}') = 'array'
+      THEN json_array_length(${col}, '${jsonPath}') > 0
+    ELSE 0
+  END`;
+}
+
+function _sqlTransferNonBlankArray(col, jsonPath) {
+  return `CASE
+    WHEN json_type(${col}, '${jsonPath}') = 'array'
+      THEN EXISTS (
+        SELECT 1 FROM json_each(${col}, '${jsonPath}') AS jt
+        WHERE jt.type = 'text'
+          AND length(trim(jt.value, ${SQL_JS_WS_CHARS})) > 0
       )
-    )
+    ELSE 0
+  END`;
+}
+
+// 与 task-present.mjs / thread-view-model.js 对齐的有效回执 SQL 判定（用于 has_effective_completion 与首页 empty_receipt_count）。
+// 全部 JSON 函数均以显式 CASE WHEN 守卫，绝不依赖 AND / COALESCE 短路，避免合法字符串 Schema 数据或畸形 JSON 触发 malformed JSON。
+export const EFFECTIVE_RECEIPT_SQL = `
+  (
+    CASE
+      WHEN tasks.receipt_json IS NOT NULL THEN
+        CASE
+          WHEN json_valid(tasks.receipt_json) = 1 THEN
+            CASE
+              WHEN json_type(tasks.receipt_json) = 'object' THEN (
+                (${_sqlJsonNonBlankText("tasks.receipt_json", "$.summary")}) = 1
+                OR (${_sqlJsonNonBlankText("tasks.receipt_json", "$.text")}) = 1
+                OR (${_sqlJsonNonEmptyArray("tasks.receipt_json", "$.attachments")}) = 1
+                OR (${_sqlJsonNonEmptyArray("tasks.receipt_json", "$.deliverables")}) = 1
+                OR (
+                  CASE
+                    WHEN json_type(tasks.receipt_json, '$.transfer') = 'object' THEN (
+                      (${_sqlTransferNonBlankArray("tasks.receipt_json", "$.transfer.decisions")}) = 1
+                      OR (${_sqlTransferNonBlankArray("tasks.receipt_json", "$.transfer.files")}) = 1
+                      OR (${_sqlTransferNonBlankArray("tasks.receipt_json", "$.transfer.commands")}) = 1
+                      OR (${_sqlTransferNonBlankArray("tasks.receipt_json", "$.transfer.conclusions")}) = 1
+                      OR (${_sqlJsonNonBlankText("tasks.receipt_json", "$.transfer.summary")}) = 1
+                      OR (${_sqlJsonNonEmptyArray("tasks.receipt_json", "$.transfer.artifacts")}) = 1
+                      OR (${_sqlJsonNonEmptyArray("tasks.receipt_json", "$.transfer.open_questions")}) = 1
+                      OR (
+                        CASE
+                          WHEN json_type(tasks.receipt_json, '$.transfer.data') = 'object'
+                            THEN EXISTS (SELECT 1 FROM json_each(tasks.receipt_json, '$.transfer.data'))
+                          ELSE 0
+                        END
+                      ) = 1
+                    )
+                    ELSE 0
+                  END
+                ) = 1
+                OR (${_sqlJsonNonEmptyArray("tasks.receipt_json", "$.data")}) = 1
+                OR (
+                  CASE
+                    WHEN json_type(tasks.receipt_json, '$.data') = 'object'
+                      THEN EXISTS (
+                        SELECT 1 FROM json_each(tasks.receipt_json, '$.data') AS je
+                        WHERE je.key NOT IN ('worker_key', 'session_id', 'requested_model', 'actual_model', 'thinking_level', 'effective_thinking', 'workspace')
+                          AND je.type != 'null'
+                          AND NOT (je.type = 'text' AND length(trim(CAST(je.value AS TEXT), ${SQL_JS_WS_CHARS})) = 0)
+                          AND NOT (
+                            CASE
+                              WHEN je.type = 'array' THEN
+                                CASE
+                                  WHEN json_valid(je.value) = 1 THEN json_array_length(je.value) = 0
+                                  ELSE 0
+                                END
+                              ELSE 0
+                            END
+                          ) = 1
+                          AND NOT (je.type = 'object' AND je.value = '{}')
+                      )
+                    ELSE 0
+                  END
+                ) = 1
+                OR (
+                  CASE
+                    WHEN tasks.params_json IS NOT NULL THEN
+                      CASE
+                        WHEN json_valid(tasks.params_json) = 1 THEN
+                          CASE
+                            WHEN json_type(tasks.params_json, '$.receipt_schema') = 'object' THEN
+                              CASE
+                                WHEN json_type(tasks.receipt_json, '$.data') IS NULL THEN 0
+                                WHEN json_type(tasks.receipt_json, '$.data') = 'object'
+                                  THEN EXISTS (SELECT 1 FROM json_each(tasks.receipt_json, '$.data'))
+                                WHEN json_type(tasks.receipt_json, '$.data') = 'array'
+                                  THEN json_array_length(tasks.receipt_json, '$.data') > 0
+                                ELSE 1
+                              END
+                            ELSE 0
+                          END
+                        ELSE 0
+                      END
+                    ELSE 0
+                  END
+                ) = 1
+              )
+              ELSE 0
+            END
+          ELSE 0
+        END
+      ELSE 0
+    END
+  ) = 1
+  OR EXISTS (
+    SELECT 1 FROM messages m_rec
+    WHERE m_rec.task_id = tasks.id
+      AND m_rec.kind = 'receipt'
+      AND length(trim(m_rec.body, ${SQL_JS_WS_CHARS})) > 0
   )
-  OR EXISTS (SELECT 1 FROM messages m_rec WHERE m_rec.task_id = tasks.id AND m_rec.kind = 'receipt' AND TRIM(m_rec.body) != '')
 `;
+
+function _sqlSafeCoordRootId(tableAlias) {
+  return `(
+    CASE
+      WHEN ${tableAlias}.params_json IS NOT NULL THEN
+        CASE
+          WHEN json_valid(${tableAlias}.params_json) = 1 THEN
+            CASE
+              WHEN json_type(${tableAlias}.params_json) = 'object'
+                THEN COALESCE(json_extract(${tableAlias}.params_json, '$.coordinator.root_task_id'), ${tableAlias}.id)
+              ELSE ${tableAlias}.id
+            END
+          ELSE ${tableAlias}.id
+        END
+      ELSE ${tableAlias}.id
+    END
+  )`;
+}
 
 function _queryEmptyReceiptCountsByContext(store, contextIds = []) {
   const counts = new Map();
@@ -89,15 +202,36 @@ function _queryEmptyReceiptCountsByContext(store, contextIds = []) {
          AND COALESCE((${EFFECTIVE_RECEIPT_SQL}), 0) = 0
          AND NOT (
            source = 'coordinator'
-           AND json_valid(params_json)
-           AND COALESCE(json_extract(params_json, '$.coordinator.enabled'), 0) = 1
+           AND (
+             CASE
+               WHEN tasks.params_json IS NOT NULL THEN
+                 CASE
+                   WHEN json_valid(tasks.params_json) = 1 THEN
+                     CASE
+                       WHEN json_type(tasks.params_json) = 'object'
+                         THEN COALESCE(json_extract(tasks.params_json, '$.coordinator.enabled'), 0) = 1
+                       ELSE 0
+                     END
+                   ELSE 0
+                 END
+               ELSE 0
+             END
+           ) = 1
            AND EXISTS (
              SELECT 1 FROM tasks t_later
              WHERE t_later.context_id = tasks.context_id
                AND t_later.source = 'coordinator'
-               AND json_valid(t_later.params_json)
-               AND COALESCE(json_extract(t_later.params_json, '$.coordinator.root_task_id'), t_later.id)
-                 = COALESCE(json_extract(tasks.params_json, '$.coordinator.root_task_id'), tasks.id)
+               AND (
+                 CASE
+                   WHEN t_later.params_json IS NOT NULL THEN
+                     CASE
+                       WHEN json_valid(t_later.params_json) = 1 THEN 1
+                       ELSE 0
+                     END
+                   ELSE 0
+                 END
+               ) = 1
+               AND ${_sqlSafeCoordRootId("t_later")} = ${_sqlSafeCoordRootId("tasks")}
                AND (
                  t_later.created_at > tasks.created_at
                  OR (t_later.created_at = tasks.created_at AND t_later.rowid > tasks.rowid)
@@ -114,6 +248,10 @@ function _queryEmptyReceiptCountsByContext(store, contextIds = []) {
   return counts;
 }
 
+function _sqlSafeJsonExtract(col, jsonPath) {
+  return `(CASE WHEN ${col} IS NOT NULL THEN CASE WHEN json_valid(${col}) = 1 THEN CASE WHEN json_type(${col}) = 'object' THEN json_extract(${col}, '${jsonPath}') ELSE NULL END ELSE NULL END ELSE NULL END)`;
+}
+
 // 过滤掉已被运行中/已完成负责人链吸收的子任务失败，以及已由 paused_error 流程卡片承接的步骤失败，保持与任务记录页一致。
 const ATTENTION_FAILED_WHERE_SQL = `
   state IN ('failed', 'rejected')
@@ -122,19 +260,16 @@ const ATTENTION_FAILED_WHERE_SQL = `
     source = 'coordinator_subtask'
     AND EXISTS (
       SELECT 1 FROM tasks t_ca
-      WHERE json_valid(t_ca.params_json)
-        AND (
-          (json_valid(tasks.params_json)
-            AND json_extract(tasks.params_json, '$._coord_subtask.root_task_id') IS NOT NULL
-            AND t_ca.id = json_extract(tasks.params_json, '$._coord_subtask.root_task_id'))
-          OR ((NOT json_valid(tasks.params_json)
-            OR json_extract(tasks.params_json, '$._coord_subtask.root_task_id') IS NULL)
-            AND t_ca.context_id = tasks.context_id
-            AND t_ca.source = 'coordinator'
-            AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1
-            AND json_extract(t_ca.params_json, '$.coordinator.round') = 1)
-        )
-        AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')
+      WHERE (
+        (${_sqlSafeJsonExtract("tasks.params_json", "$._coord_subtask.root_task_id")} IS NOT NULL
+          AND t_ca.id = ${_sqlSafeJsonExtract("tasks.params_json", "$._coord_subtask.root_task_id")})
+        OR (${_sqlSafeJsonExtract("tasks.params_json", "$._coord_subtask.root_task_id")} IS NULL
+          AND t_ca.context_id = tasks.context_id
+          AND t_ca.source = 'coordinator'
+          AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1
+          AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1)
+      )
+      AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')
     )
   )
   AND NOT (
@@ -334,6 +469,25 @@ function _hydratePendingConfirmRuns(
       .map((t) => {
         const rawText = String(t.receipt?.text || "");
         const truncatedText = rawText.length > 2400 ? rawText.slice(0, 2400) : rawText;
+        let displayFields = null;
+        if (t.state === "completed" && t.receipt) {
+          // 裁剪 text 前先基于完整回执投影人话，避免大 JSON 截断丢失末尾 notify，并兼容无 text 仅有 notify/summary。
+          const projected = projectTaskReadableText(t);
+          const hasRawText = Boolean(rawText.trim());
+          const hasRawData = t.receipt?.data !== undefined && t.receipt?.data !== null;
+          if (
+            (projected.isJsonEcho === true || !hasRawText) &&
+            (projected.source === "notify" || projected.source === "summary") &&
+            projected.text
+          ) {
+            displayFields = {
+              display_summary: projected.text.slice(0, 2400),
+              display_summary_source: projected.source,
+              ...(projected.text.length > 2400 ? { display_summary_truncated: true } : {}),
+              has_raw_data: hasRawData || projected.isJsonEcho === true,
+            };
+          }
+        }
         return {
           id: t.id,
           to_agent_id: t.to_agent_id,
@@ -350,6 +504,7 @@ function _hydratePendingConfirmRuns(
                 summary: String(t.receipt.summary || "").slice(0, 600),
                 text: truncatedText,
                 ...(rawText.length > 2400 ? { text_truncated: true } : {}),
+                ...(displayFields || {}),
                 attachments: t.receipt.attachments || [],
               }
             : null,
@@ -821,9 +976,9 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
                       SELECT 1 FROM tasks t_ca
                       WHERE t_ca.context_id = t_a.context_id
                         AND t_ca.source = 'coordinator'
-                        AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1
-                        AND json_extract(t_ca.params_json, '$.coordinator.round') = 1
-                        AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')
+                        AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1
+                        AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1
+                        AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')
                     )
                   )))
           )
@@ -836,8 +991,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
             SELECT 1 FROM tasks t_c
             WHERE t_c.context_id = t.context_id
               AND t_c.source = 'coordinator'
-              AND json_extract(t_c.params_json, '$.coordinator.round') = 1
-              AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed')
+              AND ${_sqlSafeJsonExtract("t_c.params_json", "$.coordinator.round")} = 1
+              AND ${_sqlSafeJsonExtract("t_c.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'failed')
           )
         GROUP BY t.context_id
         HAVING max_u >= ?

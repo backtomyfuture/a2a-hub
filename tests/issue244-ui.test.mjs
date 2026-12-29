@@ -577,3 +577,189 @@ test("PR #244 P2-5: 去除重复资格推断与幽灵别名，补齐 no_reviewab
     setState({ pollConnected: prevPoll });
   }
 });
+
+test("Issue #261 阶段 3：workflow-actions 在精简快照与完整任务下均展示人话摘要并保留原始交付折叠核对入口", () => {
+  const prevLocale = getLocale();
+  const prevPoll = store.pollConnected;
+  try {
+    setState({ pollConnected: true });
+    setLocale("zh-CN", { persist: false, notify: false });
+
+    const baseRun = {
+      id: "wf_261_wa",
+      status: "waiting_confirm",
+      current_step_index: 0,
+      steps: [{ key: "s0", name: "巡检确认", agents: ["sc1"] }],
+      step_states: [
+        { index: 0, key: "s0", name: "巡检确认", status: "waiting_confirm", round: 1, review_ref: "ref_261", can_revise: false, task_ids: ["t_261"] },
+      ],
+    };
+
+    // 1) 精简快照（带服务端派生的 display_summary + text_truncated）
+    const slimTask = {
+      id: "t_261",
+      step_index: 0,
+      to_agent_id: "sc1",
+      state: "completed",
+      receipt: {
+        summary: "",
+        text: '{"rows":[{"id":1,"v":"raw_marker_slim"}]}',
+        text_truncated: true,
+        display_summary: "巡检通过：0 项异常",
+        display_summary_source: "notify",
+        has_raw_data: true,
+      },
+    };
+    const slimHtml = renderWorkflowActionControls(
+      { ...baseRun, step_tasks: [slimTask] },
+      { showDeliveryPreview: true, detailJumpAttr: "data-view-thread", detailJumpVal: "ctx_261_wa" }
+    );
+    const slimFrontMatch = /<div class="wf-review-delivery-text">([\s\S]*?)<\/div>/.exec(slimHtml);
+    assert.ok(slimFrontMatch);
+    assert.equal(slimFrontMatch[1].trim(), "巡检通过：0 项异常");
+    assert.equal(slimHtml.includes("预览已截断"), false, "原始 JSON 截断不应误标简短人话为已截断");
+    assert.match(slimHtml, /<details class="tr-subfold wf-full-delivery-fold">\s*<summary>查看原始交付<\/summary>/);
+    assert.ok(slimHtml.includes("raw_marker_slim"));
+    assert.ok(slimHtml.includes("原始交付较长，此处仅显示前段预览。"));
+    assert.equal((slimHtml.match(/前往完整记录 →/g) || []).length, 1);
+
+    // 2) 完整任务（带 receipt.data，无 display_summary）
+    const fullData = {
+      worker_kind: "script",
+      rows: [{ id: 1, v: "raw_marker_full" }],
+      notify: { title: "完整任务标题", body: "处理完成，共 1 条。" },
+    };
+    const fullTask = {
+      id: "t_261",
+      step_index: 0,
+      to_agent_id: "sc1",
+      state: "completed",
+      receipt: {
+        summary: "(执行完成)",
+        text: JSON.stringify(fullData),
+        data: fullData,
+      },
+    };
+    const fullHtml = renderWorkflowActionControls(baseRun, {
+      tasks: [fullTask],
+      showDeliveryPreview: true,
+      detailJumpAttr: "data-view-thread",
+      detailJumpVal: "ctx_261_wa",
+    });
+    const fullFrontMatch = /<div class="wf-review-delivery-text">([\s\S]*?)<\/div>/.exec(fullHtml);
+    assert.ok(fullFrontMatch);
+    assert.ok(fullFrontMatch[1].includes("完整任务标题"));
+    assert.ok(fullFrontMatch[1].includes("处理完成，共 1 条。"));
+    assert.equal(fullFrontMatch[1].includes("raw_marker_full"), false);
+    assert.match(fullHtml, /<details class="tr-subfold wf-full-delivery-fold">\s*<summary>查看原始交付<\/summary>/);
+    assert.ok(fullHtml.includes("raw_marker_full"));
+    assert.equal((fullHtml.match(/前往完整记录 →/g) || []).length, 1);
+
+    // 3) 普通长文待确认零回归：无「查看原始交付」折叠，保留「预览已截断」与「展开预览」
+    const plainLongTask = {
+      id: "t_261",
+      step_index: 0,
+      to_agent_id: "sc1",
+      state: "completed",
+      receipt: {
+        summary: "长文报告",
+        text: "正文段落。".repeat(300),
+        text_truncated: true,
+      },
+    };
+    const plainHtml = renderWorkflowActionControls(
+      { ...baseRun, step_tasks: [plainLongTask] },
+      { showDeliveryPreview: true, detailJumpAttr: "data-view-thread", detailJumpVal: "ctx_261_wa" }
+    );
+    assert.equal(plainHtml.includes("查看原始交付"), false);
+    assert.ok(plainHtml.includes("预览已截断"));
+    assert.ok(plainHtml.includes("展开预览"));
+    assert.ok(plainHtml.includes("前往完整记录 →"));
+
+    // 4) 英文模式零中文泄漏
+    setLocale("en", { persist: false, notify: false });
+    const enRun = {
+      id: "wf_261_en",
+      status: "waiting_confirm",
+      current_step_index: 0,
+      steps: [{ key: "s0", name: "Check review", agents: ["sc1"] }],
+      step_states: [
+        { index: 0, key: "s0", name: "Check review", status: "waiting_confirm", round: 1, review_ref: "ref_en", can_revise: false, task_ids: ["t_261_en"] },
+      ],
+      step_tasks: [
+        {
+          id: "t_261_en",
+          step_index: 0,
+          to_agent_id: "sc1",
+          state: "completed",
+          receipt: {
+            summary: "",
+            text: '{"ok":true,"raw":"en_raw"}',
+            text_truncated: true,
+            display_summary: "Check passed with 0 issues",
+            display_summary_source: "notify",
+            has_raw_data: true,
+          },
+        },
+      ],
+    };
+    const enHtml = renderWorkflowActionControls(enRun, {
+      showDeliveryPreview: true,
+      detailJumpAttr: "data-view-thread",
+      detailJumpVal: "ctx_261_en",
+      agentMap: new Map([["sc1", { id: "sc1", name: "Check Script", kind: "device-worker" }]]),
+    });
+    assert.ok(enHtml.includes("Check passed with 0 issues"));
+    assert.ok(enHtml.includes("View raw delivery"));
+    assert.ok(enHtml.includes("Open full thread →"));
+    assert.ok(enHtml.includes("Raw delivery is long; only the leading preview is shown here."));
+    assert.doesNotMatch(enHtml, /[\u4e00-\u9fff]/);
+
+    // 5) P2-7 & P2-8：无 receipt.text 仅有 data.notify，以及 display_summary_truncated 独立判定
+    setLocale("zh-CN", { persist: false, notify: false });
+    const noTextFullTask = {
+      id: "t_261",
+      step_index: 0,
+      to_agent_id: "sc1",
+      state: "completed",
+      receipt: {
+        text: "",
+        data: { notify: { title: "无正文通知标题", body: "无正文通知详情" } },
+      },
+    };
+    const noTextHtml = renderWorkflowActionControls(baseRun, {
+      tasks: [noTextFullTask],
+      showDeliveryPreview: true,
+      detailJumpAttr: "data-view-thread",
+      detailJumpVal: "ctx_261_wa",
+    });
+    assert.ok(noTextHtml.includes("无正文通知标题"));
+    assert.ok(noTextHtml.includes("无正文通知详情"));
+    assert.ok(noTextHtml.includes("查看原始交付"));
+    assert.equal((noTextHtml.match(/前往完整记录 →/g) || []).length, 1);
+
+    const longSummarySnapTask = {
+      id: "t_261",
+      step_index: 0,
+      to_agent_id: "sc1",
+      state: "completed",
+      receipt: {
+        text: "",
+        display_summary: "x".repeat(2400),
+        display_summary_source: "notify",
+        display_summary_truncated: true,
+        has_raw_data: true,
+      },
+    };
+    const longSummaryHtml = renderWorkflowActionControls(
+      { ...baseRun, step_tasks: [longSummarySnapTask] },
+      { showDeliveryPreview: true, previewLimit: 5000, detailJumpAttr: "data-view-thread", detailJumpVal: "ctx_261_wa" }
+    );
+    assert.ok(longSummaryHtml.includes("预览已截断"), "应依据 display_summary_truncated 显示截断提示");
+    assert.ok(longSummaryHtml.includes("展开预览"));
+    assert.equal((longSummaryHtml.match(/前往完整记录 →/g) || []).length, 1, "跳转按钮保持单份不重复");
+  } finally {
+    setLocale(prevLocale, { persist: false, notify: false });
+    setState({ pollConnected: prevPoll });
+  }
+});

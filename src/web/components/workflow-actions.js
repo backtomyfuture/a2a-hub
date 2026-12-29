@@ -7,6 +7,7 @@ import {
   getReliableWorkflowStepTotal,
   getWorkflowDisplayName,
   isParallelOrDagWorkflow,
+  projectReceiptReading,
   redactSensitiveDisplayText,
   resolveTaskFailureInfo,
 } from "../thread-view-model.js";
@@ -316,26 +317,100 @@ function resolveCannotReviseReason(stepState) {
   );
 }
 
+// 统一待确认步骤任务的正面可读正文提取（完整任务优先走 projectReceiptReading，轻量快照回退 display_summary）。
+export function resolveStepTaskDelivery(task) {
+  if (!task) return { displayText: "", rawText: "", hasRawDelivery: false, sourceTruncated: false, displaySummaryTruncated: false };
+  const rawReceiptText = String(task.receipt?.text || "").trim();
+  const sourceTruncated = Boolean(task.receipt?.text_truncated);
+  if (task.state !== "failed" && task.state !== "rejected") {
+    const receiptData = task.receipt?.data;
+    if (receiptData !== undefined && receiptData !== null) {
+      const reading = projectReceiptReading(task);
+      // 裸 JSON 回声或无 receipt.text 但存在可读 notify/summary 时，正面呈现人话并保留原始交付核对入口。
+      if (
+        (reading?.isJsonEcho || !rawReceiptText) &&
+        (reading?.bodySource === "notify" || reading?.bodySource === "summary") &&
+        reading.body &&
+        reading.body !== rawReceiptText
+      ) {
+        return {
+          displayText: reading.body,
+          rawText: rawReceiptText,
+          hasRawDelivery: Boolean(reading.isJsonEcho || reading.structuredResult?.hasData),
+          sourceTruncated,
+          displaySummaryTruncated: false,
+        };
+      }
+    }
+    const displaySummary = String(task.receipt?.display_summary || "").trim();
+    if (displaySummary) {
+      return {
+        displayText: displaySummary,
+        rawText: rawReceiptText,
+        hasRawDelivery: Boolean((rawReceiptText && rawReceiptText !== displaySummary) || task.receipt?.has_raw_data),
+        sourceTruncated,
+        displaySummaryTruncated: Boolean(task.receipt?.display_summary_truncated),
+      };
+    }
+  }
+  return {
+    displayText: String(task.receipt?.text || task.receipt?.summary || "").trim(),
+    rawText: "",
+    hasRawDelivery: false,
+    sourceTruncated,
+    displaySummaryTruncated: false,
+  };
+}
+
 function buildDeliveryPreviewInfo(stepState, stepTasks, { previewLimit = 1200, agentMap = null, controllerMap = null } = {}) {
   const en = isEn();
+  const list = Array.isArray(stepTasks) ? stepTasks : [];
   const parts = [];
-  for (const t of stepTasks || []) {
+  const rawParts = [];
+  let hasRawDelivery = false;
+  let hasRawTruncated = false;
+  let hasPlainTruncated = false;
+  let hasSummaryTruncated = false;
+  for (const t of list) {
     if (!t) continue;
     const label = actorDisplayName(t.to_agent_id, agentMap, controllerMap);
-    const txt = String(t.receipt?.text || t.receipt?.summary || "").trim();
-    if (txt) {
-      parts.push(stepTasks.length > 1 ? (en ? `**${label}**:\n${txt}` : `**${label}**：\n${txt}`) : txt);
+    const delivery = resolveStepTaskDelivery(t);
+    if (delivery.displayText) {
+      parts.push(list.length > 1 ? (en ? `**${label}**:\n${delivery.displayText}` : `**${label}**：\n${delivery.displayText}`) : delivery.displayText);
+    }
+    if (delivery.displaySummaryTruncated) hasSummaryTruncated = true;
+    if (delivery.hasRawDelivery) {
+      hasRawDelivery = true;
+      if (delivery.sourceTruncated) hasRawTruncated = true;
+      if (delivery.rawText) {
+        rawParts.push(list.length > 1 ? (en ? `**${label}**:\n${delivery.rawText}` : `**${label}**：\n${delivery.rawText}`) : delivery.rawText);
+      }
+    } else if (delivery.sourceTruncated) {
+      hasPlainTruncated = true;
     }
   }
   const fullText = parts.join("\n\n") || String(stepState?.summary || "").trim();
-  if (!fullText) return { fullText: "", previewText: "", isTruncated: false };
-  const sourceTruncated = stepTasks.some((t) => t.receipt?.text_truncated);
-  const isTruncated = sourceTruncated || fullText.length > previewLimit;
+  if (!fullText) {
+    return {
+      fullText: "",
+      previewText: "",
+      isTruncated: false,
+      sourceTruncated: false,
+      hasRawDelivery: false,
+      rawText: "",
+      rawTruncated: false,
+    };
+  }
+  // 展示 display_summary 时依据 display_summary_truncated（而非 raw text_truncated）判断人话预览是否截断。
+  const isTruncated = hasPlainTruncated || hasSummaryTruncated || fullText.length > previewLimit;
   return {
     fullText,
     previewText: isTruncated ? `${fullText.slice(0, previewLimit)}...` : fullText,
     isTruncated,
-    sourceTruncated,
+    sourceTruncated: hasPlainTruncated || hasSummaryTruncated,
+    hasRawDelivery,
+    rawText: rawParts.join("\n\n"),
+    rawTruncated: hasRawTruncated,
   };
 }
 
@@ -417,25 +492,46 @@ function renderWaitingStepCard(
     : null;
   const deliveryHtml =
     deliveryInfo && deliveryInfo.fullText
-      ? `<div class="wf-review-delivery">
-          <div class="wf-review-delivery-text">${escapeHtml(deliveryInfo.previewText)}</div>
-          ${
-            deliveryInfo.isTruncated
-              ? `<div class="wf-review-truncated-row">
-                  <span class="muted">${tr("预览已截断", "Preview truncated")}</span>
-                  <details class="tr-subfold wf-full-delivery-fold">
-                    <summary>${deliveryInfo.sourceTruncated ? tr("展开预览", "Expand preview") : tr("展开查看完整交付", "View full delivery")}</summary>
-                    <pre class="code-box tr-raw-pre">${escapeHtml(deliveryInfo.fullText)}</pre>
-                  </details>
+      ? (() => {
+          const jumpBtnHtml =
+            detailJumpAttr && detailJumpVal
+              ? `<button type="button" class="hm-inline-link" ${detailJumpAttr}="${escapeHtml(detailJumpVal)}">${tr("前往完整记录 →", "Open full thread →")}</button>`
+              : "";
+          const truncatedRowHtml = deliveryInfo.isTruncated
+            ? `<div class="wf-review-truncated-row">
+                <span class="muted">${tr("预览已截断", "Preview truncated")}</span>
+                <details class="tr-subfold wf-full-delivery-fold">
+                  <summary>${deliveryInfo.sourceTruncated ? tr("展开预览", "Expand preview") : tr("展开查看完整交付", "View full delivery")}</summary>
+                  <pre class="code-box tr-raw-pre">${escapeHtml(deliveryInfo.fullText)}</pre>
+                </details>
+                ${jumpBtnHtml}
+              </div>`
+            : "";
+          // 待确认涉及继续/终止决策，正面呈现人话摘要时仍保留原始交付折叠核对入口。
+          const rawFoldHtml = deliveryInfo.hasRawDelivery
+            ? `<div class="wf-review-truncated-row">
+                <details class="tr-subfold wf-full-delivery-fold">
+                  <summary>${tr("查看原始交付", "View raw delivery")}</summary>
                   ${
-                    detailJumpAttr && detailJumpVal
-                      ? `<button type="button" class="hm-inline-link" ${detailJumpAttr}="${escapeHtml(detailJumpVal)}">${tr("前往完整记录 →", "Open full thread →")}</button>`
+                    deliveryInfo.rawText
+                      ? `<pre class="code-box tr-raw-pre">${escapeHtml(deliveryInfo.rawText)}</pre>`
+                      : `<div class="muted">${tr("原始数据未包含在当前摘要中。", "Raw data is not included in this summary.")}</div>`
+                  }
+                  ${
+                    deliveryInfo.rawTruncated
+                      ? `<div class="muted">${tr("原始交付较长，此处仅显示前段预览。", "Raw delivery is long; only the leading preview is shown here.")}</div>`
                       : ""
                   }
-                </div>`
-              : ""
-          }
-        </div>`
+                </details>
+                ${!deliveryInfo.isTruncated ? jumpBtnHtml : ""}
+              </div>`
+            : "";
+          return `<div class="wf-review-delivery">
+            <div class="wf-review-delivery-text">${escapeHtml(deliveryInfo.previewText)}</div>
+            ${truncatedRowHtml}
+            ${rawFoldHtml}
+          </div>`;
+        })()
       : "";
 
   const stepAttachments = [];

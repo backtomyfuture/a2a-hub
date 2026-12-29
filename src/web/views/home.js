@@ -12,6 +12,7 @@ import { resetScheduleModalState } from "../components/schedule-modal.js";
 import {
   bindWorkflowActionEvents,
   renderWorkflowActionControls,
+  resolveStepTaskDelivery,
   syncActionButtonDisabled,
   updateWorkflowActionDisabledState,
 } from "../components/workflow-actions.js";
@@ -762,12 +763,37 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
 
   const allAtts = [];
   const previewParts = [];
+  const rawPreviewParts = [];
+  let hasRawDelivery = false;
+  let hasRawTruncated = false;
+  let hasPlainTruncated = false;
+  let hasSummaryTruncated = false;
   for (const stTask of stepTasks) {
     const label = actorDisplayName(stTask.to_agent_id, agentMap, controllerMap);
     if (!multiWaiting) {
       if (stTask.state === "completed") {
-        const txt = stTask.receipt?.text || stTask.receipt?.summary || "";
-        if (txt) previewParts.push(stepTasks.length > 1 ? (en ? `**${label}**:\n${txt}` : `**${label}**：\n${txt}`) : txt);
+        const delivery = resolveStepTaskDelivery(stTask);
+        if (delivery.displayText) {
+          previewParts.push(
+            stepTasks.length > 1
+              ? (en ? `**${label}**:\n${delivery.displayText}` : `**${label}**：\n${delivery.displayText}`)
+              : delivery.displayText
+          );
+        }
+        if (delivery.displaySummaryTruncated) hasSummaryTruncated = true;
+        if (delivery.hasRawDelivery) {
+          hasRawDelivery = true;
+          if (delivery.sourceTruncated) hasRawTruncated = true;
+          if (delivery.rawText) {
+            rawPreviewParts.push(
+              stepTasks.length > 1
+                ? (en ? `**${label}**:\n${delivery.rawText}` : `**${label}**：\n${delivery.rawText}`)
+                : delivery.rawText
+            );
+          }
+        } else if (delivery.sourceTruncated) {
+          hasPlainTruncated = true;
+        }
       } else if (stTask.error_message || stTask.state === "failed") {
         const errDetail = resolveTaskFailureInfo(stTask)?.summary || redactSensitiveDisplayText(stTask.error_message);
         previewParts.push(en ? `**${label}** failed: ${errDetail}` : `**${label}** 失败：${errDetail}`);
@@ -788,8 +814,10 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
       redactSensitiveDisplayText(localizeHubSystemText(run.error_message || "")) ||
       localizeHubSystemText(stepState.summary || "") ||
       fallbackBody;
-  const bodyTruncated = !multiWaiting && (bodyText.length > 2400 || stepTasks.some((t) => t.receipt?.text_truncated));
+  const bodyTruncated = !multiWaiting && (bodyText.length > 2400 || hasPlainTruncated || hasSummaryTruncated);
   const bodyHtml = bodyText ? (renderMarkdown(bodyText.slice(0, 2400)) || escapeHtml(bodyText.slice(0, 2400))) : "";
+  const rawBodyText = rawPreviewParts.join("\n\n");
+  const showRawFold = !multiWaiting && hasRawDelivery;
   const stepTitleHeading = multiWaiting
     ? en
       ? `${waitingCount} steps awaiting confirmation`
@@ -811,6 +839,26 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
           ? `<div class="wf-review-truncated-row">
               <span class="muted">${tr("交付预览已截断", "Delivery preview truncated")}</span>
               ${run.context_id ? `<button type="button" class="hm-inline-link" data-view-thread="${escapeHtml(run.context_id)}">${tr("查看完整交付 →", "View full delivery →")}</button>` : ""}
+            </div>`
+          : ""
+      }
+      ${
+        showRawFold
+          ? `<div class="wf-review-truncated-row">
+              <details class="tr-subfold wf-full-delivery-fold">
+                <summary>${tr("查看原始交付", "View raw delivery")}</summary>
+                ${
+                  rawBodyText
+                    ? `<pre class="code-box tr-raw-pre">${escapeHtml(rawBodyText)}</pre>`
+                    : `<div class="muted">${tr("原始数据未包含在当前摘要中。", "Raw data is not included in this summary.")}</div>`
+                }
+                ${
+                  hasRawTruncated
+                    ? `<div class="muted">${tr("原始交付较长，此处仅显示前段预览。", "Raw delivery is long; only the leading preview is shown here.")}</div>`
+                    : ""
+                }
+              </details>
+              ${!bodyTruncated && run.context_id ? `<button type="button" class="hm-inline-link" data-view-thread="${escapeHtml(run.context_id)}">${tr("查看完整交付 →", "View full delivery →")}</button>` : ""}
             </div>`
           : ""
       }

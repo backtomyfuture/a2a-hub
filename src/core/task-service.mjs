@@ -18,7 +18,7 @@ import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MA
 import { makeHttpError } from "./errors.mjs";
 import { trustedTaskTitle } from "./event-hooks.mjs";
 import { assertTargetDispatchable, cascadeCancelTasks } from "./run-runtime.mjs";
-import { decorateWorkflowRunForOwnerReview } from "./workflow-review.mjs";
+import { decorateWorkflowRunForOwnerReview, resolveWorkflowFinalTaskIds } from "./workflow-review.mjs";
 import {
   formatScriptInputsPreview,
   isScriptWorker,
@@ -4814,18 +4814,20 @@ export class TaskService {
     // 将游标、标题与定时/关注分池过滤下推到 GROUP BY 之后的 HAVING，避免长链线程按任务行数重复执行关联子查询；
     // 同时对 OR 条件加括号确保与游标条件的优先级准确无误。
     const SCHED_PRED = "((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron', 'hub_event'))";
+    const safeJsonExtract = (col, jsonPath) =>
+      `(CASE WHEN ${col} IS NOT NULL THEN CASE WHEN json_valid(${col}) = 1 THEN CASE WHEN json_type(${col}) = 'object' THEN json_extract(${col}, '${jsonPath}') ELSE NULL END ELSE NULL END ELSE NULL END)`;
     const ATTENTION_PRED =
       `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (` +
       `t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (` +
       `t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL AND NOT (` +
       `t_a.source = 'coordinator_subtask' AND EXISTS (` +
       `SELECT 1 FROM tasks t_ca WHERE t_ca.context_id = t_a.context_id AND t_ca.source = 'coordinator' ` +
-      `AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1 ` +
-      `AND json_extract(t_ca.params_json, '$.coordinator.round') = 1 ` +
-      `AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')` +
+      `AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1 ` +
+      `AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1 ` +
+      `AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')` +
       `))))) ` +
       `OR EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.context_id = tasks.context_id AND wr.status IN ('running', 'waiting_confirm', 'paused_error')) ` +
-      `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND json_extract(t_c.params_json, '$.coordinator.round') = 1 AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed'))`;
+      `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND ${safeJsonExtract("t_c.params_json", "$.coordinator.round")} = 1 AND ${safeJsonExtract("t_c.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'failed'))`;
     const ctxClauses = [];
     const ctxArgs = [];
     const havingClauses = [];
@@ -4904,13 +4906,13 @@ export class TaskService {
     const embedTasks = Boolean(includeTasks);
     const summaryCols = !includeFullTasks
       ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, workspace, state, priority, source, schedule_id,
-         CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
+         CASE WHEN attachments_json IS NOT NULL THEN CASE WHEN json_valid(attachments_json) = 1 THEN CASE WHEN json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END ELSE 0 END ELSE 0 END AS input_attachment_count,
+         CASE WHEN receipt_json IS NOT NULL THEN CASE WHEN json_valid(receipt_json) = 1 THEN CASE WHEN json_type(receipt_json, '$.attachments') = 'array' THEN json_array_length(receipt_json, '$.attachments') ELSE 0 END ELSE 0 END ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_class') ELSE NULL END AS receipt_error_class,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_provider') ELSE NULL END AS receipt_error_provider,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.reset_at') ELSE NULL END AS receipt_reset_at,
+         CASE WHEN receipt_json IS NOT NULL THEN CASE WHEN json_valid(receipt_json) = 1 THEN json_extract(receipt_json, '$.summary') ELSE NULL END ELSE NULL END AS receipt_summary,
+         CASE WHEN receipt_json IS NOT NULL THEN CASE WHEN json_valid(receipt_json) = 1 THEN json_extract(receipt_json, '$.meta.error_class') ELSE NULL END ELSE NULL END AS receipt_error_class,
+         CASE WHEN receipt_json IS NOT NULL THEN CASE WHEN json_valid(receipt_json) = 1 THEN json_extract(receipt_json, '$.meta.error_provider') ELSE NULL END ELSE NULL END AS receipt_error_provider,
+         CASE WHEN receipt_json IS NOT NULL THEN CASE WHEN json_valid(receipt_json) = 1 THEN json_extract(receipt_json, '$.meta.reset_at') ELSE NULL END ELSE NULL END AS receipt_reset_at,
          error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
          created_at, updated_at, completed_at, resolved_at, changed_seq`
       : "*";
@@ -5106,11 +5108,11 @@ export class TaskService {
         FROM tasks
         WHERE context_id IN (${placeholders})
           AND source = 'coordinator'
-          AND json_extract(params_json, '$.coordinator.enabled') = 1
-          AND json_extract(params_json, '$.coordinator._origin') = ?
-          AND json_extract(params_json, '$.coordinator.round') = 1
+          AND ${safeJsonExtract("params_json", "$.coordinator.enabled")} = 1
+          AND ${safeJsonExtract("params_json", "$.coordinator._origin")} = ?
+          AND ${safeJsonExtract("params_json", "$.coordinator.round")} = 1
         ORDER BY
-          CASE WHEN json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks') THEN 0 ELSE 1 END ASC,
+          CASE WHEN ${safeJsonExtract("params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks') THEN 0 ELSE 1 END ASC,
           created_at DESC,
           rowid DESC
       `, ctxIds.length).all(...ctxIds, COORDINATOR_ORIGIN);
@@ -5611,9 +5613,16 @@ export class TaskService {
       ? this.store.listWorkflowRunsByContext(cid)
       : [];
     const includeReviewMeta = opts?.includeReviewMeta === true || opts?.actor?.kind === "owner";
-    const workflowRuns = includeReviewMeta
-      ? rawWorkflowRuns.map((run) => decorateWorkflowRunForOwnerReview(run, this.store))
-      : rawWorkflowRuns;
+    // 对已完成的协作流只读派生 final_task_ids（不落库；无权读者会在 presentThreadForReader 中走 summarizeWorkflowRun 自动剥离）。
+    const withFinalTaskIds = (run) => (
+      run && run.status === "completed"
+        ? { ...run, final_task_ids: resolveWorkflowFinalTaskIds(run, run.step_states) }
+        : run
+    );
+    const workflowRuns = rawWorkflowRuns.map((run) => {
+      const decorated = includeReviewMeta ? decorateWorkflowRunForOwnerReview(run, this.store) : run;
+      return withFinalTaskIds(decorated);
+    });
     // 直接从已查回的 workflowRuns 派生最新活跃/最近一条流程，省去冗余的第二次 getLatestWorkflowRunByContext 查询。
     const activeWfStatuses = new Set(["running", "waiting_confirm", "paused_error"]);
     const workflowRun = workflowRuns.length
@@ -5685,8 +5694,12 @@ export class TaskService {
       }
     }
     if (workflowRun && Array.isArray(workflowRun.step_states) && workflowRun.step_states.length > 0) {
-      const lastStep = workflowRun.step_states[workflowRun.step_states.length - 1];
-      for (const tid of lastStep?.task_ids || []) finalDeliverableTaskIds.add(tid);
+      const wfFinalIds = workflowRun.status === "completed"
+        ? (Array.isArray(workflowRun.final_task_ids)
+            ? workflowRun.final_task_ids
+            : resolveWorkflowFinalTaskIds(workflowRun, workflowRun.step_states))
+        : (workflowRun.step_states[workflowRun.step_states.length - 1]?.task_ids || []);
+      for (const tid of wfFinalIds) finalDeliverableTaskIds.add(tid);
     }
     const hasOrchestration = coordinators.length > 0 || Boolean(workflowRun);
 

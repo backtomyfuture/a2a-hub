@@ -4,6 +4,7 @@ import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { agentAvatar, uiIcon } from "../icons.js";
 import { stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
+import { projectReceiptReading } from "../thread-view-model.js";
 import {
   agentDisplayName,
   bindBackdropClose,
@@ -456,11 +457,12 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                       (t.receipt_quality === "empty" ||
                         (!t.receipt_quality && !String(t.receipt?.summary || t.receipt?.text || "").trim() && !(t.receipt?.attachments?.length || t.receipt?.deliverables?.length)));
                     const tDur = t.completed_at && t.created_at ? Math.max(0, Number(t.completed_at) - Number(t.created_at)) : null;
+                    const reading = projectReceiptReading(t);
                     const preview = t.error_message
                       ? localizeHubSystemText(t.error_message)
                       : emptyRec
                         ? tr("空回执（未提交有效内容）", "Empty receipt (no output submitted)")
-                        : stripMarkdown(t.receipt?.summary || t.receipt?.text || "").slice(0, 180);
+                        : stripMarkdown(reading.body || t.receipt?.summary || t.receipt?.text || "").slice(0, 180);
                     return `
                       <div class="sch-run-task">
                         <div class="row-between" style="gap:6px;flex-wrap:wrap">
