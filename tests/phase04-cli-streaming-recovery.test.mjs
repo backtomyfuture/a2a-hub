@@ -766,11 +766,15 @@ test("Phase 4.5: 执行面卫生回归（签名单次 stat、探测指数退避�
     fs.writeFileSync(deadJson, JSON.stringify({ pid: 999999999, taskId: "tsk_dead" }));
     fs.writeFileSync(deadReceipt, "");
     fs.writeFileSync(activeJson, JSON.stringify({ pid: 999999999, taskId: "tsk_active" }));
+    // 未落 .receipt 的存活 PID 仍应受保护；已落 .receipt 且超宽限期即便 PID 复用存活也应回收。
     fs.writeFileSync(livePidJson, JSON.stringify({ pid: process.pid, taskId: "tsk_live_pid" }));
-    fs.writeFileSync(livePidReceipt, "");
+    const reuseJson = path.join(atDir, "tsk_pid_reuse.json");
+    const reuseReceipt = path.join(atDir, "tsk_pid_reuse.receipt");
+    fs.writeFileSync(reuseJson, JSON.stringify({ pid: process.pid, taskId: "tsk_pid_reuse" }));
+    fs.writeFileSync(reuseReceipt, "");
     fs.writeFileSync(freshJson, JSON.stringify({ pid: 999999999, taskId: "tsk_fresh" }));
 
-    for (const f of [deadJson, deadReceipt, activeJson, livePidJson, livePidReceipt]) {
+    for (const f of [deadJson, deadReceipt, activeJson, livePidJson, reuseJson, reuseReceipt]) {
       setMtimeDaysAgo(f, 3, nowMs);
     }
 
@@ -779,12 +783,13 @@ test("Phase 4.5: 执行面卫生回归（签名单次 stat、探测指数退避�
       activeTaskIds: new Set(["tsk_active"]),
       nowMs,
     });
-    assert.equal(pruneRes.removedActiveTasks, 2, "应清理过期死任务的 .json 与 .receipt 共 2 个文件");
+    assert.equal(pruneRes.removedActiveTasks, 4, "应清理过期死任务及超宽限期已落 receipt 任务共 4 个文件");
     assert.equal(fs.existsSync(deadJson), false);
     assert.equal(fs.existsSync(deadReceipt), false);
+    assert.equal(fs.existsSync(reuseJson), false, "超宽限期已落 .receipt 的任务不受 PID 复用阻挡");
+    assert.equal(fs.existsSync(reuseReceipt), false);
     assert.equal(fs.existsSync(activeJson), true, "activeTaskIds 中的任务文件应受保护");
-    assert.equal(fs.existsSync(livePidJson), true, "记录存活 PID 的 .json 应受保护");
-    assert.equal(fs.existsSync(livePidReceipt), true, "记录存活 PID 的 .receipt 应受保护");
+    assert.equal(fs.existsSync(livePidJson), true, "未落 .receipt 且记录存活 PID 的 .json 应受保护");
     assert.equal(fs.existsSync(freshJson), true, "未过期的 active-tasks 文件应保留");
   } finally {
     fs.rmSync(devDir, { recursive: true, force: true });

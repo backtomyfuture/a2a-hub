@@ -1405,6 +1405,20 @@ export class DeviceDaemon {
     this._pendingRefresh = null;
     this._pendingConfigSync = false;
     this._pendingConfigForceSync = false;
+    this._configSyncDirtyGen = 0;
+    this._configSyncForceGen = 0;
+    this._configSyncFailedDirtyGen = -1;
+    this._configSyncLastAttemptAt = 0;
+    this._configSyncChangeDebounceMs = 400;
+    this._configSyncInFlight = null;
+    this._syncPumpPromise = null;
+    this._syncActiveWave = false;
+    this._syncPendingWave = null;
+    this._configSyncFailCount = 0;
+    this._configSyncNextAllowedAt = 0;
+    this._configSyncLastErrMsg = "";
+    this._configSyncSuppressedErrCount = 0;
+    this._configSyncBackoffMs = [5_000, 15_000, 30_000, 60_000, 300_000];
     this._pendingConfigProbeReason = "";
     this._pendingConfigWorkerKeys = new Set();
     this._pendingCodexVersionProbe = false;
@@ -2858,9 +2872,61 @@ export class DeviceDaemon {
     }
     this._appEnvInitialized = true;
     if (changed) {
-      this._pendingConfigSync = true;
+      this._markConfigSyncDirty({ force: false });
     }
     return changed;
+  }
+
+  _markConfigSyncDirty({ force = false } = {}) {
+    this._pendingConfigSync = true;
+    this._configSyncDirtyGen += 1;
+    if (force) {
+      this._pendingConfigForceSync = true;
+      this._configSyncForceGen += 1;
+    }
+  }
+
+  _recordConfigSyncSuccess() {
+    if (this._configSyncFailCount > 0) {
+      const infoLog = this.logger.info || this.logger.log;
+      const suppressed = this._configSyncSuppressedErrCount;
+      const suffix = suppressed > 0 ? `（期间已合并抑制 ${suppressed} 次相同错误日志）` : "";
+      infoLog?.call(
+        this.logger,
+        `[device-daemon] 本地配置同步已恢复（此前连续失败 ${this._configSyncFailCount} 次）${suffix}`
+      );
+    }
+    this._configSyncFailCount = 0;
+    this._configSyncFailedDirtyGen = -1;
+    this._configSyncLastAttemptAt = 0;
+    this._configSyncNextAllowedAt = 0;
+    this._configSyncLastErrMsg = "";
+    this._configSyncSuppressedErrCount = 0;
+  }
+
+  _recordConfigSyncFailure(err, failedDirtyGen = this._configSyncDirtyGen) {
+    const backoff = this._configSyncBackoffMs || [5_000, 15_000, 30_000, 60_000, 300_000];
+    const now = Date.now();
+    this._configSyncFailCount += 1;
+    this._configSyncFailedDirtyGen = Number(failedDirtyGen);
+    this._configSyncLastAttemptAt = now;
+    const delayMs = backoff[Math.min(this._configSyncFailCount - 1, backoff.length - 1)];
+    this._configSyncNextAllowedAt = now + delayMs;
+    if (this._pollAbort?.signal?.aborted) return;
+    const errMsg = String(err?.message || err || "unknown");
+    const delaySec = Math.max(1, Math.round(delayMs / 1000));
+    // 相同连续错误只在首次出现或错误内容变化时告警，避免 Hub 超时时按 tick 刷屏。
+    if (errMsg !== this._configSyncLastErrMsg) {
+      const prevSuppressed = this._configSyncSuppressedErrCount;
+      const prevNote = prevSuppressed > 0 ? `（上一错误已合并抑制 ${prevSuppressed} 次）` : "";
+      this._configSyncLastErrMsg = errMsg;
+      this._configSyncSuppressedErrCount = 0;
+      this.logger.warn?.(
+        `[device-daemon] 本地配置变更同步失败，将在 ${delaySec}s 后自动重试${prevNote}: ${errMsg}`
+      );
+    } else {
+      this._configSyncSuppressedErrCount += 1;
+    }
   }
 
   _refreshImessageWakeState() {
@@ -2872,10 +2938,26 @@ export class DeviceDaemon {
     return Boolean(this.imessageWakeReady);
   }
 
-  async syncNow({ onlyIfChanged = false, signal = null } = {}) {
+  _clearConfigSyncMarksIfClean(startDirtyGen, startForceGen) {
+    if (this._configSyncForceGen === startForceGen) {
+      this._pendingConfigForceSync = false;
+    }
+    if (
+      this._configSyncDirtyGen === startDirtyGen &&
+      !this._pendingConfigForceSync &&
+      !this._syncPendingWave
+    ) {
+      this._pendingConfigSync = false;
+    }
+  }
+
+  async _executeSyncDeviceOnce({ onlyIfChanged = false } = {}) {
     this._refreshAppEnvState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
+    // 快照 generation 必须在刷新本地状态之后记录，确保仅在无更新变动时才清脏标记。
+    const startDirtyGen = this._configSyncDirtyGen;
+    const startForceGen = this._configSyncForceGen;
     if (this._t3McpForcedInvalid) {
       const live = this.workers.some((w) => isT3Worker(w) && this._inspectT3Mcp(w).ready);
       if (live) this._t3McpForcedInvalid = false;
@@ -2887,7 +2969,8 @@ export class DeviceDaemon {
       transport: "longpoll",
       max_concurrent: this.maxConcurrent,
       capabilities: {
-        imessage_wake_enabled: this._reportImessageWake(),
+        // 上方刚执行过 _refreshAppEnvState()，直接读取最新结果避免重复读取 app.env。
+        imessage_wake_enabled: Boolean(this.imessageWakeReady),
         remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.remoteSettingsSource || "default",
         supports_worker_transcript_toggle: true,
@@ -2904,13 +2987,17 @@ export class DeviceDaemon {
     };
     const nextJson = JSON.stringify({ payload, deviceMeta });
     if (onlyIfChanged && nextJson === this._lastSyncedPayloadJson) {
+      // 零次上传绝不可清除挂起的强制补同步（如 sync_requested 失败后的重传需求），
+      // 防止内容未变的周期探测把待补同步标记误清。
+      if (!this._pendingConfigForceSync) {
+        this._clearConfigSyncMarksIfClean(startDirtyGen, startForceGen);
+        if (this._configSyncFailCount > 0) this._recordConfigSyncSuccess();
+      }
       return null;
     }
 
     const hasSuggestedCard = payload.some((w) => w?.metadata?.catalog_mode === CATALOG_MODES.SUGGESTED);
-    const syncSignal = signal
-      ? (this._pollAbort?.signal ? AbortSignal.any([this._pollAbort.signal, signal]) : signal)
-      : this._pollAbort.signal;
+    const syncSignal = this._pollAbort?.signal;
     const res = await this.client.syncDevice(
       this.deviceId,
       payload,
@@ -2938,7 +3025,66 @@ export class DeviceDaemon {
     }
     this._lastSyncedPayloadJson = nextJson;
     this._lastSyncSuccessAt = Date.now();
+    this._recordConfigSyncSuccess();
+    this._clearConfigSyncMarksIfClean(startDirtyGen, startForceGen);
     return res;
+  }
+
+  _runSyncPump() {
+    if (this._syncPumpPromise) return this._syncPumpPromise;
+    this._syncPumpPromise = (async () => {
+      try {
+        while (this._syncPendingWave) {
+          const wave = this._syncPendingWave;
+          this._syncPendingWave = null;
+          this._syncActiveWave = true;
+          try {
+            const res = await this._executeSyncDeviceOnce({ onlyIfChanged: !wave.force });
+            for (const w of wave.waiters) w.resolve(res);
+          } catch (err) {
+            for (const w of wave.waiters) w.reject(err);
+          } finally {
+            this._syncActiveWave = false;
+          }
+        }
+      } finally {
+        this._syncPumpPromise = null;
+      }
+    })();
+    return this._syncPumpPromise;
+  }
+
+  // 全进程唯一的 syncDevice 串行通道：任何入口在途并发数恒为 1，
+  // 且在途期间到达的新调用会排队到下一轮用最新磁盘状态与最新回执构造并发送，杜绝旧请求乱序覆盖新配置。
+  syncNow({ onlyIfChanged = false, signal = null } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    }
+    const waveForce = !onlyIfChanged;
+    const reqPromise = new Promise((resolve, reject) => {
+      if (!this._syncPendingWave) {
+        this._syncPendingWave = { force: waveForce, waiters: [{ resolve, reject }] };
+      } else {
+        if (waveForce) this._syncPendingWave.force = true;
+        this._syncPendingWave.waiters.push({ resolve, reject });
+      }
+      void this._runSyncPump();
+    });
+    if (!signal) return reqPromise;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      signal.addEventListener("abort", onAbort, { once: true });
+      reqPromise.then(
+        (val) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
   }
 
   _shouldSyncOnReconnect(pollErrCount = 0) {
@@ -2953,12 +3099,11 @@ export class DeviceDaemon {
     const workersChanged = this._loadWorkersIfChanged();
     const cliConfigChanged = this._hasCliConfigChanged();
     if (workersChanged) {
-      this._pendingConfigSync = true;
-      this._pendingConfigForceSync = true;
+      this._markConfigSyncDirty({ force: true });
       this._pendingConfigProbeReason = "workers_changed";
       this._pendingConfigWorkerKeys.clear();
     } else if (cliConfigChanged) {
-      this._pendingConfigSync = true;
+      this._markConfigSyncDirty({ force: false });
       // 仅工作区目录 mtime 变化时只需同步新目录列表，无需触发 CLI 模型探测
       if (!this._lastChangedWorkspaceOnly) {
         if (!this._pendingConfigProbeReason) this._pendingConfigProbeReason = "cli_config_changed";
@@ -3024,18 +3169,10 @@ export class DeviceDaemon {
     }
     if (!this._pendingConfigSync && !this._pendingConfigProbeReason) return false;
 
-    const forceSync = this._pendingConfigForceSync;
-    const probeReason = this._pendingConfigProbeReason;
-    const changedKeys = [...this._pendingConfigWorkerKeys];
-    if (this._pendingConfigSync) {
-      const doSync = this.syncNow({ onlyIfChanged: !forceSync });
-      if (awaitSync) await doSync;
-      else await doSync;
-      // 仅在 syncNow() 成功提交到 Hub 后才清除脏标记，防止网络/Hub 重启瞬态失败吞掉本地配置变更
-      this._pendingConfigSync = false;
-      this._pendingConfigForceSync = false;
-    }
-    if (probeReason) {
+    const triggerPendingProbe = () => {
+      const probeReason = this._pendingConfigProbeReason;
+      if (!probeReason) return;
+      const changedKeys = [...this._pendingConfigWorkerKeys];
       this._pendingConfigProbeReason = "";
       this._pendingConfigWorkerKeys.clear();
       const targetOpts =
@@ -3047,7 +3184,56 @@ export class DeviceDaemon {
           ? (changedKeys.length === 1 ? { workerKey: changedKeys[0] } : { workerKeys: changedKeys })
           : { workerKey: "" };
       void this.refreshCapabilities({ reason: probeReason, ...targetOpts }).catch(() => {});
+    };
+
+    if (this._pendingConfigSync) {
+      // 单飞保护：正在同步时绝不并行发起第二路 syncNow()。
+      if (this._configSyncInFlight) {
+        if (awaitSync) return await this._configSyncInFlight;
+        return false;
+      }
+      // 区分「同一失败版本的退避重试」与「检测到新的本地配置变更」：新版本经短合并窗口后允许立即尝试一次。
+      const now = Date.now();
+      const inBackoff = now < this._configSyncNextAllowedAt;
+      if (inBackoff) {
+        const hasNewDirtyChange =
+          this._configSyncFailCount > 0 && this._configSyncDirtyGen > this._configSyncFailedDirtyGen;
+        const debounceMs = Math.max(0, Number(this._configSyncChangeDebounceMs ?? 400));
+        if (!hasNewDirtyChange || now - this._configSyncLastAttemptAt < debounceMs) {
+          return false;
+        }
+      }
+      const runSingleFlight = (async () => {
+        try {
+          while (this._pendingConfigSync && !this._pollAbort?.signal?.aborted) {
+            const attemptDirtyGen = this._configSyncDirtyGen;
+            const forceSync = this._pendingConfigForceSync;
+            try {
+              await this.syncNow({ onlyIfChanged: !forceSync });
+            } catch (err) {
+              this._recordConfigSyncFailure(err, attemptDirtyGen);
+              if (err && typeof err === "object") err._configSyncLogged = true;
+              throw err;
+            }
+            if (!this._pendingConfigSync) break;
+          }
+          triggerPendingProbe();
+          return true;
+        } finally {
+          this._configSyncInFlight = null;
+        }
+      })();
+      this._configSyncInFlight = runSingleFlight;
+      if (awaitSync) return await runSingleFlight;
+      // awaitSync: false 路径不阻塞主循环，同时保留单飞与失败退避日志合并。
+      runSingleFlight.catch(() => {});
+      return true;
     }
+
+    if (Date.now() < this._configSyncNextAllowedAt) {
+      return false;
+    }
+    triggerPendingProbe();
     return true;
   }
 
@@ -3056,7 +3242,7 @@ export class DeviceDaemon {
     try {
       await this._flushLocalConfigChanges();
     } catch (err) {
-      if (!this._pollAbort.signal.aborted) {
+      if (!this._pollAbort.signal.aborted && !err?._configSyncLogged) {
         this.logger.warn?.(`[device-daemon] 本地配置变更同步失败，将在下轮自动重试: ${err?.message || err}`);
       }
     }
@@ -7373,8 +7559,7 @@ export class DeviceDaemon {
         await this.syncNow({ onlyIfChanged: false });
       } catch (err) {
         this._hubSupportsReplayGuard = null;
-        this._pendingConfigSync = true;
-        this._pendingConfigForceSync = true;
+        this._markConfigSyncDirty({ force: true });
         syncFailed = true;
         this.logger.warn?.(`[device-daemon] 响应 Hub 补同步请求失败: ${err?.message || err}`);
       }
@@ -7508,8 +7693,7 @@ export class DeviceDaemon {
 
   async runOnce() {
     if (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged()) {
-      this._pendingConfigSync = true;
-      this._pendingConfigForceSync = true;
+      this._markConfigSyncDirty({ force: true });
     }
     await this._flushLocalConfigChanges();
     const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();

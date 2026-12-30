@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { isEn, localizeHubSystemText, tr, translateErrorMessage } from "../i18n.js";
 import { uiIcon } from "../icons.js";
-import { store } from "../state.js";
+import { registerUiModule, store } from "../state.js";
 import {
   explainFailureVM,
   getReliableWorkflowStepTotal,
@@ -1042,3 +1042,11 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
     });
   });
 }
+
+registerUiModule("workflow-actions", {
+  renderWorkflowActionControls,
+  bindWorkflowActionEvents,
+  resolveStepTaskDelivery,
+  syncActionButtonDisabled,
+  updateWorkflowActionDisabledState,
+});

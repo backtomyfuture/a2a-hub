@@ -160,6 +160,8 @@ export class LongPollBroker {
     } catch {}
     this._waiters = new Set();
     this._subscribers = new Set();
+    // 仅供 Hub 内部状态缓存失效使用，绝不计入 _subscribers（SSE 客户端连接数）。
+    this._invalidationListeners = new Set();
     // scopeKey -> count（当前正挂在 /poll 上的连接数）
     this._liveDevices = new Map();
     this._liveAgents = new Map();
@@ -211,16 +213,43 @@ export class LongPollBroker {
     }
   }
 
+  addStateInvalidationListener(fn) {
+    if (typeof fn !== "function") return () => {};
+    this._invalidationListeners.add(fn);
+    return () => {
+      this._invalidationListeners.delete(fn);
+    };
+  }
+
+  _notifyInvalidation() {
+    if (!this._invalidationListeners.size) return;
+    for (const fn of [...this._invalidationListeners]) {
+      try {
+        fn();
+      } catch {}
+    }
+  }
+
   _incMap(map, key) {
     if (!key) return;
-    map.set(key, (map.get(key) || 0) + 1);
+    const prev = map.get(key) || 0;
+    map.set(key, prev + 1);
+    if (prev === 0 && (map === this._liveDevices || map === this._liveAgents)) {
+      this._notifyInvalidation();
+    }
   }
 
   _decMap(map, key) {
     if (!key) return;
     const next = (map.get(key) || 0) - 1;
-    if (next <= 0) map.delete(key);
-    else map.set(key, next);
+    if (next <= 0) {
+      map.delete(key);
+      if (map === this._liveDevices || map === this._liveAgents) {
+        this._notifyInvalidation();
+      }
+    } else {
+      map.set(key, next);
+    }
   }
 
   isDeviceConnected(deviceId) {
@@ -282,21 +311,57 @@ export class LongPollBroker {
       this._deviceSettingsResults.set(id, sanitized.settings_apply);
     }
     this._deviceCapabilities.set(id, next);
+    this._notifyInvalidation();
   }
 
-  deleteDeviceCapabilities(deviceId) {
+  deleteAgentState(agentId) {
+    const id = String(agentId || "").trim();
+    if (!id) return;
+    this._agentDeviceWakeSeq.delete(id);
+    this._agentControlSeq.delete(id);
+    this._agentSeq.delete(id);
+    for (const waiter of [...this._waiters]) {
+      if (waiter.agentId === id) {
+        // 使用 deleted 而非 aborted，确保在途 HTTP 长轮询立即返回 404 关闭连接，避免挂死到客户端超时。
+        waiter.resolve({ woke: false, seq: this.currentSeq(), deleted: true });
+      }
+    }
+    this._notifyInvalidation();
+  }
+
+  deleteDeviceCapabilities(deviceId, { agentIds = [] } = {}) {
     const id = String(deviceId || "").trim();
     if (!id) return;
     this._deviceCapabilities.delete(id);
+    this._deviceSeq.delete(id);
+    this._deviceControlSeq.delete(id);
+    this._pendingDeviceRefresh.delete(id);
     this._pendingDeviceWakes.delete(id);
     this._pendingDeviceSettingsApply.delete(id);
     const reqPrefix = `${id}\u0000`;
+    for (const k of [...this._pendingWorkspaceApply.keys()]) {
+      if (k.startsWith(reqPrefix)) this._pendingWorkspaceApply.delete(k);
+    }
     for (const k of [...this._pendingWorkerEnabledByRequest.keys()]) {
       if (k.startsWith(reqPrefix)) this._pendingWorkerEnabledByRequest.delete(k);
     }
     this._pendingDeviceDoctor.delete(id);
     this._deviceDoctorReports.delete(id);
     this._deviceSettingsResults.delete(id);
+    const childList = Array.isArray(agentIds) ? agentIds.map((x) => String(x || "").trim()).filter(Boolean) : [];
+    const childSet = new Set(childList);
+    for (const aid of childList) {
+      this._agentDeviceWakeSeq.delete(aid);
+      this._agentControlSeq.delete(aid);
+      this._agentSeq.delete(aid);
+    }
+    // 主动结束归属被删设备或子 Agent 的在途长轮询 waiter，使用 deleted 让 HTTP 路由立刻返回 404 关闭连接并清零计数。
+    for (const waiter of [...this._waiters]) {
+      if (waiter.deviceId === id || (waiter.agentId && childSet.has(waiter.agentId))) {
+        waiter.resolve({ woke: false, seq: this.currentSeq(), deleted: true });
+      }
+    }
+    this._notifyInvalidation();
   }
 
   getDeviceCapabilities(deviceId) {
@@ -314,6 +379,7 @@ export class LongPollBroker {
     if (prev) {
       this._deviceCapabilities.set(id, { ...prev, settings_apply: sanitized, updated_at: now });
     }
+    this._notifyInvalidation();
     return sanitized;
   }
 
@@ -328,6 +394,7 @@ export class LongPollBroker {
     // Hub 接收侧二次脱敏与限长，防止异常或被控设备上报未脱敏凭据或超长列表
     const sanitized = sanitizeDoctorReport(report, { now });
     this._deviceDoctorReports.set(id, sanitized);
+    this._notifyInvalidation();
     return sanitized;
   }
 
@@ -418,6 +485,19 @@ export class LongPollBroker {
           listener(event);
         } catch {}
       }
+    }
+    this._notifyInvalidation();
+  }
+
+  // 轻量瞬态事件通道（如节流后的 task.progress）：仅广播给 SSE 订阅者，不推进 seq 也不唤醒任何设备/Agent 长轮询。
+  publishEphemeral(event) {
+    if (!event || this._subscribers.size === 0) return;
+    const payload = { ...event, ephemeral: true };
+    delete payload.seq;
+    for (const listener of [...this._subscribers]) {
+      try {
+        listener(payload);
+      } catch {}
     }
   }
 

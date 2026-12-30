@@ -429,11 +429,8 @@ export class RunRuntime {
     const task = isRetried ? oldTask || newTask : payload;
     if (!task) return specs;
 
-    // 若调用方通过旧接口 setWorkflowHook 显式接管 workflow 推进，尊重测试/兼容钩子，避免双推进
-    const hasExplicitWorkflowHook = typeof this.taskService?.workflowHook === "function";
     if (
       task.run_id &&
-      !hasExplicitWorkflowHook &&
       eventType !== "task.input_required" &&
       eventType !== "task.auth_required"
     ) {
@@ -582,7 +579,6 @@ export class RunRuntime {
     const results = [];
     if (
       task.run_id &&
-      typeof this.taskService?.workflowHook !== "function" &&
       eventType !== "task.input_required" &&
       eventType !== "task.auth_required"
     ) {

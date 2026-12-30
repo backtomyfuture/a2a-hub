@@ -101,6 +101,108 @@ export function classifySseRefresh({
   };
 }
 
+function isInlineProgressPayload(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  return (
+    (typeof raw.stage === "string" && raw.stage.trim().length > 0) ||
+    (typeof raw.detail === "string" && raw.detail.trim().length > 0) ||
+    (typeof raw.message === "string" && raw.message.trim().length > 0) ||
+    (raw.pct !== undefined && raw.pct !== null && Number.isFinite(Number(raw.pct)))
+  );
+}
+
+const TERMINAL_PROGRESS_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
+
+// 当整批 SSE delta 均为携带内联 progress 的 task.progress 事件时，原地更新 state 中的对应任务，
+// 避免触发全量 /api/v1/state 重拉或整页重绘打断输入框焦点；缺 payload 时返回 handledAll=false 自动降级。
+// 严格保护终态任务与较新进度不被迟到事件覆盖，仅返回实际被接受的更新。
+export function applyInlineTaskProgressEvents(state, events = []) {
+  const list = Array.isArray(events) ? events.filter(Boolean) : [];
+  if (!state || !list.length) {
+    return { handledAll: false, patched: false, updates: [] };
+  }
+  const allInline = list.every(
+    (ev) =>
+      String(ev?.type || "").trim() === "task.progress" &&
+      Boolean(ev.taskId || ev.task_id) &&
+      isInlineProgressPayload(ev.progress)
+  );
+  if (!allInline) {
+    return { handledAll: false, patched: false, updates: [] };
+  }
+
+  let patched = false;
+  const updates = [];
+  const canApplyToList = (arr, taskId, updatedAt) => {
+    if (!Array.isArray(arr)) return { found: false, allowed: true, maxUpdatedAt: 0 };
+    let found = false;
+    let maxUpdatedAt = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      if (!item || item.id !== taskId) continue;
+      found = true;
+      if (TERMINAL_PROGRESS_STATES.has(String(item.state || ""))) {
+        return { found: true, allowed: false, maxUpdatedAt: Number(item.updated_at || 0) };
+      }
+      const curTs = Number(item.updated_at || 0);
+      if (curTs > maxUpdatedAt) maxUpdatedAt = curTs;
+    }
+    if (found && Number.isFinite(updatedAt) && updatedAt < maxUpdatedAt) {
+      return { found: true, allowed: false, maxUpdatedAt };
+    }
+    return { found, allowed: true, maxUpdatedAt };
+  };
+  const patchList = (arr, taskId, nextProgress, updatedAt) => {
+    if (!Array.isArray(arr)) return false;
+    let changed = false;
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      if (!item || item.id !== taskId) continue;
+      arr[i] = {
+        ...item,
+        progress: { ...(item.progress && typeof item.progress === "object" ? item.progress : {}), ...nextProgress },
+        updated_at: Math.max(Number(item.updated_at || 0), updatedAt),
+      };
+      changed = true;
+    }
+    return changed;
+  };
+
+  for (const ev of list) {
+    const taskId = String(ev.taskId || ev.task_id || "").trim();
+    const contextId = String(ev.contextId || ev.context_id || "").trim();
+    const evState = String(ev.state || "").trim();
+    if (evState && TERMINAL_PROGRESS_STATES.has(evState)) continue;
+    const rawTs = ev.updatedAt ?? ev.updated_at;
+    const updatedAt = rawTs !== undefined && rawTs !== null && Number.isFinite(Number(rawTs)) ? Number(rawTs) : Date.now();
+
+    const chkTasks = canApplyToList(state.tasks, taskId, updatedAt);
+    const chkActive = canApplyToList(state.active_tasks, taskId, updatedAt);
+    if (!chkTasks.allowed || !chkActive.allowed) continue;
+    const knownMax = Math.max(chkTasks.maxUpdatedAt, chkActive.maxUpdatedAt);
+    if ((chkTasks.found || chkActive.found) && updatedAt < knownMax) continue;
+
+    const nextProgress = { ...ev.progress };
+    const hitTasks = patchList(state.tasks, taskId, nextProgress, updatedAt);
+    const hitActive = patchList(state.active_tasks, taskId, nextProgress, updatedAt);
+    let hitThread = false;
+    if (contextId && Array.isArray(state.threads)) {
+      for (let i = 0; i < state.threads.length; i++) {
+        const th = state.threads[i];
+        if (!th || th.context_id !== contextId) continue;
+        if (updatedAt > Number(th.updated_at || 0)) {
+          state.threads[i] = { ...th, updated_at: updatedAt };
+          hitThread = true;
+        }
+      }
+    }
+    if (hitTasks || hitActive || hitThread) patched = true;
+    updates.push({ taskId, contextId, progress: nextProgress, updatedAt });
+  }
+
+  return { handledAll: true, patched, updates };
+}
+
 export function computeReconnectDelayMs(
   attempt,
   { baseMs = 1000, maxMs = 30000, jitterRatio = 0.2, random = Math.random } = {}

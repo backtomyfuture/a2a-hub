@@ -2,7 +2,10 @@
 // 所有业务状态写入都经由 TaskService / HubStore 单事务落库，并在提交后唤醒挂起的长轮询连接。
 // 路由按域拆到 src/server/routes/，本文件负责鉴权注入、CORS/Accept 矩阵、MCP 挂载、静态资源与分发。
 
+import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import {
   DAEMON_VERSION,
 } from "../core/config.mjs";
@@ -181,6 +184,70 @@ export function startHubHttpServer({
       resolvedOwnerToken !== undefined ? { ...viewDeps, getOwnerToken: () => resolvedOwnerToken } : viewDeps,
       now
     );
+  // /api/v1/state 短 TTL (500ms) 预序列化缓存：绝不以 seq 作为长缓存键；
+  // DB 提交、presence 变更、broker 能力/状态变更、本机 workers.json 变化与任何写路由均立即失效，
+  // 缓存仅保存不可变 UTF-8 JSON Buffer 与弱 ETag，既防可变引用污染又避免重复 JSON.stringify。
+  const STATE_CACHE_TTL_MS = 500;
+  const localWorkersPath = configDir ? path.join(configDir, "workers.json") : "";
+  const readLocalWorkersSig = () => {
+    if (!localWorkersPath) return "none";
+    try {
+      const st = fs.statSync(localWorkersPath);
+      return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+    } catch (err) {
+      return err?.code === "ENOENT" ? "missing" : `err:${err?.code || "unknown"}`;
+    }
+  };
+  let stateCacheEntry = null;
+  let stateCacheVersion = 0;
+  const invalidateStateCache = () => {
+    stateCacheVersion += 1;
+    stateCacheEntry = null;
+  };
+  const stateCacheStats = { computes: 0, hits: 0 };
+  const getCachedStatePayload = (resolvedOwnerToken) => {
+    const authEnabled = Boolean(resolvedOwnerToken);
+    const now = Date.now();
+    const workersSig = readLocalWorkersSig();
+    if (
+      stateCacheEntry &&
+      stateCacheEntry.version === stateCacheVersion &&
+      stateCacheEntry.authEnabled === authEnabled &&
+      stateCacheEntry.workersSig === workersSig &&
+      now < stateCacheEntry.expiresAt
+    ) {
+      stateCacheStats.hits += 1;
+      return stateCacheEntry;
+    }
+    const startVer = stateCacheVersion;
+    stateCacheStats.computes += 1;
+    const snap = enrichStateSnapshot(now, resolvedOwnerToken);
+    const payload = { ok: true, ...snap };
+    const jsonBuf = Buffer.from(JSON.stringify(payload), "utf8");
+    // 基于真实响应内容摘要生成弱 ETag（排除逐毫秒递增的 now/server_time/overdue_ms/duration_ms），
+    // 既能命中 304 省流，又能即时感知仅依赖时间或内存 presence 的在线状态/定时健康变化。
+    const canonical = JSON.stringify(payload, (k, v) =>
+      k === "now" || k === "server_time" || k === "overdue_ms" || k === "duration_ms" ? undefined : v
+    );
+    const digest = crypto.createHash("sha1").update(canonical).digest("hex").slice(0, 16);
+    const etag = `W/"state-${snap.seq}-${digest}"`;
+    const entry = {
+      version: startVer,
+      authEnabled,
+      workersSig,
+      jsonBuf,
+      etag,
+      expiresAt: Date.now() + STATE_CACHE_TTL_MS,
+    };
+    if (stateCacheVersion === startVer) {
+      stateCacheEntry = entry;
+    }
+    return entry;
+  };
+  const unsubStateBroker = typeof broker?.addStateInvalidationListener === "function"
+    ? broker.addStateInvalidationListener(invalidateStateCache)
+    : () => {};
+  const unsubStateCommit = typeof store?.addCommitListener === "function" ? store.addCommitListener(invalidateStateCache) : () => {};
   const formatAgentsPublicList = (actor, optsOrNow) => formatAgentsPublicListView(viewDeps, actor, optsOrNow);
 
   async function handleApi(req, res, url, preResolvedOwnerToken = undefined) {
@@ -211,6 +278,9 @@ export function startHubHttpServer({
       getHubUrl,
       curOwnerToken,
       enrichStateSnapshot: (now) => enrichStateSnapshot(now, curOwnerToken),
+      getCachedStatePayload: () => getCachedStatePayload(curOwnerToken),
+      invalidateStateCache,
+      stateCacheStats,
       formatAgentsPublicList,
       controllerPresence: presence,
       oauthService: oaService,
@@ -588,17 +658,24 @@ export function startHubHttpServer({
         mode: "hub",
         getCsrfToken: () => csrfToken,
         ...(localNodeOpts || {}),
-      })) return;
+      })) {
+        if (LOCAL_NODE_WRITE_METHODS.has(method)) invalidateStateCache();
+        return;
+      }
     }
 
-    if (await handleAuthAdminRoutes(ctx)) return;
-    if (await handleControllerRoutes(ctx)) return;
-    if (await handleWorkflowRoutes(ctx)) return;
-    if (await handleScheduleRoutes(ctx)) return;
-    if (await handleDeviceRoutes(ctx)) return;
-    if (await handleAgentRoutes(ctx)) return;
-    if (await handleTaskRoutes(ctx)) return;
-    if (await handleFileRoutes(ctx)) return;
+    const isWriteMethod = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    const finalize = () => {
+      if (isWriteMethod) invalidateStateCache();
+    };
+    if (await handleAuthAdminRoutes(ctx)) { finalize(); return; }
+    if (await handleControllerRoutes(ctx)) { finalize(); return; }
+    if (await handleWorkflowRoutes(ctx)) { finalize(); return; }
+    if (await handleScheduleRoutes(ctx)) { finalize(); return; }
+    if (await handleDeviceRoutes(ctx)) { finalize(); return; }
+    if (await handleAgentRoutes(ctx)) { finalize(); return; }
+    if (await handleTaskRoutes(ctx)) { finalize(); return; }
+    if (await handleFileRoutes(ctx)) { finalize(); return; }
 
     return sendError(res, 404, `未知接口: ${method} ${pathname}`, "not_found");
   }
@@ -706,6 +783,11 @@ export function startHubHttpServer({
   server.keepAliveTimeout = 65_000;
   // headersTimeout 须严格大于 keepAliveTimeout，避免与 Railway/Envoy 等上游代理长连接复用竞态触发 502。
   server.headersTimeout = 66_000;
+  server.once("close", () => {
+    unsubStateBroker();
+    unsubStateCommit();
+    stateCacheEntry = null;
+  });
 
   return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService };
 }

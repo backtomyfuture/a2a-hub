@@ -14,6 +14,7 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { normalizeWorkflowSteps } from "../src/core/workflow-steps.mjs";
 import { ScheduleService } from "../src/core/schedules.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
+import { RunRuntime } from "../src/core/run-runtime.mjs";
 import { WorkflowService } from "../src/core/workflow-service.mjs";
 import { HubStore } from "../src/store/db.mjs";
 
@@ -33,7 +34,18 @@ test("Phase 2 Core (TaskService / 步骤 / WorkflowService / ScheduleService): t
   const store = new HubStore(path.join(dir, "hub.db"));
   const taskService = new TaskService(store);
   const workflowService = new WorkflowService(store, taskService);
-  taskService.setWorkflowHook((ev, payload) => workflowService.handleTaskHook(ev, payload));
+  const runRuntime = new RunRuntime({
+    store,
+    taskService,
+    workflowService,
+    coordinatorService: taskService.coordinatorService,
+  });
+  taskService.setBeforeCommitTransitionHook((ev, payload, ctx) =>
+    runRuntime.recordPendingAdvanceInTx(ev, payload, ctx)
+  );
+  taskService.addTransitionListener((ev, payload, ctx) =>
+    runRuntime.handleTransitionAfterCommit(ev, payload, ctx)
+  );
   const schedules = new ScheduleService(store, taskService, { workflowService });
 
   try {

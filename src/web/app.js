@@ -1,36 +1,53 @@
 import { api } from "./api.js";
-import { renderAddModal, resetAddModalState } from "./components/add-modal.js";
-import { renderAddWorkerModal } from "./components/add-worker-modal.js";
-import { refreshAgentDrawerStatus, renderAgentDrawer } from "./components/agent-drawer.js";
-import { clearDeviceDrawerCache, refreshDeviceDrawerStatus, renderDeviceDrawer } from "./components/device-drawer.js";
-import { renderDispatchModal, resetDispatchModalState } from "./components/dispatch-modal.js";
-import { clearScheduleDrawerCache, refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
-import { renderScheduleModal, resetScheduleModalState } from "./components/schedule-modal.js";
-import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
-import { updateWorkflowActionDisabledState } from "./components/workflow-actions.js";
-import { mountLocalNodePanel } from "./components/local-node-panel.js";
-import { setState, store, subscribe } from "./state.js";
+import { clearPendingModalResets, consumeModalReset, getUiModule, requestModalReset, setState, store, subscribe } from "./state.js";
 import { computeHomeBadgeInfo } from "./home-view-model.js";
-import { applyStaticShellTranslations, initLocale, onLocaleChange, toggleLocale, tr } from "./i18n.js";
+import { applyStaticShellTranslations, getLocale, initLocale, onLocaleChange, toggleLocale, tr } from "./i18n.js";
 import { uiIcon } from "./icons.js";
-import { classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
+import { applyInlineTaskProgressEvents, classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
 import { bindBackdropClose, showToast } from "./utils.js";
-import { renderAgentsView } from "./views/agents.js";
 import {
   clearHomeTransientState,
+  patchHomeTaskProgressDom,
   renderHomeView,
   resetHomePagingCache,
   restoreHomeScrollPosition,
   saveHomeScrollPosition,
   updateHomeSyncBanner,
 } from "./views/home.js";
-import { isSchedulePanelOpen, renderSchedulesView } from "./views/schedules.js";
-import {
-  invalidateTaskActivitiesCache,
-  notifyThreadsLiveUpdate,
-  renderThreadsView,
-  resetThreadsViewState,
-} from "./views/threads.js";
+
+// 按需懒加载与 Promise 缓存；失败时自动清除缓存以便网络抖动后重试。
+const lazyModuleCache = new Map();
+const lazyModuleLoaded = new Map();
+function loadLazy(key, loader) {
+  if (lazyModuleLoaded.has(key)) return Promise.resolve(lazyModuleLoaded.get(key));
+  if (lazyModuleCache.has(key)) return lazyModuleCache.get(key);
+  const p = loader()
+    .then((mod) => {
+      lazyModuleLoaded.set(key, mod);
+      return mod;
+    })
+    .catch((err) => {
+      lazyModuleCache.delete(key);
+      throw err;
+    });
+  lazyModuleCache.set(key, p);
+  return p;
+}
+
+const LAZY_LOADERS = {
+  "view:agents": () => import("./views/agents.js"),
+  "view:threads": () => import("./views/threads.js"),
+  "view:schedules": () => import("./views/schedules.js"),
+  "drawer:local-node": () => import("./components/local-node-panel.js"),
+  "drawer:settings": () => import("./components/settings-drawer.js"),
+  "drawer:schedule": () => import("./components/schedule-drawer.js"),
+  "drawer:device": () => import("./components/device-drawer.js"),
+  "drawer:agent": () => import("./components/agent-drawer.js"),
+  "modal:add": () => import("./components/add-modal.js"),
+  "modal:worker": () => import("./components/add-worker-modal.js"),
+  "modal:schedule": () => import("./components/schedule-modal.js"),
+  "modal:dispatch": () => import("./components/dispatch-modal.js"),
+};
 
 const mainEl = document.getElementById("main-view");
 const drawerRoot = document.getElementById("drawer-root");
@@ -87,6 +104,9 @@ let pendingThreadRefresh = false;
 let lastRenderedMainTab = "";
 let lastRenderedModalKey = "";
 let lastRenderedDrawerKey = "";
+let mainRenderGen = 0;
+let drawerRenderGen = 0;
+let modalRenderGen = 0;
 const staleTabs = new Set();
 
 let pendingContextIds = new Set();
@@ -112,7 +132,7 @@ async function refreshState({ refreshThread = true, contextIds = null, onlyProgr
         }
       }
       if (refreshThread || (Array.isArray(contextIds) && contextIds.length) || reconnected) {
-        notifyThreadsLiveUpdate({
+        getUiModule("threads")?.notifyThreadsLiveUpdate?.({
           contextIds: Array.isArray(contextIds) ? contextIds : [],
           onlyProgress,
           reconnected,
@@ -131,7 +151,7 @@ async function refreshState({ refreshThread = true, contextIds = null, onlyProgr
     pollConnected: true,
   });
   if (refreshThread || contextIds || effReconnected) {
-    notifyThreadsLiveUpdate({
+    getUiModule("threads")?.notifyThreadsLiveUpdate?.({
       contextIds: Array.isArray(contextIds) ? contextIds : [],
       onlyProgress,
       reconnected: effReconnected,
@@ -168,6 +188,9 @@ function scheduleRefreshState({ refreshThread = false, contextIds = [], onlyProg
 
 function stopLiveSync() {
   liveSyncGen += 1;
+  mainRenderGen += 1;
+  drawerRenderGen += 1;
+  modalRenderGen += 1;
   pollingStarted = false;
   sseReconnectAttempt = 0;
   staleTabs.clear();
@@ -187,6 +210,44 @@ function stopLiveSync() {
     eventStreamHandle.close();
     eventStreamHandle = null;
   }
+}
+
+function resetSessionUiState() {
+  stopLiveSync();
+  clearHomeTransientState();
+  getUiModule("threads")?.resetThreadsViewState?.();
+  getUiModule("settings-drawer")?.resetCache?.();
+  getUiModule("schedule-drawer")?.clearCache?.();
+  getUiModule("device-drawer")?.clearCache?.();
+  clearPendingModalResets();
+  lastRenderedMainTab = "";
+  lastRenderedDrawerKey = "";
+  lastRenderedModalKey = "";
+  if (drawerRoot) drawerRoot.innerHTML = "";
+  if (modalRoot) modalRoot.innerHTML = "";
+  if (mainEl) mainEl.innerHTML = "";
+  setState({
+    state: null,
+    hasSyncedOnce: false,
+    lastSyncedAt: 0,
+    selectedThreadId: null,
+    selectedThreadDetail: null,
+    selectedAgentId: null,
+    selectedDeviceId: null,
+    selectedScheduleKey: null,
+    scheduleDrawerTab: "run",
+    showSettingsDrawer: false,
+    showLocalNodeDrawer: false,
+    showAddModal: null,
+    showAddWorkerDeviceId: null,
+    showScheduleModal: null,
+    scheduleModalPrefill: null,
+    showDispatchModal: false,
+    dispatchMode: "quick",
+    dispatchPreselect: [],
+    dispatchContextId: "",
+    dispatchGoalPrefill: "",
+  });
 }
 
 function renderAll() {
@@ -219,30 +280,68 @@ function renderAll() {
   const editingInMain =
     mainEl.contains(document.activeElement) && (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT");
   const tabChanged = store.activeTab !== lastRenderedMainTab;
-  const editingInSchedulePanel = store.activeTab === "schedules" && isSchedulePanelOpen() && !tabChanged;
+  const editingInSchedulePanel =
+    store.activeTab === "schedules" &&
+    Boolean(getUiModule("schedules")?.isSchedulePanelOpen?.()) &&
+    !tabChanged;
 
   if (tabChanged && lastRenderedMainTab === "home") {
     saveHomeScrollPosition();
   }
 
   if (tabChanged || (!editingInMain && !editingInSchedulePanel)) {
-    lastRenderedMainTab = store.activeTab;
-    if (tabChanged && staleTabs.has(store.activeTab)) {
-      staleTabs.delete(store.activeTab);
-      scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
+    const targetTab = store.activeTab;
+    lastRenderedMainTab = targetTab;
+    if (tabChanged && staleTabs.has(targetTab)) {
+      staleTabs.delete(targetTab);
+      scheduleRefreshState({ refreshThread: targetTab === "threads" });
     }
-    if (store.activeTab === "home") {
+    if (targetTab === "home") {
+      mainRenderGen += 1;
       renderHomeView(mainEl, refreshState);
       if (tabChanged) restoreHomeScrollPosition();
-    } else if (store.activeTab === "agents") renderAgentsView(mainEl, refreshState);
-    else if (store.activeTab === "threads") renderThreadsView(mainEl, refreshState, { reentered: tabChanged });
-    else if (store.activeTab === "schedules") renderSchedulesView(mainEl, refreshState);
+    } else {
+      const loaderKey = `view:${targetTab}`;
+      const loadedMod = lazyModuleLoaded.get(loaderKey);
+      if (loadedMod) {
+        mainRenderGen += 1;
+        if (targetTab === "agents") loadedMod.renderAgentsView(mainEl, refreshState);
+        else if (targetTab === "threads") loadedMod.renderThreadsView(mainEl, refreshState, { reentered: tabChanged });
+        else if (targetTab === "schedules") loadedMod.renderSchedulesView(mainEl, refreshState);
+      } else if (LAZY_LOADERS[loaderKey]) {
+        const gen = ++mainRenderGen;
+        mainEl.innerHTML = `<div class="empty-state" style="padding:48px 16px"><span class="muted">${tr("正在加载视图…", "Loading view…")}</span></div>`;
+        void loadLazy(loaderKey, LAZY_LOADERS[loaderKey])
+          .then((mod) => {
+            // 竞态守卫：快速连切 Tab 或已登出时丢弃过期异步渲染，绝不覆盖当前视图。
+            if (gen !== mainRenderGen || store.activeTab !== targetTab || !store.state) return;
+            if (targetTab === "agents") mod.renderAgentsView(mainEl, refreshState);
+            else if (targetTab === "threads") mod.renderThreadsView(mainEl, refreshState, { reentered: true });
+            else if (targetTab === "schedules") mod.renderSchedulesView(mainEl, refreshState);
+          })
+          .catch(() => {
+            if (gen !== mainRenderGen || store.activeTab !== targetTab || !store.state) return;
+            // 失败后重置渲染 key，确保下次触发可重新发起加载且用户可立即点重试。
+            lastRenderedMainTab = "";
+            mainEl.innerHTML = `
+              <div class="empty-state" style="padding:48px 16px">
+                <div class="muted" style="margin-bottom:10px">${tr("视图加载失败，请重试", "Failed to load view. Please retry.")}</div>
+                <button type="button" class="btn btn-secondary btn-sm" data-retry-lazy-view="1">${tr("重试", "Retry")}</button>
+              </div>
+            `;
+            mainEl.querySelector("[data-retry-lazy-view]")?.addEventListener("click", () => renderAll());
+          });
+      }
+    }
   } else if (editingInMain && store.activeTab === "home") {
     // 正在首页输入时原地更新断线/截断横幅和按钮禁用态，不重建输入框打断 IME。
     updateHomeSyncBanner(mainEl);
   } else if (editingInMain && store.activeTab === "threads") {
     // 正在任务记录页输入时原地同步协作按钮禁用态，不重建输入框也不打断 IME。
-    updateWorkflowActionDisabledState(mainEl, { prefix: "wf", pollConnected: store.pollConnected });
+    getUiModule("workflow-actions")?.updateWorkflowActionDisabledState?.(mainEl, {
+      prefix: "wf",
+      pollConnected: store.pollConnected,
+    });
   }
 
   const nextDrawerKey = store.showLocalNodeDrawer
@@ -257,62 +356,112 @@ function renderAll() {
             ? `agent:${store.selectedAgentId}`
             : "";
   if (!nextDrawerKey) {
-    if (lastRenderedDrawerKey === "settings") resetSettingsCache();
-    if (lastRenderedDrawerKey.startsWith("schedule:")) clearScheduleDrawerCache();
-    if (lastRenderedDrawerKey.startsWith("device:")) clearDeviceDrawerCache();
+    if (lastRenderedDrawerKey === "settings") getUiModule("settings-drawer")?.resetCache?.();
+    if (lastRenderedDrawerKey.startsWith("schedule:")) getUiModule("schedule-drawer")?.clearCache?.();
+    if (lastRenderedDrawerKey.startsWith("device:")) getUiModule("device-drawer")?.clearCache?.();
+    drawerRenderGen += 1;
     lastRenderedDrawerKey = "";
     drawerRoot.innerHTML = "";
   } else if (nextDrawerKey !== lastRenderedDrawerKey) {
-    if (lastRenderedDrawerKey === "settings") resetSettingsCache();
-    if (lastRenderedDrawerKey.startsWith("device:")) clearDeviceDrawerCache();
+    if (lastRenderedDrawerKey === "settings") getUiModule("settings-drawer")?.resetCache?.();
+    if (lastRenderedDrawerKey.startsWith("device:")) getUiModule("device-drawer")?.clearCache?.();
     if (lastRenderedDrawerKey.startsWith("schedule:")) {
       const prevSchKey = lastRenderedDrawerKey.split(":").slice(1, -1).join(":");
       const nextSchKey = nextDrawerKey.startsWith("schedule:")
         ? nextDrawerKey.split(":").slice(1, -1).join(":")
         : "";
       if (prevSchKey && prevSchKey !== nextSchKey) {
-        clearScheduleDrawerCache();
+        getUiModule("schedule-drawer")?.clearCache?.();
       }
     }
     lastRenderedDrawerKey = nextDrawerKey;
-    if (store.showLocalNodeDrawer) {
-      drawerRoot.innerHTML = `
-        <div class="drawer-backdrop" data-local-node-backdrop>
-          <aside class="drawer-panel" style="max-width:760px;width:94vw">
-            <div class="row-between" style="margin-bottom:14px">
-              <div>
-                <h2 style="margin:0;font-size:18px">${tr("本机节点管理（Hub 同机合流）", "Local Node Management (Same-Host Hub)")}</h2>
-                <div class="muted" style="font-size:12px">${tr("仅限本机回环地址可写 · 覆盖连接、离线体检/日志、本机 Workers 与 T3/iMessage 授权", "Loopback write only · Connection, offline doctor/logs, local workers, and T3/iMessage authorization")}</div>
+    const expectedDrawerKey = nextDrawerKey;
+    const gen = ++drawerRenderGen;
+    const drawerKind = store.showLocalNodeDrawer
+      ? "local-node"
+      : store.showSettingsDrawer
+        ? "settings"
+        : store.selectedScheduleKey
+          ? "schedule"
+          : store.selectedDeviceId
+            ? "device"
+            : "agent";
+    const renderLoadedDrawer = (mod) => {
+      if (gen !== drawerRenderGen || lastRenderedDrawerKey !== expectedDrawerKey || !store.state) return;
+      if (drawerKind === "local-node") {
+        drawerRoot.innerHTML = `
+          <div class="drawer-backdrop" data-local-node-backdrop>
+            <aside class="drawer-panel" style="max-width:760px;width:94vw">
+              <div class="row-between" style="margin-bottom:14px">
+                <div>
+                  <h2 style="margin:0;font-size:18px">${tr("本机节点管理（Hub 同机合流）", "Local Node Management (Same-Host Hub)")}</h2>
+                  <div class="muted" style="font-size:12px">${tr("仅限本机回环地址可写 · 覆盖连接、离线体检/日志、本机 Workers 与 T3/iMessage 授权", "Loopback write only · Connection, offline doctor/logs, local workers, and T3/iMessage authorization")}</div>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="local-node-drawer-close" type="button">${tr("关闭", "Close")}</button>
               </div>
-              <button class="btn btn-ghost btn-sm" id="local-node-drawer-close" type="button">${tr("关闭", "Close")}</button>
+              <div id="local-node-drawer-body"></div>
+            </aside>
+          </div>
+        `;
+        const closeLocalNode = () => {
+          if (location.hash === "#local-node") {
+            history.replaceState(null, "", location.pathname + location.search);
+          }
+          setState({ showLocalNodeDrawer: false });
+        };
+        bindBackdropClose(drawerRoot.querySelector("[data-local-node-backdrop]"), closeLocalNode);
+        drawerRoot.querySelector("#local-node-drawer-close")?.addEventListener("click", closeLocalNode);
+        mod.mountLocalNodePanel(drawerRoot.querySelector("#local-node-drawer-body"), {
+          apiBase: "/api/v1/local-node",
+          mode: "hub",
+          onChanged: () => void refreshState(),
+        });
+      } else if (drawerKind === "settings") mod.renderSettingsDrawer(drawerRoot, refreshState);
+      else if (drawerKind === "schedule") mod.renderScheduleDrawer(drawerRoot, refreshState);
+      else if (drawerKind === "device") mod.renderDeviceDrawer(drawerRoot, refreshState);
+      else mod.renderAgentDrawer(drawerRoot, refreshState);
+    };
+    const drawerLoaderKey = `drawer:${drawerKind}`;
+    const loadedDrawer = lazyModuleLoaded.get(drawerLoaderKey);
+    if (loadedDrawer) {
+      renderLoadedDrawer(loadedDrawer);
+    } else {
+      void loadLazy(drawerLoaderKey, LAZY_LOADERS[drawerLoaderKey])
+        .then(renderLoadedDrawer)
+        .catch(() => {
+          if (gen !== drawerRenderGen || lastRenderedDrawerKey !== expectedDrawerKey || !store.state) return;
+          lastRenderedDrawerKey = "";
+          showToast(tr("面板加载失败，请重试", "Failed to load panel. Please retry."), true);
+          drawerRoot.innerHTML = `
+            <div class="drawer-backdrop" data-drawer-err-backdrop>
+              <aside class="drawer-panel" style="max-width:420px;width:92vw">
+                <div class="empty-state" style="padding:36px 16px">
+                  <div class="muted" style="margin-bottom:12px">${tr("面板加载失败，请重试", "Failed to load panel. Please retry.")}</div>
+                  <div class="row" style="gap:8px;justify-content:center">
+                    <button type="button" class="btn btn-secondary btn-sm" data-retry-lazy-drawer="1">${tr("重试", "Retry")}</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-close-lazy-drawer="1">${tr("关闭", "Close")}</button>
+                  </div>
+                </div>
+              </aside>
             </div>
-            <div id="local-node-drawer-body"></div>
-          </aside>
-        </div>
-      `;
-      const closeLocalNode = () => {
-        if (location.hash === "#local-node") {
-          history.replaceState(null, "", location.pathname + location.search);
-        }
-        setState({ showLocalNodeDrawer: false });
-      };
-      bindBackdropClose(drawerRoot.querySelector("[data-local-node-backdrop]"), closeLocalNode);
-      drawerRoot.querySelector("#local-node-drawer-close")?.addEventListener("click", closeLocalNode);
-      mountLocalNodePanel(drawerRoot.querySelector("#local-node-drawer-body"), {
-        apiBase: "/api/v1/local-node",
-        mode: "hub",
-        onChanged: () => void refreshState(),
-      });
-    } else if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot, refreshState);
-    else if (store.selectedScheduleKey) renderScheduleDrawer(drawerRoot, refreshState);
-    else if (store.selectedDeviceId) renderDeviceDrawer(drawerRoot, refreshState);
-    else renderAgentDrawer(drawerRoot, refreshState);
+          `;
+          const closeErrDrawer = () => {
+            if (location.hash === "#local-node") {
+              history.replaceState(null, "", location.pathname + location.search);
+            }
+            setState({ showLocalNodeDrawer: false, showSettingsDrawer: false, selectedAgentId: null, selectedDeviceId: null, selectedScheduleKey: null });
+          };
+          bindBackdropClose(drawerRoot.querySelector("[data-drawer-err-backdrop]"), closeErrDrawer);
+          drawerRoot.querySelector("[data-close-lazy-drawer]")?.addEventListener("click", closeErrDrawer);
+          drawerRoot.querySelector("[data-retry-lazy-drawer]")?.addEventListener("click", () => renderAll());
+        });
+    }
   } else if (store.selectedScheduleKey && !store.showSettingsDrawer) {
-    refreshScheduleDrawerStatus(drawerRoot, refreshState);
+    lazyModuleLoaded.get("drawer:schedule")?.refreshScheduleDrawerStatus?.(drawerRoot, refreshState);
   } else if (store.selectedDeviceId && !store.showSettingsDrawer) {
-    refreshDeviceDrawerStatus(drawerRoot);
+    lazyModuleLoaded.get("drawer:device")?.refreshDeviceDrawerStatus?.(drawerRoot);
   } else if (store.selectedAgentId && !store.showSettingsDrawer) {
-    refreshAgentDrawerStatus(drawerRoot);
+    lazyModuleLoaded.get("drawer:agent")?.refreshAgentDrawerStatus?.(drawerRoot);
   }
 
   const nextModalKey = store.showAddModal
@@ -325,14 +474,76 @@ function renderAll() {
           ? `dispatch:${store.dispatchMode}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
           : "";
   if (!nextModalKey) {
+    modalRenderGen += 1;
     lastRenderedModalKey = "";
     modalRoot.innerHTML = "";
   } else if (nextModalKey !== lastRenderedModalKey) {
     lastRenderedModalKey = nextModalKey;
-    if (store.showAddModal) renderAddModal(modalRoot, refreshState);
-    else if (store.showAddWorkerDeviceId) renderAddWorkerModal(modalRoot, refreshState);
-    else if (store.showScheduleModal) renderScheduleModal(modalRoot, refreshState);
-    else if (store.showDispatchModal) renderDispatchModal(modalRoot, refreshState);
+    const expectedModalKey = nextModalKey;
+    const gen = ++modalRenderGen;
+    const modalKind = store.showAddModal
+      ? "add"
+      : store.showAddWorkerDeviceId
+        ? "worker"
+        : store.showScheduleModal
+          ? "schedule"
+          : "dispatch";
+    const renderLoadedModal = (mod) => {
+      if (gen !== modalRenderGen || lastRenderedModalKey !== expectedModalKey || !store.state) return;
+      if (modalKind === "add") {
+        const args = consumeModalReset("add-modal");
+        if (args) mod.resetAddModalState?.(...args);
+        mod.renderAddModal(modalRoot, refreshState);
+      } else if (modalKind === "worker") {
+        mod.renderAddWorkerModal(modalRoot, refreshState);
+      } else if (modalKind === "schedule") {
+        const args = consumeModalReset("schedule-modal");
+        if (args) mod.resetScheduleModalState?.(...args);
+        mod.renderScheduleModal(modalRoot, refreshState);
+      } else {
+        const args = consumeModalReset("dispatch-modal");
+        if (args) mod.resetDispatchModalState?.(...args);
+        mod.renderDispatchModal(modalRoot, refreshState);
+      }
+    };
+    const modalLoaderKey = `modal:${modalKind}`;
+    const loadedModal = lazyModuleLoaded.get(modalLoaderKey);
+    if (loadedModal) {
+      renderLoadedModal(loadedModal);
+    } else {
+      void loadLazy(modalLoaderKey, LAZY_LOADERS[modalLoaderKey])
+        .then(renderLoadedModal)
+        .catch(() => {
+          if (gen !== modalRenderGen || lastRenderedModalKey !== expectedModalKey || !store.state) return;
+          lastRenderedModalKey = "";
+          showToast(tr("弹窗加载失败，请重试", "Failed to load dialog. Please retry."), true);
+          modalRoot.innerHTML = `
+            <div class="modal-backdrop" data-modal-err-backdrop>
+              <div class="modal-card" style="max-width:380px">
+                <div class="empty-state" style="padding:28px 16px">
+                  <div class="muted" style="margin-bottom:12px">${tr("弹窗加载失败，请重试", "Failed to load dialog. Please retry.")}</div>
+                  <div class="row" style="gap:8px;justify-content:center">
+                    <button type="button" class="btn btn-secondary btn-sm" data-retry-lazy-modal="1">${tr("重试", "Retry")}</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-close-lazy-modal="1">${tr("关闭", "Close")}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+          const closeErrModal = () => {
+            setState({
+              showAddModal: null,
+              showAddWorkerDeviceId: null,
+              showScheduleModal: null,
+              scheduleModalPrefill: null,
+              showDispatchModal: false,
+            });
+          };
+          bindBackdropClose(modalRoot.querySelector("[data-modal-err-backdrop]"), closeErrModal);
+          modalRoot.querySelector("[data-close-lazy-modal]")?.addEventListener("click", closeErrModal);
+          modalRoot.querySelector("[data-retry-lazy-modal]")?.addEventListener("click", () => renderAll());
+        });
+    }
   }
 }
 
@@ -388,10 +599,7 @@ async function startLongPollLoop(gen = liveSyncGen) {
     } catch (err) {
       if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
       if (err?.status === 401) {
-        stopLiveSync();
-        clearHomeTransientState();
-        resetThreadsViewState();
-        setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0, selectedThreadId: null, selectedThreadDetail: null });
+        resetSessionUiState();
         loginOverlay.classList.remove("hidden");
         return;
       }
@@ -443,6 +651,23 @@ function openEventStream() {
       const nextSeq = Number(payload?.seq || 0);
       if (nextSeq > pollSeq) pollSeq = nextSeq;
       const events = Array.isArray(payload?.events) ? payload.events : [];
+      // 携带内联 progress 的纯 task.progress 事件直接原地合并并局部更新 DOM，不拉 /api/v1/state 也不打断输入焦点。
+      const inlineProg = applyInlineTaskProgressEvents(store.state, events);
+      if (inlineProg.handledAll) {
+        if (store.activeTab === "home") {
+          patchHomeTaskProgressDom(mainEl, inlineProg.updates);
+        } else if (store.activeTab === "threads") {
+          // 首次自动选中加载期间 selectedThreadId 仍可能为空，交由 threads.js 按 selectedThreadId || loadingContextId 判定。
+          const hitIds = [...new Set(inlineProg.updates.map((u) => u.contextId).filter(Boolean))];
+          if (hitIds.length) {
+            getUiModule("threads")?.notifyThreadsLiveUpdate?.({
+              contextIds: hitIds,
+              onlyProgress: true,
+            });
+          }
+        }
+        return;
+      }
       const plan = classifySseRefresh({
         events,
         activeTab: store.activeTab,
@@ -454,7 +679,7 @@ function openEventStream() {
       });
       if (Array.isArray(plan.activityUpdates) && plan.activityUpdates.length > 0) {
         for (const upd of plan.activityUpdates) {
-          invalidateTaskActivitiesCache(upd);
+          getUiModule("threads")?.invalidateTaskActivitiesCache?.(upd);
         }
       }
       if (!plan.shouldRefreshState && !plan.shouldRefreshThread) {
@@ -482,10 +707,7 @@ function openEventStream() {
       void api.session().then((sess) => {
         if (gen !== liveSyncGen || eventStreamHandle) return;
         if (sess?.auth_required && !sess?.authenticated) {
-          stopLiveSync();
-          clearHomeTransientState();
-          resetThreadsViewState();
-          setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0, selectedThreadId: null, selectedThreadDetail: null });
+          resetSessionUiState();
           loginOverlay.classList.remove("hidden");
           return;
         }
@@ -605,12 +827,12 @@ document.getElementById("btn-open-settings")?.addEventListener("click", () => {
 });
 
 document.getElementById("btn-open-add")?.addEventListener("click", () => {
-  resetAddModalState("agent");
+  requestModalReset("add-modal", ["agent"]);
   setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
 });
 
 document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
-  resetDispatchModalState();
+  requestModalReset("dispatch-modal", []);
   setState({
     showDispatchModal: true,
     showAddModal: null,
@@ -628,7 +850,7 @@ loginForm?.addEventListener("submit", async (e) => {
   try {
     await api.login(token);
     clearHomeTransientState();
-    resetThreadsViewState();
+    getUiModule("threads")?.resetThreadsViewState?.();
     setState({ selectedThreadId: null, selectedThreadDetail: null });
     await bootApp();
     showToast(tr("登录成功", "Signed in"));
@@ -640,10 +862,7 @@ loginForm?.addEventListener("submit", async (e) => {
 
 logoutBtn?.addEventListener("click", async () => {
   await api.logout().catch(() => {});
-  stopLiveSync();
-  clearHomeTransientState();
-  resetThreadsViewState();
-  setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0, selectedThreadId: null, selectedThreadDetail: null });
+  resetSessionUiState();
   await bootApp();
 });
 
@@ -651,8 +870,8 @@ window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
   {
     if (store.showAddModal || store.showAddWorkerDeviceId || store.showDispatchModal || store.showScheduleModal) {
-      resetDispatchModalState();
-      resetScheduleModalState("hub", null);
+      requestModalReset("dispatch-modal", []);
+      requestModalReset("schedule-modal", ["hub", null]);
       setState({
         showAddModal: null,
         showAddWorkerDeviceId: null,

@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { isEn, setLocale, tr } from "../i18n.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 let loadedSettings = null;
@@ -483,3 +483,5 @@ export function renderSettingsDrawer(root, refreshFn = null) {
     });
   });
 }
+
+registerUiModule("settings-drawer", { resetCache: resetSettingsCache });

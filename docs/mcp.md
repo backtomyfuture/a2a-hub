@@ -62,15 +62,16 @@ The MCP tool list is filtered strictly by authenticated role:
 
 | Role | Tools Visible | Composition |
 | --- | --- | --- |
-| **Resident Leader** (`role=leader`) | **19 tools** | `a2a_register` + 12 leader tools + 4 worker/inbox tools + 2 file tools |
-| **External Controller** (`controller`, OAuth 2.1) | **14 tools** | 12 leader tools + 2 file tools (no `a2a_register` or inbox/report tools) |
-| **Worker** (`role=worker` & unknown fallback) | **7 tools** | `a2a_register` + 4 worker tools + 2 file tools |
+| **Resident Leader** (`role=leader`) | **20 tools** | `a2a_register` + 12 leader tools + 4 worker/inbox tools + `a2a_schedule_checkin` + 2 file tools |
+| **External Controller** (`controller`, OAuth 2.1) | **14 tools** | 12 leader tools + 2 file tools (no `a2a_register`, inbox/report, or check-in tools) |
+| **Worker** (`role=worker`) | **11 tools** | `a2a_register` + 4 worker tools + `a2a_schedule_checkin` + 3 slim self-managed schedule tools + 2 file tools |
+| **Unknown role fallback** | **7 tools** | `a2a_register` + 4 worker tools + 2 file tools (no schedule tools) |
 
 Every tool declares a strict `outputSchema` and semantic annotations. The server validates every `tools/call` response before sending it and never returns partial or malformed payloads on mismatch.
 
 ---
 
-## MCP Tools Reference (19 Tools)
+## MCP Tools Reference (20 Tools)
 
 | Tool | Allowed Roles | Purpose |
 | --- | --- | --- |
@@ -87,6 +88,7 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by`, single-step `to`/`inputs` shorthand, `notify_mode` (`errors_only`\|`always`\|`receipt`\|`rule`), `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
 | `a2a_delete_schedule` | Leader / Controller | Delete a schedule (leader may delete `hub` schedules with owner audit alert; cannot delete others' `edge` schedules — pause with `enabled: false`) |
 | `a2a_run_schedule_now` | Leader / Controller | Trigger a schedule immediately (leader may trigger `hub` schedules; cannot trigger others' `edge` schedules) |
+| `a2a_schedule_checkin` | Resident Leader / Worker | Report a check-in (`ok` / `fail` / `noop`) for the agent's own self-managed `edge` schedule |
 | `a2a_poll_inbox` | Resident Leader / Worker | Poll the agent's inbox with optional long-poll wait and `auto_claim` |
 | `a2a_claim_task` | Resident Leader / Worker | Claim and lock a task, returning the prompt, follow-up questions, and thread history |
 | `a2a_submit_receipt` | Resident Leader / Worker | Submit completion (including `deliverables`), a question (`input-required`), an approval request (`auth-required`), failure, or a lease heartbeat |

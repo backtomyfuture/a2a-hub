@@ -67,7 +67,7 @@ async function waitForBrokerCondition({ broker, agentId, waitSec, signal, onProg
       if (hasProgress) {
         onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
       }
-      if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
+      if (waitRes?.aborted || waitRes?.deleted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
     }
   } finally {
     clearTimeout(deadlineTimer);

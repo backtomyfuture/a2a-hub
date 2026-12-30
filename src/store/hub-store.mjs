@@ -62,6 +62,7 @@ export class HubStore {
     this._inTx = false;
     this._pendingNotifies = [];
     this._pendingAfterCommit = [];
+    this._commitListeners = new Set();
     this._stmtCache = new Map();
     this._seq = null;
     this._authCache = new Map();
@@ -270,6 +271,23 @@ export class HubStore {
     this.changeHook = hook;
   }
 
+  addCommitListener(fn) {
+    if (typeof fn !== "function") return () => {};
+    this._commitListeners.add(fn);
+    return () => {
+      this._commitListeners.delete(fn);
+    };
+  }
+
+  _runCommitListeners() {
+    if (!this._commitListeners.size) return;
+    for (const fn of [...this._commitListeners]) {
+      try {
+        fn();
+      } catch {}
+    }
+  }
+
   // 所有核心写操作共用唯一串行事务封装；嵌套调用使用 SQLite SAVEPOINT 实现局部回滚，变更事件与后置钩子仅在顶层 COMMIT 成功后触发。
   transaction(fn) {
     if (this._txDepth > 0) {
@@ -326,6 +344,7 @@ export class HubStore {
       this._inTx = false;
       throw err;
     }
+    this._runCommitListeners();
     this._runNotifies(events);
     this._runAfterCommit(hooks);
     return result;
@@ -397,8 +416,25 @@ export class HubStore {
   }
 
   listMetaByPrefix(prefix) {
-    const escaped = String(prefix || "").replace(/([\\_%])/g, "\\$1");
-    return this.stmt("SELECT key, value FROM meta WHERE key LIKE ? ESCAPE '\\'").all(`${escaped}%`);
+    const p = String(prefix || "");
+    if (!p) {
+      return this.stmt("SELECT key, value FROM meta").all();
+    }
+    // 使用 Unicode 标量值计算严格上界，既命中 PRIMARY KEY 范围索引又规避 LIKE 默认大小写不敏感与通配符转义隐患。
+    const codePoints = Array.from(p, (ch) => ch.codePointAt(0));
+    let upper = null;
+    for (let i = codePoints.length - 1; i >= 0; i--) {
+      let cp = codePoints[i];
+      if (cp >= 0x10ffff) continue;
+      cp += 1;
+      if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xe000;
+      upper = codePoints.slice(0, i).map((c) => String.fromCodePoint(c)).join("") + String.fromCodePoint(cp);
+      break;
+    }
+    if (upper === null) {
+      return this.stmt("SELECT key, value FROM meta WHERE key >= ?").all(p);
+    }
+    return this.stmt("SELECT key, value FROM meta WHERE key >= ? AND key < ?").all(p, upper);
   }
 
   syncSeq() {
@@ -560,7 +596,10 @@ export class HubStore {
     if (Number(minIntervalMs) <= 0) {
       const res = this.stmt("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(nextTs, id);
       this._dirtyDevices.delete(id);
-      if (res.changes > 0) this._seenDeviceCache.set(id, nextTs);
+      if (res.changes > 0) {
+        this._seenDeviceCache.set(id, nextTs);
+        this._runCommitListeners();
+      }
       return;
     }
     let prev = this._dirtyDevices.get(id) ?? this._seenDeviceCache.get(id);
@@ -573,6 +612,7 @@ export class HubStore {
     if (prev && nextTs - Number(prev) < minIntervalMs) return;
     this._dirtyDevices.set(id, nextTs);
     this._seenDeviceCache.set(id, nextTs);
+    this._runCommitListeners();
   }
 
   touchAgentSeen(agentId, ts = Date.now(), minIntervalMs = 10_000) {
@@ -582,7 +622,10 @@ export class HubStore {
     if (Number(minIntervalMs) <= 0) {
       const res = this.stmt("UPDATE agents SET last_seen_at = ? WHERE id = ? AND kind != 'controller'").run(nextTs, id);
       this._dirtyAgents.delete(id);
-      if (res.changes > 0) this._seenAgentCache.set(id, { isController: false, ts: nextTs });
+      if (res.changes > 0) {
+        this._seenAgentCache.set(id, { isController: false, ts: nextTs });
+        this._runCommitListeners();
+      }
       return;
     }
     let cached = this._seenAgentCache.get(id);
@@ -597,6 +640,7 @@ export class HubStore {
     if (prev && nextTs - Number(prev) < minIntervalMs) return;
     this._dirtyAgents.set(id, nextTs);
     cached.ts = nextTs;
+    this._runCommitListeners();
   }
 
   // 将内存缓冲的心跳/使用时间戳合并为单次事务落盘，避免每次长轮询或 OAuth 请求触发独立 WAL 写。
@@ -2541,7 +2585,7 @@ export class HubStore {
       JOIN tasks t ON t.id = f.id
       ORDER BY t.created_at DESC, t.id DESC
     `;
-    return this.stmt(sql).all(...ids, safeLimit);
+    return this.stmtForIn(sql, ids.length).all(...ids, safeLimit);
   }
 
   hasActiveScheduleWorkflowRun(scheduleId, contextId = null) {
@@ -2815,14 +2859,14 @@ export class HubStore {
     const ids = [...new Set((Array.isArray(contextIds) ? contextIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!ids.length) return [];
     const placeholders = ids.map(() => "?").join(",");
-    const rows = this.stmt(`
+    const rows = this.stmtForIn(`
       SELECT id, context_id, schedule_id, from_node, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
       FROM workflow_runs
       WHERE context_id IN (${placeholders})
       ORDER BY CASE WHEN status IN ('running', 'waiting_confirm', 'paused_error') THEN 0 ELSE 1 END ASC,
                updated_at DESC,
                created_at DESC
-    `).all(...ids);
+    `, ids.length).all(...ids);
     return rows.map((row) => {
       const steps = parseJson(row.steps_json, []);
       const curIdx = Number(row.current_step_index ?? 0);
@@ -2850,7 +2894,7 @@ export class HubStore {
       if (!ids.length) return [];
       const safePer = Math.min(Math.max(sqlInt(perScheduleLimit, 15), 1), 100);
       const placeholders = ids.map(() => "?").join(",");
-      const rows = this.stmt(`
+      const rows = this.stmtForIn(`
         SELECT * FROM (
           SELECT *, ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, rowid DESC) AS rn
           FROM workflow_runs
@@ -2858,7 +2902,7 @@ export class HubStore {
         )
         WHERE rn <= ?
         ORDER BY created_at DESC, rn ASC
-      `).all(...ids, safePer);
+      `, ids.length).all(...ids, safePer);
       return rows.map((r) => serializeWorkflowRun(r));
     }
     const safeLimit = Math.min(Math.max(sqlInt(limitOrScheduleIds, 60), 1), 500);
@@ -2906,8 +2950,10 @@ export class HubStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Number(filter.limit || 100), 1), 500);
-    const rows = this.stmt(
-      `SELECT * FROM workflow_runs ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ?`
+    const inCount = Array.isArray(filter.states) ? filter.states.length : 0;
+    const rows = this.stmtForIn(
+      `SELECT * FROM workflow_runs ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
+      inCount
     ).all(...args, limit);
     return rows.map((r) => serializeWorkflowRun(r));
   }

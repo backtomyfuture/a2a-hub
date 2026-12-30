@@ -122,7 +122,12 @@ export function sendJson(res, status, data, extraHeaders = {}, opts = {}) {
   if (status === 413 && !headers.Connection && !headers.connection) {
     headers.Connection = "close";
   }
-  const buf = Buffer.from(JSON.stringify(data), "utf8");
+  const pre = opts?.preSerializedJson;
+  const buf = Buffer.isBuffer(pre)
+    ? pre
+    : typeof pre === "string"
+      ? Buffer.from(pre, "utf8")
+      : Buffer.from(JSON.stringify(data), "utf8");
   if (buf.byteLength >= GZIP_MIN_BYTES && acceptsGzip(res)) {
     // >= 4 KiB 响应使用 libuv 线程池异步 gzip（level 4），避免阻塞主事件循环
     zlib.gzip(buf, { level: 4 }, (err, gz) => {

@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { isEn, tr } from "../i18n.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
@@ -690,3 +690,5 @@ export function renderResultStep(res) {
     </div>
   `;
 }
+
+registerUiModule("add-modal", { reset: resetAddModalState });

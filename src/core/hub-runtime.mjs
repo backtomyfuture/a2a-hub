@@ -910,6 +910,13 @@ export async function startHubRuntime({
     });
   };
 
+  const startupPruneTimer = setTimeout(() => {
+    try {
+      pruneLocalArtifactsWithStore();
+    } catch {}
+  }, 15_000);
+  if (typeof startupPruneTimer.unref === "function") startupPruneTimer.unref();
+
   const maintenanceTimer = setInterval(() => {
     try {
       runRuntime.reconcilePendingAdvances();
@@ -971,10 +978,12 @@ export async function startHubRuntime({
   }
 
   const stop = async () => {
+    clearTimeout(startupPruneTimer);
     clearInterval(scheduleTimer);
     clearInterval(staleTimer);
     clearInterval(maintenanceTimer);
     clearInterval(presenceTimer);
+    taskService.stop?.();
     taskService.coordinatorService?.stop?.();
     wakeChannels.stop();
     mcpEvents.stop();

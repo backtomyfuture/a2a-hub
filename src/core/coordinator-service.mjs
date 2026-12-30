@@ -703,6 +703,14 @@ export class CoordinatorService {
         : this.store.db.prepare(sql);
   }
 
+  _stmtForIn(sql, argCount = 0) {
+    return typeof this.store?.stmtForIn === "function"
+      ? this.store.stmtForIn(sql, argCount)
+      : Number(argCount) <= 16
+        ? this._stmt(sql)
+        : this.store.db.prepare(sql);
+  }
+
   _agentDisplayName(agentId) {
     const ag = this.store.getAgent(agentId);
     if (!ag) return String(agentId);
@@ -1717,7 +1725,7 @@ export class CoordinatorService {
         summaryText = String(ft?.receipt?.summary || ft?.receipt?.text || "").trim().slice(0, 240);
         if (eventType === "coordinator.completed" && freshRoot.schedule_id && typeof this.store?.getSchedule === "function") {
           const sch = findHubScheduleById(this.store, freshRoot.schedule_id);
-          const chainSubtasks = this._listChainSubtasks(freshRoot.id).reverse();
+          const chainSubtasks = this._listChainSubtasks(freshRoot.id, freshRoot.context_id).reverse();
           const allCoordTasks = [...(ft ? [ft] : []), ...chainSubtasks];
           const notifyEval = evaluateScheduleNotification({
             schedule: sch,
@@ -1761,14 +1769,31 @@ export class CoordinatorService {
     return rows.map(serializeTask).filter((t) => isCoordinatorSubtask(t));
   }
 
-  _listChainSubtasks(rootTaskId) {
+  _listChainSubtasks(rootTaskId, contextId = "") {
     const rid = String(rootTaskId || "").trim();
     if (!rid) return [];
+    const cid = String(contextId || "").trim();
+    const safeRootExtract =
+      "(CASE WHEN params_json IS NOT NULL AND json_valid(params_json) = 1 AND json_type(params_json) = 'object' THEN json_extract(params_json, '$._coord_subtask.root_task_id') ELSE NULL END)";
+    const safeOriginExtract =
+      "(CASE WHEN params_json IS NOT NULL AND json_valid(params_json) = 1 AND json_type(params_json) = 'object' THEN json_extract(params_json, '$._coord_subtask._origin') ELSE NULL END)";
+    // 传入 contextId 时先命中 idx_tasks_context 缩小扫描面；未传时保持旧查询向后兼容。
+    if (cid) {
+      const rows = this._stmt(`
+        SELECT * FROM tasks
+        WHERE context_id = ?
+          AND source = 'coordinator_subtask'
+          AND ${safeRootExtract} = ?
+          AND ${safeOriginExtract} = ?
+        ORDER BY created_at ASC, rowid ASC
+      `).all(cid, rid, COORDINATOR_ORIGIN);
+      return rows.map(serializeTask).filter((t) => isCoordinatorSubtask(t));
+    }
     const rows = this._stmt(`
       SELECT * FROM tasks
       WHERE source = 'coordinator_subtask'
-        AND json_extract(params_json, '$._coord_subtask.root_task_id') = ?
-        AND json_extract(params_json, '$._coord_subtask._origin') = ?
+        AND ${safeRootExtract} = ?
+        AND ${safeOriginExtract} = ?
       ORDER BY created_at ASC, rowid ASC
     `).all(rid, COORDINATOR_ORIGIN);
     return rows.map(serializeTask).filter((t) => isCoordinatorSubtask(t));
@@ -3079,7 +3104,7 @@ export class CoordinatorService {
 
     const prevRoundId = String(activeTurnCoord.prev_round_task_id || rootTask.id);
     const prevRoundTask = prevRoundId === rootTask.id ? rootTask : (this.store.getTask(prevRoundId) || rootTask);
-    const chainSubtasksPre = this._listChainSubtasks(rootTask.id);
+    const chainSubtasksPre = this._listChainSubtasks(rootTask.id, rootTask.context_id);
     if (!chainSubtasksPre.length || chainSubtasksPre.some((c) => !TERMINAL_STATES.has(c.state))) {
       return null;
     }
@@ -3120,7 +3145,7 @@ export class CoordinatorService {
         if (freshTurn.state !== "submitted" || freshTurnCoord.wake_kind === "final" || freshTurnCoord.merged_final) {
           return null;
         }
-        const chainSubtasks = this._listChainSubtasks(freshRoot.id);
+        const chainSubtasks = this._listChainSubtasks(freshRoot.id, freshRoot.context_id);
         if (!chainSubtasks.length || chainSubtasks.some((c) => !TERMINAL_STATES.has(c.state))) {
           return null;
         }
@@ -3435,7 +3460,7 @@ export class CoordinatorService {
 
         const earliestMs = Date.parse(item.earliest_created_at);
         const dueAt = (Number.isFinite(earliestMs) ? earliestMs : now) + this.findingCoalesceMs;
-        const chainSubtasks = this._listChainSubtasks(rid);
+        const chainSubtasks = this._listChainSubtasks(rid, rootTask.context_id);
         const inFlight = chainSubtasks.filter((c) => !TERMINAL_STATES.has(c.state)).length;
         if (Number(now) >= dueAt || inFlight === 0) {
           try {
@@ -3482,7 +3507,7 @@ export class CoordinatorService {
       return null;
     }
 
-    const chainSubtasks = this._listChainSubtasks(rid);
+    const chainSubtasks = this._listChainSubtasks(rid, rootTask.context_id);
     const inFlightSubtasks = chainSubtasks.filter((c) => !TERMINAL_STATES.has(c.state));
     const inFlightCount = inFlightSubtasks.length;
 
@@ -3696,7 +3721,7 @@ export class CoordinatorService {
             : {};
 
         const directChildren = this._listDirectSubtasks(freshTask.id);
-        const chainSubtasks = this._listChainSubtasks(rootTask.id);
+        const chainSubtasks = this._listChainSubtasks(rootTask.id, rootTask.context_id);
         const crossRoundSubtasks = chainSubtasks.filter((c) => c.parent_task_id !== freshTask.id);
         const activeCrossRound = crossRoundSubtasks.filter((c) => !TERMINAL_STATES.has(c.state));
         const undeliveredTerminalCrossRound = crossRoundSubtasks.filter(
@@ -3716,12 +3741,12 @@ export class CoordinatorService {
         if (!advancedCrossRound && crossRoundSubtasks.length > 0) {
           const crossRoundIds = crossRoundSubtasks.map((c) => c.id);
           const placeholders = crossRoundIds.map(() => "?").join(",");
-          const answeredRows = this._stmt(`
+          const answeredRows = this._stmtForIn(`
             SELECT DISTINCT task_id FROM messages
             WHERE task_id IN (${placeholders})
               AND kind = 'answer'
               AND created_at >= ?
-          `).all(...crossRoundIds, Number(freshTask.created_at || 0));
+          `, crossRoundIds.length).all(...crossRoundIds, Number(freshTask.created_at || 0));
           const answeredIds = new Set(answeredRows.map((r) => String(r.task_id)));
           advancedCrossRound = crossRoundSubtasks.some(
             (c) =>
@@ -3947,7 +3972,7 @@ export class CoordinatorService {
         // 2) 若在途子任务恰好全部完成（in_flight === 0）且存在未交付终态结果/未消费 finding/未消费机主补充指示 ->
         //    恢复为 waiting_subtasks 并立即触发 evaluateChainWake 发起 final 收尾 Turn 接管交付，绝不静默丢弃子任务成果。
         if (freshTask.state === "failed" && coord.wake_kind === "proactive") {
-          const chainSubtasks = this._listChainSubtasks(rootTask.id);
+          const chainSubtasks = this._listChainSubtasks(rootTask.id, rootTask.context_id);
           const inFlightCount = chainSubtasks.filter((c) => !TERMINAL_STATES.has(c.state)).length;
           const deliveredSeqs =
             rootCoord.delivered_subtask_seqs &&
