@@ -1218,14 +1218,15 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
         { key: "s2", name: "第二步", agents: ["a2"] },
       ],
     });
-    rt.taskService.setWorkflowHook(() => {
+    const origHandleAfterCommit = rt.runRuntime.handleTransitionAfterCommit.bind(rt.runRuntime);
+    rt.runRuntime.handleTransitionAfterCommit = () => {
       throw new Error("hook_crashed");
-    });
+    };
     const hookClaim = await client1.claimNext("a1");
     await client1.complete(hookClaim.task.id, { node_id: "a1", summary: "已提交", text: "正文保留" });
     assert.equal(rt.store.getTask(hookClaim.task.id).state, "completed", "钩子失败不得回滚 Agent 完成结果");
 
-    rt.taskService.setWorkflowHook((ev, payload) => rt.workflowService.handleTaskHook(ev, payload));
+    rt.runRuntime.handleTransitionAfterCommit = origHandleAfterCommit;
     const reconciledCount = rt.workflowService.reconcileRunningRuns();
     assert.ok(reconciledCount >= 1);
     const recAfter = await owner.getWorkflow(wfRec.workflow_run.id);

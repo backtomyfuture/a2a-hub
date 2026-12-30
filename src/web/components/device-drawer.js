@@ -6,7 +6,7 @@ import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
 import { deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
-import { getDeviceById, setState, store } from "../state.js";
+import { getDeviceById, registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 function settingsErrorText(code) {
@@ -624,3 +624,5 @@ export function renderDeviceDrawer(root, refreshFn) {
 
   void loadDoctor();
 }
+
+registerUiModule("device-drawer", { clearCache: clearDeviceDrawerCache });

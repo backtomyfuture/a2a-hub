@@ -7,6 +7,7 @@ import test from "node:test";
 import { HubStore } from "../src/store/db.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { WorkflowService } from "../src/core/workflow-service.mjs";
+import { RunRuntime } from "../src/core/run-runtime.mjs";
 import { ScheduleService } from "../src/core/schedules.mjs";
 import { execFileSync } from "node:child_process";
 import https from "node:https";
@@ -46,7 +47,18 @@ function makeHarness(t) {
   store.setChangeHook((ev) => events.push(ev));
   const taskService = new TaskService(store);
   const workflowService = new WorkflowService(store, taskService);
-  taskService.setWorkflowHook((ev, payload) => workflowService.handleTaskHook(ev, payload));
+  const runRuntime = new RunRuntime({
+    store,
+    taskService,
+    workflowService,
+    coordinatorService: taskService.coordinatorService,
+  });
+  taskService.setBeforeCommitTransitionHook((ev, payload, ctx) =>
+    runRuntime.recordPendingAdvanceInTx(ev, payload, ctx)
+  );
+  taskService.addTransitionListener((ev, payload, ctx) =>
+    runRuntime.handleTransitionAfterCommit(ev, payload, ctx)
+  );
   const schedules = new ScheduleService(store, taskService, {
     workflowService,
     lookupFn: PUBLIC_LOOKUP,

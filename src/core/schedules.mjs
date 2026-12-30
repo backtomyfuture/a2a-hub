@@ -1408,28 +1408,47 @@ export class ScheduleService {
       });
     }
 
-    // 聚合无 run_id 的负责人异步协作链（严格校验服务端 source + _origin，免疫升级前旧业务同名 params）
+    // 聚合无 run_id 的负责人异步协作链：单趟预解析 JSON 并按 rootId 分桶，消除 O(R×N) 重复扫描与解析。
     const coordRoots = [];
+    const chainBuckets = new Map();
+    const getOrCreateBucket = (rootId) => {
+      let bucket = chainBuckets.get(rootId);
+      if (!bucket) {
+        bucket = { chainTasks: [], roundTasks: [], subtasks: [] };
+        chainBuckets.set(rootId, bucket);
+      }
+      return bucket;
+    };
     for (const t of nonWfTasks) {
       const c = parseJsonSafe(t.coordinator_json);
-      if (isTrustedCoordinatorRoundRow(t, c) && Number(c.round || 1) === 1) {
-        coordRoots.push({ task: t, coord: c });
+      const isRound = isTrustedCoordinatorRoundRow(t, c);
+      if (isRound) {
+        const isRoot = Number(c.round || 1) === 1;
+        const rootId = isRoot ? t.id : c.root_task_id;
+        if (isRoot) coordRoots.push({ task: t, coord: c });
+        if (rootId) {
+          const bucket = getOrCreateBucket(rootId);
+          bucket.chainTasks.push(t);
+          bucket.roundTasks.push(t);
+        }
+        continue;
+      }
+      const sub = parseJsonSafe(t.coord_subtask_json);
+      if (isTrustedCoordinatorSubtaskRow(t, sub) && sub.root_task_id) {
+        const bucket = getOrCreateBucket(sub.root_task_id);
+        bucket.chainTasks.push(t);
+        bucket.subtasks.push(t);
       }
     }
     for (const { task: rootTask, coord: rootCoord } of coordRoots) {
-      const chainTasks = nonWfTasks
-        .filter((t) => {
-          if (t.id === rootTask.id) return true;
-          const c = parseJsonSafe(t.coordinator_json);
-          if (isTrustedCoordinatorRoundRow(t, c) && c.root_task_id === rootTask.id) return true;
-          const sub = parseJsonSafe(t.coord_subtask_json);
-          if (isTrustedCoordinatorSubtaskRow(t, sub) && sub.root_task_id === rootTask.id) return true;
-          return false;
-        })
-        .sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
-
-      const roundTasks = chainTasks.filter((t) => isTrustedCoordinatorRoundRow(t, parseJsonSafe(t.coordinator_json)));
-      const subtasks = chainTasks.filter((t) => isTrustedCoordinatorSubtaskRow(t, parseJsonSafe(t.coord_subtask_json)));
+      const bucket = chainBuckets.get(rootTask.id) || { chainTasks: [rootTask], roundTasks: [rootTask], subtasks: [] };
+      const chainTasks = bucket.chainTasks.sort(
+        (a, b) => Number(a.created_at || 0) - Number(b.created_at || 0)
+      );
+      const roundTasks = bucket.roundTasks.sort(
+        (a, b) => Number(a.created_at || 0) - Number(b.created_at || 0)
+      );
+      const subtasks = bucket.subtasks;
       const latestRoundTask = roundTasks[roundTasks.length - 1] || rootTask;
       const createdAt = Number(rootTask.created_at || 0);
       const coordStatus = String(rootCoord.status || "running");

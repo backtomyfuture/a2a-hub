@@ -954,49 +954,52 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   const todayStart = new Date(now);
   todayStart.setHours(0, 0, 0, 0);
   const todayStartMs = todayStart.getTime();
+  // 先按 updated_at >= todayStartMs 筛出今日有变动的候选 context_id（与 MAX(updated_at) >= todayStartMs 充要等价），
+  // 避免先对全库历史任务跑 4 层 EXISTS/NOT EXISTS。
   const scheduledTodayOkCount = Number(
     _storeStmt(
       store,
-      `SELECT COUNT(*) AS cnt FROM (
-        SELECT t.context_id, MAX(t.updated_at) AS max_u
-        FROM tasks t
-        WHERE EXISTS (
-          SELECT 1 FROM tasks t_s
-          WHERE t_s.context_id = t.context_id
-            AND ((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron'))
+      `WITH recent_ctxs AS (
+        SELECT DISTINCT context_id
+        FROM tasks
+        WHERE updated_at >= ?
+      )
+      SELECT COUNT(*) AS cnt
+      FROM recent_ctxs t
+      WHERE EXISTS (
+        SELECT 1 FROM tasks t_s
+        WHERE t_s.context_id = t.context_id
+          AND ((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron'))
+      )
+        AND NOT EXISTS (
+          SELECT 1 FROM tasks t_a
+          WHERE t_a.context_id = t.context_id
+            AND (t_a.state IN ('submitted', 'working', 'input-required', 'auth-required')
+              OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL
+                AND NOT (
+                  t_a.source = 'coordinator_subtask'
+                  AND EXISTS (
+                    SELECT 1 FROM tasks t_ca
+                    WHERE t_ca.context_id = t_a.context_id
+                      AND t_ca.source = 'coordinator'
+                      AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1
+                      AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1
+                      AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')
+                  )
+                )))
         )
-          AND NOT EXISTS (
-            SELECT 1 FROM tasks t_a
-            WHERE t_a.context_id = t.context_id
-              AND (t_a.state IN ('submitted', 'working', 'input-required', 'auth-required')
-                OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL
-                  AND NOT (
-                    t_a.source = 'coordinator_subtask'
-                    AND EXISTS (
-                      SELECT 1 FROM tasks t_ca
-                      WHERE t_ca.context_id = t_a.context_id
-                        AND t_ca.source = 'coordinator'
-                        AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1
-                        AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1
-                        AND ${_sqlSafeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')
-                    )
-                  )))
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM workflow_runs wr
-            WHERE wr.context_id = t.context_id
-              AND wr.status IN ('running', 'waiting_confirm', 'paused_error')
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM tasks t_c
-            WHERE t_c.context_id = t.context_id
-              AND t_c.source = 'coordinator'
-              AND ${_sqlSafeJsonExtract("t_c.params_json", "$.coordinator.round")} = 1
-              AND ${_sqlSafeJsonExtract("t_c.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'failed')
-          )
-        GROUP BY t.context_id
-        HAVING max_u >= ?
-      )`
+        AND NOT EXISTS (
+          SELECT 1 FROM workflow_runs wr
+          WHERE wr.context_id = t.context_id
+            AND wr.status IN ('running', 'waiting_confirm', 'paused_error')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM tasks t_c
+          WHERE t_c.context_id = t.context_id
+            AND t_c.source = 'coordinator'
+            AND ${_sqlSafeJsonExtract("t_c.params_json", "$.coordinator.round")} = 1
+            AND ${_sqlSafeJsonExtract("t_c.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'failed')
+        )`
     ).get(todayStartMs)?.cnt || 0
   );
   const scheduledSummary = {

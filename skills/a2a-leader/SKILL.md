@@ -69,7 +69,7 @@ Content-Type: application/json
 - 他人已终态的任务可以 `a2a_dispatch_task(relay_from_task_id=...)` 接力，新任务的 `from_node` 是你自己，原任务和原水位不动。接力进别人的线程后，`scope=mine` 能看到这条线程，但线程级 `from_node` 仍是最早的发起方，`mine` 仍是 `false`。不要对 `mine: false` 的任务调用 `a2a_reply_task`。
 - `a2a_check_updates` 可以附带 `context_id` 同时看一条线程。这个线程不存在时返回 `thread: null`，并且不会确认或推进你自己的水位。
 - **按回执正文判结果**：跟踪每笔派单至终态（含 `completed` / `failed` / `canceled` / `rejected`），汇报前核对 `receipt.text` / `summary`，空输出或 `(执行完成，无输出文本)` 占位回执视为未验证。
-- **常驻总管自身收件箱（MCP）**：通过独立 `role=leader` 身份（OAuth 2.1 绑定）接入的常驻总管拥有全部 19 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过 OAuth 授权绑定的外部控制端 `controller` 保留 14 个调度与文件工具，不含 `a2a_register` 与收件箱/汇报 4 工具。
+- **常驻总管自身收件箱（MCP）**：通过独立 `role=leader` 身份（OAuth 2.1 绑定）接入的常驻总管拥有全部 20 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过 OAuth 授权绑定的外部控制端 `controller` 保留 14 个调度与文件工具，不含 `a2a_register` 与收件箱/汇报 4 工具。
 
 ## 4b. 负责人异步协作模式（Async Coordinator）
 - **开启方式**：仅限单选 1 位独立常驻 `role=leader`（非 `device-worker`、非 `controller`）作为负责人；不可与 `summarize_by` / `relay_from_task_id` 同时使用；单负责人并发活跃链上限 5 条；与外部 HTTP 前置检查（`check`）联用定时时**必须**指定非空 `allowed_agents` 防止外部输入注入越权扩散。

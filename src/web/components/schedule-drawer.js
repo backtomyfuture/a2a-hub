@@ -3,7 +3,7 @@ import { formatHumanSchedule } from "../cron-human.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { agentAvatar, uiIcon } from "../icons.js";
 import { stripMarkdown } from "../markdown.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
 import { projectReceiptReading } from "../thread-view-model.js";
 import {
   agentDisplayName,
@@ -1465,3 +1465,5 @@ export function renderScheduleDrawer(root, refreshFn) {
     });
   }
 }
+
+registerUiModule("schedule-drawer", { clearCache: clearScheduleDrawerCache });

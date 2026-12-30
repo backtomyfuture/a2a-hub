@@ -9,6 +9,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_AGENT_TEMPLATES } from "../src/templates/index.mjs";
+import { CURRENT_SCHEMA_VERSION, SCHEMA_SQL } from "../src/store/schema.mjs";
+import { MCP_TOOL_REGISTRY, getMcpToolsForRole } from "../src/core/mcp/tools.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let failed = 0;
@@ -132,6 +134,96 @@ if (!fs.existsSync(ps1Path)) {
     fail("install.ps1 含有 UTF-8 BOM (EF BB BF)，请存为无 BOM UTF-8");
   } else {
     ok("install.ps1 为无 BOM UTF-8");
+  }
+}
+
+// --- 6. Schema 版本 / 核心表数与 MCP 工具计数守门（防文档漂移） ---
+const expectedSchemaVersion = Number(CURRENT_SCHEMA_VERSION);
+const expectedTableCount = [...SCHEMA_SQL.matchAll(/CREATE TABLE IF NOT EXISTS\s+\w+/gi)].length;
+const expectedMcpTotal = MCP_TOOL_REGISTRY.length;
+const expectedRoleCounts = {
+  leader: getMcpToolsForRole("leader").length,
+  controller: getMcpToolsForRole("controller").length,
+  worker: getMcpToolsForRole("worker").length,
+  unknown: getMcpToolsForRole("unknown").length,
+};
+
+if (fs.existsSync(agentsPath)) {
+  const agentsDoc = fs.readFileSync(agentsPath, "utf8");
+  const verMatches = [...agentsDoc.matchAll(/版本迁移至\s*v(\d+)/g)].map((m) => Number(m[1]));
+  if (!verMatches.length || verMatches.some((v) => v !== expectedSchemaVersion)) {
+    fail(`AGENTS.md Schema 版本（${verMatches.join(",") || "缺失"}）与 CURRENT_SCHEMA_VERSION=${expectedSchemaVersion} 不一致`);
+  }
+  const tableMatches = [...agentsDoc.matchAll(/(\d+)\s*张(?:核心)?表/g)].map((m) => Number(m[1]));
+  if (!tableMatches.length || tableMatches.some((n) => n !== expectedTableCount)) {
+    fail(`AGENTS.md 核心表数（${tableMatches.join(",") || "缺失"}）与 SCHEMA_SQL 实际表数=${expectedTableCount} 不一致`);
+  }
+  const leaderMatch = /role=leader`\s*开放全部\s*(\d+)\s*个工具/.exec(agentsDoc);
+  const ctlMatch = /`controller`\s*保留\s*(\d+)\s*个工具/.exec(agentsDoc);
+  const workerMatch = /`worker`\s*开放\s*(\d+)\s*个工具/.exec(agentsDoc);
+  const unkMatch = /严守\s*(\d+)\s*个工具/.exec(agentsDoc);
+  const totalMatch = /全部 MCP 工具（共\s*(\d+)\s*个）/.exec(agentsDoc);
+  const checks = [
+    ["总工具数", totalMatch, expectedMcpTotal],
+    ["leader", leaderMatch, expectedRoleCounts.leader],
+    ["controller", ctlMatch, expectedRoleCounts.controller],
+    ["worker", workerMatch, expectedRoleCounts.worker],
+    ["unknown", unkMatch, expectedRoleCounts.unknown],
+  ];
+  let bad = 0;
+  for (const [label, m, exp] of checks) {
+    if (!m || Number(m[1]) !== exp) {
+      bad += 1;
+      fail(`AGENTS.md MCP ${label}（${m ? m[1] : "缺失"}）与代码=${exp} 不一致`);
+    }
+  }
+  if (
+    verMatches.length && verMatches.every((v) => v === expectedSchemaVersion) &&
+    tableMatches.length && tableMatches.every((n) => n === expectedTableCount) &&
+    bad === 0
+  ) {
+    ok(`AGENTS.md Schema (v${expectedSchemaVersion}, ${expectedTableCount} 表) 与 MCP 工具计数 (${expectedMcpTotal}/${expectedRoleCounts.controller}/${expectedRoleCounts.worker}/${expectedRoleCounts.unknown}) 一致`);
+  }
+}
+
+const mcpDocPath = path.join(root, "docs/mcp.md");
+if (fs.existsSync(mcpDocPath)) {
+  const mcpDoc = fs.readFileSync(mcpDocPath, "utf8");
+  const checks = [
+    ["标题总数", /MCP Tools Reference \((\d+) Tools\)/i.exec(mcpDoc), expectedMcpTotal],
+    ["Resident Leader", /\*\*Resident Leader\*\*[^|\n]*\|\s*\*\*(\d+) tools\*\*/i.exec(mcpDoc), expectedRoleCounts.leader],
+    ["External Controller", /\*\*External Controller\*\*[^|\n]*\|\s*\*\*(\d+) tools\*\*/i.exec(mcpDoc), expectedRoleCounts.controller],
+    ["Worker", /\*\*Worker\*\*[^|\n]*\|\s*\*\*(\d+) tools\*\*/i.exec(mcpDoc), expectedRoleCounts.worker],
+    ["Unknown role fallback", /\*\*Unknown role fallback\*\*[^|\n]*\|\s*\*\*(\d+) tools\*\*/i.exec(mcpDoc), expectedRoleCounts.unknown],
+  ];
+  let bad = 0;
+  for (const [label, m, exp] of checks) {
+    if (!m || Number(m[1]) !== exp) {
+      bad += 1;
+      fail(`docs/mcp.md ${label}（${m ? m[1] : "缺失"}）与代码=${exp} 不一致`);
+    }
+  }
+  if (bad === 0) {
+    ok(`docs/mcp.md MCP 工具计数（总数 ${expectedMcpTotal}，角色 ${expectedRoleCounts.leader}/${expectedRoleCounts.controller}/${expectedRoleCounts.worker}/${expectedRoleCounts.unknown}）一致`);
+  }
+}
+
+const leaderSkillPath = path.join(root, "skills/a2a-leader/SKILL.md");
+if (fs.existsSync(leaderSkillPath)) {
+  const skillDoc = fs.readFileSync(leaderSkillPath, "utf8");
+  const leaderMatch = /拥有全部\s*(\d+)\s*个\s*MCP\s*工具/.exec(skillDoc);
+  const ctlMatch = /`controller`\s*保留\s*(\d+)\s*个调度与文件工具/.exec(skillDoc);
+  let bad = 0;
+  if (!leaderMatch || Number(leaderMatch[1]) !== expectedRoleCounts.leader) {
+    bad += 1;
+    fail(`skills/a2a-leader/SKILL.md leader 工具数（${leaderMatch ? leaderMatch[1] : "缺失"}）与代码=${expectedRoleCounts.leader} 不一致`);
+  }
+  if (!ctlMatch || Number(ctlMatch[1]) !== expectedRoleCounts.controller) {
+    bad += 1;
+    fail(`skills/a2a-leader/SKILL.md controller 工具数（${ctlMatch ? ctlMatch[1] : "缺失"}）与代码=${expectedRoleCounts.controller} 不一致`);
+  }
+  if (bad === 0) {
+    ok(`skills/a2a-leader/SKILL.md MCP 工具计数（leader=${expectedRoleCounts.leader}, controller=${expectedRoleCounts.controller}）一致`);
   }
 }
 

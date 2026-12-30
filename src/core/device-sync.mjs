@@ -217,10 +217,12 @@ export async function pollDeviceState({
       agentIds: pausedAllIds,
       signal,
     });
+    if (pausedWait.deleted) return { status: "not_found" };
     if (pausedWait.aborted || signal?.aborted) return { status: "aborted" };
 
-    store.touchDeviceSeen(deviceId);
     const freshDev = store.getDevice(deviceId);
+    if (!freshDev) return { status: "not_found" };
+    store.touchDeviceSeen(deviceId);
     const refreshAfterPause = broker.consumeDeviceRefresh(deviceId);
     const applyAfterPause = broker.consumeWorkspaceApply(deviceId);
     const wakesAfterPause = typeof broker.consumeDeviceWakes === "function" ? broker.consumeDeviceWakes(deviceId) : [];
@@ -306,7 +308,9 @@ export async function pollDeviceState({
       agentIds: allIds,
       signal,
     });
+    if (controlWait.deleted) return { status: "not_found" };
     if (controlWait.aborted || signal?.aborted) return { status: "aborted" };
+    if (!store.getDevice(deviceId)) return { status: "not_found" };
 
     store.touchDeviceSeen(deviceId);
     const refreshAfter = broker.consumeDeviceRefresh(deviceId);
@@ -366,7 +370,9 @@ export async function pollDeviceState({
     agentIds: allIds,
     signal,
   });
+  if (waitRes.deleted) return { status: "not_found" };
   if (waitRes.aborted || signal?.aborted) return { status: "aborted" };
+  if (!store.getDevice(deviceId)) return { status: "not_found" };
 
   store.touchDeviceSeen(deviceId);
   const refreshAfter = broker.consumeDeviceRefresh(deviceId);

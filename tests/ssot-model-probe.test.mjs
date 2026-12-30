@@ -845,8 +845,18 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
       assert.equal(syncAttempts, 2);
       assert.deepEqual(syncedModels, ["droid-v1"]);
 
-      // attempt 3: 下轮 tick 即使文件没再变，仍自动重试成功同步 droid-v2
-      await retryDaemon._checkLocalConfigWatchTick();
+      // attempt 3: 使用可控时钟推进过 5s 退避窗口后，即使文件没再变也自动重试成功同步 droid-v2
+      const origNow = Date.now;
+      const baseNow = origNow();
+      try {
+        Date.now = () => baseNow + 1_000;
+        await retryDaemon._checkLocalConfigWatchTick();
+        assert.equal(syncAttempts, 2, "退避期内不应提前重试");
+        Date.now = () => baseNow + 5_100;
+        await retryDaemon._checkLocalConfigWatchTick();
+      } finally {
+        Date.now = origNow;
+      }
       assert.equal(syncAttempts, 3);
       assert.deepEqual(syncedModels, ["droid-v1", "droid-v2"], "P1-3: 瞬态失败后下轮必须自动补同步");
       await retryDaemon.stop();

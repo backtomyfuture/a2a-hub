@@ -57,6 +57,7 @@ export function pruneLocalArtifacts(
     runsMaxAgeDays = 7,
     sessionsMaxAgeDays = 30,
     activeTasksMaxAgeDays = 1,
+    activeTasksReceiptGraceMs = 5 * 60 * 1000,
     activeTaskIds = new Set(),
     activeContextIds = new Set(),
     logMaxBytes = 10 * 1024 * 1024,
@@ -115,12 +116,19 @@ export function pruneLocalArtifacts(
     } catch {}
   }
 
-  // 3) 清理过期的 active-tasks/*.json 与 *.receipt（跳过活跃任务与仍在存活的 worker PID）
+  // 3) 清理过期的 active-tasks/*.json 与 *.receipt：
+  //    - 已落 .receipt 且超过宽限期（默认 5m，保护 ah update 重启窗口）的条目直接回收，不被 OS PID 复用永久阻挡；
+  //    - 未落 .receipt 的条目仍按 24h TTL 与存活 PID 保护；
+  //    - 仍在 activeTaskIds 中的活跃任务始终受保护。
   const activeTasksDir = path.join(configDir, "active-tasks");
+  const receiptGraceMs = Math.max(0, Number(activeTasksReceiptGraceMs));
   if (activeTasksCutoffMs > 0 && fs.existsSync(activeTasksDir)) {
     try {
       const entries = fs.readdirSync(activeTasksDir, { withFileTypes: true });
       const protectedStems = new Set();
+      const reclaimableReceiptStems = new Set();
+      const receiptMtimeByStem = new Map();
+      const jsonInfoByStem = new Map();
       for (const ent of entries) {
         if (!ent.isFile()) continue;
         if (!ent.name.endsWith(".json") && !ent.name.endsWith(".receipt")) continue;
@@ -129,14 +137,43 @@ export function pruneLocalArtifacts(
           protectedStems.add(stem);
           continue;
         }
-        if (ent.name.endsWith(".json")) {
+        const fullPath = path.join(activeTasksDir, ent.name);
+        if (ent.name.endsWith(".receipt")) {
           try {
-            const parsed = JSON.parse(fs.readFileSync(path.join(activeTasksDir, ent.name), "utf8"));
+            const st = fs.statSync(fullPath);
+            receiptMtimeByStem.set(stem, st.mtimeMs);
+          } catch {}
+        } else {
+          try {
+            const st = fs.statSync(fullPath);
+            const parsed = JSON.parse(fs.readFileSync(fullPath, "utf8"));
             const tid = String(parsed?.taskId || "").trim();
-            if ((tid && activeSet.has(tid)) || isPidAlive(parsed?.pid)) {
+            jsonInfoByStem.set(stem, { tid, pidAlive: isPidAlive(parsed?.pid), mtimeMs: st.mtimeMs });
+            if (tid && activeSet.has(tid)) {
               protectedStems.add(stem);
             }
           } catch {}
+        }
+      }
+      for (const [stem, receiptMtime] of receiptMtimeByStem.entries()) {
+        if (protectedStems.has(stem)) continue;
+        const jsonInfo = jsonInfoByStem.get(stem);
+        // 若 .json 比旧 .receipt 更新，说明已有新一轮执行复用同名文件，严禁按旧回执提前误删。
+        if (jsonInfo && jsonInfo.mtimeMs > receiptMtime) {
+          continue;
+        }
+        const effectiveMtime = jsonInfo ? Math.max(receiptMtime, jsonInfo.mtimeMs) : receiptMtime;
+        if (Number.isFinite(receiptGraceMs) && nowMs - effectiveMtime > receiptGraceMs) {
+          reclaimableReceiptStems.add(stem);
+        } else {
+          // 刚落盘 .receipt 仍在宽限期内，保护 ah update 重启等待窗口不被提前删除。
+          protectedStems.add(stem);
+        }
+      }
+      for (const [stem, info] of jsonInfoByStem.entries()) {
+        if (protectedStems.has(stem) || reclaimableReceiptStems.has(stem)) continue;
+        if (info.pidAlive) {
+          protectedStems.add(stem);
         }
       }
       for (const ent of entries) {
@@ -146,6 +183,11 @@ export function pruneLocalArtifacts(
         if (protectedStems.has(stem)) continue;
         const entryPath = path.join(activeTasksDir, ent.name);
         try {
+          if (reclaimableReceiptStems.has(stem)) {
+            fs.unlinkSync(entryPath);
+            result.removedActiveTasks += 1;
+            continue;
+          }
           const st = fs.statSync(entryPath);
           if (nowMs - st.mtimeMs > activeTasksCutoffMs) {
             fs.unlinkSync(entryPath);

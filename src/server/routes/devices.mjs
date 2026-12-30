@@ -305,9 +305,10 @@ export async function handleDeviceRoutes(ctx) {
       return sendJson(res, 200, { ok: true, device: updated });
     }
     if (method === "DELETE") {
+      const childAgentIds = store.listAgents({ device_id: devId }).map((a) => a.id);
       const ok = store.deleteDevice(devId);
       if (!ok) return sendError(res, 404, "设备不存在", "not_found");
-      broker.deleteDeviceCapabilities?.(devId);
+      broker.deleteDeviceCapabilities?.(devId, { agentIds: childAgentIds });
       return sendJson(res, 200, { ok: true });
     }
   }

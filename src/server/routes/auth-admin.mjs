@@ -73,6 +73,16 @@ export async function handleAuthAdminRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/state") {
     if (!requireOwner(res, actor)) return true;
+    if (typeof ctx.getCachedStatePayload === "function") {
+      const entry = ctx.getCachedStatePayload();
+      return sendJson(
+        res,
+        200,
+        null,
+        { "Cache-Control": "private, no-cache" },
+        { req, etag: entry.etag, preSerializedJson: entry.jsonBuf }
+      );
+    }
     const snap = enrichStateSnapshot();
     const payload = { ok: true, ...snap };
     // 基于真实响应内容摘要生成弱 ETag（排除逐毫秒递增的 now/server_time/overdue_ms/duration_ms），
@@ -151,6 +161,10 @@ export async function handleAuthAdminRoutes(ctx) {
             agentId: ev.agentId || "",
             deviceId: ev.deviceId || "",
             state: ev.state || "",
+            ...(ev.scheduleId ? { scheduleId: ev.scheduleId } : {}),
+            ...(ev.type === "task.progress" && ev.progress && typeof ev.progress === "object"
+              ? { progress: ev.progress, updatedAt: Number(ev.updatedAt || Date.now()) }
+              : {}),
           });
           if (!batchTimer) {
             // 50ms 合并窗口：高并发扇出或状态连跳时聚合成单次 delta 推送，避免浏览器高频重刷

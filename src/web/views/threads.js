@@ -8,7 +8,7 @@ import { renderThreadListBody, renderThreadListSidebar } from "../components/thr
 import { renderThreadDetailView } from "../components/thread-process.js";
 import { bindWorkflowActionEvents, updateWorkflowActionDisabledState } from "../components/workflow-actions.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
 import {
   buildThreadListModel,
   buildThreadViewModel,
@@ -2973,3 +2973,9 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null, opts = {
     </div>
   `;
 }
+
+registerUiModule("threads", {
+  invalidateTaskActivitiesCache,
+  notifyThreadsLiveUpdate,
+  resetThreadsViewState,
+});

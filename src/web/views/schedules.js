@@ -12,7 +12,8 @@ import { formatHumanSchedule, formatNextRunAtText } from "../cron-human.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { agentAvatar, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { stripMarkdown } from "../markdown.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
+import { normalizeScheduleFilter } from "../schedule-filter.js";
 import {
   agentDisplayName,
   escapeHtml,
@@ -22,7 +23,7 @@ import {
   sortDevicesForDisplay,
 } from "../utils.js";
 
-export { buildEdgeQuickSnippets, slugifyScheduleId };
+export { buildEdgeQuickSnippets, normalizeScheduleFilter, slugifyScheduleId };
 
 function getScheduleFilters() {
   return [
@@ -32,16 +33,11 @@ function getScheduleFilters() {
   ];
 }
 
-export function normalizeScheduleFilter(rawFilter) {
-  const f = String(rawFilter || "").trim().toLowerCase();
-  if (f === "attention" || f === "abnormal" || f === "notify_failed") return "attention";
-  if (f === "disabled" || f === "paused" || f === "muted") return "disabled";
-  return "all";
-}
-
 export function isSchedulePanelOpen() {
   return Boolean(store.selectedScheduleKey || store.showScheduleModal);
 }
+
+registerUiModule("schedules", { isSchedulePanelOpen });
 
 function isAbnormal(sch) {
   return sch.health === "missed" || sch.health === "failing" || sch.health === "attention";

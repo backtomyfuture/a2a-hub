@@ -4,18 +4,8 @@
 
 import { getReliableWorkflowStepTotal, redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import { api } from "../api.js";
-import { resetAddModalState } from "../components/add-modal.js";
-import { resetDispatchModalState } from "../components/dispatch-modal.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
-import { resetScheduleModalState } from "../components/schedule-modal.js";
-import {
-  bindWorkflowActionEvents,
-  renderWorkflowActionControls,
-  resolveStepTaskDelivery,
-  syncActionButtonDisabled,
-  updateWorkflowActionDisabledState,
-} from "../components/workflow-actions.js";
 import {
   buildHomeViewModel,
   defaultTestPrompt,
@@ -23,10 +13,10 @@ import {
   getTaskActionRequestId,
 } from "../home-view-model.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
-import { normalizeScheduleFilter } from "./schedules.js";
+import { normalizeScheduleFilter } from "../schedule-filter.js";
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
-import { setState, store } from "../state.js";
+import { getUiModule, requestModalReset, setState, store } from "../state.js";
 import {
   actorDisplayName,
   agentDisplayName,
@@ -71,6 +61,154 @@ let lastObservedSeq = null;
 let lastObservedCompletenessKey = "";
 let lastObservedPollConnected = null;
 let onboardingSending = false;
+let workflowActionsLoadPromise = null;
+let workflowActionsLoadFailed = false;
+let pendingWorkflowDeferredRefresh = false;
+const focusOutBoundContainers = new WeakSet();
+let lastHomeRefreshFn = null;
+let homeRenderGen = 0;
+let needsWorkflowActionsLoad = false;
+
+function syncButtonDisabledLocal(btn, { disconnected = false, busy = false } = {}) {
+  const wfMod = getUiModule("workflow-actions");
+  if (wfMod?.syncActionButtonDisabled) {
+    wfMod.syncActionButtonDisabled(btn, { disconnected, busy });
+    return;
+  }
+  if (!btn) return;
+  const getAttr = (k) => (typeof btn.getAttribute === "function" ? btn.getAttribute(k) : null);
+  const setAttr = (k, v) => btn.setAttribute?.(k, v);
+  const removeAttr = (k) => btn.removeAttribute?.(k);
+  if (disconnected) {
+    if (!btn.disabled) {
+      btn.disabled = true;
+      setAttr("data-offline-disabled", "1");
+    } else if (busy && getAttr("data-offline-disabled") !== "1") {
+      setAttr("data-busy-disabled", "1");
+    }
+    if (getAttr("data-orig-title") === null) {
+      setAttr("data-orig-title", getAttr("title") || "");
+      setAttr("title", tr("连接已中断，恢复并核对最新状态后再操作", "Disconnected. Reconnect and verify state before taking action."));
+    }
+    return;
+  }
+  if (getAttr("data-orig-title") !== null) {
+    const orig = getAttr("data-orig-title");
+    if (orig) setAttr("title", orig);
+    else removeAttr("title");
+    removeAttr("data-orig-title");
+  }
+  const offlineOwned = getAttr("data-offline-disabled") === "1";
+  const busyOwned = getAttr("data-busy-disabled") === "1";
+  if (offlineOwned) removeAttr("data-offline-disabled");
+  if (busy) {
+    setAttr("data-busy-disabled", "1");
+    btn.disabled = true;
+  } else if (offlineOwned || busyOwned) {
+    if (busyOwned) removeAttr("data-busy-disabled");
+    btn.disabled = false;
+  }
+}
+
+function bindDeferredFocusOut(container) {
+  if (!container || typeof container.addEventListener !== "function" || focusOutBoundContainers.has(container)) return;
+  focusOutBoundContainers.add(container);
+  container.addEventListener("focusout", () => {
+    setTimeout(() => {
+      if (!pendingWorkflowDeferredRefresh || (!getUiModule("workflow-actions") && !workflowActionsLoadFailed)) return;
+      if (store.activeTab !== "home" || !store.state) return;
+      const activeTag = globalThis.document?.activeElement?.tagName;
+      const stillEditing =
+        container.contains?.(globalThis.document?.activeElement) &&
+        (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT");
+      if (stillEditing) return;
+      pendingWorkflowDeferredRefresh = false;
+      renderHomeView(container, lastHomeRefreshFn);
+    }, 0);
+  });
+}
+
+function ensureWorkflowActionsLoaded(container, refreshFn, gen, { force = false } = {}) {
+  if (getUiModule("workflow-actions")) return;
+  if (workflowActionsLoadFailed && !force) return;
+  if (force) workflowActionsLoadFailed = false;
+  lastHomeRefreshFn = refreshFn;
+  if (!workflowActionsLoadPromise) {
+    workflowActionsLoadPromise = import("../components/workflow-actions.js").catch((err) => {
+      workflowActionsLoadPromise = null;
+      throw err;
+    });
+  }
+  workflowActionsLoadPromise
+    .then(() => {
+      workflowActionsLoadFailed = false;
+      if (gen !== homeRenderGen || store.activeTab !== "home" || !store.state || !container) return;
+      const activeTag = globalThis.document?.activeElement?.tagName;
+      const editingInContainer =
+        container.contains?.(globalThis.document?.activeElement) &&
+        (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT");
+      if (editingInContainer) {
+        // 输入框聚焦期间暂缓重绘，失焦后自动补绘，避免加载占位符永久卡死。
+        pendingWorkflowDeferredRefresh = true;
+        bindDeferredFocusOut(container);
+        return;
+      }
+      pendingWorkflowDeferredRefresh = false;
+      renderHomeView(container, refreshFn);
+    })
+    .catch(() => {
+      workflowActionsLoadFailed = true;
+      if (gen !== homeRenderGen || store.activeTab !== "home" || !store.state || !container) return;
+      const activeTag = globalThis.document?.activeElement?.tagName;
+      const editingInContainer =
+        container.contains?.(globalThis.document?.activeElement) &&
+        (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT");
+      if (editingInContainer) {
+        pendingWorkflowDeferredRefresh = true;
+        bindDeferredFocusOut(container);
+        return;
+      }
+      renderHomeView(container, refreshFn);
+    });
+}
+
+// 供 app.js 收到内联 task.progress SSE 后原地刷新进度文案与时间，绝不重建 DOM 或打断输入框焦点。
+export function patchHomeTaskProgressDom(container, updates = []) {
+  if (!container || typeof container.querySelectorAll !== "function" || !Array.isArray(updates) || !updates.length) return;
+  const byCtx = new Map();
+  for (const upd of updates) {
+    const cid = String(upd?.contextId || "").trim();
+    if (!cid || !upd.progress) continue;
+    const updTs = Number(upd.updatedAt || 0);
+    const prev = byCtx.get(cid);
+    if (!prev || updTs >= Number(prev.updatedAt || 0)) {
+      byCtx.set(cid, upd);
+    }
+  }
+  if (!byCtx.size) return;
+  container.querySelectorAll?.("[data-progress-ctx]").forEach((el) => {
+    const cid = el.getAttribute?.("data-progress-ctx") || "";
+    const upd = byCtx.get(cid);
+    if (!upd) return;
+    const prevTs = Number(el.getAttribute?.("data-progress-ts") || 0);
+    const nextTs = Number(upd.updatedAt || 0);
+    if (prevTs > 0 && nextTs > 0 && nextTs < prevTs) return;
+    const progText = formatHomeProgressText(upd.progress) || el.getAttribute?.("data-progress-fallback") || "";
+    const tail = el.getAttribute?.("data-progress-tail") || "";
+    el.textContent = [progText, tail].filter(Boolean).join(" · ");
+    if (nextTs > 0) el.setAttribute?.("data-progress-ts", String(nextTs));
+  });
+  container.querySelectorAll?.("[data-progress-time-ctx]").forEach((el) => {
+    const cid = el.getAttribute?.("data-progress-time-ctx") || "";
+    const upd = byCtx.get(cid);
+    if (!upd?.updatedAt) return;
+    const prevTs = Number(el.getAttribute?.("data-progress-ts") || 0);
+    const nextTs = Number(upd.updatedAt || 0);
+    if (prevTs > 0 && nextTs < prevTs) return;
+    el.textContent = formatRelativeTime(upd.updatedAt);
+    el.setAttribute?.("data-progress-ts", String(nextTs));
+  });
+}
 
 function readOnboardingSkipped() {
   try {
@@ -117,6 +255,8 @@ export function clearHomeTransientState() {
   resetHomePagingCache();
   lastHomeScrollY = 0;
   onboardingSending = false;
+  workflowActionsLoadFailed = false;
+  pendingWorkflowDeferredRefresh = false;
 }
 
 export function saveHomeScrollPosition() {
@@ -409,7 +549,7 @@ function restoreDraftsAndFocus(container, snap, { pollConnected = true } = {}) {
 // 断线或请求提交中时禁用审批/确认/回复提交按钮，避免把过期审批提交给服务端。
 function applyActionDisabledState(container, { pollConnected = true } = {}) {
   const disconnected = !pollConnected;
-  updateWorkflowActionDisabledState(container, { prefix: "wf", pollConnected });
+  getUiModule("workflow-actions")?.updateWorkflowActionDisabledState?.(container, { prefix: "wf", pollConnected });
   container.querySelectorAll(
     "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
   ).forEach((btn) => {
@@ -431,12 +571,12 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
           homeInFlightKeys.has(`resolve:${tid}`) ||
           homeInFlightKeys.has(`cancel:${tid}`))) ||
       (homeCid && homeInFlightKeys.has(`cancel-thread:${homeCid}`));
-    syncActionButtonDisabled(btn, { disconnected, busy: Boolean(busy) });
+    syncButtonDisabledLocal(btn, { disconnected, busy: Boolean(busy) });
   });
   const loadMoreBtn = container.querySelector?.("#home-load-more-pending");
-  if (loadMoreBtn) syncActionButtonDisabled(loadMoreBtn, { disconnected, busy: Boolean(extraPagingState.loading) });
+  if (loadMoreBtn) syncButtonDisabledLocal(loadMoreBtn, { disconnected, busy: Boolean(extraPagingState.loading) });
   const onboardingSendBtn = container.querySelector?.("#home-onboarding-send");
-  if (onboardingSendBtn) syncActionButtonDisabled(onboardingSendBtn, { disconnected, busy: Boolean(onboardingSending) });
+  if (onboardingSendBtn) syncButtonDisabledLocal(onboardingSendBtn, { disconnected, busy: Boolean(onboardingSending) });
 }
 
 // 供 app.js 在用户正在输入时原地同步断线/重连状态条，而不破坏焦点与 IME 组字。
@@ -768,11 +908,39 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
   let hasRawTruncated = false;
   let hasPlainTruncated = false;
   let hasSummaryTruncated = false;
+  const wfMod = getUiModule("workflow-actions");
+  if (!wfMod) {
+    needsWorkflowActionsLoad = !workflowActionsLoadFailed;
+    const stepTitleHeading = multiWaiting
+      ? en
+        ? `${waitingCount} steps awaiting confirmation`
+        : `${waitingCount} 个并行步骤待你确认`
+      : en
+        ? `${total && stepIdx < total ? `Step ${stepIdx + 1}/${total}: ` : ""}${escapeHtml(stepTitle)}`
+        : `${total && stepIdx < total ? `第 ${stepIdx + 1}/${total} 步` : ""}「${escapeHtml(stepTitle)}」`;
+    return `
+      <div class="hm-todo-item ${isErr ? "is-err" : "is-confirm"}" data-todo-run-id="${escapeHtml(run.id)}">
+        <div class="hm-todo-item-head">
+          <span class="pill ${workflowStatusTone(run.status)}">${escapeHtml(workflowStatusLabel(run.status))}</span>
+          <strong class="hm-todo-item-title truncate">${stepTitleHeading}</strong>
+          <span class="hm-todo-item-meta">${isErr ? tr("流程受阻", "Workflow blocked") : tr("等你确认", "Awaiting confirmation")} · ${escapeHtml(formatRelativeTime(run.updated_at))}</span>
+        </div>
+        ${
+          workflowActionsLoadFailed
+            ? `<div class="row" style="gap:8px;padding:6px 0;font-size:12px">
+                <span class="muted">${tr("协作操作控件加载失败", "Failed to load workflow controls")}</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-home-retry-wf="1">${tr("重试", "Retry")}</button>
+              </div>`
+            : `<div class="muted" style="font-size:12px;padding:6px 0">${tr("正在加载协作操作控件…", "Loading workflow controls…")}</div>`
+        }
+      </div>
+    `;
+  }
   for (const stTask of stepTasks) {
     const label = actorDisplayName(stTask.to_agent_id, agentMap, controllerMap);
     if (!multiWaiting) {
       if (stTask.state === "completed") {
-        const delivery = resolveStepTaskDelivery(stTask);
+        const delivery = wfMod.resolveStepTaskDelivery(stTask);
         if (delivery.displayText) {
           previewParts.push(
             stepTasks.length > 1
@@ -863,7 +1031,7 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
           : ""
       }
       ${multiWaiting ? "" : renderAttachmentsBar(allAtts)}
-      ${renderWorkflowActionControls(run, {
+      ${wfMod.renderWorkflowActionControls(run, {
         prefix: "wf",
         agentMap,
         controllerMap,
@@ -1074,6 +1242,7 @@ function renderProgressSection(inProgress, state, agentMap) {
             const prog = getLatestProgressSnippet(item.context_id, activeTasks);
             const schemaErr = getSchemaFailWarning(item.context_id, activeTasks);
             const subline = formatRowSubline(item, prog || item.subtitle);
+            const sublineTail = formatRowSubline(item, "");
             const cancelBtnHtml = item.canCancel
               ? `<button
                   type="button"
@@ -1098,11 +1267,11 @@ function renderProgressSection(inProgress, state, agentMap) {
                       <span class="hm-row-title truncate">${escapeHtml(item.title)}</span>
                       ${schemaErr ? `<span class="pill pill-danger" title="${escapeHtml(redactSensitiveDisplayText(schemaErr))}">${tr("结果格式不符合要求", "Output format mismatch")}</span>` : ""}
                     </span>
-                    <span class="hm-row-sub truncate">${escapeHtml(subline)}</span>
+                    <span class="hm-row-sub truncate" data-progress-ctx="${escapeHtml(item.context_id)}" data-progress-tail="${escapeHtml(sublineTail)}" data-progress-fallback="${escapeHtml(item.subtitle || "")}" data-progress-ts="${escapeHtml(String(item.updated_at || 0))}">${escapeHtml(subline)}</span>
                   </span>
                   <span class="hm-row-meta">
                     <span class="status-dot is-run"></span>
-                    <span>${escapeHtml(formatRelativeTime(item.updated_at))}</span>
+                    <span data-progress-time-ctx="${escapeHtml(item.context_id)}" data-progress-ts="${escapeHtml(String(item.updated_at || 0))}">${escapeHtml(formatRelativeTime(item.updated_at))}</span>
                   </span>
                 </button>
                 ${cancelBtnHtml}
@@ -1197,6 +1366,10 @@ export function renderHomeView(container, refreshFn) {
     controllerMap,
   });
 
+  homeRenderGen += 1;
+  const renderGen = homeRenderGen;
+  needsWorkflowActionsLoad = false;
+
   container.innerHTML = `
     <div class="hm-page" id="home-page">
       ${renderSyncBanner(vm.syncStatus)}
@@ -1211,6 +1384,9 @@ export function renderHomeView(container, refreshFn) {
 
   restoreDraftsAndFocus(container, snap, { pollConnected: store.pollConnected });
   bindHomeEvents(container, refreshFn, vm);
+  if (needsWorkflowActionsLoad) {
+    ensureWorkflowActionsLoaded(container, refreshFn, renderGen);
+  }
 }
 
 function navigateToThread(ctxId) {
@@ -1331,7 +1507,7 @@ function bindHomeEvents(container, refreshFn, vm) {
   });
   container.querySelector("#home-onboarding-add")?.addEventListener("click", () => {
     saveHomeScrollPosition();
-    resetAddModalState("agent");
+    requestModalReset("add-modal", ["agent"]);
     setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
   });
   container.querySelector("#home-onboarding-connect")?.addEventListener("click", () => {
@@ -1340,7 +1516,7 @@ function bindHomeEvents(container, refreshFn, vm) {
   });
   container.querySelector("#home-onboarding-dispatch")?.addEventListener("click", () => {
     saveHomeScrollPosition();
-    resetDispatchModalState();
+    requestModalReset("dispatch-modal", []);
     setState({
       showDispatchModal: true,
       showAddModal: null,
@@ -1364,11 +1540,11 @@ function bindHomeEvents(container, refreshFn, vm) {
       saveHomeScrollPosition();
       if (s.target === "schedule") {
         const prefill = { input_text: s.prompt };
-        resetScheduleModalState("hub", prefill);
+        requestModalReset("schedule-modal", ["hub", prefill]);
         setState({ showScheduleModal: "hub", scheduleModalPrefill: prefill, showDispatchModal: false });
         return;
       }
-      resetDispatchModalState();
+      requestModalReset("dispatch-modal", []);
       setState({
         showDispatchModal: true,
         showAddModal: null,
@@ -1485,8 +1661,19 @@ function bindHomeEvents(container, refreshFn, vm) {
   // 附件队列（直接复用既有组件）
   bindTaskReplyFiles(container, homeReplyPendingFiles);
 
-  // 多步流程操作（已有 runLockedAction 防双击与草稿缓存）
-  bindWorkflowActionEvents(container, { prefix: "wf", reloadFn: refreshFn, cancelSource: tr("在首页", "From Home") });
+  // 多步流程操作（按需懒加载后绑定）
+  container.querySelectorAll("[data-home-retry-wf]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      workflowActionsLoadFailed = false;
+      ensureWorkflowActionsLoaded(container, refreshFn, homeRenderGen, { force: true });
+      renderHomeView(container, refreshFn);
+    });
+  });
+  getUiModule("workflow-actions")?.bindWorkflowActionEvents?.(container, {
+    prefix: "wf",
+    reloadFn: refreshFn,
+    cancelSource: tr("在首页", "From Home"),
+  });
 
   // 独立任务审批/回复/重试/消红/取消（增加 request_id 防过期审批 + 防双击锁 + 409 自动刷新）。
   container.querySelectorAll("[data-decide-approve]").forEach((btn) => {

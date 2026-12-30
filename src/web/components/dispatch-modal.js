@@ -5,7 +5,7 @@ import {
 import { api } from "../api.js";
 import { isEn, tr } from "../i18n.js";
 import { agentAvatar, deviceAvatar, uiIcon } from "../icons.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
 import {
   agentConfiguredModel,
   agentDefaultModelOptionLabel,
@@ -1259,3 +1259,5 @@ export function renderDispatchModal(root, refreshFn) {
     }
   });
 }
+
+registerUiModule("dispatch-modal", { reset: resetDispatchModalState });

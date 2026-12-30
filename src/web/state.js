@@ -1,4 +1,40 @@
 const listeners = new Set();
+const uiModules = new Map();
+const pendingModalResets = new Map();
+
+// 轻量懒加载模块注册表：让 app.js / home.js 无需静态导入重型视图与弹窗，同时保持测试同步导入后立即可用。
+export function registerUiModule(name, exportsObj) {
+  if (!name || !exportsObj || typeof exportsObj !== "object") return;
+  uiModules.set(String(name), exportsObj);
+}
+
+export function getUiModule(name) {
+  return uiModules.get(String(name)) || null;
+}
+
+export function requestModalReset(name, args = []) {
+  const key = String(name || "");
+  if (!key) return;
+  const mod = uiModules.get(key);
+  if (mod && typeof mod.reset === "function") {
+    pendingModalResets.delete(key);
+    mod.reset(...(Array.isArray(args) ? args : [args]));
+    return;
+  }
+  pendingModalResets.set(key, Array.isArray(args) ? args : [args]);
+}
+
+export function consumeModalReset(name) {
+  const key = String(name || "");
+  if (!pendingModalResets.has(key)) return null;
+  const args = pendingModalResets.get(key);
+  pendingModalResets.delete(key);
+  return args;
+}
+
+export function clearPendingModalResets() {
+  pendingModalResets.clear();
+}
 
 export const store = {
   session: { authenticated: false, auth_required: false },

@@ -477,6 +477,7 @@ export async function handleAgentRoutes(ctx) {
       }
       const ok = store.deleteAgent(agentId);
       if (!ok) return sendError(res, 404, "Agent 不存在", "not_found");
+      broker.deleteAgentState?.(agentId);
       ctx.oauthService?.clearGraceCacheForActor?.(agentId);
       wakeChannels?.cleanupAgent?.(agentId);
       if (hubDeviceId && existing?.kind === "device-worker" && existing.device_id === hubDeviceId) {
@@ -656,8 +657,10 @@ export async function handleAgentRoutes(ctx) {
       req.off("close", onAbort);
     }
     if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
-    store.touchAgentSeen(agentId);
+    if (waitRes.deleted) return sendError(res, 404, "Agent 不存在", "not_found");
     const refreshed = store.getAgent(agentId);
+    if (!refreshed) return sendError(res, 404, "Agent 不存在", "not_found");
+    store.touchAgentSeen(agentId);
     const tasksAfter = listFilteredPending(Boolean(refreshed?.enabled));
     return sendJson(res, 200, {
       ok: true,

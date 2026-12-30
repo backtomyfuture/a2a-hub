@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { isEn, tr } from "../i18n.js";
 import { uiIcon } from "../icons.js";
-import { setState, store } from "../state.js";
+import { registerUiModule, setState, store } from "../state.js";
 import {
   agentDisplayName,
   bindBackdropClose,
@@ -354,3 +354,5 @@ export function renderScheduleModal(root, refreshFn) {
     }
   });
 }
+
+registerUiModule("schedule-modal", { reset: resetScheduleModalState });

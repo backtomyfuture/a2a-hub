@@ -722,7 +722,8 @@ test("Issue #261 阶段 3：state-views 在裁剪前为 waiting_confirm 大 JSON
     assert.equal("has_raw_data" in plainTask.receipt, false);
     assert.equal(plainTask.receipt.text_truncated, true);
 
-    // 首页渲染：大 JSON 卡片正面展示人话、不误报「交付预览已截断」、提供折叠「查看原始交付」与唯一一个「查看完整交付 →」
+    // 首页渲染：先按需加载协作操作组件，再校验大 JSON 卡片正面展示人话、不误报「交付预览已截断」、提供折叠「查看原始交付」与唯一一个「查看完整交付 →」
+    await import("../src/web/components/workflow-actions.js");
     setLocale("zh-CN", { persist: false, notify: false });
     setState({ state: snap, pollConnected: true, hasSyncedOnce: true, lastSyncedAt: Date.now() });
     const el = makeMockContainer();

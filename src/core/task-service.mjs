@@ -281,15 +281,15 @@ function buildSearchSnippet(text, queryLower, maxLen = 120) {
 }
 
 export class TaskService {
-  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null, fileStore = null, broker = null, findingCoalesceMs, logger = null } = {}) {
+  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, fileStore = null, broker = null, findingCoalesceMs, logger = null } = {}) {
     this.store = store;
     this.defaultLeaseSec = defaultLeaseSec;
-    this.workflowHook = workflowHook;
     this._broker = broker || null;
     this._logger = logger || null;
     this._beforeCommitTransitionHook = null;
     this._transitionListeners = new Set();
     this._transcriptGrants = new Map();
+    this._progressPublishState = new Map(); // taskId -> { at, stage, sig }（节流轻量 task.progress SSE）
     this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker, findingCoalesceMs });
   }
 
@@ -740,10 +740,6 @@ export class TaskService {
     return publicResult;
   }
 
-  setWorkflowHook(hook) {
-    this.workflowHook = hook;
-  }
-
   setBeforeCommitTransitionHook(fn) {
     this._beforeCommitTransitionHook = typeof fn === "function" ? fn : null;
   }
@@ -783,10 +779,16 @@ export class TaskService {
     }
 
     this.store.afterCommit(() => {
-      if (!isBlocked && typeof this.workflowHook === "function") {
-        try {
-          this.workflowHook(eventType, payload);
-        } catch {}
+      if (
+        payload?.id &&
+        (eventType === "task.completed" ||
+          eventType === "task.failed" ||
+          eventType === "task.canceled" ||
+          eventType === "task.rejected" ||
+          eventType === "task.input_required" ||
+          eventType === "task.auth_required")
+      ) {
+        this.clearProgressPublishState(payload.id);
       }
       if (this._transitionListeners.size > 0) {
         for (const listener of [...this._transitionListeners]) {
@@ -1718,6 +1720,165 @@ export class TaskService {
     ).get(String(taskId));
   }
 
+  _sanitizeProgressForSse(rawProgress) {
+    if (!rawProgress || typeof rawProgress !== "object" || Array.isArray(rawProgress)) return null;
+    const out = {};
+    for (const [key, maxLen] of [["stage", 200], ["detail", 400], ["message", 400]]) {
+      const val = rawProgress[key];
+      if (typeof val === "string" && val.trim()) {
+        out[key] = redactSensitiveText(val).trim().slice(0, maxLen);
+      }
+    }
+    const rawPct = rawProgress.pct !== undefined && rawProgress.pct !== null && rawProgress.pct !== ""
+      ? rawProgress.pct
+      : rawProgress.percent;
+    if (rawPct !== undefined && rawPct !== null && rawPct !== "") {
+      const num = Number(rawPct);
+      if (Number.isFinite(num)) {
+        out.pct = Math.max(0, Math.min(100, Math.round(num)));
+      }
+    }
+    if (!Object.keys(out).length) return null;
+    return out;
+  }
+
+  clearProgressPublishState(taskId) {
+    const id = String(taskId || "");
+    if (!id) return;
+    const entry = this._progressPublishState.get(id);
+    if (entry?.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this._progressPublishState.delete(id);
+  }
+
+  stop() {
+    for (const entry of this._progressPublishState.values()) {
+      if (entry?.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+    }
+    this._progressPublishState.clear();
+  }
+
+  _pruneProgressPublishState(now = Date.now(), maxEntries = 1000) {
+    const limit = Math.max(1, Number(maxEntries) || 1000);
+    if (this._progressPublishState.size <= limit) return;
+    for (const [k, v] of this._progressPublishState) {
+      if (!v || (!v.timer && now - Number(v.at || 0) > 10 * 60_000)) {
+        this._progressPublishState.delete(k);
+      }
+    }
+    while (this._progressPublishState.size > limit) {
+      const firstKey = this._progressPublishState.keys().next().value;
+      if (!firstKey) break;
+      this.clearProgressPublishState(firstKey);
+    }
+  }
+
+  _publishProgressEvent(task, progressObj, updatedAt) {
+    this._broker.publishEphemeral({
+      type: "task.progress",
+      taskId: task.id,
+      contextId: task.context_id,
+      agentId: task.to_agent_id,
+      ...(task.schedule_id ? { scheduleId: task.schedule_id } : {}),
+      state: task.state,
+      progress: progressObj,
+      updatedAt,
+    });
+  }
+
+  _emitProgressIfChanged(task, _prevProgress, nextProgress, now = Date.now()) {
+    if (!this._broker || typeof this._broker.publishEphemeral !== "function") return;
+    const nextPublic = this._sanitizeProgressForSse(nextProgress);
+    if (!nextPublic) return;
+    const nextSig = JSON.stringify([nextPublic.stage || "", nextPublic.detail || "", nextPublic.message || "", nextPublic.pct ?? null]);
+    const nextStage = nextPublic.stage || "";
+
+    const entry = this._progressPublishState.get(task.id);
+    // 基于 lastSentSig（实际经 SSE 发出的进度）而非仅靠 DB 前后对比，杜绝同阶段最后一次进度被永久吞掉。
+    if (entry && entry.lastSentSig === nextSig) {
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      entry.latest = null;
+      return;
+    }
+
+    const elapsed = entry ? now - Number(entry.at || 0) : Infinity;
+    const stageChanged = !entry || entry.stage !== nextStage;
+    if (stageChanged || elapsed >= 1000) {
+      if (entry?.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      const nextEntry = { at: now, stage: nextStage, lastSentSig: nextSig, timer: null, latest: null };
+      this._progressPublishState.delete(task.id);
+      this._progressPublishState.set(task.id, nextEntry);
+      this._pruneProgressPublishState(now, 1000);
+      this._publishProgressEvent(task, nextPublic, now);
+      return;
+    }
+
+    // 节流窗口内：缓存最新进度并挂一个轻量尾部补发定时器（.unref() 防阻挡进程退出）。
+    entry.latest = {
+      task: {
+        id: task.id,
+        context_id: task.context_id,
+        to_agent_id: task.to_agent_id,
+        schedule_id: task.schedule_id,
+        state: task.state,
+      },
+      progress: nextPublic,
+      sig: nextSig,
+      updatedAt: now,
+    };
+    if (!entry.timer) {
+      const delayMs = Math.max(1, 1000 - elapsed);
+      const taskId = task.id;
+      const timer = setTimeout(() => {
+        const cur = this._progressPublishState.get(taskId);
+        if (!cur || cur !== entry) return;
+        cur.timer = null;
+        const pending = cur.latest;
+        cur.latest = null;
+        if (!pending || pending.sig === cur.lastSentSig) return;
+        let liveTask = null;
+        try {
+          liveTask = this.store.getTask(taskId);
+        } catch {
+          this.clearProgressPublishState(taskId);
+          return;
+        }
+        if (!liveTask || liveTask.state !== "working") {
+          this.clearProgressPublishState(taskId);
+          return;
+        }
+        const emitAt = Date.now();
+        cur.at = emitAt;
+        cur.stage = pending.progress.stage || "";
+        cur.lastSentSig = pending.sig;
+        this._publishProgressEvent(
+          {
+            id: liveTask.id,
+            context_id: liveTask.context_id,
+            to_agent_id: liveTask.to_agent_id,
+            schedule_id: liveTask.schedule_id,
+            state: liveTask.state,
+          },
+          pending.progress,
+          Math.max(pending.updatedAt, emitAt)
+        );
+      }, delayMs);
+      if (typeof timer.unref === "function") timer.unref();
+      entry.timer = timer;
+    }
+  }
+
   heartbeat(
     taskId,
     {
@@ -1898,6 +2059,10 @@ export class TaskService {
           this._publishActivitiesUpdated(task, { state: task.state });
         });
       }
+      const prevProgressForSse = task.progress || {};
+      this.store.afterCommit(() => {
+        this._emitProgressIfChanged(task, prevProgressForSse, mergedProgress, now);
+      });
       return {
         ...task,
         lease_until: leaseUntil,
@@ -4816,18 +4981,6 @@ export class TaskService {
     const SCHED_PRED = "((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron', 'hub_event'))";
     const safeJsonExtract = (col, jsonPath) =>
       `(CASE WHEN ${col} IS NOT NULL THEN CASE WHEN json_valid(${col}) = 1 THEN CASE WHEN json_type(${col}) = 'object' THEN json_extract(${col}, '${jsonPath}') ELSE NULL END ELSE NULL END ELSE NULL END)`;
-    const ATTENTION_PRED =
-      `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (` +
-      `t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (` +
-      `t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL AND NOT (` +
-      `t_a.source = 'coordinator_subtask' AND EXISTS (` +
-      `SELECT 1 FROM tasks t_ca WHERE t_ca.context_id = t_a.context_id AND t_ca.source = 'coordinator' ` +
-      `AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1 ` +
-      `AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1 ` +
-      `AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')` +
-      `))))) ` +
-      `OR EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.context_id = tasks.context_id AND wr.status IN ('running', 'waiting_confirm', 'paused_error')) ` +
-      `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND ${safeJsonExtract("t_c.params_json", "$.coordinator.round")} = 1 AND ${safeJsonExtract("t_c.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'failed'))`;
     const ctxClauses = [];
     const ctxArgs = [];
     const havingClauses = [];
@@ -4848,18 +5001,48 @@ export class TaskService {
       havingClauses.push("(MAX(updated_at) < ? OR (MAX(updated_at) = ? AND context_id < ?))");
       havingArgs.push(decodedCursor.u, decodedCursor.u, decodedCursor.c);
     }
+    const wantsAttentionFilter =
+      scheduledFilter === "manual_attention" ||
+      scheduledFilter === "scheduled_attention" ||
+      scheduledFilter === "attention";
+    let withClause = "";
+    if (wantsAttentionFilter) {
+      // 先通过状态/部分索引收集需关注的候选 context_id，避免对全库历史任务做 GROUP BY 后再逐组跑 EXISTS。
+      withClause = `WITH attention_ctxs AS (
+        SELECT context_id FROM tasks WHERE state IN ('submitted', 'working', 'input-required', 'auth-required')
+        UNION
+        SELECT t_a.context_id FROM tasks t_a
+        WHERE t_a.state IN ('failed', 'rejected')
+          AND t_a.resolved_at IS NULL
+          AND NOT (
+            t_a.source = 'coordinator_subtask'
+            AND EXISTS (
+              SELECT 1 FROM tasks t_ca
+              WHERE t_ca.context_id = t_a.context_id
+                AND t_ca.source = 'coordinator'
+                AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.enabled")} = 1
+                AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.round")} = 1
+                AND ${safeJsonExtract("t_ca.params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'completed')
+            )
+          )
+        UNION
+        SELECT context_id FROM workflow_runs WHERE status IN ('running', 'waiting_confirm', 'paused_error')
+        UNION
+        SELECT context_id FROM tasks
+        WHERE source = 'coordinator'
+          AND ${safeJsonExtract("params_json", "$.coordinator.round")} = 1
+          AND ${safeJsonExtract("params_json", "$.coordinator.status")} IN ('running', 'waiting_subtasks', 'failed')
+      ) `;
+      ctxClauses.push("context_id IN (SELECT context_id FROM attention_ctxs)");
+    }
     if (scheduledFilter === "manual") {
       havingClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
     } else if (scheduledFilter === "manual_attention") {
       havingClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
-      havingClauses.push(`(${ATTENTION_PRED})`);
     } else if (scheduledFilter === "scheduled") {
       havingClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
     } else if (scheduledFilter === "scheduled_attention") {
       havingClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
-      havingClauses.push(`(${ATTENTION_PRED})`);
-    } else if (scheduledFilter === "attention") {
-      havingClauses.push(`(${ATTENTION_PRED})`);
     }
     if (titleNeedle) {
       const titlePat = `%${escapeSqlLike(titleNeedle)}%`;
@@ -4872,7 +5055,7 @@ export class TaskService {
     const havingClause = havingClauses.length ? `HAVING ${havingClauses.join(" AND ")}` : "";
     const ctxLimit = titleNeedle ? Math.min(Math.max(safeLimit * 4, 200), 600) : safeLimit + 1;
     const ctxRows = this._stmt(`
-      SELECT context_id, MAX(updated_at) AS max_u
+      ${withClause}SELECT context_id, MAX(updated_at) AS max_u
       FROM tasks
       ${ctxWhere}
       GROUP BY context_id
