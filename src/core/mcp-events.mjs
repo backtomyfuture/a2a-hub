@@ -10,7 +10,11 @@ import crypto from "node:crypto";
 import { timingSafeEqualStr } from "./access.mjs";
 import {
   MCP_EVENT_INBOX_TASK_READY,
+  MCP_EVENT_LEADER_UPDATES_READY,
+  SUPPORTED_MCP_EVENTS,
+  actorCanSubscribeEvent,
   actorCanSubscribeInboxEvent,
+  actorCanSubscribeLeaderUpdatesEvent,
   emitMcpProbeLog,
   isMcpEventsProbeEnabled,
 } from "./mcp/events.mjs";
@@ -282,6 +286,8 @@ export class McpEventService {
     this._inFlightControllers = new Map();
     // 仅内存记录最近失效原因（例如 expired / revoked），供控制台向机主展示友好提示
     this._recentStatusByActor = new Map();
+    // 记录 leader.updates_ready 订阅实例所属 Grant 最近一次经 a2a_check_updates 安全钳位读到的序号，防 ack_seq 未确认循环重推且不吞新更新
+    this._lastSeenUpdateSeqByInstance = new Map();
     this._stopped = false;
 
     this._loadFromStore();
@@ -394,6 +400,7 @@ export class McpEventService {
     if (existing?.instance_id) {
       this._committedSubscribeSeqByInstance.delete(existing.instance_id);
       this._dirtyDeliveryInstances.delete(existing.instance_id);
+      this._lastSeenUpdateSeqByInstance.delete(existing.instance_id);
     }
     this._subsById.delete(subId);
     if (aid) {
@@ -502,17 +509,24 @@ export class McpEventService {
     return this.store.deleteMeta(this._metaKey(subId));
   }
 
-  _isGrantAndActorAuthorized(actorId, grantId, { now = this.now(), requireEnabled = true, expectedRole = "" } = {}) {
+  _isGrantAndActorAuthorized(
+    actorId,
+    grantId,
+    { now = this.now(), requireEnabled = true, expectedRole = "", eventName = MCP_EVENT_INBOX_TASK_READY } = {}
+  ) {
     if (!this.store || !actorId || !grantId) return { ok: false, reason: "invalid_principal" };
     const agent = this.store.getAgent(actorId);
     if (!agent) return { ok: false, reason: "agent_deleted" };
     if (
-      !actorCanSubscribeInboxEvent({
-        actorKind: agent.kind === "controller" ? "controller" : "agent",
-        agentId: agent.id,
-        role: agent.role,
-        agent,
-      })
+      !actorCanSubscribeEvent(
+        {
+          actorKind: agent.kind === "controller" ? "controller" : "agent",
+          agentId: agent.id,
+          role: agent.role,
+          agent,
+        },
+        eventName
+      )
     ) {
       return { ok: false, reason: "role_forbidden" };
     }
@@ -544,6 +558,53 @@ export class McpEventService {
     } catch {
       return false;
     }
+  }
+
+  _getPendingLeaderUpdatesMaxSeq(actorId) {
+    if (!this.store || !actorId) return 0;
+    try {
+      const wm = typeof this.store.getWatermark === "function" ? Number(this.store.getWatermark(String(actorId)) || 0) : 0;
+      const row = this.store
+        .stmt(`
+          SELECT MAX(t.changed_seq) AS max_seq FROM tasks t
+          WHERE t.from_node = ? AND t.changed_seq > ?
+            AND t.state IN ('completed', 'failed', 'canceled', 'rejected', 'input-required', 'auth-required')
+            AND NOT (COALESCE(t.source, '') = 'coordinator_subtask' AND t.state NOT IN ('input-required', 'auth-required'))
+            AND COALESCE(t.source, '') != 'edge_cron'
+            AND NOT (t.to_agent_id = t.from_node AND t.state IN ('completed', 'failed', 'input-required', 'auth-required'))
+            AND NOT (
+              t.state = 'canceled'
+              AND EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.task_id = t.id AND m.kind = 'cancel' AND m.from_node = t.from_node
+              )
+            )
+        `)
+        .get(String(actorId), wm);
+      return Number(row?.max_seq || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  _checkPendingForSub(sub, { respectSeen = false } = {}) {
+    if (!sub) return { pending: false, reason: "not_found" };
+    if (sub.event_name === MCP_EVENT_LEADER_UPDATES_READY) {
+      const maxSeq = this._getPendingLeaderUpdatesMaxSeq(sub.actor_id);
+      if (maxSeq <= 0) return { pending: false, reason: "updates_empty" };
+      if (respectSeen) {
+        const seenSeq = Number(this._lastSeenUpdateSeqByInstance.get(sub.instance_id) || 0);
+        if (maxSeq <= seenSeq) return { pending: false, reason: "already_seen" };
+      }
+      return { pending: true, reason: "pending" };
+    }
+    return this._hasClaimableTask(sub.actor_id)
+      ? { pending: true, reason: "pending" }
+      : { pending: false, reason: "inbox_empty" };
+  }
+
+  _hasPendingForSub(sub, { respectSeen = false } = {}) {
+    return this._checkPendingForSub(sub, { respectSeen }).pending;
   }
 
   _loadFromStore() {
@@ -581,6 +642,7 @@ export class McpEventService {
         now,
         requireEnabled: false,
         expectedRole: parsed.actor_role || "",
+        eventName: parsed.event_name || MCP_EVENT_INBOX_TASK_READY,
       });
       if (!authChk.ok) {
         this._deleteSubFromDb(subId);
@@ -609,10 +671,11 @@ export class McpEventService {
         now,
         requireEnabled: true,
         expectedRole: sub.actor_role || "",
+        eventName: sub.event_name,
       });
       if (!authChk.ok) continue;
       if (this._isHubOriginMismatched(sub)) continue;
-      if (this._hasClaimableTask(sub.actor_id)) {
+      if (this._hasPendingForSub(sub, { respectSeen: true })) {
         this._scheduleCoalescedDelivery(sub.id, { fromRecheck: false });
       }
     }
@@ -668,6 +731,7 @@ export class McpEventService {
 
   async _performChallengeVerification({
     subId,
+    eventName = "",
     hostHash = "",
     hubOrigin = "",
     flightGenTag = "",
@@ -682,8 +746,8 @@ export class McpEventService {
   }) {
     const now = this.now();
     this._pruneChallengeCache(now);
-    // 缓存键绑定当前 Hub 公网源，域名变化时绝不命中旧域名的验证缓存
-    const cacheKey = sha256Hex(`${grantId}\0${actorId}\0${url}\0${secretRaw}\0${hubOrigin}`);
+    // 缓存键绑定订阅 ID 与当前 Hub 公网源：不同事件拥有不同 X-MCP-Subscription-Id，域名变化时也绝不命中旧域名的验证缓存
+    const cacheKey = sha256Hex(`${grantId}\0${actorId}\0${subId}\0${url}\0${secretRaw}\0${hubOrigin}`);
     if (!bypassCache) {
       const cachedEntry = this._challengeCache.get(cacheKey);
       if (cachedEntry && Number(cachedEntry.exp || 0) > now) {
@@ -760,18 +824,18 @@ export class McpEventService {
           return { ok: false, reason: "concurrent_revoked" };
         }
         if (res.status < 200 || res.status >= 300) {
-          this._maybeLogProbe({ phase: "challenge", ok: false, http_status: res.status, reason: "http_status", duration_ms: durationMs });
+          this._maybeLogProbe({ phase: "challenge", ...(eventName ? { event_name: eventName } : {}), ok: false, http_status: res.status, reason: "http_status", duration_ms: durationMs });
           return { ok: false, reason: "http_status" };
         }
         let parsed;
         try {
           parsed = JSON.parse(res.text || "");
         } catch {
-          this._maybeLogProbe({ phase: "challenge", ok: false, http_status: res.status, reason: "challenge_failed", duration_ms: durationMs });
+          this._maybeLogProbe({ phase: "challenge", ...(eventName ? { event_name: eventName } : {}), ok: false, http_status: res.status, reason: "challenge_failed", duration_ms: durationMs });
           return { ok: false, reason: "challenge_failed" };
         }
         if (!parsed || typeof parsed !== "object" || typeof parsed.challenge !== "string" || !timingSafeEqualStr(parsed.challenge, challenge)) {
-          this._maybeLogProbe({ phase: "challenge", ok: false, http_status: res.status, reason: "challenge_failed", duration_ms: durationMs });
+          this._maybeLogProbe({ phase: "challenge", ...(eventName ? { event_name: eventName } : {}), ok: false, http_status: res.status, reason: "challenge_failed", duration_ms: durationMs });
           return { ok: false, reason: "challenge_failed" };
         }
         // 仅当验证期间未被退订、撤权或角色变更时写入挑战缓存，并立即裁剪维持上限
@@ -783,14 +847,14 @@ export class McpEventService {
           this._challengeCache.set(cacheKey, { exp: writeNow + this.challengeCacheTtlMs, subId });
           this._pruneChallengeCache(writeNow);
         }
-        this._maybeLogProbe({ phase: "challenge", ok: true, http_status: res.status, duration_ms: durationMs });
+        this._maybeLogProbe({ phase: "challenge", ...(eventName ? { event_name: eventName } : {}), ok: true, http_status: res.status, duration_ms: durationMs });
         return { ok: true, cached: false };
       } catch (err) {
         if (typeof isStillValid === "function" && !isStillValid()) {
           return { ok: false, reason: "concurrent_revoked" };
         }
         const reason = classifyOutboundError(err);
-        this._maybeLogProbe({ phase: "challenge", ok: false, reason, duration_ms: Math.max(0, this.now() - startedAt) });
+        this._maybeLogProbe({ phase: "challenge", ...(eventName ? { event_name: eventName } : {}), ok: false, reason, duration_ms: Math.max(0, this.now() - startedAt) });
         return { ok: false, reason };
       } finally {
         untrack();
@@ -927,13 +991,19 @@ export class McpEventService {
       return makeRpcError(id, -32602, "events/subscribe 缺少 params 对象");
     }
     const eventName = String(params.name || "").trim();
-    if (eventName !== MCP_EVENT_INBOX_TASK_READY) {
+    if (!SUPPORTED_MCP_EVENTS.includes(eventName)) {
       return makeRpcError(id, -32602, `未知或无权订阅的事件: ${eventName || "(空)"}`);
+    }
+    if (eventName === MCP_EVENT_LEADER_UPDATES_READY && !actorCanSubscribeLeaderUpdatesEvent(ctx)) {
+      return makeRpcError(id, -32024, "仅总管 Agent (Leader) 可订阅 leader.updates_ready", {
+        status: 403,
+        error: "leader_required",
+      });
     }
     const rawArgs = params.arguments;
     if (rawArgs !== undefined && rawArgs !== null) {
       if (!isPlainObject(rawArgs) || Object.keys(rawArgs).length > 0) {
-        return makeRpcError(id, -32602, `${MCP_EVENT_INBOX_TASK_READY} 不接受过滤参数`);
+        return makeRpcError(id, -32602, `${eventName} 不接受过滤参数`);
       }
     }
     const canonicalArgs = "{}";
@@ -965,7 +1035,7 @@ export class McpEventService {
     }
 
     const actorId = ctx.agentId;
-    const authPre = this._isGrantAndActorAuthorized(actorId, grantId, { requireEnabled: true });
+    const authPre = this._isGrantAndActorAuthorized(actorId, grantId, { requireEnabled: true, eventName });
     if (!authPre.ok) {
       return makeRpcError(id, -32024, "当前 Agent 或 OAuth 授权不可用", {
         status: 403,
@@ -1041,6 +1111,7 @@ export class McpEventService {
       // 严禁在 SQLite 事务内执行 Challenge 网络握手，且不持锁阻塞并发退订！
       const verify = await this._performChallengeVerification({
         subId,
+        eventName,
         hostHash,
         hubOrigin: preHubOrigin,
         flightGenTag: `${startCancelGen}:${startActorRevokeGen}:${startGrantRevokeGen}`,
@@ -1068,6 +1139,7 @@ export class McpEventService {
           now: commitNow,
           requireEnabled: true,
           expectedRole,
+          eventName,
         });
         if (!authPost.ok) {
           commitDenied = { code: -32024, message: "授权或角色在验证期间已失效", reason: authPost.reason };
@@ -1197,8 +1269,8 @@ export class McpEventService {
 
     this._indexSub(savedRecord);
     this._recentStatusByActor.delete(actorId);
-    // 刚建好订阅若收件箱里已有排队待办，立刻合并安排一次唤醒
-    if (this._hasClaimableTask(actorId)) {
+    // 刚建好订阅若已存在待处理任务/未确认更新，立刻合并安排一次唤醒
+    if (this._hasPendingForSub(savedRecord, { respectSeen: true })) {
       this._scheduleCoalescedDelivery(savedRecord.id, { fromRecheck: false });
     }
     return {
@@ -1353,20 +1425,34 @@ export class McpEventService {
     this._coalesceTimers.set(subId, timer);
   }
 
+  _scheduleForActorEvent(actorId, eventName) {
+    const aid = String(actorId || "").trim();
+    if (!aid || !eventName) return;
+    const subIds = this._subIdsByActor.get(aid);
+    if (!subIds || subIds.size === 0) return;
+    for (const subId of [...subIds]) {
+      const sub = this._subsById.get(subId);
+      if (!sub || sub.event_name !== eventName) continue;
+      this._scheduleCoalescedDelivery(subId, { fromRecheck: false });
+    }
+  }
+
   _schedulePostReceiptRecheck(agentId) {
     if (this._stopped || !agentId) return;
     const subIds = this._subIdsByActor.get(agentId);
     if (!subIds || subIds.size === 0) return;
     if (!this._hasClaimableTask(agentId)) return;
     for (const subId of [...subIds]) {
+      const sub = this._subsById.get(subId);
+      if (sub && sub.event_name !== MCP_EVENT_INBOX_TASK_READY) continue;
       // 按订阅去重，不重复叠加复查定时器
       if (this._recheckTimers.has(subId)) continue;
       const timer = setTimeout(() => {
         this._recheckTimers.delete(subId);
         if (this._stopped) return;
-        const sub = this._subsById.get(subId);
-        if (!sub) return;
-        if (this._hasClaimableTask(sub.actor_id)) {
+        const curSub = this._subsById.get(subId);
+        if (!curSub || curSub.event_name !== MCP_EVENT_INBOX_TASK_READY) return;
+        if (this._hasClaimableTask(curSub.actor_id)) {
           this._scheduleCoalescedDelivery(subId, { fromRecheck: true });
         }
       }, this.postReceiptRecheckMs);
@@ -1375,21 +1461,30 @@ export class McpEventService {
     }
   }
 
-  _cancelRechecksForActor(agentId, { grantId = "", cancelRetriesIfEmpty = false } = {}) {
+  _cancelRechecksForActor(
+    agentId,
+    { grantId = "", cancelRetriesIfEmpty = false, eventName = MCP_EVENT_INBOX_TASK_READY } = {}
+  ) {
     const subIds = this._subIdsByActor.get(agentId);
     if (!subIds) return;
-    const inboxEmpty = cancelRetriesIfEmpty ? !this._hasClaimableTask(agentId) : false;
+    const isEmpty = cancelRetriesIfEmpty
+      ? eventName === MCP_EVENT_LEADER_UPDATES_READY
+        ? this._getPendingLeaderUpdatesMaxSeq(agentId) === 0
+        : !this._hasClaimableTask(agentId)
+      : false;
     for (const subId of [...subIds]) {
-      if (grantId) {
-        const sub = this._subsById.get(subId);
-        if (sub && sub.grant_id !== grantId) continue;
+      const sub = this._subsById.get(subId);
+      if (eventName) {
+        const effectiveEvent = sub ? (sub.event_name || MCP_EVENT_INBOX_TASK_READY) : MCP_EVENT_INBOX_TASK_READY;
+        if (effectiveEvent !== eventName) continue;
       }
+      if (grantId && (!sub || sub.grant_id !== grantId)) continue;
       const t = this._recheckTimers.get(subId);
       if (t) {
         clearTimeout(t);
         this._recheckTimers.delete(subId);
       }
-      if (inboxEmpty) {
+      if (isEmpty) {
         const ct = this._coalesceTimers.get(subId);
         if (ct) {
           clearTimeout(ct);
@@ -1461,6 +1556,7 @@ export class McpEventService {
       now,
       requireEnabled: true,
       expectedRole: sub.actor_role || "",
+      eventName: sub.event_name,
     });
     if (!authChk.ok) {
       if (authChk.reason === "agent_paused") {
@@ -1493,8 +1589,9 @@ export class McpEventService {
       return { ok: false, skipped: true, reason: "hub_origin_changed" };
     }
 
-    if (!this._hasClaimableTask(sub.actor_id)) {
-      return { ok: true, skipped: true, reason: "inbox_empty" };
+    const pendingCheck = this._checkPendingForSub(sub, { respectSeen: true });
+    if (!pendingCheck.pending) {
+      return { ok: true, skipped: true, reason: pendingCheck.reason };
     }
 
     const secretParsed = parseStandardWebhookSecret(sub._secret);
@@ -1512,7 +1609,7 @@ export class McpEventService {
       existingBody ||
       JSON.stringify({
         eventId,
-        name: MCP_EVENT_INBOX_TASK_READY,
+        name: sub.event_name,
         timestamp: new Date(now).toISOString(),
         data: { reason: "pending" },
         cursor: null,
@@ -1601,7 +1698,10 @@ export class McpEventService {
           if (nextUnacked >= UNRESPONSIVE_DELIVERY_THRESHOLD) {
             nextStatus = "degraded";
             errCode = "unresponsive";
-            errMsg = "连续多次发送实时提醒后对方尚未检查收件箱";
+            errMsg =
+              sub.event_name === MCP_EVENT_LEADER_UPDATES_READY
+                ? "连续多次发送更新提醒后对方尚未拉取任务更新"
+                : "连续多次发送实时提醒后对方尚未检查收件箱";
           }
           return {
             ...prev,
@@ -1616,7 +1716,7 @@ export class McpEventService {
             last_error: errMsg,
           };
         });
-        this._maybeLogProbe({ phase: "delivery", ok: true, http_status: res.status, attempt, from_recheck: fromRecheck, duration_ms: durationMs });
+        this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: true, http_status: res.status, attempt, from_recheck: fromRecheck, duration_ms: durationMs });
         return { ok: true, status: res.status, event_id: eventId };
       }
 
@@ -1634,12 +1734,12 @@ export class McpEventService {
             last_error: `回调端拒绝接收本次事件 (HTTP ${res.status})`,
           };
         });
-        this._maybeLogProbe({ phase: "delivery", ok: false, http_status: res.status, attempt, hard_stop: true, duration_ms: durationMs });
+        this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: false, http_status: res.status, attempt, hard_stop: true, duration_ms: durationMs });
         return { ok: false, status: res.status, retryable: false };
       }
 
       if (isRetryableHttpStatus(res.status) && attempt < this.retryDelaysMs.length) {
-        this._maybeLogProbe({ phase: "delivery", ok: false, http_status: res.status, attempt, will_retry: true, duration_ms: durationMs });
+        this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: false, http_status: res.status, attempt, will_retry: true, duration_ms: durationMs });
         this._scheduleRetry(subId, {
           attempt: attempt + 1,
           existingEventId: eventId,
@@ -1655,7 +1755,7 @@ export class McpEventService {
         message: `实时提醒投递失败 (HTTP ${res.status})`,
         now: finishNow,
       });
-      this._maybeLogProbe({ phase: "delivery", ok: false, http_status: res.status, attempt, will_retry: false, duration_ms: durationMs });
+      this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: false, http_status: res.status, attempt, will_retry: false, duration_ms: durationMs });
       return { ok: false, status: res.status };
     } catch (err) {
       // 主动退订/撤权/停止导致的中止立即退出，绝不写健康状态也绝不安排重试
@@ -1677,7 +1777,7 @@ export class McpEventService {
             last_error: `回调端拒绝接收本次事件 (HTTP ${errHttpStatus})`,
           };
         });
-        this._maybeLogProbe({ phase: "delivery", ok: false, http_status: errHttpStatus, attempt, hard_stop: true, duration_ms: Math.max(0, finishNow - startedAt) });
+        this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: false, http_status: errHttpStatus, attempt, hard_stop: true, duration_ms: Math.max(0, finishNow - startedAt) });
         return { ok: false, status: errHttpStatus, retryable: false };
       }
       const reason = classifyOutboundError(err);
@@ -1686,7 +1786,7 @@ export class McpEventService {
       }
       const retryableErr = reason === "timeout" || reason === "network_error" || reason === "dns_failed";
       if (!this._stopped && retryableErr && attempt < this.retryDelaysMs.length) {
-        this._maybeLogProbe({ phase: "delivery", ok: false, reason, attempt, will_retry: true, duration_ms: Math.max(0, finishNow - startedAt) });
+        this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: false, reason, attempt, will_retry: true, duration_ms: Math.max(0, finishNow - startedAt) });
         this._scheduleRetry(subId, {
           attempt: attempt + 1,
           existingEventId: eventId,
@@ -1709,7 +1809,7 @@ export class McpEventService {
                   ? "实时提醒投递超时"
                   : "实时提醒投递网络异常";
       this._recordDeliveryFailure(subId, instanceId, { code: reason, message: friendlyMsg, now: finishNow });
-      this._maybeLogProbe({ phase: "delivery", ok: false, reason, attempt, will_retry: false, duration_ms: Math.max(0, finishNow - startedAt) });
+      this._maybeLogProbe({ phase: "delivery", event_name: sub.event_name, ok: false, reason, attempt, will_retry: false, duration_ms: Math.max(0, finishNow - startedAt) });
       return { ok: false, reason };
     } finally {
       untrack();
@@ -1721,7 +1821,7 @@ export class McpEventService {
         !this._stopped &&
         !this._retryTimers.has(subId) &&
         this._subsById.get(subId)?.instance_id === instanceId &&
-        this._hasClaimableTask(sub.actor_id)
+        this._hasPendingForSub(sub, { respectSeen: true })
       ) {
         this._scheduleCoalescedDelivery(subId, { fromRecheck: false });
       }
@@ -1767,71 +1867,135 @@ export class McpEventService {
     });
   }
 
+  _markSubscriptionConsumed(sub, now = this.now()) {
+    this._updateSubHealth(sub.id, sub.instance_id, (prev) => {
+      const lastSuccessAt = Number(prev.last_success_delivery_at || 0);
+      const lastDeliveryOk =
+        prev.last_delivery_status === "ok" && Number(prev.consecutive_failures || 0) === 0;
+      const withinRealtimeWindow =
+        lastDeliveryOk &&
+        lastSuccessAt > 0 &&
+        now >= lastSuccessAt &&
+        now - lastSuccessAt <= this.realtimeAttributionWindowMs;
+      const hadUnackedDelivery =
+        Number(prev.unacked_deliveries || 0) > 0 || Number(prev.awaiting_since || 0) > 0;
+      const hasDeliveryFailure =
+        Number(prev.consecutive_failures || 0) > 0 ||
+        (Boolean(prev.last_delivery_status) &&
+          prev.last_delivery_status !== "idle" &&
+          prev.last_delivery_status !== "ok");
+
+      const hardDegraded =
+        Number(prev.consecutive_failures || 0) >= FAILURE_DEGRADE_THRESHOLD ||
+        ["ssrf_fake_ip_blocked", "ssrf_blocked", "invalid_proxy_config", "hub_origin_changed"].includes(
+          String(prev.last_error_code || "")
+        );
+
+      let nextStatus;
+      if (hardDegraded) {
+        nextStatus = "degraded";
+      } else if (withinRealtimeWindow) {
+        nextStatus = "healthy";
+      } else if (hasDeliveryFailure || hadUnackedDelivery) {
+        // 存在失败投递或未确认投递且本次消费落在实时窗口之外：绝不保留/恢复 healthy，统一回落 verified 并清除等待态
+        nextStatus = "verified";
+      } else if (prev.status === "healthy") {
+        nextStatus = "healthy";
+      } else if (
+        prev.status === "awaiting_response" ||
+        (prev.status === "degraded" && prev.last_error_code === "unresponsive")
+      ) {
+        nextStatus = "verified";
+      } else {
+        nextStatus = prev.status || "verified";
+      }
+
+      return {
+        ...prev,
+        status: nextStatus,
+        last_consumed_at: Math.max(Number(prev.last_consumed_at || 0), now),
+        last_consumed_seq: Number(prev.last_consumed_seq || 0) + 1,
+        awaiting_since: 0,
+        unacked_deliveries: 0,
+        ...(prev.last_error_code === "unresponsive" ? { last_error_code: "", last_error: "" } : {}),
+      };
+    });
+  }
+
   // 仅当发生真实收件箱消费（成功的 a2a_poll_inbox / a2a_claim_task / 带 grantId 的 task.working）时调用；
-  // 严格按 grantId 隔离归因，且仅采信最近一次成功 2xx 投递时间，绝不把失败投递、他方 Grant 或 10 分钟兜底轮询误升为实时健康。
+  // 严格按 grantId 与事件名隔离归因，且仅采信最近一次成功 2xx 投递时间，绝不把失败投递、他方 Grant 或 10 分钟兜底轮询误升为实时健康。
   onAgentInboxConsumed(agentId, { grantId = "", now = this.now() } = {}) {
     const aid = String(agentId || "").trim();
     const gid = String(grantId || "").trim();
     if (!aid) return;
-    this._cancelRechecksForActor(aid, { grantId: gid, cancelRetriesIfEmpty: true });
+    this._cancelRechecksForActor(aid, {
+      grantId: gid,
+      cancelRetriesIfEmpty: true,
+      eventName: MCP_EVENT_INBOX_TASK_READY,
+    });
     if (!gid) return;
     const subIds = this._subIdsByActor.get(aid);
     if (!subIds || subIds.size === 0) return;
     for (const subId of [...subIds]) {
       const sub = this._subsById.get(subId);
-      if (!sub || sub.grant_id !== gid) continue;
-      this._updateSubHealth(subId, sub.instance_id, (prev) => {
-        const lastSuccessAt = Number(prev.last_success_delivery_at || 0);
-        const lastDeliveryOk =
-          prev.last_delivery_status === "ok" && Number(prev.consecutive_failures || 0) === 0;
-        const withinRealtimeWindow =
-          lastDeliveryOk &&
-          lastSuccessAt > 0 &&
-          now >= lastSuccessAt &&
-          now - lastSuccessAt <= this.realtimeAttributionWindowMs;
-        const hadUnackedDelivery =
-          Number(prev.unacked_deliveries || 0) > 0 || Number(prev.awaiting_since || 0) > 0;
-        const hasDeliveryFailure =
-          Number(prev.consecutive_failures || 0) > 0 ||
-          (Boolean(prev.last_delivery_status) &&
-            prev.last_delivery_status !== "idle" &&
-            prev.last_delivery_status !== "ok");
+      if (!sub || sub.event_name !== MCP_EVENT_INBOX_TASK_READY || sub.grant_id !== gid) continue;
+      this._markSubscriptionConsumed(sub, now);
+    }
+  }
 
-        const hardDegraded =
-          Number(prev.consecutive_failures || 0) >= FAILURE_DEGRADE_THRESHOLD ||
-          ["ssrf_fake_ip_blocked", "ssrf_blocked", "invalid_proxy_config", "hub_origin_changed"].includes(
-            String(prev.last_error_code || "")
-          );
+  // 仅当发生真实 Leader 增量消费（成功的 a2a_check_updates / GET /agents/:id/updates）时调用；
+  // 对 hasCustomSinceSeq 或超大序号执行安全钳位防游标毒化，严格按 grantId 与事件名隔离健康归因。
+  onLeaderUpdatesConsumed(
+    agentId,
+    { grantId = "", seenSeq = 0, watermark = 0, hasCustomSinceSeq = false, now = this.now() } = {}
+  ) {
+    const aid = String(agentId || "").trim();
+    const gid = String(grantId || "").trim();
+    if (!aid) return;
+    const subIds = this._subIdsByActor.get(aid);
+    if (!subIds || subIds.size === 0) return;
 
-        let nextStatus;
-        if (hardDegraded) {
-          nextStatus = "degraded";
-        } else if (withinRealtimeWindow) {
-          nextStatus = "healthy";
-        } else if (hasDeliveryFailure || hadUnackedDelivery) {
-          // 存在失败投递或未确认投递且本次消费落在实时窗口之外：绝不保留/恢复 healthy，统一回落 verified 并清除等待态
-          nextStatus = "verified";
-        } else if (prev.status === "healthy") {
-          nextStatus = "healthy";
-        } else if (
-          prev.status === "awaiting_response" ||
-          (prev.status === "degraded" && prev.last_error_code === "unresponsive")
-        ) {
-          nextStatus = "verified";
-        } else {
-          nextStatus = prev.status || "verified";
+    const rawCurSeq = typeof this.store?.currentSeq === "function" ? Number(this.store.currentSeq() || 0) : 0;
+    const curSeqCap = Number.isFinite(rawCurSeq) && rawCurSeq > 0 ? rawCurSeq : Number.MAX_SAFE_INTEGER;
+    const rawWm = Number(watermark);
+    const wm = Number.isFinite(rawWm) ? Math.min(curSeqCap, Math.max(0, Math.trunc(rawWm))) : 0;
+    const rawSeen = Number(seenSeq);
+    const clampedSeen = Number.isFinite(rawSeen) ? Math.max(0, Math.trunc(rawSeen)) : 0;
+    const safeSeenSeq = hasCustomSinceSeq ? wm : Math.max(wm, Math.min(curSeqCap, clampedSeen));
+    const pendingMaxSeq = this._getPendingLeaderUpdatesMaxSeq(aid);
+
+    for (const subId of [...subIds]) {
+      const sub = this._subsById.get(subId);
+      if (!sub || sub.event_name !== MCP_EVENT_LEADER_UPDATES_READY) continue;
+      if (!gid) {
+        if (pendingMaxSeq === 0) {
+          for (const map of [this._coalesceTimers, this._retryTimers]) {
+            const t = map.get(subId);
+            if (t) {
+              clearTimeout(t);
+              map.delete(subId);
+            }
+          }
         }
-
-        return {
-          ...prev,
-          status: nextStatus,
-          last_consumed_at: Math.max(Number(prev.last_consumed_at || 0), now),
-          last_consumed_seq: Number(prev.last_consumed_seq || 0) + 1,
-          awaiting_since: 0,
-          unacked_deliveries: 0,
-          ...(prev.last_error_code === "unresponsive" ? { last_error_code: "", last_error: "" } : {}),
-        };
-      });
+        continue;
+      }
+      if (sub.grant_id !== gid) continue;
+      const prevSeen = Number(this._lastSeenUpdateSeqByInstance.get(sub.instance_id) || 0);
+      const nextSeen = Math.max(prevSeen, safeSeenSeq);
+      this._lastSeenUpdateSeqByInstance.set(sub.instance_id, nextSeen);
+      if (pendingMaxSeq <= nextSeen) {
+        for (const map of [this._coalesceTimers, this._retryTimers]) {
+          const t = map.get(subId);
+          if (t) {
+            clearTimeout(t);
+            map.delete(subId);
+          }
+        }
+      } else if (nextSeen > prevSeen) {
+        // 分页截断（如单页 LIMIT 200）且本次消费确实推进了序号、库中仍有剩余更新：补排一次合并唤醒，单调有限步不循环。
+        this._scheduleCoalescedDelivery(subId, { fromRecheck: false });
+      }
+      this._markSubscriptionConsumed(sub, now);
     }
   }
 
@@ -1896,13 +2060,20 @@ export class McpEventService {
         if (!subIds || subIds.size === 0) {
           return;
         }
-        // 角色发生变更（含 leader -> worker 降级）时撤销旧角色下建立的订阅
+        // 角色发生变更（含 leader -> worker 降级或升级）时撤销旧角色下建立或不再授权的订阅
+        const agentCtx = {
+          actorKind: agent.kind === "controller" ? "controller" : "agent",
+          agentId: agent.id,
+          role: agent.role,
+          agent,
+        };
         const now = this.now();
         let roleChangedRevoked = false;
         for (const subId of [...subIds]) {
           const sub = this._subsById.get(subId);
           if (!sub) continue;
-          if (sub.actor_role && String(agent.role || "") !== String(sub.actor_role)) {
+          const roleMismatch = Boolean(sub.actor_role && String(agent.role || "") !== String(sub.actor_role));
+          if (roleMismatch || !actorCanSubscribeEvent(agentCtx, sub.event_name)) {
             this._bumpCancelGen(subId);
             this._cancelSubTimers(subId);
             this._clearChallengeCacheForSub(subId);
@@ -1919,29 +2090,50 @@ export class McpEventService {
           });
         }
         const remainingIds = this._subIdsByActor.get(event.agentId);
-        if (agent.enabled && remainingIds?.size && this._hasClaimableTask(agent.id)) {
+        if (agent.enabled && remainingIds?.size) {
           for (const subId of [...remainingIds]) {
-            this._scheduleCoalescedDelivery(subId, { fromRecheck: false });
+            const sub = this._subsById.get(subId);
+            if (sub && this._hasPendingForSub(sub, { respectSeen: true })) {
+              this._scheduleCoalescedDelivery(subId, { fromRecheck: false });
+            }
           }
         }
         return;
       }
 
-      if (!event.taskId || !event.agentId) return;
+      if (!event.taskId || (!event.agentId && !event.fromNode)) return;
 
       if (type === "task.working") {
-        if (event.grantId) {
-          this.onAgentInboxConsumed(event.agentId, { grantId: event.grantId });
-        } else {
-          // 非 OAuth 路径认领时不跨 Grant 升级健康度，仅在收件箱已空时清理无意义的复查/重试定时器
-          this._cancelRechecksForActor(event.agentId, { cancelRetriesIfEmpty: true });
+        if (event.agentId) {
+          if (event.grantId) {
+            this.onAgentInboxConsumed(event.agentId, { grantId: event.grantId });
+          } else {
+            // 非 OAuth 路径认领时不跨 Grant 升级健康度，仅在收件箱已空时清理无意义的复查/重试定时器
+            this._cancelRechecksForActor(event.agentId, {
+              cancelRetriesIfEmpty: true,
+              eventName: MCP_EVENT_INBOX_TASK_READY,
+            });
+          }
         }
         return;
       }
 
       if (type === "task.canceled") {
-        // 排队任务被取消后若收件箱已空，立即撤掉无意义的合并/复查/重试门铃定时器。
-        this._cancelRechecksForActor(event.agentId, { cancelRetriesIfEmpty: true });
+        // 排队任务被取消后若收件箱已空，立即撤掉无意义的 inbox 合并/复查/重试门铃定时器。
+        if (event.agentId) {
+          this._cancelRechecksForActor(event.agentId, {
+            cancelRetriesIfEmpty: true,
+            eventName: MCP_EVENT_INBOX_TASK_READY,
+          });
+        }
+        if (
+          !event.coordinatorSubtask &&
+          event.fromNode &&
+          event.fromNode !== "owner" &&
+          event.canceledBy !== event.fromNode
+        ) {
+          this._scheduleForActorEvent(event.fromNode, MCP_EVENT_LEADER_UPDATES_READY);
+        }
         return;
       }
 
@@ -1949,10 +2141,8 @@ export class McpEventService {
         (type === "task.created" || type === "task.resumed" || type === "task.requeued") &&
         event.state === "submitted"
       ) {
-        const subIds = this._subIdsByActor.get(event.agentId);
-        if (!subIds || subIds.size === 0) return;
-        for (const subId of [...subIds]) {
-          this._scheduleCoalescedDelivery(subId, { fromRecheck: false });
+        if (event.agentId) {
+          this._scheduleForActorEvent(event.agentId, MCP_EVENT_INBOX_TASK_READY);
         }
         return;
       }
@@ -1960,7 +2150,23 @@ export class McpEventService {
       if (
         ["task.completed", "task.failed", "task.input_required", "task.auth_required", "task.rejected"].includes(type)
       ) {
-        this._schedulePostReceiptRecheck(event.agentId);
+        if (event.agentId) {
+          this._schedulePostReceiptRecheck(event.agentId);
+        }
+        const isCoordSubtaskBlocked =
+          Boolean(event.coordinatorSubtask) &&
+          (type === "task.input_required" || type === "task.auth_required");
+        const isSelfEcho =
+          event.source === "edge_cron" ||
+          (event.fromNode === event.agentId && type !== "task.rejected");
+        if (
+          (!event.coordinatorSubtask || isCoordSubtaskBlocked) &&
+          !isSelfEcho &&
+          event.fromNode &&
+          event.fromNode !== "owner"
+        ) {
+          this._scheduleForActorEvent(event.fromNode, MCP_EVENT_LEADER_UPDATES_READY);
+        }
       }
     } catch (err) {
       this.logger?.warn?.(`[mcp-events] handleEvent 异常: ${err?.message || err}`);
@@ -1976,6 +2182,7 @@ export class McpEventService {
       now,
       requireEnabled: true,
       expectedRole: sub.actor_role || "",
+      eventName: sub.event_name,
     });
     if (!authChk.ok) {
       if (authChk.reason === "agent_paused") {
@@ -2003,7 +2210,11 @@ export class McpEventService {
       Number(h.unacked_deliveries || 0) > 0
     ) {
       status = "degraded";
-      error = error || "发送实时提醒后长时间未观察到收件箱检查";
+      error =
+        error ||
+        (sub.event_name === MCP_EVENT_LEADER_UPDATES_READY
+          ? "发送更新提醒后长时间未观察到拉取任务更新"
+          : "发送实时提醒后长时间未观察到收件箱检查");
     }
     if (Number(h.consecutive_failures || 0) >= FAILURE_DEGRADE_THRESHOLD) {
       status = "degraded";
@@ -2022,6 +2233,7 @@ export class McpEventService {
   }
 
   // 供 LongPollBroker.isAgentReachable 调用（同步零网络、强授权复验）。
+  // 仅 inbox.task_ready 可达时代表可即时唤醒接单；仅订阅 leader.updates_ready 不计入接单可达性。
   isAgentEventReachable(agentOrId, now = this.now()) {
     const aid = typeof agentOrId === "string" ? agentOrId : agentOrId?.id;
     if (!aid) return false;
@@ -2029,7 +2241,7 @@ export class McpEventService {
     if (!subIds || subIds.size === 0) return false;
     for (const subId of subIds) {
       const sub = this._subsById.get(subId);
-      if (!sub) continue;
+      if (!sub || sub.event_name !== MCP_EVENT_INBOX_TASK_READY) continue;
       const ev = this._evaluateSubEffectiveStatus(sub, now);
       if (ev.reachable) return true;
     }
@@ -2059,48 +2271,120 @@ export class McpEventService {
     }
 
     const STATUS_PRIORITY = { healthy: 5, awaiting_response: 4, verified: 3, degraded: 2, paused: 1, expired: 0, revoked: 0 };
+    const eventRank = new Map(SUPPORTED_MCP_EVENTS.map((name, idx) => [name, idx]));
     let best = null;
     let activeCount = 0;
     let earliestExpiry = 0;
     let latestDeliveryAt = 0;
     let latestConsumedAt = 0;
     let latestDeliveryStatus = "idle";
-    let anyReachable = false;
+    const groupAcc = new Map();
 
     for (const subId of subIds) {
       const sub = this._subsById.get(subId);
       if (!sub) continue;
+      const evName = String(sub.event_name || MCP_EVENT_INBOX_TASK_READY);
       const ev = this._evaluateSubEffectiveStatus(sub, now);
+      let grp = groupAcc.get(evName);
+      if (!grp) {
+        grp = {
+          best: null,
+          activeCount: 0,
+          earliestExpiry: 0,
+          latestDeliveryAt: 0,
+          latestConsumedAt: 0,
+          latestDeliveryStatus: "idle",
+          anyReachable: false,
+        };
+        groupAcc.set(evName, grp);
+      }
+
       if (ev.status !== "expired" && ev.status !== "revoked") {
         activeCount += 1;
+        grp.activeCount += 1;
         if (!earliestExpiry || Number(sub.expires_at) < earliestExpiry) {
           earliestExpiry = Number(sub.expires_at);
         }
+        if (!grp.earliestExpiry || Number(sub.expires_at) < grp.earliestExpiry) {
+          grp.earliestExpiry = Number(sub.expires_at);
+        }
       }
-      if (ev.reachable) anyReachable = true;
+      if (ev.reachable) grp.anyReachable = true;
       const h = sub.health || {};
       if (Number(h.last_delivery_at || 0) > latestDeliveryAt) {
         latestDeliveryAt = Number(h.last_delivery_at);
         latestDeliveryStatus = String(h.last_delivery_status || "idle");
       }
+      if (Number(h.last_delivery_at || 0) > grp.latestDeliveryAt) {
+        grp.latestDeliveryAt = Number(h.last_delivery_at);
+        grp.latestDeliveryStatus = String(h.last_delivery_status || "idle");
+      }
       if (Number(h.last_consumed_at || 0) > latestConsumedAt) {
         latestConsumedAt = Number(h.last_consumed_at);
+      }
+      if (Number(h.last_consumed_at || 0) > grp.latestConsumedAt) {
+        grp.latestConsumedAt = Number(h.last_consumed_at);
       }
       if (!best || (STATUS_PRIORITY[ev.status] ?? -1) > (STATUS_PRIORITY[best.status] ?? -1)) {
         best = ev;
       }
+      if (!grp.best || (STATUS_PRIORITY[ev.status] ?? -1) > (STATUS_PRIORITY[grp.best.status] ?? -1)) {
+        grp.best = ev;
+      }
     }
+
+    const allEventNames = [...groupAcc.keys()].sort((a, b) => {
+      const ra = eventRank.has(a) ? eventRank.get(a) : Number.MAX_SAFE_INTEGER;
+      const rb = eventRank.has(b) ? eventRank.get(b) : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return a.localeCompare(b);
+    });
+    const events = allEventNames.filter((evName) => (groupAcc.get(evName)?.activeCount || 0) > 0);
+    const by_event = {};
+    let degradedEventError = null;
+    for (const evName of allEventNames) {
+      const grp = groupAcc.get(evName);
+      const evStatus = grp.best?.status || "none";
+      const evError =
+        evStatus === "degraded" || evStatus === "expired" || evStatus === "revoked"
+          ? (grp.best?.error || "")
+          : "";
+      by_event[evName] = {
+        enabled: grp.activeCount > 0,
+        active_count: grp.activeCount,
+        status: evStatus,
+        reachable: grp.anyReachable,
+        expires_at: grp.earliestExpiry || 0,
+        last_delivery_status: grp.latestDeliveryStatus,
+        last_delivery_at: grp.latestDeliveryAt || 0,
+        last_consumed_at: grp.latestConsumedAt || 0,
+        last_error: evError,
+      };
+      if (evStatus === "degraded" && degradedEventError === null) {
+        degradedEventError = evError;
+      }
+    }
+
+    // 跨不同事件聚合时，任一已订阅事件处于 degraded 均在顶层体现异常，不被另一条正常事件掩盖。
+    const topStatus = degradedEventError !== null ? "degraded" : (best?.status || "none");
+    const topError =
+      degradedEventError !== null
+        ? degradedEventError
+        : (topStatus === "degraded" || topStatus === "expired" || topStatus === "revoked" ? (best?.error || "") : "");
+    const inboxReachable = Boolean(by_event[MCP_EVENT_INBOX_TASK_READY]?.reachable);
 
     return {
       enabled: activeCount > 0,
       active_count: activeCount,
-      status: best?.status || "none",
-      reachable: anyReachable,
+      status: topStatus,
+      reachable: inboxReachable,
+      events,
+      by_event,
       expires_at: earliestExpiry || 0,
       last_delivery_status: latestDeliveryStatus,
       last_delivery_at: latestDeliveryAt || 0,
       last_consumed_at: latestConsumedAt || 0,
-      last_error: best?.status === "degraded" || best?.status === "expired" || best?.status === "revoked" ? (best.error || "") : "",
+      last_error: topError,
     };
   }
 
@@ -2125,6 +2409,7 @@ export class McpEventService {
         now,
         requireEnabled: false,
         expectedRole: sub.actor_role || "",
+        eventName: sub.event_name,
       });
       if (!authChk.ok) {
         this._bumpCancelGen(sub.id);

@@ -83,7 +83,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `grok-build` | Grok Build 云端电脑（Webhook + MCP） | `worker` | `mcp`（OAuth 优先） | Webhook 门铃唤醒 + MCP + 60 分钟可选兜底 | 托管 macOS / Windows / Linux 隔离沙箱（编译测试、提 PR、Computer Use） |
 | `instinct` | Instinct（MCP 助手） | `worker` | `mcp`（OAuth 优先） | MCP 定时 5 分钟 | Instinct AI 助手，通过 MCP + OAuth 接入中台协同 |
 | `today` | Today AI（云端 MCP） | `worker` | `mcp`（OAuth 优先） | MCP 定时 15 分钟 | Today AI 云端 Agent，自定义 MCP + OAuth 接入巡检 |
-| `chatgpt-dot` | ChatGPT Dots（云端 MCP · 实时事件） | `worker` | `mcp`（OAuth 优先） | MCP Events（`inbox.task_ready`）+ 60 分钟低频保活兜底 | OpenAI ChatGPT Dot 云端主动型 Agent，零手工 Webhook 实时接单 |
+| `chatgpt-dot` | ChatGPT Dots（云端 MCP · 实时事件） | `worker` | `mcp`（OAuth 优先） | MCP Events（`inbox.task_ready`，Leader 另订 `leader.updates_ready`）+ 60 分钟低频保活兜底 | OpenAI ChatGPT Dot 云端主动型 Agent，零手工 Webhook 实时接单与收子任务回执 |
 | `workbuddy` | WorkBuddy（云端定时版） | `worker` | `http` | HTTP 定时 10 分钟（新沙箱请求头） | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
 | `doubao` | 豆包（curl + 飞书群门铃） | `worker` | `http` | 飞书多维表格 Webhook → HTTP 发群消息 → 豆包订阅唤醒 + curl 取单 | 中文长文写作、资料总结与创意策划 |
 | `xiaodou` | 小豆（豆包工作沙箱） | `worker` | `http` | `ah` CLI + `ensure.sh` + 60 分钟定时 | 豆包工作 Linux 沙箱小时级定时接单 |

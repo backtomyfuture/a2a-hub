@@ -1,6 +1,6 @@
 // MCP Events 协议适配层（Issue #210 · B1 能力声明 / 目录 / 脱敏协议探针，预留 B2 投递委托）。
 // 严格边界：
-// 1. 首版仅对 OAuth 绑定的独立/云端 Agent（worker / leader，排除 controller 与 device-worker）暴露单事件 inbox.task_ready；
+// 1. 仅对 OAuth 绑定的独立/云端 Agent（worker / leader，排除 controller 与 device-worker）暴露 inbox.task_ready，并额外对常驻 leader 暴露 leader.updates_ready；
 // 2. 零业务文本、无过滤参数、无历史重放，且 events/list 不刷新 last_seen_at 防扫描假活跃；
 // 3. 脱敏结构探测日志默认关闭（需显式开启 AH_MCP_EVENTS_PROBE=1），绝不记录 Token、Cookie、回调 URL、密钥或业务正文。
 
@@ -8,6 +8,11 @@ import crypto from "node:crypto";
 import { MCP_PROTOCOL_VERSION } from "./tools.mjs";
 
 export const MCP_EVENT_INBOX_TASK_READY = "inbox.task_ready";
+export const MCP_EVENT_LEADER_UPDATES_READY = "leader.updates_ready";
+export const SUPPORTED_MCP_EVENTS = Object.freeze([
+  MCP_EVENT_INBOX_TASK_READY,
+  MCP_EVENT_LEADER_UPDATES_READY,
+]);
 
 // 旧版 Streamable HTTP 握手白名单（按新到旧排序）；禁止无脑回显未实现的协议版本。
 export const SUPPORTED_MCP_LEGACY_VERSIONS = Object.freeze([
@@ -118,8 +123,8 @@ const PROBE_ALLOWED_ENUM_BY_KEY = new Map([
   ["protocolVersion", PROBE_ALLOWED_VERSIONS],
   ["io.modelcontextprotocol/protocolVersion", PROBE_ALLOWED_VERSIONS],
   ["mode", new Set(["webhook", "stream", "poll"])],
-  ["name", new Set([MCP_EVENT_INBOX_TASK_READY, ...PROBE_ALLOWED_CLIENT_NAMES])],
-  ["event", new Set([MCP_EVENT_INBOX_TASK_READY])],
+  ["name", new Set([MCP_EVENT_INBOX_TASK_READY, MCP_EVENT_LEADER_UPDATES_READY, ...PROBE_ALLOWED_CLIENT_NAMES])],
+  ["event", new Set([MCP_EVENT_INBOX_TASK_READY, MCP_EVENT_LEADER_UPDATES_READY])],
 ]);
 
 const SAFE_ERROR_REASON_RE = /^[a-z0-9_]{1,40}$/;
@@ -156,6 +161,55 @@ const INBOX_TASK_READY_DEFINITION = Object.freeze({
   },
 });
 
+const LEADER_UPDATES_READY_DEFINITION = Object.freeze({
+  name: MCP_EVENT_LEADER_UPDATES_READY,
+  description:
+    "仅在当前授权 Leader 派发的任务存在待处理增量更新（终态或追问/审批等阻塞态）时触发的零正文门铃。收到后请调用 a2a_check_updates 按现有水位协议消费（推荐将上次 next_seq 作为 ack_seq 传入以实现至少投递一次），一次提醒可能覆盖多条更新。",
+  delivery: ["webhook"],
+  inputSchema: {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  },
+  payloadSchema: {
+    type: "object",
+    properties: {
+      reason: {
+        type: "string",
+        enum: ["pending"],
+        description: "Leader 存在待消费的任务增量更新（零业务文本安全门铃）",
+      },
+    },
+    required: ["reason"],
+    additionalProperties: false,
+  },
+});
+
+function cloneEventDefinition(def) {
+  return {
+    name: def.name,
+    description: def.description,
+    delivery: [...def.delivery],
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    payloadSchema: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          enum: ["pending"],
+          description: def.payloadSchema.properties.reason.description,
+        },
+      },
+      required: ["reason"],
+      additionalProperties: false,
+    },
+  };
+}
+
 export function negotiateLegacyProtocolVersion(clientProto) {
   const raw = typeof clientProto === "string" ? clientProto.trim() : "";
   if (raw && SUPPORTED_LEGACY_VERSION_SET.has(raw)) {
@@ -172,32 +226,29 @@ export function actorCanSubscribeInboxEvent(ctx) {
   return Boolean(ctx.agentId);
 }
 
+export function actorCanSubscribeLeaderUpdatesEvent(ctx) {
+  if (!ctx || ctx.actorKind !== "agent") return false;
+  if (ctx.role !== "leader") return false;
+  const kind = String(ctx.agent?.kind || "");
+  if (kind === "device-worker" || kind === "controller") return false;
+  return Boolean(ctx.agentId);
+}
+
+export function actorCanSubscribeEvent(ctx, eventName) {
+  if (eventName === MCP_EVENT_INBOX_TASK_READY) return actorCanSubscribeInboxEvent(ctx);
+  if (eventName === MCP_EVENT_LEADER_UPDATES_READY) return actorCanSubscribeLeaderUpdatesEvent(ctx);
+  return false;
+}
+
 export function getMcpEventsForActor(ctx) {
-  if (!actorCanSubscribeInboxEvent(ctx)) return [];
-  return [
-    {
-      name: INBOX_TASK_READY_DEFINITION.name,
-      description: INBOX_TASK_READY_DEFINITION.description,
-      delivery: [...INBOX_TASK_READY_DEFINITION.delivery],
-      inputSchema: {
-        type: "object",
-        properties: {},
-        additionalProperties: false,
-      },
-      payloadSchema: {
-        type: "object",
-        properties: {
-          reason: {
-            type: "string",
-            enum: ["pending"],
-            description: INBOX_TASK_READY_DEFINITION.payloadSchema.properties.reason.description,
-          },
-        },
-        required: ["reason"],
-        additionalProperties: false,
-      },
-    },
-  ];
+  const out = [];
+  if (actorCanSubscribeInboxEvent(ctx)) {
+    out.push(cloneEventDefinition(INBOX_TASK_READY_DEFINITION));
+  }
+  if (actorCanSubscribeLeaderUpdatesEvent(ctx)) {
+    out.push(cloneEventDefinition(LEADER_UPDATES_READY_DEFINITION));
+  }
+  return out;
 }
 
 function isPlainObject(v) {
@@ -260,6 +311,18 @@ export async function handleEventsSubscribe(msg, ctx) {
       jsonrpc: "2.0",
       id: msg.id ?? null,
       error: { code: -32602, message: "events/subscribe 缺少有效的 params 对象" },
+    };
+  }
+  const requestedEvent = String(msg.params.name || "").trim();
+  if (requestedEvent === MCP_EVENT_LEADER_UPDATES_READY && !actorCanSubscribeLeaderUpdatesEvent(ctx)) {
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      error: {
+        code: -32024,
+        message: "仅总管 Agent (Leader) 可订阅 leader.updates_ready",
+        data: { status: 403, error: "leader_required" },
+      },
     };
   }
   if (ctx.mcpEvents && typeof ctx.mcpEvents.subscribe === "function") {
@@ -400,7 +463,9 @@ function sanitizeHeaderValue(name, rawVal) {
     return PROBE_ALLOWED_METHODS.has(s) ? s : `redacted(len=${s.length})`;
   }
   if (name === "mcp-name") {
-    return s === MCP_EVENT_INBOX_TASK_READY ? s : `redacted(len=${s.length})`;
+    return s === MCP_EVENT_INBOX_TASK_READY || s === MCP_EVENT_LEADER_UPDATES_READY
+      ? s
+      : `redacted(len=${s.length})`;
   }
   if (name === "accept" || name === "content-type") {
     return sanitizeMediaTypeHeader(s);

@@ -100,6 +100,17 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 
 Read-only tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_inspect`) and `a2a_check_updates` scoped to a `context_id` are isolated per `actor_id`. One leader can inspect another leader's threads, but can never advance another leader's watermark or reply to / cancel someone else's tasks.
 
+### MCP Events (Live Webhook Doorbells)
+
+OAuth-bound standalone and cloud agents can subscribe to zero-payload webhook doorbells via `events/list`, `events/subscribe`, and `events/unsubscribe`:
+
+| Event | Allowed Roles | Trigger & Next Step |
+| --- | --- | --- |
+| `inbox.task_ready` | Standalone/cloud `worker` and `leader` | Fires when claimable tasks exist in the agent's inbox; call `a2a_poll_inbox({ "auto_claim": true })`. |
+| `leader.updates_ready` | Standalone/cloud `leader` only (`-32024 leader_required` for others) | Fires when tasks dispatched by this leader have pending terminal or blocked (`input-required` / `auth-required`) updates (excluding `edge_cron`, self-cancels, `working`, heartbeats, and normal coordinator subtask terminal states); call `a2a_check_updates` (passing previous `next_seq` as `ack_seq` is recommended). |
+
+External controllers (`controller`) and device workers (`device-worker`) are excluded from both events. Health attribution, timers, and Challenge verification keys are isolated per event; `isAgentEventReachable` only counts `inbox.task_ready`.
+
 ---
 
 ## Task Attachments (`hub://files/<id>`)

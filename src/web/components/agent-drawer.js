@@ -207,9 +207,15 @@ export function renderMcpEventsStatusCard(agent) {
       ? ` · expires ${new Date(evh.expires_at).toLocaleString("en-US", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}`
       : ` · 有效期至 ${new Date(evh.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}`
     : "";
+  const eventTagsHtml = Array.isArray(evh.events) && evh.events.length > 0
+    ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px">${evh.events
+        .map((evName) => `<span class="pill mono" style="font-size:11px">${escapeHtml(String(evName || ""))}</span>`)
+        .join("")}</div>`
+    : "";
   return `<div class="card" data-mcp-events-status="${escapeHtml(evh.status)}" style="padding:10px 12px;background:var(--bg);font-size:12px">
     <div style="font-weight:600;color:${tone}">${escapeHtml(statusLabelMap[evh.status] || tr("实时提醒状态", "Live notifications status"))}${evh.active_count > 1 ? (en ? ` (${Number(evh.active_count)} subscriptions)` : `（${Number(evh.active_count)} 条订阅）`) : ""}</div>
     ${evh.last_error ? `<div class="muted" style="margin-top:4px">${escapeHtml(evh.last_error)}</div>` : `<div class="muted" style="margin-top:4px">${tr("由客户端通过 MCP 协议自动维护，无需手动填写回调地址或密钥", "Automatically managed by the client over MCP — no callback URL or secret needed")}${escapeHtml(expText)}</div>`}
+    ${eventTagsHtml}
   </div>`;
 }
 
@@ -658,9 +664,13 @@ export function renderAgentDrawer(root, refreshFn) {
                           `<div class="card" data-mcp-events-status="pending" style="padding:10px 12px;background:var(--bg);font-size:12px">
                             <div style="font-weight:600;color:var(--muted)">${tr("等待客户端自动订阅（MCP Events）", "Waiting for client subscription (MCP Events)")}</div>
                             <div class="muted" style="margin-top:4px">${
-                              en
-                                ? `Share the onboarding instructions below with an MCP Events-compatible client (e.g. ChatGPT Dot). Once it subscribes to <span class="mono">inbox.task_ready</span>, live wake-ups work automatically with no callback URL or secret.`
-                                : `把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即实时唤醒，无需手动填写回调地址或密钥。`
+                              agent.role === "leader"
+                                ? en
+                                  ? `Share the onboarding instructions below with an MCP Events-compatible client (e.g. ChatGPT Dot). Once it subscribes to <span class="mono">inbox.task_ready</span> and <span class="mono">leader.updates_ready</span>, live wake-ups work automatically with no callback URL or secret.`
+                                  : `把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 与 <span class="mono">leader.updates_ready</span> 后即可实时唤醒接单并接收子任务回执，无需手动填写回调地址或密钥。`
+                                : en
+                                  ? `Share the onboarding instructions below with an MCP Events-compatible client (e.g. ChatGPT Dot). Once it subscribes to <span class="mono">inbox.task_ready</span>, live wake-ups work automatically with no callback URL or secret.`
+                                  : `把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即实时唤醒，无需手动填写回调地址或密钥。`
                             }</div>
                           </div>`
                         }

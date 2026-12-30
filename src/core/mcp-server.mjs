@@ -6,8 +6,11 @@
 export { MCP_PROTOCOL_VERSION, MAX_MCP_WAIT_SEC, getMcpToolsForRole } from "./mcp/tools.mjs";
 export {
   MCP_EVENT_INBOX_TASK_READY,
+  MCP_EVENT_LEADER_UPDATES_READY,
   SUPPORTED_MCP_LEGACY_VERSIONS,
+  actorCanSubscribeEvent,
   actorCanSubscribeInboxEvent,
+  actorCanSubscribeLeaderUpdatesEvent,
   getMcpEventsForActor,
   negotiateLegacyProtocolVersion,
 } from "./mcp/events.mjs";
