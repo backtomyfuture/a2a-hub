@@ -12,7 +12,11 @@ jobs:
       ((github.event.action == 'opened' || github.event.action == 'reopened') && github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'ai-todo')) ||
       (github.event.action == 'labeled' && github.event.label.name == 'ai-todo' && github.event.issue.state == 'open') ||
       (github.event.action == 'unlabeled' && github.event.label.name == 'ai-todo') ||
-      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'ai-todo'))
+      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'ai-todo')) ||
+      ((github.event.action == 'opened' || github.event.action == 'reopened') && github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'ai-quick')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ai-quick' && github.event.issue.state == 'open') ||
+      (github.event.action == 'unlabeled' && github.event.label.name == 'ai-quick') ||
+      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'ai-quick'))
     # 仅对命中 if 的相关事件生效，按 issue 分组且不中断在途请求，
     # 用于降低 fire/cancel 退避重试时的跨动作干扰；GitHub 并发组仅保留 1 个待跑任务，不承诺绝对顺序。
     concurrency:
@@ -29,11 +33,14 @@ jobs:
         env:
           AH_HOOK_URL: ${{ secrets.AH_HOOK_URL }}
           AH_HOOK_TOKEN: ${{ secrets.AH_HOOK_TOKEN }}
+          AH_HOOK_URL_QUICK: ${{ secrets.AH_HOOK_URL_QUICK }}
+          AH_HOOK_TOKEN_QUICK: ${{ secrets.AH_HOOK_TOKEN_QUICK }}
         run: |
           node --input-type=module <<'AH_HOOK_SCRIPT'
           import fs from "node:fs";
 
           const LABEL = "ai-todo";
+          const QUICK = "ai-quick";
           const OK_STATUS = {
             fire: {
               202: ["fired", "scheduled", "queued_overlap"],
@@ -62,6 +69,7 @@ jobs:
           ]);
           const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
           const isTodoLabel = (name) => name.toLowerCase() === LABEL;
+          const isQuickLabel = (name) => name.toLowerCase() === QUICK;
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
           function sliceCp(v, n) {
@@ -96,7 +104,7 @@ jobs:
             process.exitCode = ok ? 0 : 1;
           }
 
-          function buildBody(action, key, event, issue, labels) {
+          function buildBody(action, key, event, issue, labels, isLaneLabel) {
             if (action === "cancel") {
               return JSON.stringify({ action, key });
             }
@@ -106,9 +114,9 @@ jobs:
                 ? sliceCp(issue.html_url, 500)[0]
                 : "";
             const kept = labels.slice(0, 50).map((s) => sliceCp(s, 100)[0]);
-            const todoLabel = labels.find(isTodoLabel);
-            if (todoLabel && !kept.some(isTodoLabel)) {
-              kept[kept.length - 1] = sliceCp(todoLabel, 100)[0];
+            const laneLabel = labels.find(isLaneLabel);
+            if (laneLabel && !kept.some(isLaneLabel)) {
+              kept[kept.length - 1] = sliceCp(laneLabel, 100)[0];
             }
             const payload = {
               repo: sliceCp(event.repository?.full_name, 200)[0],
@@ -165,10 +173,22 @@ jobs:
             // 与 GitHub Actions if 表达式保持一致，标签及动作匹配均忽略大小写。
             const hasTodoLabel = labels.some(isTodoLabel);
             const evIsTodo = isTodoLabel(evLabel);
+            const hasQuick = labels.some(isQuickLabel);
+            const evIsQuick = isQuickLabel(evLabel);
+            // labeled/unlabeled 按事件标签定车道；其余动作看 Issue 标签，双标签时重车道 ai-todo 优先。
+            let lane = "todo";
+            if (gh === "labeled" || gh === "unlabeled") {
+              if (evIsQuick) lane = "quick";
+            } else if (!hasTodoLabel && hasQuick) {
+              lane = "quick";
+            }
+            const isLaneLabel = lane === "quick" ? isQuickLabel : isTodoLabel;
+            const hasLaneLabel = lane === "quick" ? hasQuick : hasTodoLabel;
+            const evIsLane = lane === "quick" ? evIsQuick : evIsTodo;
             const isFire =
-              ((gh === "opened" || gh === "reopened") && state === "open" && hasTodoLabel) ||
-              (gh === "labeled" && evIsTodo && state === "open");
-            const isCancel = (gh === "unlabeled" && evIsTodo) || (gh === "closed" && hasTodoLabel);
+              ((gh === "opened" || gh === "reopened") && state === "open" && hasLaneLabel) ||
+              (gh === "labeled" && evIsLane && state === "open");
+            const isCancel = (gh === "unlabeled" && evIsLane) || (gh === "closed" && hasLaneLabel);
             const action = isFire ? "fire" : isCancel ? "cancel" : "";
             if (!action) return emit("ignored", { ok: true });
             if (!Number.isSafeInteger(issue.number) || issue.number <= 0) {
@@ -176,8 +196,12 @@ jobs:
             }
 
             const key = `issue-${issue.number}`;
-            const rawUrl = String(process.env.AH_HOOK_URL ?? "").trim();
-            const token = String(process.env.AH_HOOK_TOKEN ?? "").trim();
+            const rawUrl = String(
+              (lane === "quick" ? process.env.AH_HOOK_URL_QUICK : process.env.AH_HOOK_URL) ?? "",
+            ).trim();
+            const token = String(
+              (lane === "quick" ? process.env.AH_HOOK_TOKEN_QUICK : process.env.AH_HOOK_TOKEN) ?? "",
+            ).trim();
             if (!rawUrl && !token) {
               return event.repository?.fork === true
                 ? emit("skipped_fork_unconfigured", { ok: true, action, key })
@@ -204,7 +228,7 @@ jobs:
               return emit("invalid_token", { action, key });
             }
 
-            const body = buildBody(action, key, event, issue, labels);
+            const body = buildBody(action, key, event, issue, labels, isLaneLabel);
             for (let attempt = 1; attempt <= 3; attempt += 1) {
               let res;
               try {
