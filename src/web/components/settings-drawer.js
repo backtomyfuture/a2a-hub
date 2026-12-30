@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { isEn, setLocale, tr } from "../i18n.js";
-import { registerUiModule, setState, store } from "../state.js";
+import { isHostedMode, registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 let loadedSettings = null;
@@ -159,6 +159,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   const s = store.state;
   if (!s) return;
   const en = isEn();
+  const hosted = isHostedMode();
 
   if (!loadedSettings && !loadingSettings) {
     loadingSettings = true;
@@ -214,7 +215,11 @@ export function renderSettingsDrawer(root, refreshFn = null) {
         <div class="row-between" style="margin-bottom:14px">
           <div>
             <h2 style="margin:0;font-size:18px">${tr("通知与安全设置", "Settings")}</h2>
-            <div class="muted" style="font-size:12px">${tr("配置语言、告警推送与审批偏好，保存在本机安全配置文件中", "Configure language, alert channels, and approval preferences in your local secure config")}</div>
+            <div class="muted" style="font-size:12px">${
+              hosted
+                ? tr("配置语言、告警推送与审批偏好", "Configure language, alert channels, and approval preferences")
+                : tr("配置语言、告警推送与审批偏好，保存在本机安全配置文件中", "Configure language, alert channels, and approval preferences in your local secure config")
+            }</div>
           </div>
           <button class="btn btn-ghost btn-sm" id="settings-drawer-close" type="button">${tr("关闭", "Close")}</button>
         </div>
@@ -233,7 +238,10 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
         ${renderMcpOutletSection(s)}
 
-        <section class="card" style="background:var(--bg);margin-bottom:16px">
+        ${
+          hosted
+            ? ""
+            : `<section class="card" style="background:var(--bg);margin-bottom:16px">
           <div class="row-between" style="gap:10px">
             <div>
               <h3 class="section-title" style="font-size:14px;margin:0 0 4px">${tr("本机节点管理（ah ui）", "Local Node Management (ah ui)")}</h3>
@@ -241,7 +249,8 @@ export function renderSettingsDrawer(root, refreshFn = null) {
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-open-local-node" style="flex-shrink:0">${tr("打开本机面板", "Open Panel")}</button>
           </div>
-        </section>
+        </section>`
+        }
 
         <form id="settings-form">
         <section class="card" style="background:var(--bg);margin-bottom:16px">
@@ -262,10 +271,14 @@ export function renderSettingsDrawer(root, refreshFn = null) {
           <p class="muted" style="margin:0 0 12px;font-size:12px">${tr("当有协作步骤等你确认、Agent 提问或出错时，实时把直达链接推送到手机或飞书。", "Get instant deep-link notifications when a step needs confirmation, an agent asks a question, or a task fails.")}</p>
 
           <div class="stack-md">
-            <label class="field">
+            ${
+              hosted
+                ? ""
+                : `<label class="field">
               <span>${tr("外部访问网址（通知里的直达链接用）", "Public URL (used for deep links in alerts)")}</span>
               <input type="url" name="public_url" value="${escapeHtml(loadedSettings?.hub_url || s.hub_url || "")}" placeholder="https://hub.example.com" />
-            </label>
+            </label>`
+            }
             <label class="field">
               <span>${tr("触发条件", "Notify when")}</span>
               <select name="notify_on">
@@ -329,7 +342,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
           <p class="muted" style="margin:0 0 12px;font-size:12px">${tr("除了在本控制台点确认外，还可以直接在推送链接或飞书卡片里确认放行。", "In addition to this console, you can approve requests via one-time push links or Feishu interactive cards.")}</p>
           <div class="chip-row" style="margin-bottom:12px">
             <span class="pill ${ap.links_enabled ? "pill-success" : ""}">${tr("一次性确认链接", "One-time approval links")} · ${ap.links_enabled ? tr("已开启", "Enabled") : tr("未开启", "Disabled")}</span>
-            <span class="pill ${feishuOn ? "pill-success" : ""}">${tr("飞书应用", "Feishu App")} · ${escapeHtml(feishuStateText)}</span>
+            ${hosted ? "" : `<span class="pill ${feishuOn ? "pill-success" : ""}">${tr("飞书应用", "Feishu App")} · ${escapeHtml(feishuStateText)}</span>`}
           </div>
           <div class="stack-md">
             <label class="field" style="flex-direction:row;align-items:center;gap:8px">
@@ -347,7 +360,10 @@ export function renderSettingsDrawer(root, refreshFn = null) {
                 <input type="number" min="0" max="43200" name="approval_timeout_min" value="${escapeHtml(String(ap.timeout_min ?? 1440))}" />
               </label>
             </div>
-            <details class="adv-details" ${fa.status?.last_error || fa.status?.last_send?.error ? "open" : ""}>
+            ${
+              hosted
+                ? ""
+                : `<details class="adv-details" ${fa.status?.last_error || fa.status?.last_send?.error ? "open" : ""}>
               <summary>${
                 en
                   ? `Advanced: Feishu Self-Built App Approval (${escapeHtml(feishuStateText)}, no public callback needed)`
@@ -375,7 +391,8 @@ export function renderSettingsDrawer(root, refreshFn = null) {
                 ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">${tr("最近一次发卡片失败：", "Last card send error: ")}${escapeHtml(fa.status.last_send.error)}</div>` : ""}
                 ${fa.status?.last_error ? `<div class="muted" style="font-size:12px;color:var(--danger)">${tr("最近错误：", "Latest error: ")}${escapeHtml(fa.status.last_error)}</div>` : ""}
               </div>
-            </details>
+            </details>`
+            }
             <div class="row-between">
               <span></span>
               <button type="submit" class="btn btn-primary btn-sm">${tr("保存确认设置", "Save Approval Settings")}</button>
@@ -425,9 +442,8 @@ export function renderSettingsDrawer(root, refreshFn = null) {
     const fd = new FormData(e.target);
     const chosenLocale = String(fd.get("locale") || "auto").trim();
     try {
-      await api.saveSettings({
+      const payload = {
         locale: chosenLocale,
-        public_url: String(fd.get("public_url") || "").trim(),
         notify_on: String(fd.get("notify_on") || "action"),
         feishu_webhook: String(fd.get("feishu_webhook") || "").trim(),
         bark_url: String(fd.get("bark_url") || "").trim(),
@@ -437,17 +453,23 @@ export function renderSettingsDrawer(root, refreshFn = null) {
         approval_links: fd.get("approval_links") === "on",
         approval_link_ttl_min: String(fd.get("approval_link_ttl_min") || "30"),
         approval_timeout_min: String(fd.get("approval_timeout_min") ?? "1440"),
-        feishu_app_id: String(fd.get("feishu_app_id") || "").trim(),
-        feishu_app_secret: String(fd.get("feishu_app_secret") || "").trim(),
-        feishu_approvers: String(fd.get("feishu_approvers") || "").trim(),
-        feishu_chat_id: String(fd.get("feishu_chat_id") || "").trim(),
-      });
+        ...(hosted
+          ? {}
+          : {
+              public_url: String(fd.get("public_url") || "").trim(),
+              feishu_app_id: String(fd.get("feishu_app_id") || "").trim(),
+              feishu_app_secret: String(fd.get("feishu_app_secret") || "").trim(),
+              feishu_approvers: String(fd.get("feishu_approvers") || "").trim(),
+              feishu_chat_id: String(fd.get("feishu_chat_id") || "").trim(),
+            }),
+      };
+      await api.saveSettings(payload);
       loadedSettings = await api.getSettings();
       if (chosenLocale === "en" || chosenLocale === "zh-CN") {
         setLocale(chosenLocale, { persist: true, notify: true });
       }
       if (typeof refreshFn === "function") await refreshFn();
-      showToast(tr("设置已保存到 app.env", "Settings saved to app.env"));
+      showToast(hosted ? tr("设置已保存", "Settings saved") : tr("设置已保存到 app.env", "Settings saved to app.env"));
       if (store.showSettingsDrawer) renderSettingsDrawer(root, refreshFn);
     } catch (err) {
       showToast(err.message, true);

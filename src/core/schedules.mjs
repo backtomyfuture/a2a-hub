@@ -67,6 +67,18 @@ import {
   parseEveryToMinutes,
 } from "./cron.mjs";
 import { sanitizeAlertDetail } from "./notifier.mjs";
+import { createDisabledHostedOutboundSender, createHostedOutboundDisabledError } from "./hosted-policy.mjs";
+import {
+  EgressConcurrencyLimiter,
+  HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES,
+  HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+  HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+  HOSTED_EGRESS_DEFAULT_TIMEOUT_MS,
+  HOSTED_EGRESS_MAX_BODY_BYTES,
+  HOSTED_EGRESS_MAX_TIMEOUT_MS,
+  assertStaticSafeHttpsUrl,
+  sendStrictPublicHttpsRequest,
+} from "./safe-https.mjs";
 import {
   appendSeenId,
   extractNonSecretParamKeys,
@@ -963,13 +975,70 @@ export function computeEdgeNextCronRunMs(parsedCron, now, timezone, { maxLeadMs 
 }
 
 export class ScheduleService {
-  constructor(store, taskService, { workflowService = null, envResolver = null, fetchFn = null, lookupFn = null, serverSecret = "", logger = console } = {}) {
+  constructor(
+    store,
+    taskService,
+    {
+      workflowService = null,
+      envResolver = null,
+      fetchFn = null,
+      lookupFn = null,
+      requestFn = null,
+      httpSender = null,
+      hosted = false,
+      outboundEnabled = undefined,
+      egress = null,
+      timeoutMs = null,
+      maxResponseBytes = null,
+      maxConcurrent = null,
+      maxQueued = null,
+      serverSecret = "",
+      logger = console,
+    } = {}
+  ) {
     this.store = store;
     this.taskService = taskService;
     this.workflowService = workflowService;
     this.envResolver = envResolver;
+    this.hosted = Boolean(hosted);
+    const egressCfg = egress && typeof egress === "object" ? egress : {};
+    this._outboundDisabled = Boolean(
+      this.hosted &&
+      (outboundEnabled === false || egressCfg.outboundEnabled === false || egressCfg.disabled === true)
+    );
     this.fetchFn = fetchFn;
-    this.lookupFn = lookupFn;
+    this.lookupFn = this._outboundDisabled
+      ? null
+      : (typeof lookupFn === "function" ? lookupFn : (typeof egressCfg.lookupFn === "function" ? egressCfg.lookupFn : null));
+    this._requestFn = this._outboundDisabled
+      ? null
+      : (typeof requestFn === "function" ? requestFn : (typeof egressCfg.requestFn === "function" ? egressCfg.requestFn : null));
+    this._httpSender = this._outboundDisabled
+      ? createDisabledHostedOutboundSender("schedule_http_check")
+      : typeof httpSender === "function"
+        ? httpSender
+        : typeof egressCfg.httpSender === "function"
+          ? egressCfg.httpSender
+          : sendStrictPublicHttpsRequest;
+    const rawTimeout = Number(egressCfg.timeoutMs ?? timeoutMs ?? HOSTED_EGRESS_DEFAULT_TIMEOUT_MS);
+    this._hostedCheckTimeoutMs = Math.min(
+      Math.max(Number.isFinite(rawTimeout) ? Math.trunc(rawTimeout) : HOSTED_EGRESS_DEFAULT_TIMEOUT_MS, 100),
+      HOSTED_EGRESS_MAX_TIMEOUT_MS
+    );
+    const rawMaxBody = Number(maxResponseBytes ?? egressCfg.maxResponseBytes ?? HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES);
+    this._hostedCheckMaxBodyBytes = Math.min(
+      Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES, 1),
+      HOSTED_EGRESS_MAX_BODY_BYTES
+    );
+    this._limiter = this.hosted
+      ? egressCfg.limiter instanceof EgressConcurrencyLimiter
+        ? egressCfg.limiter
+        : new EgressConcurrencyLimiter({
+            maxConcurrent: maxConcurrent ?? egressCfg.maxConcurrent ?? HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+            maxQueued: maxQueued ?? egressCfg.maxQueued ?? HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+            hosted: true,
+          })
+      : null;
     this.serverSecret = String(serverSecret || "");
     this.logger = logger;
     this._inFlightChecks = new Set();
@@ -980,6 +1049,88 @@ export class ScheduleService {
     this._pendingFlushAll = false;
     this._pendingFlushScheduleIds = new Set();
     this._edgeCheckinRateMap = new Map();
+  }
+
+  async _executeHttpCheck(
+    check,
+    params = {},
+    { fetchFn = null, lookupFn = null, requestFn = null, httpSender = null, signal = null, env = null } = {}
+  ) {
+    if (this._outboundDisabled) {
+      const err = createHostedOutboundDisabledError("schedule_http_check");
+      return { ok: false, disabled: true, code: err.code, statusCode: err.statusCode, error: err.message };
+    }
+    if (!this.hosted) {
+      return await runHttpCheck(check, params || {}, {
+        fetchFn: fetchFn || this.fetchFn,
+        lookupFn: lookupFn ?? this.lookupFn,
+        signal,
+        env,
+      });
+    }
+    const effLookupFn = typeof lookupFn === "function" ? lookupFn : this.lookupFn;
+    const effRequestFn = typeof requestFn === "function" ? requestFn : this._requestFn;
+    const effSender = typeof httpSender === "function" ? httpSender : this._httpSender;
+    const rawCheckTimeout = Number(check?.timeout_ms);
+    const effTimeoutMs = Math.min(
+      Math.max(
+        Number.isFinite(rawCheckTimeout) && rawCheckTimeout > 0 ? Math.trunc(rawCheckTimeout) : this._hostedCheckTimeoutMs,
+        100
+      ),
+      HOSTED_EGRESS_MAX_TIMEOUT_MS
+    );
+    const effMaxBodyBytes = this._hostedCheckMaxBodyBytes;
+    const hostedFetchAdapter = async (targetUrl, init = {}) => {
+      if (this._outboundDisabled) {
+        throw createHostedOutboundDisabledError("schedule_http_check");
+      }
+      const res = await effSender({
+        url: targetUrl,
+        method: init.method || "GET",
+        headers: init.headers || {},
+        body: init.body !== undefined ? init.body : undefined,
+        timeoutMs: effTimeoutMs,
+        maxBodyBytes: effMaxBodyBytes,
+        signal: init.signal || signal,
+        hosted: true,
+        outboundEnabled: !this._outboundDisabled,
+        env: {},
+        lookupFn: effLookupFn,
+        requestFn: effRequestFn,
+        limiter: this._limiter,
+        allowLoopback: false,
+        urlLabel: "前置检查 URL",
+        errorCode: "invalid_check_url",
+      });
+      const status = Number(res?.status || 0);
+      const text = typeof res?.text === "string" ? res.text : "";
+      const headers = res?.headers || {};
+      return {
+        status,
+        headers: {
+          get(name) {
+            const key = String(name || "").toLowerCase();
+            for (const [k, v] of Object.entries(headers)) {
+              if (k.toLowerCase() === key) return Array.isArray(v) ? v.join(", ") : String(v);
+            }
+            return null;
+          },
+        },
+        text: async () => text,
+      };
+    };
+    return await runHttpCheck(check, params || {}, {
+      fetchFn: hostedFetchAdapter,
+      // 由 sendStrictPublicHttpsRequest({ hosted: true }) 统一完成静态 443/无片段校验、单次 DNS 解析与公网 IP 绑定；
+      // 此处占位仅满足 runHttpCheck 前置解析签名，不触发真实 DNS 或外部 lookupFn。
+      lookupFn: async () => [{ address: "93.184.216.34", family: 4 }],
+      timeoutMs: effTimeoutMs,
+      maxBodyBytes: effMaxBodyBytes,
+      signal,
+      env: {},
+      allowFakeIp: false,
+      allowLoopback: false,
+    });
   }
 
   _consumeEdgeCheckinRate(agentId, now = Date.now()) {
@@ -2403,6 +2554,21 @@ export class ScheduleService {
       tpl.check !== undefined && tpl.check !== null
         ? normalizeHttpCheckConfig(tpl.check, safeParams || {})
         : null;
+    if (this.hosted && normalizedCheck) {
+      const probeUrl = String(normalizedCheck.url || "").replace(/\{([^{}]+)\}/g, (_, inner) => {
+        const trimmed = String(inner || "").trim();
+        const m = /^(secret:)?params\.([A-Za-z0-9_.-]+)$/.exec(trimmed);
+        if (!m || m[1]) return "placeholder";
+        const key = m[2];
+        const existing = safeParams && safeParams[key] !== undefined && safeParams[key] !== null ? String(safeParams[key]) : "";
+        return existing && existing !== HTTP_CHECK_SECRET_MASK ? existing : "placeholder";
+      });
+      assertStaticSafeHttpsUrl(probeUrl, {
+        hosted: true,
+        urlLabel: "前置检查 URL",
+        errorCode: "invalid_check_url",
+      });
+    }
     const normalizedTrigger =
       tpl.trigger !== undefined && tpl.trigger !== null
         ? normalizeEventTriggerConfig(tpl.trigger, { existingTrigger: existingTemplate?.trigger || null })
@@ -3900,6 +4066,9 @@ export class ScheduleService {
     if (!tpl.check) {
       return this.triggerNow(existing.agent_id, existing.id, opts);
     }
+    if (this._outboundDisabled) {
+      throw createHostedOutboundDisabledError("schedule_http_check");
+    }
     const activeRun = this._findActiveHubRun(existing.id);
     if (activeRun) {
       throw makeHttpError(
@@ -3918,9 +4087,11 @@ export class ScheduleService {
     try {
       const now = opts.now ?? Date.now();
       const env = typeof this.envResolver === "function" ? this.envResolver() : process.env;
-      const checkRes = await runHttpCheck(tpl.check, tpl.params || {}, {
+      const checkRes = await this._executeHttpCheck(tpl.check, tpl.params || {}, {
         fetchFn: opts.fetchFn || this.fetchFn,
         lookupFn: opts.lookupFn ?? this.lookupFn,
+        requestFn: opts.requestFn,
+        httpSender: opts.httpSender,
         signal: ac.signal,
         env,
       });
@@ -4696,6 +4867,7 @@ export class ScheduleService {
       failedOut.push({
         agent_id: sch.agent_id,
         id: sch.id,
+        ...(err?.code ? { code: String(err.code) } : {}),
         error: reason,
         attempts,
         exhausted,
@@ -5013,7 +5185,7 @@ export class ScheduleService {
 
   // 异步前置 HTTP 检查巡检入口：专责处理配置了 task_template.check 的中台定时任务。
   // 单行故障隔离 + 重入保护 + 有限并发（concurrency=4），避免慢源队头阻塞后续检查。
-  async tickAsync(now = Date.now(), { fetchFn = null, lookupFn = null } = {}) {
+  async tickAsync(now = Date.now(), { fetchFn = null, lookupFn = null, requestFn = null, httpSender = null } = {}) {
     const dispatched = [];
     const noop = [];
     const skipped = [];
@@ -5070,6 +5242,19 @@ export class ScheduleService {
           nextFutureAt = preGuard.nextFutureAt;
           const graceMs = preGuard.graceMs;
 
+          if (this._outboundDisabled) {
+            this._recordHubDispatchFailure(sch, agents, {
+              dueAt,
+              nextFutureAt,
+              graceMs,
+              err: createHostedOutboundDisabledError("schedule_http_check"),
+              now: preNow,
+              failedOut: failed,
+              forceExhausted: true,
+            });
+            return;
+          }
+
           this._inFlightChecks.add(lockKey);
           const ac = new AbortController();
           this._abortControllers.add(ac);
@@ -5077,9 +5262,11 @@ export class ScheduleService {
           try {
             const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
             const env = typeof this.envResolver === "function" ? this.envResolver() : process.env;
-            const checkRes = await runHttpCheck(tpl.check, tpl.params || {}, {
+            const checkRes = await this._executeHttpCheck(tpl.check, tpl.params || {}, {
               fetchFn: fetchFn || this.fetchFn,
               lookupFn: lookupFn ?? this.lookupFn,
+              requestFn,
+              httpSender,
               signal: ac.signal,
               env,
             });

@@ -1,5 +1,5 @@
-import { api } from "./api.js";
-import { clearPendingModalResets, consumeModalReset, getUiModule, requestModalReset, setState, store, subscribe } from "./state.js";
+import { api, setApiCsrfToken } from "./api.js";
+import { clearPendingModalResets, consumeModalReset, getUiModule, isHostedDevicesEnabled, isHostedMode, requestModalReset, setState, store, subscribe } from "./state.js";
 import { computeHomeBadgeInfo } from "./home-view-model.js";
 import { applyStaticShellTranslations, getLocale, initLocale, onLocaleChange, toggleLocale, tr } from "./i18n.js";
 import { uiIcon } from "./icons.js";
@@ -61,6 +61,40 @@ const actionBadge = document.getElementById("nav-action-badge");
 const themeBtn = document.getElementById("btn-theme-toggle");
 const langBtn = document.getElementById("btn-lang-toggle");
 const loginLangBtn = document.getElementById("login-lang-toggle");
+const addTopBtn = document.getElementById("btn-open-add");
+
+function redirectToHostedLogin() {
+  try {
+    if (typeof window !== "undefined" && window.location && typeof window.location.replace === "function") {
+      window.location.replace("/_cloud/login");
+      return;
+    }
+    if (typeof location !== "undefined") {
+      location.href = "/_cloud/login";
+    }
+  } catch {}
+}
+
+function handleUnauthenticatedSession(sess = store.session) {
+  resetSessionUiState();
+  if (isHostedMode(sess)) {
+    loginOverlay?.classList?.add("hidden");
+    redirectToHostedLogin();
+    return;
+  }
+  loginOverlay?.classList?.remove("hidden");
+}
+
+function syncHostedShellChrome() {
+  if (!addTopBtn) return;
+  if (isHostedMode() && !isHostedDevicesEnabled()) {
+    const txt = tr("接入助手", "Connect Agent");
+    addTopBtn.title = txt;
+    addTopBtn.setAttribute("aria-label", txt);
+    const lbl = addTopBtn.querySelector?.(".btn-label");
+    if (lbl) lbl.textContent = txt;
+  }
+}
 
 function effectiveTheme() {
   const explicit = document.documentElement.dataset.theme;
@@ -344,7 +378,7 @@ function renderAll() {
     });
   }
 
-  const nextDrawerKey = store.showLocalNodeDrawer
+  const nextDrawerKey = store.showLocalNodeDrawer && !isHostedMode()
     ? "local-node"
     : store.showSettingsDrawer
       ? "settings"
@@ -377,7 +411,7 @@ function renderAll() {
     lastRenderedDrawerKey = nextDrawerKey;
     const expectedDrawerKey = nextDrawerKey;
     const gen = ++drawerRenderGen;
-    const drawerKind = store.showLocalNodeDrawer
+    const drawerKind = store.showLocalNodeDrawer && !isHostedMode()
       ? "local-node"
       : store.showSettingsDrawer
         ? "settings"
@@ -553,6 +587,7 @@ let localeReloadSeq = 0;
 
 onLocaleChange(() => {
   applyStaticShellTranslations();
+  syncHostedShellChrome();
   syncThemeButton();
   // 强制重绘当前视图、抽屉和弹窗，并在已登录状态下按新语言刷新模板与预设
   lastRenderedMainTab = "";
@@ -562,9 +597,10 @@ onLocaleChange(() => {
   if (store.state && (!store.session?.auth_required || store.session?.authenticated)) {
     const reqSeq = ++localeReloadSeq;
     const reqLocale = getLocale();
+    const hosted = isHostedMode();
     void Promise.all([
       api.templates().catch(() => null),
-      api.workerPresets().catch(() => null),
+      hosted ? Promise.resolve(null) : api.workerPresets().catch(() => null),
     ]).then(([tplRes, presetRes]) => {
       if (reqSeq !== localeReloadSeq || getLocale() !== reqLocale) return;
       const patch = {};
@@ -599,8 +635,7 @@ async function startLongPollLoop(gen = liveSyncGen) {
     } catch (err) {
       if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
       if (err?.status === 401) {
-        resetSessionUiState();
-        loginOverlay.classList.remove("hidden");
+        handleUnauthenticatedSession(store.session);
         return;
       }
       setState({ pollConnected: false });
@@ -707,8 +742,8 @@ function openEventStream() {
       void api.session().then((sess) => {
         if (gen !== liveSyncGen || eventStreamHandle) return;
         if (sess?.auth_required && !sess?.authenticated) {
-          resetSessionUiState();
-          loginOverlay.classList.remove("hidden");
+          setState({ session: sess });
+          handleUnauthenticatedSession(sess);
           return;
         }
         scheduleSseReconnect(gen);
@@ -766,6 +801,10 @@ document.addEventListener("visibilitychange", () => {
 
 function syncHashDrawer() {
   if (location.hash === "#local-node") {
+    if (isHostedMode()) {
+      history.replaceState(null, "", location.pathname + location.search);
+      return;
+    }
     setState({
       showLocalNodeDrawer: true,
       showSettingsDrawer: false,
@@ -785,20 +824,33 @@ async function bootApp() {
     store.activeTab = "threads";
     store.selectedThreadId = deepThread;
   }
-  if (location.hash === "#local-node") {
-    store.showLocalNodeDrawer = true;
-  }
 
   const sess = await api.session();
+  setApiCsrfToken(sess?.csrf_token || sess?.csrfToken || "");
   if (sess?.locale) {
     initLocale({ hubDefaultLocale: sess.locale });
     applyStaticShellTranslations();
     syncThemeButton();
   }
+  const hosted = isHostedMode(sess);
+  if (location.hash === "#local-node") {
+    if (hosted) {
+      history.replaceState(null, "", location.pathname + location.search);
+      store.showLocalNodeDrawer = false;
+    } else {
+      store.showLocalNodeDrawer = true;
+    }
+  }
   setState({ session: sess });
+  syncHostedShellChrome();
   logoutBtn.classList.toggle("hidden", !sess.auth_required || !sess.authenticated);
 
   if (sess.auth_required && !sess.authenticated) {
+    if (hosted) {
+      loginOverlay.classList.add("hidden");
+      redirectToHostedLogin();
+      return;
+    }
     loginOverlay.classList.remove("hidden");
     return;
   }
@@ -806,13 +858,14 @@ async function bootApp() {
   loginOverlay.classList.add("hidden");
   const [tplRes, presetRes] = await Promise.all([
     api.templates().catch(() => ({ templates: [] })),
-    api.workerPresets().catch(() => ({ presets: [] })),
+    hosted ? Promise.resolve({ presets: [] }) : api.workerPresets().catch(() => ({ presets: [] })),
     refreshState(),
   ]);
   setState({
     templates: tplRes.templates || [],
     workerPresets: presetRes.presets || [],
   });
+  syncHostedShellChrome();
   startLiveSync();
 }
 
@@ -827,8 +880,9 @@ document.getElementById("btn-open-settings")?.addEventListener("click", () => {
 });
 
 document.getElementById("btn-open-add")?.addEventListener("click", () => {
-  requestModalReset("add-modal", ["agent"]);
-  setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+  const defaultTab = isHostedMode() ? "muse" : "agent";
+  requestModalReset("add-modal", [defaultTab]);
+  setState({ showAddModal: defaultTab, showDispatchModal: false, showSettingsDrawer: false });
 });
 
 document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
@@ -861,8 +915,14 @@ loginForm?.addEventListener("submit", async (e) => {
 });
 
 logoutBtn?.addEventListener("click", async () => {
+  const wasHosted = isHostedMode();
   await api.logout().catch(() => {});
+  setApiCsrfToken("");
   resetSessionUiState();
+  if (wasHosted) {
+    redirectToHostedLogin();
+    return;
+  }
   await bootApp();
 });
 

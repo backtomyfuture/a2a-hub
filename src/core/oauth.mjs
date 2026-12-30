@@ -105,8 +105,9 @@ function isValidHostHeader(host) {
 }
 
 // 推导对外 OAuth 发现 Origin：优先使用已配置的非回环 Hub 公网 URL，
-// 否则仅当 TCP 对端为本机回环反代时采信 X-Forwarded-*，其余情况仅参考校验后的 Host。
-export function resolveOAuthOrigin(req, getHubUrl) {
+// 托管模式（fixedOrigin=true）下严格锁定租户固定 publicUrl，绝不采信请求 Host 或转发头；
+// 自托管模式下仅当 TCP 对端为本机回环反代时采信 X-Forwarded-*，其余情况仅参考校验后的 Host。
+export function resolveOAuthOrigin(req, getHubUrl, { fixedOrigin = false } = {}) {
   const hubRaw = typeof getHubUrl === "function" ? String(getHubUrl() || "").trim() : String(getHubUrl || "").trim();
   let fallbackOrigin = "http://127.0.0.1:8787";
   if (hubRaw) {
@@ -114,11 +115,14 @@ export function resolveOAuthOrigin(req, getHubUrl) {
       const hubUrl = new URL(hubRaw);
       if (hubUrl.protocol === "http:" || hubUrl.protocol === "https:") {
         fallbackOrigin = hubUrl.origin.replace(/\/+$/, "");
-        if (!isLoopbackHostname(hubUrl.hostname)) {
+        if (fixedOrigin || !isLoopbackHostname(hubUrl.hostname)) {
           return fallbackOrigin;
         }
       }
     } catch {}
+  }
+  if (fixedOrigin) {
+    return fallbackOrigin.replace(/\/+$/, "");
   }
 
   const trustForwarded = isLoopbackRemoteAddress(req?.socket?.remoteAddress);
@@ -651,6 +655,19 @@ export class OAuthService {
     for (const [k, entry] of this._graceCache) {
       if (entry.expiresAt <= ts) this._graceCache.delete(k);
     }
+  }
+
+  hasActiveAuthCodes(ts = this.now()) {
+    this._pruneExpiredAuthCodes(ts);
+    return this._authCodes.size > 0;
+  }
+
+  clearTransientState() {
+    this._authCodes.clear();
+    this._graceCache.clear();
+    this._dcrRates.clear();
+    this._ownerAuthFails.clear();
+    this._usedCsrfNonces.clear();
   }
 
   issueAuthorizationCode({

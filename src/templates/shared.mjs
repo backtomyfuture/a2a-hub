@@ -8,27 +8,35 @@ export function shellSingleQuoteEscape(str) {
   return String(str).replace(/'/g, "'\\''");
 }
 
-// 共用 ah CLI 接入骨架（Muse VM / 小豆 豆包工作沙箱）：官方 install.sh + 0600 agent.token + ah join + ensure.sh。
-export function buildAhCliSetupParts({ baseUrl, agent, token, createWorkspace = false }) {
+// 共用 ah CLI 接入骨架（Muse VM / 小豆 豆包工作沙箱）：官方 install.sh + 0600 agent.token（自托管）或 --pair 无长期口令配对（托管）+ ensure.sh。
+export function buildAhCliSetupParts({ baseUrl, agent, token, createWorkspace = false, pair = false }) {
   const shownRole = agent.role === "leader" ? "leader" : "worker";
   const isLeader = agent.role === "leader";
   const home = `~/.a2a-hub-${agent.id}`;
+  const isPairMode = Boolean(pair || agent?.hosted === true || agent?.metadata?.hosted === true);
   const isPlaceholder = String(token || "").startsWith("<");
-  const hasToken = Boolean(token);
+  const hasToken = !isPairMode && Boolean(token);
   const initDir = createWorkspace ? `${home}/workspace` : home;
+  const verifyUrl = `${String(baseUrl || "").replace(/\/+$/, "")}/_cloud/pair`;
 
-  const step2Lines = hasToken
+  const step2Lines = isPairMode
     ? [
-        "2. 写入 0600 凭据并注册（Token 只存在这一个文件里，不要写进命令行、日志或 hook）：",
-        isPlaceholder
-          ? `   mkdir -p ${initDir} && printf '%s' '<AGENT_TOKEN>' > ${home}/agent.token && chmod 600 ${home}/agent.token（向机主索取真实 Token 后替换）`
-          : `   mkdir -p ${initDir} && printf '%s' '${shellSingleQuoteEscape(token)}' > ${home}/agent.token && chmod 600 ${home}/agent.token`,
-        `   ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --token-file ${home}/agent.token --no-daemon`,
+        "2. 发起无长期口令配对（不要在命令或聊天中传入任何长期密码；运行后会输出 8 位配对短码与核对地址）：",
+        `   mkdir -p ${initDir} && ah join "${baseUrl}" --pair --agent --node ${agent.id} --agent-role ${shownRole} --config ${home} --no-daemon`,
+        `   把终端显示的 8 位短码和核对地址（${verifyUrl}）发给机主；机主在已登录的中台网页核对确认后，命令会自动单次兑换并写入 0600 私有凭据文件 ${home}/agent.token。`,
       ]
-    : [
-        "2. 写入配置并注册上线：",
-        `   mkdir -p ${initDir} && ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --no-daemon`,
-      ];
+    : hasToken
+      ? [
+          "2. 写入 0600 凭据并注册（Token 只存在这一个文件里，不要写进命令行、日志或 hook）：",
+          isPlaceholder
+            ? `   mkdir -p ${initDir} && printf '%s' '<AGENT_TOKEN>' > ${home}/agent.token && chmod 600 ${home}/agent.token（向机主索取真实 Token 后替换）`
+            : `   mkdir -p ${initDir} && printf '%s' '${shellSingleQuoteEscape(token)}' > ${home}/agent.token && chmod 600 ${home}/agent.token`,
+          `   ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --token-file ${home}/agent.token --no-daemon`,
+        ]
+      : [
+          "2. 写入配置并注册上线：",
+          `   mkdir -p ${initDir} && ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --no-daemon`,
+        ];
 
   const ensureLines = [
     `3. 创建自愈脚本 ${home}/ensure.sh（chmod 700），内容：`,
@@ -469,7 +477,43 @@ export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "
   };
 }
 
-export function buildDeviceJoinCommands({ hubUrl, deviceToken, deviceId }) {
+export function buildHostedDevicePairCommands({ hubUrl, deviceId = "", locale = "zh-CN" } = {}) {
+  const cleanUrl = String(hubUrl || "https://hub.example.com").trim().replace(/\/+$/, "");
+  const safeId = String(deviceId || "").trim();
+  const deviceFlag = safeId ? ` --device ${safeId}` : "";
+  const verifyUrl = `${cleanUrl}/_cloud/pair`;
+  const cli = `ah join "${cleanUrl}" --pair${deviceFlag}`;
+  const unix = `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh && ${cli}`;
+  const windows = `irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex; ${cli}`;
+  const isEn = String(locale || "").toLowerCase().startsWith("en");
+  const assistant_prompt = isEn
+    ? [
+        `Please pair this computer with my hosted a2a-hub (${cleanUrl}) using secret-free pairing:`,
+        `1. Install or update the official \`ah\` CLI if missing.`,
+        `2. Run: ${cli}`,
+        `3. Show me the 8-character pairing code and verification URL (${verifyUrl}). Do NOT pass any long-term token on the command line or in chat.`,
+        `4. Wait for me to confirm in my logged-in browser. After pairing finishes, local tools stay disabled until I explicitly authorize them on this computer.`,
+      ].join("\n")
+    : [
+        `请用无长期口令配对模式把这台电脑连接到我的托管中台（${cleanUrl}）：`,
+        `1. 如未安装官方 \`ah\` CLI，先安装或更新。`,
+        `2. 执行配对命令：${cli}`,
+        `3. 把终端显示的 8 位配对短码和核对地址（${verifyUrl}）告诉我，不要在命令行或对话中传递任何长期令牌。`,
+        `4. 等待我在已登录的浏览器中核对确认。配对完成后，本机工具默认保持关闭，须由我在本机逐项确认授权后才会启用。`,
+      ].join("\n");
+  return {
+    unix,
+    windows,
+    cli,
+    verification_url: verifyUrl,
+    assistant_prompt,
+  };
+}
+
+export function buildDeviceJoinCommands({ hubUrl, deviceToken, deviceId, pair = false, locale = "zh-CN" }) {
+  if (pair) {
+    return buildHostedDevicePairCommands({ hubUrl, deviceId, locale });
+  }
   const parsed = new URL(String(hubUrl || "http://127.0.0.1:8787"));
   const authUrl = deviceToken
     ? `${parsed.protocol}//${encodeURIComponent(deviceToken)}@${parsed.host}${parsed.pathname.replace(/\/$/, "")}`

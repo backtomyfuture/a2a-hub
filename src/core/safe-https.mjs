@@ -29,6 +29,109 @@ export const FALLBACK_CONNECT_ERROR_CODES = new Set([
   "ETIMEDOUT",
 ]);
 
+export const HOSTED_EGRESS_DEFAULT_TIMEOUT_MS = 8_000;
+export const HOSTED_EGRESS_MAX_TIMEOUT_MS = 10_000;
+export const HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES = 32 * 1024;
+export const HOSTED_EGRESS_MAX_BODY_BYTES = 64 * 1024;
+export const HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT = 4;
+export const HOSTED_EGRESS_MAX_CONCURRENT = 8;
+export const HOSTED_EGRESS_DEFAULT_MAX_QUEUED = 16;
+export const HOSTED_EGRESS_MAX_QUEUED = 32;
+
+// 托管公网出站并发与排队有界限流器（可单实例独立使用，也可按租户在 Webhook / Notifier 间共享）。
+export class EgressConcurrencyLimiter {
+  constructor({
+    maxConcurrent = HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+    maxQueued = HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+    hosted = false,
+  } = {}) {
+    const rawConc = Math.max(1, Math.trunc(Number(maxConcurrent) || HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT));
+    const rawQueue = Math.max(0, Math.trunc(Number(maxQueued ?? HOSTED_EGRESS_DEFAULT_MAX_QUEUED)));
+    this.maxConcurrent = hosted ? Math.min(rawConc, HOSTED_EGRESS_MAX_CONCURRENT) : rawConc;
+    this.maxQueued = hosted ? Math.min(rawQueue, HOSTED_EGRESS_MAX_QUEUED) : rawQueue;
+    this._active = 0;
+    this._queue = [];
+  }
+
+  getStats() {
+    return {
+      active: this._active,
+      queued: this._queue.length,
+      maxConcurrent: this.maxConcurrent,
+      maxQueued: this.maxQueued,
+    };
+  }
+
+  acquire(signal = null) {
+    if (signal?.aborted) {
+      const err = new Error("出站请求已取消");
+      err.name = "AbortError";
+      err.code = "CANCELLED_BY_CALLER";
+      return Promise.reject(err);
+    }
+    const makeRelease = () => {
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        this._active = Math.max(0, this._active - 1);
+        this._drainNext();
+      };
+    };
+    if (this._active < this.maxConcurrent) {
+      this._active += 1;
+      return Promise.resolve(makeRelease());
+    }
+    if (this._queue.length >= this.maxQueued) {
+      return Promise.reject(
+        makeHttpError("公网出站并发已达上限，请稍后重试", 429, "egress_concurrency_limited")
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        resolve: () => {
+          cleanup();
+          this._active += 1;
+          resolve(makeRelease());
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        const idx = this._queue.indexOf(entry);
+        if (idx >= 0) this._queue.splice(idx, 1);
+        const err = new Error("出站请求等待并发槽位超时或已取消");
+        err.name = "AbortError";
+        err.code = "CANCELLED_BY_CALLER";
+        entry.reject(err);
+      };
+      const cleanup = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      this._queue.push(entry);
+    });
+  }
+
+  _drainNext() {
+    while (this._active < this.maxConcurrent && this._queue.length > 0) {
+      const next = this._queue.shift();
+      if (next) next.resolve();
+    }
+  }
+
+  async run(fn, { signal = null } = {}) {
+    const release = await this.acquire(signal);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
 export function parseIpv4Octets(ip) {
   const parts = String(ip || "").split(".");
   if (parts.length !== 4) return null;
@@ -246,6 +349,7 @@ export function resolveHttpsProxyUrl(targetHost, env = process.env, targetPort =
 export function assertStaticSafeHttpsUrl(
   rawUrl,
   {
+    hosted = false,
     allowLoopback = false,
     allowedPorts = null,
     forbidFragment = false,
@@ -253,12 +357,16 @@ export function assertStaticSafeHttpsUrl(
     errorCode = "invalid_check_url",
   } = {}
 ) {
+  // 托管模式硬锁：仅允许 https:// + 443，严禁回环例外与片段标识符，调用方参数不得放宽。
+  const effAllowLoopback = hosted ? false : Boolean(allowLoopback);
+  const effAllowedPorts = hosted ? new Set([443]) : allowedPorts;
+  const effForbidFragment = hosted ? true : Boolean(forbidFragment);
   const s = String(rawUrl || "").trim();
   if (!s) throw makeHttpError(`${urlLabel}不能为空`, 400, errorCode);
   if (/[\r\n\0]/.test(s)) {
     throw makeHttpError(`${urlLabel}包含非法控制字符`, 400, errorCode);
   }
-  if (forbidFragment && s.includes("#")) {
+  if (effForbidFragment && s.includes("#")) {
     throw makeHttpError(`${urlLabel}不允许包含片段标识符 #`, 400, errorCode);
   }
   let u;
@@ -275,10 +383,10 @@ export function assertStaticSafeHttpsUrl(
   }
   const effectivePort = u.port ? Number(u.port) : 443;
   if (
-    !allowLoopback &&
-    allowedPorts &&
-    ((allowedPorts instanceof Set && !allowedPorts.has(effectivePort)) ||
-      (Array.isArray(allowedPorts) && !allowedPorts.includes(effectivePort)))
+    !effAllowLoopback &&
+    effAllowedPorts &&
+    ((effAllowedPorts instanceof Set && !effAllowedPorts.has(effectivePort)) ||
+      (Array.isArray(effAllowedPorts) && !effAllowedPorts.includes(effectivePort)))
   ) {
     throw makeHttpError(`安全策略禁止访问非常规端口: ${effectivePort}`, 400, "ssrf_blocked");
   }
@@ -286,7 +394,7 @@ export function assertStaticSafeHttpsUrl(
   const rawHost = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const host = rawHost.replace(/\.+$/, "");
   if (!host) throw makeHttpError(`${urlLabel}缺少主机名`, 400, errorCode);
-  if (!allowLoopback) {
+  if (!effAllowLoopback) {
     if (
       BLOCKED_HOSTNAMES.has(host) ||
       host.endsWith(".localhost") ||
@@ -305,6 +413,7 @@ export function assertStaticSafeHttpsUrl(
 export async function resolvePublicHttpsTarget(
   rawUrl,
   {
+    hosted = false,
     lookupFn = null,
     env = process.env,
     allowFakeIp = null,
@@ -318,10 +427,14 @@ export async function resolvePublicHttpsTarget(
     inheritHttpCheckFakeIpEnv = true,
   } = {}
 ) {
+  const effAllowLoopback = hosted ? false : Boolean(allowLoopback);
+  const effAllowedPorts = hosted ? new Set([443]) : allowedPorts;
+  const effForbidFragment = hosted ? true : Boolean(forbidFragment);
   const { url, host, port } = assertStaticSafeHttpsUrl(rawUrl, {
-    allowLoopback,
-    allowedPorts,
-    forbidFragment,
+    hosted,
+    allowLoopback: effAllowLoopback,
+    allowedPorts: effAllowedPorts,
+    forbidFragment: effForbidFragment,
     urlLabel,
     errorCode,
   });
@@ -349,8 +462,9 @@ export async function resolvePublicHttpsTarget(
   if (!list.length) {
     throw makeHttpError(`DNS 未返回有效地址: ${host}`, 400, "ssrf_dns_failed");
   }
-  const fakeIpOk =
-    typeof allowFakeIp === "boolean"
+  const fakeIpOk = hosted
+    ? false
+    : typeof allowFakeIp === "boolean"
       ? allowFakeIp
       : inheritHttpCheckFakeIpEnv
         ? ["1", "true", "yes"].includes(String(env?.AH_HTTP_CHECK_ALLOW_FAKE_IP || "").trim().toLowerCase())
@@ -364,7 +478,7 @@ export async function resolvePublicHttpsTarget(
     }
     const isFake = isFakeIpV4(addr);
     if (isFake) usedFakeIp = true;
-    if (!allowLoopback && isForbiddenIp(addr, { allowFakeIp: fakeIpOk })) {
+    if (!effAllowLoopback && isForbiddenIp(addr, { allowFakeIp: fakeIpOk })) {
       if (isFake) {
         throw makeHttpError(
           fakeIpErrorMessage ||
@@ -395,7 +509,7 @@ export async function resolvePublicHttpsTarget(
 
 export function executeNodeHttpsRequest(
   reqOptions,
-  { body, maxBodyBytes, ignoreBody = false, discardBodyOnNon2xx = false } = {}
+  { body, maxBodyBytes, ignoreBody = false, discardBodyOnNon2xx = false, discardRedirects = false } = {}
 ) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -411,7 +525,11 @@ export function executeNodeHttpsRequest(
     };
     const req = https.request(reqOptions, (res) => {
       const status = Number(res.statusCode || 0);
-      const shouldDiscard = ignoreBody || (discardBodyOnNon2xx && (status < 200 || status >= 300));
+      const isRedirect = status >= 300 && status < 400;
+      const shouldDiscard =
+        ignoreBody ||
+        (discardRedirects && isRedirect) ||
+        (discardBodyOnNon2xx && (status < 200 || status >= 300));
       if (shouldDiscard) {
         res.on("error", () => {});
         settleResolve({ status, text: "", headers: res.headers, bodyTruncated: true });
@@ -474,6 +592,7 @@ export function pinnedHttpsRequest({
   maxBodyBytes,
   ignoreBody = false,
   discardBodyOnNon2xx = false,
+  discardRedirects = false,
   tlsOptions = null,
 }) {
   const u = new URL(url);
@@ -499,7 +618,7 @@ export function pinnedHttpsRequest({
       },
       signal,
     },
-    { body, maxBodyBytes, ignoreBody, discardBodyOnNon2xx }
+    { body, maxBodyBytes, ignoreBody, discardBodyOnNon2xx, discardRedirects }
   );
 }
 
@@ -679,16 +798,16 @@ function raceWithAbort(promise, signal, makeAbortErr) {
   });
 }
 
-// 面向 MCP Events 的严格公网 HTTPS 发送器：
-// - 强制 https:// + 443 端口（测试允许 loopback 例外），禁止片段/凭据/重定向；
-// - 严格区分未配代理 / NO_PROXY / 代理配置无效，配置无效直接拒绝绝不静默直连；
+// 面向 MCP Events / Webhook / 通知器的严格公网 HTTPS 发送器：
+// - 强制 https:// + 443 端口（仅自托管测试允许 loopback 例外），禁止片段/凭据/重定向；
+// - 托管模式（hosted: true）下彻底禁用代理环境变量、fake-IP 放行与 loopback 例外，并钳位超时与响应体上限；
 // - 从 DNS 解析前开始统一计时，DNS / CONNECT / TLS / 响应读取共享总超时与中止信号；
-// - 不继承 AH_HTTP_CHECK_ALLOW_FAKE_IP；仅在显式设置 AH_MCP_EVENTS_ALLOW_FAKE_IP_PROXY=1 且存在有效 HTTPS_PROXY 时允许 fake-IP 经代理域名 CONNECT。
+// - 支持注入 requestFn（模拟绑定 IP 的底层请求器）与 limiter（并发限流器）以便托管限流与无外网单测。
 export async function sendStrictPublicHttpsRequest({
   url,
   method = "POST",
   headers = {},
-  body = "",
+  body = undefined,
   timeoutMs = 10_000,
   maxBodyBytes = 64 * 1024,
   ignoreBody = false,
@@ -696,17 +815,31 @@ export async function sendStrictPublicHttpsRequest({
   signal: externalSignal = null,
   env = process.env,
   lookupFn = null,
+  requestFn = null,
+  limiter = null,
   allowLoopback = false,
+  hosted = false,
+  outboundEnabled = true,
+  urlLabel = "回调 URL",
+  errorCode = "invalid_callback_url",
   tlsOptions = null,
 } = {}) {
+  if (hosted && outboundEnabled === false) {
+    throw makeHttpError("托管模式默认关闭未隔离出站", 403, "hosted_outbound_disabled");
+  }
+  const upperMethod = String(method || "POST").toUpperCase();
+  const effBody = body !== undefined ? body : (upperMethod === "GET" || upperMethod === "HEAD" ? undefined : "");
+  const effAllowLoopback = hosted ? false : Boolean(allowLoopback);
   const staticTarget = assertStaticSafeHttpsUrl(url, {
-    allowLoopback,
+    hosted,
+    allowLoopback: effAllowLoopback,
     allowedPorts: new Set([443]),
     forbidFragment: true,
-    urlLabel: "回调 URL",
-    errorCode: "invalid_callback_url",
+    urlLabel,
+    errorCode,
   });
-  const proxyInfo = allowLoopback
+  // 托管模式禁止任何租户或环境代理，强制直连已校验公网 IP。
+  const proxyInfo = hosted || effAllowLoopback
     ? { state: "none", proxyUrl: null, reason: "" }
     : inspectHttpsProxySetting(staticTarget.host, env, staticTarget.port);
   if (proxyInfo.state === "invalid") {
@@ -718,8 +851,18 @@ export async function sendStrictPublicHttpsRequest({
   }
   const proxyUrl = proxyInfo.state === "proxy" ? proxyInfo.proxyUrl : null;
   const allowFakeIpViaProxy =
+    !hosted &&
     Boolean(proxyUrl) &&
     ["1", "true", "yes"].includes(String(env?.AH_MCP_EVENTS_ALLOW_FAKE_IP_PROXY || "").trim().toLowerCase());
+
+  const maxAllowedTimeout = hosted ? HOSTED_EGRESS_MAX_TIMEOUT_MS : 30_000;
+  const defaultTimeout = hosted ? HOSTED_EGRESS_DEFAULT_TIMEOUT_MS : 10_000;
+  const effTimeout = Math.min(Math.max(Number(timeoutMs || defaultTimeout), 100), maxAllowedTimeout);
+
+  const rawMaxBody = Number(maxBodyBytes || (hosted ? HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES : 64 * 1024));
+  const effMaxBodyBytes = hosted
+    ? Math.min(Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES, 1), HOSTED_EGRESS_MAX_BODY_BYTES)
+    : Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : 64 * 1024, 1);
 
   const controller = new AbortController();
   let cancelledByCaller = Boolean(externalSignal?.aborted);
@@ -738,25 +881,48 @@ export async function sendStrictPublicHttpsRequest({
     if (externalSignal.aborted) controller.abort();
     else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  const effTimeout = Math.min(Math.max(Number(timeoutMs || 10_000), 100), 30_000);
   const timer = setTimeout(() => controller.abort(), effTimeout);
   if (typeof timer.unref === "function") timer.unref();
 
-  try {
+  const validateResponse = (res) => {
+    const status = Number(res?.status || 0);
+    if (status >= 300 && status < 400) {
+      throw makeHttpError(`安全策略拒绝回调 HTTP ${status} 重定向`, 400, "redirect_blocked");
+    }
+    if (!ignoreBody && !(discardBodyOnNon2xx && (status < 200 || status >= 300))) {
+      const text = typeof res?.text === "string" ? res.text : "";
+      if (Buffer.byteLength(text, "utf8") > effMaxBodyBytes) {
+        const err = new Error(`响应体超过上限 (${effMaxBodyBytes} 字节)`);
+        err.code = "response_body_too_large";
+        err.httpStatus = status;
+        throw err;
+      }
+    }
+    return {
+      status,
+      text: typeof res?.text === "string" ? res.text : "",
+      headers: res?.headers || {},
+      ...(res?.bodyTruncated ? { bodyTruncated: true } : {}),
+    };
+  };
+
+  const executeAttempt = async () => {
     if (controller.signal.aborted) throw makeAbortErr();
     const resolvePromise = resolvePublicHttpsTarget(staticTarget.url, {
+      hosted,
       lookupFn,
-      env,
+      env: hosted ? {} : env,
       allowFakeIp: allowFakeIpViaProxy,
-      allowLoopback,
+      allowLoopback: effAllowLoopback,
       allowedPorts: new Set([443]),
       forbidFragment: true,
-      urlLabel: "回调 URL",
-      errorCode: "invalid_callback_url",
+      urlLabel,
+      errorCode,
       inheritHttpCheckFakeIpEnv: false,
       fakeIpErrorCode: "ssrf_fake_ip_blocked",
-      fakeIpErrorMessage:
-        "回调域名解析到 198.18.x.x（本机 Clash/Surge fake-IP 代理），默认安全策略已拦截；如确需在本机代理环境放行，请在 app.env 显式设置 AH_MCP_EVENTS_ALLOW_FAKE_IP_PROXY=1 并配置 HTTPS_PROXY",
+      fakeIpErrorMessage: hosted
+        ? "托管出站安全策略拦截：域名解析到 198.18.x.x 非公网地址"
+        : "回调域名解析到 198.18.x.x（本机 Clash/Surge fake-IP 代理），默认安全策略已拦截；如确需在本机代理环境放行，请在 app.env 显式设置 AH_MCP_EVENTS_ALLOW_FAKE_IP_PROXY=1 并配置 HTTPS_PROXY",
     });
     // 若总超时或主动取消先于 DNS 返回，吞掉晚到的拒绝防止未捕获异常
     resolvePromise.catch(() => {});
@@ -773,20 +939,18 @@ export async function sendStrictPublicHttpsRequest({
         connectHost,
         method,
         headers,
-        body,
+        body: effBody,
         signal: controller.signal,
-        maxBodyBytes,
+        maxBodyBytes: effMaxBodyBytes,
         ignoreBody,
         discardBodyOnNon2xx,
         tlsOptions,
         timeoutMessage: "回调请求超时",
       });
-      if (res.status >= 300 && res.status < 400) {
-        throw makeHttpError(`安全策略拒绝回调 HTTP ${res.status} 重定向`, 400, "redirect_blocked");
-      }
-      return res;
+      return validateResponse(res);
     }
 
+    const sender = typeof requestFn === "function" ? requestFn : pinnedHttpsRequest;
     const candidates = target.addresses?.length
       ? target.addresses
       : [{ address: target.address, family: target.family }];
@@ -795,23 +959,23 @@ export async function sendStrictPublicHttpsRequest({
       if (controller.signal.aborted) throw makeAbortErr();
       const cand = candidates[i];
       try {
-        const res = await pinnedHttpsRequest({
+        const res = await sender({
           url: target.url,
+          host: target.host,
+          port: target.port,
           address: cand.address,
           family: cand.family,
           method,
           headers,
-          body,
+          body: effBody,
           signal: controller.signal,
-          maxBodyBytes,
+          maxBodyBytes: effMaxBodyBytes,
           ignoreBody,
           discardBodyOnNon2xx,
+          discardRedirects: true,
           tlsOptions,
         });
-        if (res.status >= 300 && res.status < 400) {
-          throw makeHttpError(`安全策略拒绝回调 HTTP ${res.status} 重定向`, 400, "redirect_blocked");
-        }
-        return res;
+        return validateResponse(res);
       } catch (err) {
         lastConnErr = err;
         if (
@@ -825,6 +989,13 @@ export async function sendStrictPublicHttpsRequest({
       }
     }
     throw lastConnErr || new Error("回调连接失败");
+  };
+
+  try {
+    if (limiter && typeof limiter.run === "function") {
+      return await limiter.run(executeAttempt, { signal: controller.signal });
+    }
+    return await executeAttempt();
   } catch (err) {
     if (controller.signal.aborted && (err?.name === "AbortError" || err?.code === "ABORT_ERR" || cancelledByCaller)) {
       throw makeAbortErr();

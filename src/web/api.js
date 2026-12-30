@@ -1,14 +1,29 @@
 import { getLocale, translateErrorMessage } from "./i18n.js";
 
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+let _csrfToken = "";
+
+export function setApiCsrfToken(token) {
+  _csrfToken = String(token || "").trim();
+}
+
+export function getApiCsrfToken() {
+  return _csrfToken;
+}
+
 async function apiFetch(path, { method = "GET", body = null } = {}) {
+  const upperMethod = String(method || "GET").toUpperCase();
   const opts = {
-    method,
+    method: upperMethod,
     credentials: "same-origin",
     headers: {
       Accept: "application/json",
       "X-AH-Locale": getLocale(),
     },
   };
+  if (WRITE_METHODS.has(upperMethod) && _csrfToken) {
+    opts.headers["X-AH-CSRF"] = _csrfToken;
+  }
   if (body !== null && body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -34,9 +49,16 @@ function withScheduleAgent(payload = {}, agentId = null) {
 }
 
 export const api = {
-  session: () => apiFetch("/api/v1/auth/session"),
+  session: async () => {
+    const data = await apiFetch("/api/v1/auth/session");
+    setApiCsrfToken(data?.csrf_token || data?.csrfToken || "");
+    return data;
+  },
   login: (token) => apiFetch("/api/v1/auth/login", { method: "POST", body: { token } }),
   logout: () => apiFetch("/api/v1/auth/logout", { method: "POST", body: {} }),
+  lookupPair: (code) => apiFetch(`/_cloud/pair/lookup?code=${encodeURIComponent(String(code || "").trim())}`),
+  confirmPair: (payload) => apiFetch("/_cloud/pair/confirm", { method: "POST", body: payload }),
+  cancelPair: (payload) => apiFetch("/_cloud/pair/confirm", { method: "POST", body: { ...(payload || {}), action: "cancel" } }),
   state: () => apiFetch("/api/v1/state"),
   statePending: ({ kind, state = "", limit = 50, cursor = "" } = {}) => {
     const qs = new URLSearchParams({ kind: String(kind || ""), limit: String(limit) });
@@ -161,7 +183,9 @@ export const api = {
       "Content-Type": file.type || "application/octet-stream",
       "X-File-Name": encodeURIComponent(file.name || "file.bin"),
       "X-File-Mime": file.type || "application/octet-stream",
+      "X-AH-Locale": getLocale(),
     };
+    if (_csrfToken) headers["X-AH-CSRF"] = _csrfToken;
     if (taskId) headers["X-Task-Id"] = String(taskId);
     const resp = await fetch("/api/v1/files", {
       method: "POST",
@@ -171,9 +195,12 @@ export const api = {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data?.ok === false) {
-      const err = new Error(data?.message || `HTTP ${resp.status}`);
+      const rawMsg = data?.message || `HTTP ${resp.status}`;
+      const code = data?.error || "";
+      const err = new Error(translateErrorMessage(rawMsg, code));
+      err.rawMessage = rawMsg;
       err.status = resp.status;
-      err.code = data?.error || "";
+      err.code = code;
       throw err;
     }
     return data;

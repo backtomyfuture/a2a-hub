@@ -8,6 +8,7 @@
 
 import crypto from "node:crypto";
 import { timingSafeEqualStr } from "./access.mjs";
+import { createDisabledHostedOutboundSender } from "./hosted-policy.mjs";
 import {
   MCP_EVENT_INBOX_TASK_READY,
   MCP_EVENT_LEADER_UPDATES_READY,
@@ -18,7 +19,14 @@ import {
   emitMcpProbeLog,
   isMcpEventsProbeEnabled,
 } from "./mcp/events.mjs";
-import { assertStaticSafeHttpsUrl, sendStrictPublicHttpsRequest } from "./safe-https.mjs";
+import {
+  EgressConcurrencyLimiter,
+  HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+  HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+  HOSTED_EGRESS_MAX_TIMEOUT_MS,
+  assertStaticSafeHttpsUrl,
+  sendStrictPublicHttpsRequest,
+} from "./safe-https.mjs";
 
 export const MCP_SUB_META_PREFIX = "mcp_sub:";
 export const DEFAULT_SUBSCRIPTION_TTL_MS = 24 * 3600 * 1000;
@@ -168,6 +176,8 @@ function computeRefreshBeforeIso(now, expiresAt) {
 
 function classifyOutboundError(err) {
   const code = String(err?.code || "").trim();
+  if (code === "hosted_outbound_disabled") return "hosted_outbound_disabled";
+  if (code === "egress_concurrency_limited") return "egress_concurrency_limited";
   if (code === "CANCELLED_BY_CALLER" || err?.cancelledByCaller) return "cancelled";
   if (code === "invalid_proxy_config") return "invalid_proxy_config";
   if (code === "response_body_too_large") return "response_body_too_large";
@@ -207,8 +217,15 @@ export class McpEventService {
     serverSecret = "",
     hubUrlResolver = null,
     envResolver = () => process.env,
+    hosted = false,
+    outboundEnabled = undefined,
+    egress = null,
     httpSender = null,
     lookupFn = null,
+    requestFn = null,
+    limiter = null,
+    maxConcurrent = null,
+    maxQueued = null,
     allowLoopback = false,
     tlsOptions = null,
     now = () => Date.now(),
@@ -224,6 +241,12 @@ export class McpEventService {
     logger = console,
   } = {}) {
     this.store = store;
+    this.hosted = Boolean(hosted);
+    const egressCfg = egress && typeof egress === "object" ? egress : {};
+    this._outboundDisabled = Boolean(
+      this.hosted &&
+      (outboundEnabled === false || egressCfg.outboundEnabled === false || egressCfg.disabled === true)
+    );
     const effectiveSecret =
       serverSecret && (typeof serverSecret === "string" ? serverSecret.length > 0 : serverSecret.byteLength > 0)
         ? serverSecret
@@ -235,16 +258,40 @@ export class McpEventService {
     this._idKey = derivePurposeKey(effectiveSecret, "ah-mcp-events-subid-v1");
     this.hubUrlResolver = hubUrlResolver;
     this.envResolver = typeof envResolver === "function" ? envResolver : () => process.env;
-    this._httpSender = typeof httpSender === "function" ? httpSender : sendStrictPublicHttpsRequest;
-    this._lookupFn = lookupFn;
-    this._allowLoopback = Boolean(allowLoopback);
+    this._lookupFn = this._outboundDisabled
+      ? null
+      : (typeof lookupFn === "function" ? lookupFn : (typeof egressCfg.lookupFn === "function" ? egressCfg.lookupFn : null));
+    this._requestFn = this._outboundDisabled
+      ? null
+      : (typeof requestFn === "function" ? requestFn : (typeof egressCfg.requestFn === "function" ? egressCfg.requestFn : null));
+    this._httpSender = this._outboundDisabled
+      ? createDisabledHostedOutboundSender("mcp_events")
+      : typeof httpSender === "function"
+        ? httpSender
+        : typeof egressCfg.httpSender === "function"
+          ? egressCfg.httpSender
+          : sendStrictPublicHttpsRequest;
+    this._limiter = this.hosted
+      ? limiter instanceof EgressConcurrencyLimiter
+        ? limiter
+        : egressCfg.limiter instanceof EgressConcurrencyLimiter
+          ? egressCfg.limiter
+          : new EgressConcurrencyLimiter({
+              maxConcurrent: maxConcurrent ?? egressCfg.maxConcurrent ?? HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+              maxQueued: maxQueued ?? egressCfg.maxQueued ?? HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+              hosted: true,
+            })
+      : null;
+    this._allowLoopback = this.hosted ? false : Boolean(allowLoopback);
     this._tlsOptions = tlsOptions;
     this._now = typeof now === "function" ? now : () => Date.now();
     this.coalesceMs = Math.max(0, Number(coalesceMs ?? DEFAULT_COALESCE_MS));
     this.postReceiptRecheckMs = Math.max(0, Number(postReceiptRecheckMs ?? DEFAULT_POST_RECEIPT_RECHECK_MS));
     this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs.map((n) => Math.max(0, Number(n) || 0)) : [...DEFAULT_RETRY_DELAYS_MS];
-    this.challengeTimeoutMs = Math.max(100, Number(challengeTimeoutMs || DEFAULT_CHALLENGE_TIMEOUT_MS));
-    this.deliveryTimeoutMs = Math.max(100, Number(deliveryTimeoutMs || DEFAULT_DELIVERY_TIMEOUT_MS));
+    const rawChallengeTimeout = Math.max(100, Number(egressCfg.timeoutMs ?? challengeTimeoutMs ?? DEFAULT_CHALLENGE_TIMEOUT_MS));
+    const rawDeliveryTimeout = Math.max(100, Number(egressCfg.timeoutMs ?? deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS));
+    this.challengeTimeoutMs = this.hosted ? Math.min(rawChallengeTimeout, HOSTED_EGRESS_MAX_TIMEOUT_MS) : rawChallengeTimeout;
+    this.deliveryTimeoutMs = this.hosted ? Math.min(rawDeliveryTimeout, HOSTED_EGRESS_MAX_TIMEOUT_MS) : rawDeliveryTimeout;
     this.secretRotationGraceMs = Math.max(0, Number(secretRotationGraceMs ?? DEFAULT_SECRET_ROTATION_GRACE_MS));
     this.challengeCacheTtlMs = Math.max(0, Number(challengeCacheTtlMs ?? DEFAULT_CHALLENGE_CACHE_TTL_MS));
     this.realtimeAttributionWindowMs = Math.max(1000, Number(realtimeAttributionWindowMs || REALTIME_ATTRIBUTION_WINDOW_MS));
@@ -663,7 +710,7 @@ export class McpEventService {
 
   // 启动完成后对有积压待领任务的活跃订阅安排一次合并检查
   reconcileOnStartup() {
-    if (this._stopped) return;
+    if (this._stopped || this._outboundDisabled) return;
     const now = this.now();
     for (const sub of [...this._subsById.values()]) {
       if (Number(sub.expires_at || 0) <= now) continue;
@@ -744,6 +791,9 @@ export class McpEventService {
     isStillValid = null,
     bypassCache = false,
   }) {
+    if (this._outboundDisabled) {
+      return { ok: false, disabled: true, reason: "hosted_outbound_disabled" };
+    }
     const now = this.now();
     this._pruneChallengeCache(now);
     // 缓存键绑定订阅 ID 与当前 Hub 公网源：不同事件拥有不同 X-MCP-Subscription-Id，域名变化时也绝不命中旧域名的验证缓存
@@ -813,7 +863,18 @@ export class McpEventService {
           maxBodyBytes: 16 * 1024,
           discardBodyOnNon2xx: true,
           signal: ac.signal,
-          env: this.envResolver() || process.env,
+          ...(this.hosted
+            ? {
+                hosted: true,
+                outboundEnabled: !this._outboundDisabled,
+                env: {},
+                requestFn: this._requestFn,
+                limiter: this._limiter,
+              }
+            : {
+                env: this.envResolver() || process.env,
+                ...(this._requestFn ? { requestFn: this._requestFn } : {}),
+              }),
           lookupFn: this._lookupFn,
           allowLoopback: this._allowLoopback,
           tlsOptions: this._tlsOptions,
@@ -1000,6 +1061,13 @@ export class McpEventService {
         error: "leader_required",
       });
     }
+    if (this._outboundDisabled) {
+      return makeRpcError(id, -32015, "托管模式默认关闭未隔离出站（mcp_events）", {
+        status: 403,
+        error: "hosted_outbound_disabled",
+        reason: "hosted_outbound_disabled",
+      });
+    }
     const rawArgs = params.arguments;
     if (rawArgs !== undefined && rawArgs !== null) {
       if (!isPlainObject(rawArgs) || Object.keys(rawArgs).length > 0) {
@@ -1015,6 +1083,7 @@ export class McpEventService {
     let staticCheck;
     try {
       staticCheck = assertStaticSafeHttpsUrl(delivery.url, {
+        hosted: this.hosted,
         allowLoopback: this._allowLoopback,
         allowedPorts: new Set([443]),
         forbidFragment: true,
@@ -1319,6 +1388,7 @@ export class McpEventService {
     let canonicalUrl;
     try {
       canonicalUrl = assertStaticSafeHttpsUrl(delivery.url, {
+        hosted: this.hosted,
         allowLoopback: this._allowLoopback,
         allowedPorts: new Set([443]),
         forbidFragment: true,
@@ -1402,7 +1472,7 @@ export class McpEventService {
   }
 
   _scheduleCoalescedDelivery(subId, { fromRecheck = false } = {}) {
-    if (this._stopped) return;
+    if (this._stopped || this._outboundDisabled) return;
     const sub = this._subsById.get(subId);
     if (!sub) return;
     // 若当前订阅实例正有在途投递，记录脏标记待本轮结束后再合并检查，既不叠加并发也不丢新任务提醒
@@ -1438,7 +1508,7 @@ export class McpEventService {
   }
 
   _schedulePostReceiptRecheck(agentId) {
-    if (this._stopped || !agentId) return;
+    if (this._stopped || this._outboundDisabled || !agentId) return;
     const subIds = this._subIdsByActor.get(agentId);
     if (!subIds || subIds.size === 0) return;
     if (!this._hasClaimableTask(agentId)) return;
@@ -1525,6 +1595,9 @@ export class McpEventService {
     { attempt = 0, existingEventId = "", existingBody = "", fromRecheck = false, expectedInstanceId = "" } = {}
   ) {
     if (this._stopped) return { ok: false, skipped: true, reason: "stopped" };
+    if (this._outboundDisabled) {
+      return { ok: false, skipped: true, disabled: true, reason: "hosted_outbound_disabled" };
+    }
     const now = this.now();
     // 规则 2：每次投递及重试前都从权威数据库重检订阅、实例、有效期、授权与待办
     const sub = this._readSubFromDb(subId);
@@ -1660,7 +1733,18 @@ export class McpEventService {
         maxBodyBytes: 16 * 1024,
         ignoreBody: true,
         signal: ac.signal,
-        env: this.envResolver() || process.env,
+        ...(this.hosted
+          ? {
+              hosted: true,
+              outboundEnabled: !this._outboundDisabled,
+              env: {},
+              requestFn: this._requestFn,
+              limiter: this._limiter,
+            }
+          : {
+              env: this.envResolver() || process.env,
+              ...(this._requestFn ? { requestFn: this._requestFn } : {}),
+            }),
         lookupFn: this._lookupFn,
         allowLoopback: this._allowLoopback,
         tlsOptions: this._tlsOptions,
@@ -1829,7 +1913,7 @@ export class McpEventService {
   }
 
   _scheduleRetry(subId, { attempt, existingEventId, existingBody, fromRecheck, expectedInstanceId = "" }) {
-    if (this._stopped) return;
+    if (this._stopped || this._outboundDisabled) return;
     if (expectedInstanceId && this._subsById.get(subId)?.instance_id !== expectedInstanceId) return;
     const delayMs = this.retryDelaysMs[attempt - 1] ?? 5_000;
     const prevTimer = this._retryTimers.get(subId);
@@ -2190,6 +2274,9 @@ export class McpEventService {
       }
       return { status: "revoked", reachable: false, error: "OAuth 授权或角色权限已失效" };
     }
+    if (this._outboundDisabled) {
+      return { status: "paused", reachable: false, error: "托管模式已关闭出站事件回调" };
+    }
     if (this._isHubOriginMismatched(sub)) {
       const curOrigin = this._currentHubOrigin();
       return {
@@ -2235,6 +2322,7 @@ export class McpEventService {
   // 供 LongPollBroker.isAgentReachable 调用（同步零网络、强授权复验）。
   // 仅 inbox.task_ready 可达时代表可即时唤醒接单；仅订阅 leader.updates_ready 不计入接单可达性。
   isAgentEventReachable(agentOrId, now = this.now()) {
+    if (this._outboundDisabled) return false;
     const aid = typeof agentOrId === "string" ? agentOrId : agentOrId?.id;
     if (!aid) return false;
     const subIds = this._subIdsByActor.get(aid);

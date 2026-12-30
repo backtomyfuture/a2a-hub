@@ -6,7 +6,7 @@ import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
 import { deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
-import { getDeviceById, registerUiModule, setState, store } from "../state.js";
+import { getDeviceById, isHostedMode, registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 function settingsErrorText(code) {
@@ -295,9 +295,10 @@ export function renderDeviceDrawer(root, refreshFn) {
   }
 
   const en = isEn();
+  const hosted = isHostedMode();
   const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
-  const remoteEnabled = cap.remote_settings_enabled === true;
-  const canSubmitRemote = Boolean(dev.online && remoteEnabled);
+  const remoteEnabled = !hosted && cap.remote_settings_enabled === true;
+  const canSubmitRemote = Boolean(!hosted && dev.online && remoteEnabled);
   const imCfg = cap.imessage_config && typeof cap.imessage_config === "object" ? cap.imessage_config : null;
   const isMac = isMacDevice(dev);
   const imEnabled = Boolean(imCfg ? imCfg.enabled : cap.imessage_wake_enabled);
@@ -345,8 +346,16 @@ export function renderDeviceDrawer(root, refreshFn) {
         }
 
         ${
-          !remoteEnabled
-            ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-remote-settings-gate>
+          hosted
+            ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-hosted-device-policy-notice>
+                <div style="font-weight:600;margin-bottom:4px">${tr("托管模式本地授权边界", "Hosted Mode Local Authorization Boundary")}</div>
+                <div class="muted">${tr(
+                  "云端仅显示状态与脱敏诊断，不能远程开启本机工具、修改远程设置或拉取过程摘录。请在对应电脑本地管理授权与停用，或在此移除/暂停该电脑以撤销接入。",
+                  "The hosted hub only shows status and redacted diagnostics. It cannot remotely enable local tools, edit device settings, or pull execution excerpts. Manage authorizations locally on that computer, or pause/remove this device here to revoke access."
+                )}</div>
+              </div>`
+            : !remoteEnabled
+              ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-remote-settings-gate>
                 <div style="font-weight:600;margin-bottom:4px">${tr("远程设备设置当前未开启", "Remote device settings are disabled")}</div>
                 <div class="muted">
                   ${
@@ -356,10 +365,13 @@ export function renderDeviceDrawer(root, refreshFn) {
                   }
                 </div>
               </div>`
-            : ""
+              : ""
         }
 
-        <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-imessage-settings-section>
+        ${
+          hosted
+            ? ""
+            : `<section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-imessage-settings-section>
           <div class="row-between">
             <h3 style="margin:0;font-size:14px">${tr("iMessage 提醒设置", "iMessage Wake Alerts")}</h3>
             <span class="pill ${imEnabled ? "pill-success" : ""}">${imEnabled ? tr("已开启", "Enabled") : tr("未开启", "Disabled")}</span>
@@ -399,12 +411,13 @@ export function renderDeviceDrawer(root, refreshFn) {
                 </form>
               `
           }
-        </section>
+        </section>`
+        }
 
         <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-device-workers-section>
           <div class="row-between">
             <h3 style="margin:0;font-size:14px">${en ? `Local Workers (${devWorkers.length})` : `本机 Worker 启停 (${devWorkers.length})`}</h3>
-            <span class="muted" style="font-size:11px">${tr("仅控制已配置 Worker 开关", "Toggle configured workers only")}</span>
+            <span class="muted" style="font-size:11px">${hosted ? tr("仅限在该电脑本地授权启停", "Authorized locally on that computer") : tr("仅控制已配置 Worker 开关", "Toggle configured workers only")}</span>
           </div>
           ${
             devWorkers.length
@@ -418,7 +431,10 @@ export function renderDeviceDrawer(root, refreshFn) {
                           <div class="truncate" style="font-weight:550;font-size:13px">${escapeHtml(w.name || w.worker_key || w.id)}</div>
                           <div class="muted mono" style="font-size:11px">${escapeHtml(w.worker_key || w.id)} · ${w.enabled !== false ? tr("已启用", "Enabled") : tr("已停用", "Disabled")}</div>
                         </div>
-                        <button
+                        ${
+                          hosted
+                            ? `<span class="pill">${tr("仅本机管理", "Local only")}</span>`
+                            : `<button
                           type="button"
                           class="btn btn-sm ${w.enabled !== false ? "btn-secondary" : "btn-primary"}"
                           data-device-worker-toggle="${escapeHtml(w.worker_key || "")}"
@@ -426,10 +442,11 @@ export function renderDeviceDrawer(root, refreshFn) {
                           ${canSubmitRemote && w.worker_key ? "" : "disabled"}
                         >
                           ${w.enabled !== false ? tr("停用", "Disable") : tr("启用", "Enable")}
-                        </button>
+                        </button>`
+                        }
                       </div>
-                      ${supportsTranscriptDeviceWorker(w, cap) ? renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
-                      ${isTemplateUpgradeLocalOnlyWorker(w) ? renderLocalTemplateUpgradeNotice(w) : ""}
+                      ${!hosted && supportsTranscriptDeviceWorker(w, cap) ? renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
+                      ${!hosted && isTemplateUpgradeLocalOnlyWorker(w) ? renderLocalTemplateUpgradeNotice(w) : ""}
                     </div>
                   `
                     )

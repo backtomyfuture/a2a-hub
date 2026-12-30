@@ -293,6 +293,23 @@ export function applyStaticShellTranslations(doc = typeof document !== "undefine
 const ERROR_CODE_EN = {
   unauthorized: "Not signed in or invalid access token.",
   invalid_credentials: "Incorrect owner access token.",
+  invalid_csrf: "Security token expired or invalid. Refresh the page and try again.",
+  invalid_origin: "Request origin mismatch. Refresh the page and try again.",
+  tenant_unavailable: "This hosted hub is currently unavailable.",
+  devices_disabled: "Computer pairing is currently disabled on this hosted hub.",
+  unsupported_pair_platform: "Only Muse supports CLI pairing here; use MCP OAuth for other assistants.",
+  invalid_pair_code: "Invalid pairing code format (expected 8 characters like ABCD-EFGH).",
+  pair_not_found: "Pairing code not found on this hub.",
+  pair_expired: "This pairing code has expired. Start pairing again on the machine.",
+  pair_canceled: "This pairing request was canceled.",
+  pair_already_processed: "This pairing request has already been processed.",
+  pair_already_exchanged: "This pairing code has already been redeemed.",
+  pair_mismatch: "Pairing details do not match. Refresh and verify again.",
+  role_change_forbidden: "Pairing cannot change the role of an existing agent.",
+  invalid_pair_secret: "Machine pairing secret verification failed.",
+  rate_limited: "Too many requests. Please wait a moment and try again.",
+  too_many_pending_pairs: "Too many pending pairing requests. Complete or wait for existing ones to expire.",
+  oauth_only_agent: "This agent uses MCP OAuth and does not support static tokens or CLI pairing.",
   owner_only: "Owner permission required.",
   owner_or_leader_required: "Owner or leader permission required.",
   forbidden: "You do not have permission for this action.",
@@ -582,6 +599,9 @@ export function localizeHubSystemText(raw) {
   if (m) return `Params: ${m[1]}`;
 
   if (trimmed === "机主拒绝审批") return "Owner denied approval";
+  if (trimmed === "执行失败（上游未返回具体错误详情）") {
+    return "Execution failed (no specific details returned upstream)";
+  }
   m = /^飞书审批（([^）]+)）$/.exec(trimmed);
   if (m) return `Feishu approval (${m[1]})`;
   if (trimmed === "超时自动拒绝" || trimmed === "审批超时自动拒绝") {
@@ -764,6 +784,7 @@ export function localizeHubSystemText(raw) {
 }
 
 const KNOWN_STEP_NAMES_WEB_EN = {
+  连接测试: "Connection test",
   执行任务: "Run task",
   多方并行执行: "Parallel execution",
   收尾汇总: "Final summary",

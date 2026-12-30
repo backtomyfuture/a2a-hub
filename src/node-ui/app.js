@@ -24,9 +24,12 @@ function applyStaticTexts() {
   if (subtitle) {
     const s = bootState.session;
     if (s && s.config_dir) {
+      const modeLabel = s.hosted
+        ? (en ? "hosted-restricted" : "托管受限模式")
+        : (s.mode || "device");
       subtitle.textContent = en
-        ? `Mode: ${s.mode || "device"} · Config dir: ${s.config_dir} · Loopback only`
-        : `模式: ${s.mode || "device"} · 配置目录: ${s.config_dir} · 仅本机回环`;
+        ? `Mode: ${modeLabel} · Config dir: ${s.config_dir} · Loopback only`
+        : `模式: ${modeLabel} · 配置目录: ${s.config_dir} · 仅本机回环`;
     } else {
       subtitle.textContent = tr(
         "仅限本机回环访问 · 覆盖连接、体检/日志、本机 Workers 与 T3/Mac 授权",

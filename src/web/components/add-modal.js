@@ -1,6 +1,14 @@
 import { api } from "../api.js";
+import {
+  bindInlinePairVerifyBox,
+  buildHostedDevicePairCommandsWeb,
+  buildHostedMuseJoinCommand,
+  buildHostedMusePrompt,
+  renderInlinePairVerifyBox,
+  resolveHostedHubUrl,
+} from "../hosted-pair.js";
 import { isEn, tr } from "../i18n.js";
-import { registerUiModule, setState, store } from "../state.js";
+import { isHostedDevicesEnabled, isHostedMode, registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
@@ -10,12 +18,20 @@ const isMcpEventsPreferredTpl = (tpl) => MCP_EVENTS_TEMPLATE_IDS.has(String(tpl?
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
+let hostedMuseNodeId = "muse";
+let hostedMuseRole = "leader";
+let hostedDeviceId = "";
+let hostedDevicePlat = "unix";
 let createdResult = null;
 
 export function resetAddModalState(defaultTab = "agent") {
   modalTab = defaultTab;
   selectedTemplateId = "generic";
   selectedJoinPlatform = "unix";
+  hostedMuseNodeId = "muse";
+  hostedMuseRole = "leader";
+  hostedDeviceId = "";
+  hostedDevicePlat = "unix";
   createdResult = null;
 }
 
@@ -82,33 +98,80 @@ export function renderAddModal(root, refreshFn) {
     return;
   }
 
-  const templates = store.templates?.length ? store.templates : getFallbackTemplates();
-  const activeTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
+  const hosted = isHostedMode();
+  const devicesAllowed = isHostedDevicesEnabled();
+  if (hosted && modalTab === "device" && !devicesAllowed) {
+    modalTab = "muse";
+  }
+  if (!hosted && modalTab === "muse") {
+    modalTab = "agent";
+  }
 
-  root.innerHTML = `
-    <div class="modal-backdrop" data-modal-backdrop>
-      <div class="modal-card">
-        <div class="row-between" style="margin-bottom:14px">
-          <h2 style="margin:0;font-size:18px">${tr("添加新 Agent 或电脑", "Add Agent or Device")}</h2>
-          <button class="btn btn-ghost btn-sm" id="add-modal-close">${tr("关闭", "Close")}</button>
-        </div>
+  const rawTemplates = store.templates?.length ? store.templates : getFallbackTemplates();
+  // 托管模式下「连接其他助手」仅开放 OAuth MCP 模板，关闭绕开配对取得长期静态令牌的旧 HTTP 路径。
+  const templates = hosted
+    ? rawTemplates.filter((t) => t && t.connect_mode === "mcp")
+    : rawTemplates;
+  const effectiveTemplates = templates.length ? templates : getFallbackTemplates().filter((t) => t.connect_mode === "mcp");
+  const activeTpl = effectiveTemplates.find((t) => t.id === selectedTemplateId) || effectiveTemplates[0];
+  if (activeTpl && activeTpl.id !== selectedTemplateId) {
+    selectedTemplateId = activeTpl.id;
+  }
 
-        <div class="filter-bar" style="margin-bottom:16px">
+  const modalTitle = hosted
+    ? devicesAllowed
+      ? tr("连接 Muse、其他助手或电脑", "Connect Muse, Other Agents, or a Computer")
+      : tr("连接 Muse 或其他助手", "Connect Muse or Another Agent")
+    : tr("添加新 Agent 或电脑", "Add Agent or Device");
+
+  const tabsHtml = hosted
+    ? `
+          <button class="filter-chip ${modalTab === "muse" ? "active" : ""}" data-add-tab="muse">
+            ${tr("连接 Muse（总管 · 免口令配对）", "Connect Muse (Leader · Pairing)")}
+          </button>
+          <button class="filter-chip ${modalTab === "agent" ? "active" : ""}" data-add-tab="agent">
+            ${tr("连接其他助手（MCP OAuth）", "Connect Other Agents (MCP OAuth)")}
+          </button>
+          ${
+            devicesAllowed
+              ? `<button class="filter-chip ${modalTab === "device" ? "active" : ""}" data-add-tab="device">
+                  ${tr("连接一台电脑（受控配对）", "Connect a Computer (Pairing)")}
+                </button>`
+              : ""
+          }
+      `
+    : `
           <button class="filter-chip ${modalTab === "agent" ? "active" : ""}" data-add-tab="agent">
             ${tr("接入独立 Agent（云端助手 / 机器人）", "Connect Standalone Agent (Cloud / Bot)")}
           </button>
           <button class="filter-chip ${modalTab === "device" ? "active" : ""}" data-add-tab="device">
             ${tr("连接一台电脑（自动发现本机 AI 工具）", "Connect a Computer (Auto-discover Local AI Tools)")}
           </button>
+      `;
+
+  const bodyHtml = createdResult
+    ? renderResultStep(createdResult)
+    : hosted && modalTab === "muse"
+      ? renderHostedMusePairPanel()
+      : hosted && modalTab === "device"
+        ? renderHostedDevicePairPanel()
+        : modalTab === "agent"
+          ? renderAgentForm(effectiveTemplates, activeTpl, { hosted })
+          : renderDeviceForm();
+
+  root.innerHTML = `
+    <div class="modal-backdrop" data-modal-backdrop>
+      <div class="modal-card">
+        <div class="row-between" style="margin-bottom:14px">
+          <h2 style="margin:0;font-size:18px">${modalTitle}</h2>
+          <button class="btn btn-ghost btn-sm" id="add-modal-close">${tr("关闭", "Close")}</button>
         </div>
 
-        ${
-          createdResult
-            ? renderResultStep(createdResult)
-            : modalTab === "agent"
-              ? renderAgentForm(templates, activeTpl)
-              : renderDeviceForm()
-        }
+        <div class="filter-bar" style="margin-bottom:16px">
+          ${tabsHtml}
+        </div>
+
+        ${bodyHtml}
       </div>
     </div>
   `;
@@ -125,6 +188,67 @@ export function renderAddModal(root, refreshFn) {
       renderAddModal(root, refreshFn);
     });
   });
+
+  if (hosted && !createdResult && modalTab === "muse") {
+    const hubUrl = resolveHostedHubUrl(store.state);
+    const nodeInput = root.querySelector("#hosted-muse-node");
+    const roleSelect = root.querySelector("#hosted-muse-role");
+    const cmdBox = root.querySelector("#hosted-muse-cmd-box");
+    const promptBox = root.querySelector("#hosted-muse-prompt-box");
+    const syncMusePreview = () => {
+      hostedMuseNodeId = String(nodeInput?.value || "muse").trim() || "muse";
+      hostedMuseRole = roleSelect?.value === "worker" ? "worker" : "leader";
+      if (cmdBox) cmdBox.textContent = buildHostedMuseJoinCommand({ hubUrl, nodeId: hostedMuseNodeId, role: hostedMuseRole });
+      if (promptBox) promptBox.textContent = buildHostedMusePrompt({ hubUrl, nodeId: hostedMuseNodeId, role: hostedMuseRole });
+    };
+    nodeInput?.addEventListener("input", syncMusePreview);
+    roleSelect?.addEventListener("change", syncMusePreview);
+    root.querySelector("#btn-copy-hosted-muse-cmd")?.addEventListener("click", () => {
+      copyText(
+        buildHostedMuseJoinCommand({ hubUrl, nodeId: hostedMuseNodeId, role: hostedMuseRole }),
+        tr("已复制配对命令", "Pairing command copied")
+      );
+    });
+    root.querySelector("#btn-copy-hosted-muse-prompt")?.addEventListener("click", () => {
+      copyText(
+        buildHostedMusePrompt({ hubUrl, nodeId: hostedMuseNodeId, role: hostedMuseRole }),
+        tr("已复制给 Muse 的无口令接入指令", "Secret-free Muse prompt copied")
+      );
+    });
+    bindInlinePairVerifyBox(root, {
+      prefix: "add-muse-pair",
+      onConfirmed: () => void refreshFn?.(),
+    });
+    return;
+  }
+
+  if (hosted && !createdResult && modalTab === "device") {
+    const hubUrl = resolveHostedHubUrl(store.state);
+    const devInput = root.querySelector("#hosted-device-id");
+    const boxEl = root.querySelector("#hosted-device-cmd-box");
+    const getCmdText = () => {
+      const cmds = buildHostedDevicePairCommandsWeb({ hubUrl, deviceId: hostedDeviceId });
+      return cmds[hostedDevicePlat] || cmds.cli;
+    };
+    devInput?.addEventListener("input", () => {
+      hostedDeviceId = String(devInput.value || "").trim();
+      if (boxEl) boxEl.textContent = getCmdText();
+    });
+    root.querySelectorAll("[data-hosted-dev-plat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hostedDevicePlat = btn.getAttribute("data-hosted-dev-plat") || "unix";
+        renderAddModal(root, refreshFn);
+      });
+    });
+    root.querySelector("#btn-copy-hosted-device-cmd")?.addEventListener("click", () => {
+      copyText(getCmdText(), tr("已复制到剪贴板", "Copied to clipboard"));
+    });
+    bindInlinePairVerifyBox(root, {
+      prefix: "add-device-pair",
+      onConfirmed: () => void refreshFn?.(),
+    });
+    return;
+  }
 
   if (createdResult) {
     root.querySelectorAll("[data-join-plat]").forEach((btn) => {
@@ -425,7 +549,102 @@ export function renderAddModal(root, refreshFn) {
   });
 }
 
-function renderAgentForm(templates, activeTpl) {
+function renderHostedMusePairPanel() {
+  const hubUrl = resolveHostedHubUrl(store.state);
+  const cmd = buildHostedMuseJoinCommand({ hubUrl, nodeId: hostedMuseNodeId, role: hostedMuseRole });
+  const prompt = buildHostedMusePrompt({ hubUrl, nodeId: hostedMuseNodeId, role: hostedMuseRole });
+  return `
+    <div class="stack-md" data-hosted-muse-panel="1">
+      <div class="card" style="background:var(--bg);padding:12px">
+        <div style="font-weight:600;margin-bottom:4px">${tr("无长期口令配对 Muse VM", "Secret-Free Pairing for Muse VM")}</div>
+        <div class="muted" style="font-size:12px">${tr(
+          "不需要在聊天或命令行中粘贴任何长期令牌。让 Muse 发起配对后，你在下方核对 8 位短码并确认，Muse 即可单次兑换并加密落盘。",
+          "No static long-term token is ever pasted in chat or commands. Have Muse start pairing, verify the 8-character code below, and Muse will redeem credentials once directly into 0600 storage."
+        )}</div>
+      </div>
+
+      <div class="dispatch-grid-2">
+        <label class="field">
+          <span>${tr("节点代号（默认 muse）", "Node ID (default: muse)")}</span>
+          <input type="text" id="hosted-muse-node" value="${escapeHtml(hostedMuseNodeId)}" placeholder="muse" />
+        </label>
+        <label class="field">
+          <span>${tr("角色分工", "Role")}</span>
+          <select id="hosted-muse-role">
+            <option value="leader" ${hostedMuseRole === "leader" ? "selected" : ""}>${tr("总管 Agent（Leader · 推荐）", "Leader Agent (Recommended)")}</option>
+            <option value="worker" ${hostedMuseRole === "worker" ? "selected" : ""}>${tr("执行 Agent（Worker）", "Worker Agent")}</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="field">
+        <div class="row-between" style="gap:8px">
+          <span>${tr("步骤 1：在 Muse VM 运行配对命令（或把下方完整指令发给 Muse）", "Step 1: Run this command in Muse VM (or send the full prompt below)")}</span>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-hosted-muse-cmd">${tr("复制命令", "Copy command")}</button>
+        </div>
+        <div class="code-box" id="hosted-muse-cmd-box">${escapeHtml(cmd)}</div>
+      </div>
+
+      <div class="field">
+        <div class="row-between" style="gap:8px">
+          <span>${tr("发给 Muse 的完整无口令接入指令（含自愈保活）", "Full Secret-Free Setup Prompt for Muse (includes self-healing keepalive)")}</span>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-copy-hosted-muse-prompt">${tr("复制完整指令", "Copy full prompt")}</button>
+        </div>
+        <div class="code-box" id="hosted-muse-prompt-box" style="max-height:180px">${escapeHtml(prompt)}</div>
+      </div>
+
+      ${renderInlinePairVerifyBox({ prefix: "add-muse-pair", expectedKind: "agent" })}
+    </div>
+  `;
+}
+
+function renderHostedDevicePairPanel() {
+  const hubUrl = resolveHostedHubUrl(store.state);
+  const cmds = buildHostedDevicePairCommandsWeb({ hubUrl, deviceId: hostedDeviceId });
+  const plats = [
+    { id: "unix", label: tr("Mac / Linux", "Mac / Linux") },
+    { id: "windows", label: "Windows PowerShell" },
+    { id: "cli", label: tr("已有 ah CLI", "ah CLI") },
+    { id: "assistant", label: tr("复制给本机助手", "Copy for Local Assistant") },
+  ];
+  const activeText = cmds[hostedDevicePlat] || cmds.cli;
+  return `
+    <div class="stack-md" data-hosted-device-panel="1">
+      <div class="card" style="background:var(--bg);padding:12px">
+        <div style="font-weight:600;margin-bottom:4px">${tr("受控电脑无长期口令配对", "Controlled Computer Pairing (Secret-Free)")}</div>
+        <div class="muted" style="font-size:12px">${tr(
+          "网页核对设备、电脑本地确认授权，可在两端随时撤销。配对后默认不自动启用本机 AI 工具，也不开放脚本或远程配置。",
+          "Verify the computer in your browser and authorize local tools on that machine. You can revoke access from either side. Local tools remain disabled by default after pairing."
+        )}</div>
+      </div>
+
+      <label class="field">
+        <span>${tr("电脑代号（可选，留空默认主机名）", "Device ID (optional; defaults to hostname)")}</span>
+        <input type="text" id="hosted-device-id" value="${escapeHtml(hostedDeviceId)}" placeholder="${escapeHtml(tr("例如 mac-mini", "e.g. mac-mini"))}" />
+      </label>
+
+      <div class="filter-bar">
+        ${plats
+          .map(
+            (p) => `<button type="button" class="filter-chip ${hostedDevicePlat === p.id ? "active" : ""}" data-hosted-dev-plat="${p.id}">${escapeHtml(p.label)}</button>`
+          )
+          .join("")}
+      </div>
+
+      <div class="field">
+        <div class="row-between" style="gap:8px">
+          <span>${hostedDevicePlat === "assistant" ? tr("步骤 1：把下面引导发给这台电脑上的 AI 助手", "Step 1: Send this guide to the AI assistant on that computer") : tr("步骤 1：在目标电脑终端运行配对命令", "Step 1: Run this pairing command on the target computer")}</span>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-copy-hosted-device-cmd">${tr("复制", "Copy")}</button>
+        </div>
+        <div class="code-box" id="hosted-device-cmd-box">${escapeHtml(activeText)}</div>
+      </div>
+
+      ${renderInlinePairVerifyBox({ prefix: "add-device-pair", expectedKind: "device" })}
+    </div>
+  `;
+}
+
+function renderAgentForm(templates, activeTpl, { hosted = false } = {}) {
   const roleTxt = activeTpl.role === "leader" ? tr("总管 Agent", "Leader Agent") : tr("执行 Agent", "Worker Agent");
   const isEvTpl = isMcpEventsPreferredTpl(activeTpl);
   const transTxt = isEvTpl
@@ -494,7 +713,7 @@ function renderAgentForm(templates, activeTpl) {
             <select name="transport">
               <option value="mcp_events" ${isEvTpl ? "selected" : ""}>${tr("MCP Events 实时事件（客户端自动订阅 · 推荐）", "MCP Events (client auto-subscribes · Recommended)")}</option>
               <option value="poll" ${!isEvTpl && activeTpl.transport === "poll" ? "selected" : ""}>${tr("定时检查", "Scheduled polling")}</option>
-              <option value="wake_imessage">${tr("Mac 信息提醒（iMessage 唤醒）", "Mac iMessage wake alert")}</option>
+              ${hosted ? "" : `<option value="wake_imessage">${tr("Mac 信息提醒（iMessage 唤醒）", "Mac iMessage wake alert")}</option>`}
               <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>${tr("自定义 Webhook 网址提醒", "Custom Webhook URL alert")}</option>
               <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>${tr("实时保持在线", "Stay connected (long-poll)")}</option>
             </select>

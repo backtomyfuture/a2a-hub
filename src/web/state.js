@@ -37,7 +37,7 @@ export function clearPendingModalResets() {
 }
 
 export const store = {
-  session: { authenticated: false, auth_required: false },
+  session: { authenticated: false, auth_required: false, hosted: false, csrf_token: "", devices_enabled: false },
   state: null,
   templates: [],
   workerPresets: [],
@@ -95,4 +95,21 @@ export function getAgentById(id) {
 
 export function getDeviceById(id) {
   return (store.state?.devices || []).find((d) => d.id === id) || null;
+}
+
+export function isHostedMode(session = store.session) {
+  return Boolean(session?.hosted === true);
+}
+
+export function isHostedDevicesEnabled(session = store.session, state = store.state) {
+  if (!isHostedMode(session)) return true;
+  return Boolean(
+    session?.devices_enabled === true ||
+    session?.features?.devices === true ||
+    state?.hosted_devices_enabled === true
+  );
+}
+
+export function getCsrfToken(session = store.session) {
+  return String(session?.csrf_token || session?.csrfToken || "").trim();
 }

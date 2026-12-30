@@ -23,6 +23,15 @@ import {
   saveWorkersJson,
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
+import {
+  assertNotSelfHostedConfigDir,
+  buildHostedDiscoveredWorkers,
+  clearHostedSessionsDir,
+  deriveHostedDeviceConfigDir,
+  initHostedDevicePolicy,
+  loadHostedPolicy,
+  normalizeHostedHubUrl,
+} from "../core/hosted-device-policy.mjs";
 import { normalizeImessageWakeTargetsInput, patchNodeAppEnv } from "../core/node-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -211,18 +220,140 @@ export async function runDeviceJoin({
   joinUrl,
   deviceId = "",
   token = "",
+  hosted = false,
   force = false,
   skipSkill = false,
   maxConcurrent = undefined,
   env = process.env,
   locale = "",
+  homeDir = os.homedir(),
+  platform = process.platform,
+  fsImpl = fs,
+  discoverWorkersFn = discoverLocalWorkers,
   fetchFn = globalThis.fetch,
   io = console,
 } = {}) {
-  fs.mkdirSync(configDir, { recursive: true });
   const normExplicitLocale = normalizeLocale(locale);
+  const parsed = parseJoinHubUrl(joinUrl, { locale: normExplicitLocale || resolveCliLocale({ env }) });
+  const isHosted = Boolean(hosted);
+
+  if (isHosted) {
+    const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
+    const en = isEnLocale(effectiveLocale);
+    if (parsed.token) {
+      const err = new Error(
+        en
+          ? "Hosted mode forbids embedding long-lived tokens in the Hub URL; use pairing exchange instead"
+          : "托管受限模式禁止在 Hub 地址中嵌入长期凭据，请使用配对协议兑换本机凭据"
+      );
+      err.code = "hosted_url_token_forbidden";
+      throw err;
+    }
+
+    const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
+    const resolvedDeviceId = sanitizeSlug(deviceId || os.hostname(), "device");
+    const targetConfigDir = configDir
+      ? path.resolve(String(configDir))
+      : deriveHostedDeviceConfigDir({ hubUrl: parsed.baseUrl, deviceId: resolvedDeviceId, homeDir, env });
+
+    // 严禁托管连接复用或覆盖任何既有自托管配置目录
+    assertNotSelfHostedConfigDir(targetConfigDir, { homeDir, fsImpl });
+    fsImpl.mkdirSync(targetConfigDir, { recursive: true, mode: 0o700 });
+
+    const prevCfg = loadConfigJson(targetConfigDir);
+    const prevPolicy = loadHostedPolicy(targetConfigDir, { fsImpl });
+    const finalDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
+    const hubChanged = Boolean(
+      prevCfg.hubUrl && normalizeHostedHubUrl(prevCfg.hubUrl) !== normalizeHostedHubUrl(parsed.baseUrl)
+    );
+    const wasRevoked = Boolean(prevPolicy?.revoked);
+    if (hubChanged || wasRevoked) {
+      clearHostedSessionsDir(targetConfigDir, { fsImpl });
+    }
+
+    const finalToken = String(token || "").trim();
+    const nextCfg = {
+      ...prevCfg,
+      mode: "device",
+      hosted: true,
+      version: DAEMON_VERSION,
+      deviceId: finalDeviceId,
+      deviceName: prevCfg.deviceName || os.hostname(),
+      hubUrl: parsed.baseUrl,
+      maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
+    };
+    delete nextCfg.hubPublicKey;
+    delete nextCfg.deviceToken;
+    saveConfigJson(targetConfigDir, nextCfg);
+
+    const envPatch = {};
+    if (finalToken) envPatch.AH_API_TOKEN = finalToken;
+    if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
+    if (Object.keys(envPatch).length) {
+      writeLockedAppEnvVars(targetConfigDir, envPatch, { fsImpl });
+    }
+
+    // 仅作本机发现清单展示：全部默认禁用、使用受限沙箱模板、绝不自动启用、绝不沿用全权限命令、不开放脚本
+    const discoveredRaw = await discoverWorkersFn({ platform, homeDir, env });
+    const { workers, discoveredTools } = buildHostedDiscoveredWorkers(discoveredRaw);
+    saveWorkersJson(targetConfigDir, workers);
+
+    const policy = initHostedDevicePolicy(targetConfigDir, {
+      hubUrl: parsed.baseUrl,
+      deviceId: finalDeviceId,
+      discoveredTools,
+      resetPermissions: true,
+      rotateSecret: hubChanged || wasRevoked,
+      fsImpl,
+    });
+
+    const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
+    const sandboxReadyTools = discoveredTools.filter((t) => t.sandbox_supported).map((t) => t.key);
+    const unsupportedTools = discoveredTools.filter((t) => !t.sandbox_supported).map((t) => t.key);
+
+    if (en) {
+      io.log(`✓ Configured hosted restricted device connection: ${parsed.baseUrl}`);
+      io.log(`  Config dir (isolated): ${targetConfigDir}`);
+      io.log(`  Local device ID: ${finalDeviceId}`);
+      io.log("  Permissions: empty by default (0 enabled workers, 0 authorized directories; remote settings & transcripts locked off)");
+      io.log(
+        `  Locally discovered tools (all disabled): ${
+          discoveredTools.length
+            ? `sandbox-capable [${sandboxReadyTools.join(", ") || "none"}], unsupported/disabled [${unsupportedTools.join(", ") || "none"}]`
+            : "none"
+        }`
+      );
+      io.log("  Next step: run `ah ui` on this computer to explicitly authorize isolated directories and sandboxed tools.");
+      if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
+    } else {
+      io.log(`✓ 已配置托管受限模式电脑接入: ${parsed.baseUrl}`);
+      io.log(`  独立配置目录: ${targetConfigDir}`);
+      io.log(`  本机设备 ID: ${finalDeviceId}`);
+      io.log("  初始权限: 空权限起步（已启用 Worker 0 个、已授权目录 0 个；已锁定禁止远程设置与过程摘录）");
+      io.log(
+        `  本机发现工具（均默认关闭）: ${
+          discoveredTools.length
+            ? `支持受限沙箱 [${sandboxReadyTools.join(", ") || "无"}]，无法保证沙箱保持关闭 [${unsupportedTools.join(", ") || "无"}]`
+            : "无"
+        }`
+      );
+      io.log("  下一步：请在本机运行 `ah ui` 显式授权隔离目录与受限工具。");
+      if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
+    }
+
+    return {
+      configDir: targetConfigDir,
+      config: nextCfg,
+      token: finalToken,
+      workers,
+      hosted: true,
+      policy,
+      discoveredTools,
+    };
+  }
+
+  fs.mkdirSync(configDir, { recursive: true });
   const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
-  const parsed = parseJoinHubUrl(joinUrl, { locale: effectiveLocale });
   const finalToken = String(token || parsed.token || "").trim();
   const prevCfg = loadConfigJson(configDir);
   const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
@@ -472,6 +603,7 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         joinUrl: flags.join || flags.hub,
         deviceId: flags.device || flags.node || "",
         token: flags.token || "",
+        hosted: Boolean(flags.hosted),
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent,

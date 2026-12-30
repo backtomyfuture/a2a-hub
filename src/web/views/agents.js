@@ -10,7 +10,7 @@ import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
 import { deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, tr } from "../i18n.js";
-import { setState, store } from "../state.js";
+import { isHostedDevicesEnabled, isHostedMode, setState, store } from "../state.js";
 import {
   copyText,
   escapeHtml,
@@ -70,21 +70,42 @@ function deviceEmptyNote(allDevWorkers, devConn, filterId) {
 
 function renderDeviceGuide(d, devConn, allDevWorkers, filterId) {
   if (filterId === "paused" || filterId === "running") return "";
+  const hosted = isHostedMode();
   if (devConn.needsOnboarding) {
     return `
       <div class="device-connect-guide is-first-connect" data-device-first-connect="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
           <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("这台电脑还没有连上中台", "This device hasn't connected yet")}</span></div>
-          <div class="muted" style="font-size:12px">${tr("在目标电脑终端运行接入命令后，会自动上线并扫描本机 AI 工具。", "Run the join command in the target computer's terminal to connect and auto-discover local AI tools.")}</div>
+          <div class="muted" style="font-size:12px">${
+            hosted
+              ? tr("请在目标电脑运行无长期口令配对命令，并在本页核对确认。", "Run the secret-free pairing command on the target computer and confirm in this browser.")
+              : tr("在目标电脑终端运行接入命令后，会自动上线并扫描本机 AI 工具。", "Run the join command in the target computer's terminal to connect and auto-discover local AI tools.")
+          }</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm btn-primary" data-dev-rotate="${escapeHtml(d.id)}" title="${tr("重新生成并复制该电脑的连接命令", "Generate and copy a join command for this device")}">${uiIcon("link", 12)} ${tr("获取连接命令", "Get join command")}</button>
+          ${
+            hosted
+              ? (isHostedDevicesEnabled()
+                  ? `<button type="button" class="btn btn-sm btn-primary" data-dev-pair-guide="${escapeHtml(d.id)}">${uiIcon("link", 12)} ${tr("打开配对引导", "Open pairing guide")}</button>`
+                  : "")
+              : `<button type="button" class="btn btn-sm btn-primary" data-dev-rotate="${escapeHtml(d.id)}" title="${tr("重新生成并复制该电脑的连接命令", "Generate and copy a join command for this device")}">${uiIcon("link", 12)} ${tr("获取连接命令", "Get join command")}</button>`
+          }
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
         </div>
       </div>
     `;
   }
   if (devConn.code === "online" && allDevWorkers.length === 0) {
+    if (hosted) {
+      return `
+        <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}">
+          <div class="device-connect-guide-text">
+            <div class="device-connect-guide-title">${uiIcon("scan", 13)} <span>${tr("已连接，等待本机授权启用工具", "Connected — awaiting local tool authorization")}</span></div>
+            <div class="muted" style="font-size:12px">${tr("托管模式下默认不自动启用本机工具，请在该电脑本地打开「本机节点管理」确认授权。", "Local tools stay disabled by default in hosted mode. Open Local Node Management on that computer to authorize tools.")}</div>
+          </div>
+        </div>
+      `;
+    }
     return `
       <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
@@ -171,11 +192,19 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
           <details class="device-more-menu" data-device-menu="${escapeHtml(d.id)}">
             <summary class="btn btn-sm btn-secondary device-more-trigger" aria-label="${escapeHtml(en ? `More actions (${d.name || d.id})` : `更多操作（${d.name || d.id}）`)}">${uiIcon("more-horizontal", 13)}<span>${tr("更多", "More")}</span></summary>
             <div class="device-more-popover" role="menu">
+              ${
+                isHostedMode()
+                  ? (isHostedDevicesEnabled()
+                      ? `<button type="button" class="device-menu-item" role="menuitem" data-dev-pair-guide="${escapeHtml(d.id)}">${uiIcon("link", 13)} <span>${tr("重新配对电脑", "Re-pair device")}</span></button>`
+                      : "")
+                  : `
               <button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 13)} <span>${tr("添加本地工具", "Add local tool")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="script">${uiIcon("plus", 13)} <span>${tr("添加快捷命令", "Add script shortcut")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 13)} <span>${tr("扫描本机工具", "Scan local tools")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-refresh-models="${escapeHtml(d.id)}" title="${tr("刷新该电脑上各工具的可用模型与默认配置", "Refresh available models and default settings on this device")}">${uiIcon("retry", 13)} <span>${tr("刷新模型", "Refresh models")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-rotate="${escapeHtml(d.id)}" title="${tr("重置连接密码并复制新的电脑接入命令", "Reset device token and copy a new join command")}">${uiIcon("link", 13)} <span>${tr("获取连接命令", "Get join command")}</span></button>
+                  `
+              }
               <button type="button" class="device-menu-item" role="menuitem" data-dev-toggle="${escapeHtml(d.id)}" data-dev-enabled="${d.enabled ? "1" : "0"}">
                 ${d.enabled ? `${uiIcon("pause", 13)} <span>${tr("暂停电脑", "Pause device")}</span>` : `${uiIcon("play", 13)} <span>${tr("恢复电脑", "Resume device")}</span>`}
               </button>
@@ -341,12 +370,13 @@ function renderAgentsListBody(view) {
   } = view;
 
   const en = isEn();
+  const hostedNoDevices = isHostedMode() && !isHostedDevicesEnabled();
   return `
     ${
       showEmptyGlobal
         ? `<div class="empty-box">
-            <div style="margin-bottom:10px">${tr("还没有接入任何助手或电脑。", "No agents or devices connected yet.")}</div>
-            <button type="button" class="btn btn-primary btn-sm" id="agents-empty-onboard-btn">${tr("+ 接入第一个助手或电脑", "+ Add your first agent or device")}</button>
+            <div style="margin-bottom:10px">${hostedNoDevices ? tr("还没有接入任何助手。", "No agents connected yet.") : tr("还没有接入任何助手或电脑。", "No agents or devices connected yet.")}</div>
+            <button type="button" class="btn btn-primary btn-sm" id="agents-empty-onboard-btn">${hostedNoDevices ? tr("+ 连接 Muse 或其他助手", "+ Connect Muse or another agent") : tr("+ 接入第一个助手或电脑", "+ Add your first agent or device")}</button>
           </div>`
         : ""
     }
@@ -405,8 +435,18 @@ function bindAgentListEvents(listRoot, refreshFn) {
   if (!listRoot || typeof listRoot.querySelectorAll !== "function") return;
 
   listRoot.querySelector("#agents-empty-onboard-btn")?.addEventListener("click", () => {
-    resetAddModalState("agent");
-    setState({ showAddModal: "agent" });
+    const defaultTab = isHostedMode() ? "muse" : "agent";
+    resetAddModalState(defaultTab);
+    setState({ showAddModal: defaultTab });
+  });
+
+  listRoot.querySelectorAll("[data-dev-pair-guide]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeClosestMenu(btn);
+      resetAddModalState("device");
+      setState({ showAddModal: "device" });
+    });
   });
 
   // 同时只展开一个设备菜单，点击菜单项后收起，键盘 Esc 收起。

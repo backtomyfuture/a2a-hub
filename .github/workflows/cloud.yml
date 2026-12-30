@@ -1,0 +1,575 @@
+name: cloud
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cloud/**"
+      - "src/**"
+      - "bin/**"
+      - "skills/**"
+      - "package.json"
+      - ".dockerignore"
+      - ".gitignore"
+      - ".npmignore"
+      - ".github/workflows/cloud.yml"
+      - "Dockerfile"
+      - "install.sh"
+      - "install.ps1"
+  pull_request:
+    paths:
+      - "cloud/**"
+      - "src/**"
+      - "bin/**"
+      - "skills/**"
+      - "package.json"
+      - ".dockerignore"
+      - ".gitignore"
+      - ".npmignore"
+      - ".github/workflows/cloud.yml"
+      - "Dockerfile"
+      - "install.sh"
+      - "install.ps1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cloud:
+    name: cloud (ubuntu-latest / node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: verify root packaging & isolation (pre-install, isolated temp copy with empty sentinels)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+
+            // 1) 根包保持零外部运行时依赖
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (!pkg.dependencies || Object.keys(pkg.dependencies).length !== 0) {
+              throw new Error("Root package.json dependencies must remain {}");
+            }
+
+            // 2) 校验 .gitignore / .npmignore / .dockerignore 隔离云端运行数据、配对目录与凭据
+            const readIgnoreLines = (file) =>
+              fs.readFileSync(file, "utf8")
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter((l) => l && !l.startsWith("#"));
+
+            const gitignore = readIgnoreLines(".gitignore");
+            for (const required of [
+              ".cloud-data/",
+              ".a2a-hub-hosted/",
+              "platform.secret",
+              "hosted-local.secret",
+              "hosted-policy.json",
+              "agent.token",
+              "server.secret",
+              "tombstones.jsonl",
+              "backup-manifest.json",
+              "**/files/blobs/",
+              "app.env",
+              "*.db",
+              "t3-mcp-auth.json",
+            ]) {
+              if (!gitignore.includes(required)) {
+                throw new Error(`.gitignore missing required entry: ${required}`);
+              }
+            }
+
+            const npmignore = readIgnoreLines(".npmignore");
+            for (const required of [
+              "cloud/",
+              ".cloud-data/",
+              ".a2a-hub-hosted/",
+              "platform.secret",
+              "hosted-local.secret",
+              "hosted-policy.json",
+              "agent.token",
+              "server.secret",
+              "tombstones.jsonl",
+              "backup-manifest.json",
+              "**/files/blobs/",
+              "app.env",
+              "*.db",
+              "t3-mcp-auth.json",
+            ]) {
+              if (!npmignore.includes(required)) {
+                throw new Error(`.npmignore missing required entry: ${required}`);
+              }
+            }
+
+            const dockerignore = readIgnoreLines(".dockerignore");
+            for (const required of [
+              "cloud",
+              ".cloud-data",
+              "**/.cloud-data",
+              ".a2a-hub-hosted",
+              "**/.a2a-hub-hosted",
+              "platform.secret",
+              "**/platform.secret",
+              "hosted-local.secret",
+              "**/hosted-local.secret",
+              "hosted-policy.json",
+              "**/hosted-policy.json",
+              "agent.token",
+              "**/agent.token",
+              "server.secret",
+              "app.env",
+              "*.db",
+              "t3-mcp-auth.json",
+              "tombstones.jsonl",
+              "backup-manifest.json",
+            ]) {
+              if (!dockerignore.includes(required)) {
+                throw new Error(`.dockerignore missing required entry: ${required}`);
+              }
+            }
+
+            // 3) 校验根安装脚本不触碰或安装 cloud 依赖
+            for (const installer of ["install.sh", "install.ps1"]) {
+              const body = fs.readFileSync(installer, "utf8");
+              if (/npm\s+--prefix\s+cloud|better-auth/i.test(body)) {
+                throw new Error(`${installer} must not install cloud dependencies`);
+              }
+            }
+
+            // 4) 在隔离临时副本中放置空白哨兵文件（绝不读取任何真实运行数据），验证 npm pack 排除与历史自托管内容保留
+            const skipCopyNames = new Set([
+              ".git",
+              "node_modules",
+              ".cloud-data",
+              ".a2a-hub",
+              ".a2a-hub-hosted",
+              ".hub-node",
+              ".tombstones",
+              ".exports",
+              "runs",
+              "sessions",
+              "references",
+            ]);
+            const skipCopyFileRe = /^(?:\.env(?:\..+)?|app\.env|config\.json|workers\.json|t3-mcp-auth\.json|hosted-policy\.json|tombstones\.jsonl|backup-manifest\.json|daemon\.lock|cloud\.lock|.*_state\.json|.*\.(?:secret|token|db|db-wal|db-shm|pem|key|enc|env)|.*\.bak-.*)$/;
+
+            const copyCleanTree = (srcDir, dstDir) => {
+              fs.mkdirSync(dstDir, { recursive: true });
+              for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+                if (skipCopyNames.has(ent.name) || ent.name.startsWith(".a2a-hub-")) continue;
+                const srcPath = path.join(srcDir, ent.name);
+                const dstPath = path.join(dstDir, ent.name);
+                if (ent.isSymbolicLink()) continue;
+                if (ent.isDirectory()) {
+                  copyCleanTree(srcPath, dstPath);
+                } else if (ent.isFile()) {
+                  if (skipCopyFileRe.test(ent.name)) continue;
+                  fs.copyFileSync(srcPath, dstPath);
+                }
+              }
+            };
+
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-pack-sentinel-"));
+            try {
+              copyCleanTree(process.cwd(), tmpDir);
+
+              // 放置零字节空白哨兵，覆盖云端数据、凭据、配对目录、自定义目录与备份状态
+              const emptySentinels = [
+                ".cloud-data/platform.secret",
+                ".cloud-data/platform.db",
+                ".cloud-data/platform.db-wal",
+                ".cloud-data/platform.db-shm",
+                ".cloud-data/cloud.lock",
+                ".cloud-data/tenants/synthetic/agent-marker.txt",
+                ".cloud-data/tenants/synthetic/hub.db",
+                ".cloud-data/tenants/synthetic/server.secret",
+                ".cloud-data/tenants/.tombstones/tombstones.jsonl",
+                ".cloud-data/tenants/.exports/export.tar.gz",
+                "platform.secret",
+                "hosted-local.secret",
+                "hosted-policy.json",
+                "server.secret",
+                "agent.token",
+                ".a2a-hub-hosted/u-example--agent-muse/agent.token",
+                ".a2a-hub-hosted/u-example--device-dev/hosted-policy.json",
+                ".a2a-hub-hosted/u-example--device-dev/hosted-local.secret",
+                "custom-hosted-node/agent.token",
+                "custom-hosted-node/hosted-policy.json",
+                "custom-hosted-node/hosted-local.secret",
+                "custom-hosted-node/backup-manifest.json",
+                "custom-hosted-node/platform.db.enc",
+                "custom-hosted-node/tombstones.jsonl",
+                "custom-hosted-node/schedule_state.json",
+                "custom-hosted-node/files/blobs/aa/synthetic",
+                "app.env",
+                ".env",
+                ".env.local",
+                "config.json",
+                "workers.json",
+                "t3-mcp-auth.json",
+                "hub.db",
+                "hub.db-wal",
+                "hub.db-shm",
+                ".a2a-hub/server.secret",
+                ".hub-node/hosted-local.secret",
+                "files/blobs/aa/synthetic",
+                "runs/synthetic.log",
+                "sessions/synthetic.json",
+              ];
+              for (const rel of emptySentinels) {
+                const full = path.join(tmpDir, rel);
+                fs.mkdirSync(path.dirname(full), { recursive: true });
+                fs.writeFileSync(full, "");
+              }
+
+              const packOut = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+                cwd: tmpDir,
+                encoding: "utf8",
+              });
+              const packed = JSON.parse(packOut)[0];
+              const paths = packed.files.map((f) => f.path);
+              const pathSet = new Set(paths);
+
+              const leakedSentinels = emptySentinels.filter((s) => pathSet.has(s));
+              if (leakedSentinels.length > 0) {
+                throw new Error(`Sentinel files leaked into root npm pack: ${leakedSentinels.join(", ")}`);
+              }
+
+              const forbidden = paths.filter((p) =>
+                p === "cloud" ||
+                p.startsWith("cloud/") ||
+                p === ".cloud-data" ||
+                p.startsWith(".cloud-data/") ||
+                p.startsWith(".a2a-hub/") ||
+                p.startsWith(".a2a-hub-hosted/") ||
+                p.startsWith(".hub-node/") ||
+                p.includes("/files/blobs/") ||
+                p.startsWith("files/blobs/") ||
+                p.includes("node_modules/") ||
+                /(^|\/)(?:\.env(?:\..+)?|app\.env|config\.json|workers\.json|t3-mcp-auth\.json|hosted-policy\.json|tombstones\.jsonl|backup-manifest\.json|daemon\.lock|cloud\.lock|.*_state\.json|.*\.(?:secret|token|db|db-wal|db-shm|pem|key|enc|env)|.*\.bak-.*)$/.test(p)
+              );
+              if (forbidden.length > 0) {
+                throw new Error(`Forbidden files in root npm pack: ${forbidden.join(", ")}`);
+              }
+
+              const requiredFiles = [
+                "package.json",
+                "bin/ah.mjs",
+                "src/core/hub-runtime.mjs",
+                "skills/ah/SKILL.md",
+                "skills/a2a-leader/SKILL.md",
+                "scripts/export-legacy-playbooks.mjs",
+                "docs/cli.md",
+                "docs/boundaries.md",
+                "README.md",
+                "README.zh-CN.md",
+                "install.sh",
+                "install.ps1",
+              ];
+              for (const required of requiredFiles) {
+                if (!pathSet.has(required)) {
+                  throw new Error(`Missing required root package file: ${required}`);
+                }
+              }
+              for (const prefix of ["bin/", "src/", "skills/", "scripts/", "docs/"]) {
+                if (!paths.some((p) => p.startsWith(prefix))) {
+                  throw new Error(`Missing required root package directory: ${prefix}`);
+                }
+              }
+              console.log(`Root pack sentinel isolation OK (${paths.length} files, ${packed.unpackedSize} bytes)`);
+            } finally {
+              fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+          '
+
+      - name: syntax check cloud deploy & bench scripts
+        run: |
+          node --check cloud/scripts/bench-tenants.mjs
+          bash -n cloud/deploy/deploy.sh
+          DRY_RUN=1 bash cloud/deploy/deploy.sh backup --dry-run
+
+      - name: install cloud dependencies
+        run: npm --prefix cloud ci
+
+      - name: cloud check
+        run: npm --prefix cloud run check
+
+      - name: cloud test
+        run: npm --prefix cloud test
+
+      - name: verify cloud deploy templates, env defaults & scripts
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import crypto from "node:crypto";
+            import fs from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+            import { DatabaseSync } from "node:sqlite";
+            import { parseEnv } from "node:util";
+            import { isCloudDevicesEnabled } from "./cloud/pair.mjs";
+            import { createCloudServer, loadCloudConfigFromEnv } from "./cloud/server.mjs";
+
+            const PLACEHOLDER_RE = /REPLACE_WITH|CHANGEME|YOUR_|TODO|DUMMY|FAKE/i;
+
+            // 1) 校验 cloud.env.example 与 caddy.env.example 不含任何活动占位值或虚假提供方
+            const cloudEnvRaw = fs.readFileSync("cloud/deploy/cloud.env.example", "utf8");
+            const caddyEnvRaw = fs.readFileSync("cloud/deploy/caddy.env.example", "utf8");
+            const cloudEnv = parseEnv(cloudEnvRaw);
+            const caddyEnv = parseEnv(caddyEnvRaw);
+
+            for (const [label, parsed] of [["cloud.env.example", cloudEnv], ["caddy.env.example", caddyEnv]]) {
+              for (const [k, v] of Object.entries(parsed)) {
+                assert.ok(!PLACEHOLDER_RE.test(String(v)), `${label} contains active placeholder value for ${k}: ${v}`);
+              }
+            }
+            assert.equal(Object.prototype.hasOwnProperty.call(cloudEnv, "CLOUDFLARE_API_TOKEN"), false, "cloud.env.example must not define CLOUDFLARE_API_TOKEN");
+            for (const secretOrProviderKey of [
+              "CLOUD_PLATFORM_SECRET",
+              "BETTER_AUTH_SECRET",
+              "GOOGLE_CLIENT_ID",
+              "GOOGLE_CLIENT_SECRET",
+              "RESEND_API_KEY",
+              "CLOUD_EMAIL_FROM",
+            ]) {
+              assert.equal(
+                Object.prototype.hasOwnProperty.call(cloudEnv, secretOrProviderKey),
+                false,
+                `cloud.env.example must not activate ${secretOrProviderKey}`
+              );
+            }
+            assert.equal(
+              Object.prototype.hasOwnProperty.call(caddyEnv, "CLOUDFLARE_API_TOKEN"),
+              false,
+              "caddy.env.example must not activate CLOUDFLARE_API_TOKEN"
+            );
+
+            // 2) 校验 loadCloudConfigFromEnv(parseEnv(cloud.env.example)) 与默认开关全部关闭
+            const cfg = loadCloudConfigFromEnv(cloudEnv);
+            assert.equal(cfg.platformSecret, undefined, "cloud.env.example must leave platformSecret unset so dataDir/platform.secret is auto-generated");
+            assert.equal(cfg.googleClientId, "");
+            assert.equal(cfg.googleClientSecret, "");
+            assert.equal(cfg.resendApiKey, "");
+            assert.equal(cfg.emailFrom, "");
+            assert.equal(cfg.signupEnabled, false, "CLOUD_SIGNUP_ENABLED must default off in cloud.env.example");
+            assert.equal(cfg.allowOutbound, false, "CLOUD_ALLOW_OUTBOUND must default off in cloud.env.example");
+            assert.equal(cfg.autoUnload, false, "CLOUD_AUTO_UNLOAD must default off in cloud.env.example");
+            assert.equal(isCloudDevicesEnabled(cloudEnv), false, "AH_CLOUD_ENABLE_DEVICES must default off in cloud.env.example");
+            assert.equal(cfg.trustProxy, true);
+            assert.equal(cfg.listen, "127.0.0.1:8788");
+            assert.ok(cfg.maxTenants > 0 && cfg.maxHot > 0 && cfg.idleTtlMs > 0);
+            assert.ok(cfg.emailDailyBudget > 0 && cfg.emailExistingReserve > 0);
+
+            // 3) 实测 createCloudServer：默认自动生成并持久化 dataDir/platform.secret，提供方均关闭；已有显式密钥不被覆盖
+            const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ah-deploy-verify-"));
+            try {
+              const autoDataDir = path.join(tmpRoot, "auto-secret-data");
+              const envForAuto = { ...cloudEnv, CLOUD_DATA_DIR: autoDataDir, CLOUD_LISTEN: "127.0.0.1:0" };
+              const srv1 = await createCloudServer({ env: envForAuto });
+              try {
+                assert.deepEqual(srv1.auth.providers, { email_otp: false, google: false });
+                assert.equal(srv1.config.signupEnabled, false);
+                assert.equal(srv1.config.allowOutbound, false);
+                assert.equal(srv1.config.autoUnload, false);
+              } finally {
+                await srv1.close();
+              }
+              const secretPath = path.join(autoDataDir, "platform.secret");
+              assert.ok(fs.existsSync(secretPath), "expected auto-generated dataDir/platform.secret");
+              const generatedSecret = fs.readFileSync(secretPath, "utf8").trim();
+              assert.match(generatedSecret, /^[a-f0-9]{64}$/);
+              assert.equal(fs.statSync(secretPath).mode & 0o777, 0o600);
+
+              // 二次启动沿用既有 platform.secret
+              const srv2 = await createCloudServer({ env: envForAuto });
+              try {
+                assert.equal(fs.readFileSync(secretPath, "utf8").trim(), generatedSecret);
+              } finally {
+                await srv2.close();
+              }
+
+              // 显式配置的 CLOUD_PLATFORM_SECRET 优先且不覆盖已有文件
+              const explicitSecret = crypto.randomBytes(32).toString("hex");
+              const explicitCfg = loadCloudConfigFromEnv({ ...cloudEnv, CLOUD_PLATFORM_SECRET: explicitSecret });
+              assert.equal(explicitCfg.platformSecret, explicitSecret);
+              const srv3 = await createCloudServer({
+                env: { ...cloudEnv, CLOUD_DATA_DIR: autoDataDir, CLOUD_PLATFORM_SECRET: explicitSecret, CLOUD_LISTEN: "127.0.0.1:0" },
+              });
+              try {
+                assert.equal(fs.readFileSync(secretPath, "utf8").trim(), generatedSecret, "explicit CLOUD_PLATFORM_SECRET must not overwrite existing platform.secret");
+              } finally {
+                await srv3.close();
+              }
+              const explicitOnlyDir = path.join(tmpRoot, "explicit-secret-data");
+              const srv4 = await createCloudServer({
+                env: { ...cloudEnv, CLOUD_DATA_DIR: explicitOnlyDir, CLOUD_PLATFORM_SECRET: explicitSecret, CLOUD_LISTEN: "127.0.0.1:0" },
+              });
+              try {
+                assert.equal(fs.existsSync(path.join(explicitOnlyDir, "platform.secret")), false);
+              } finally {
+                await srv4.close();
+              }
+
+              // 4) 校验 deploy.sh：空值/空白 env 文件回退、真实本地快照覆盖范围与非法制品目录拒绝清理
+              const emptyEnvPath = path.join(tmpRoot, "empty.env");
+              fs.writeFileSync(
+                emptyEnvPath,
+                "# comment\n  # indented comment\nCLOUD_DATA_DIR=\nCLOUD_PORTAL_HOST=\"\"\nCLOUD_LISTEN=   \r\nCLOUD_TOMBSTONE_LEDGER=\n",
+                "utf8"
+              );
+              execFileSync("bash", ["cloud/deploy/deploy.sh", "backup", "--dry-run"], {
+                env: { ...process.env, DRY_RUN: "1", ENV_FILE: emptyEnvPath, CLOUD_DATA_DIR: "", CLOUD_LISTEN: "   " },
+                stdio: "pipe",
+              });
+
+              // 真实合成数据快照验证
+              const snapDataDir = path.join(tmpRoot, "snap-data");
+              const snapBackupRoot = path.join(tmpRoot, "snap-backups");
+              fs.mkdirSync(path.join(snapDataDir, "tenants", ".tombstones"), { recursive: true });
+              fs.mkdirSync(path.join(snapDataDir, "tenants", ".exports"), { recursive: true });
+              fs.mkdirSync(path.join(snapDataDir, "tenants", "t1", "files", "blobs", "aa"), { recursive: true });
+              const pdb = new DatabaseSync(path.join(snapDataDir, "platform.db"));
+              pdb.exec("PRAGMA journal_mode=WAL; CREATE TABLE k(v TEXT); INSERT INTO k VALUES (\x27p\x27);");
+              pdb.close();
+              const tdb = new DatabaseSync(path.join(snapDataDir, "tenants", "t1", "hub.db"));
+              tdb.exec("PRAGMA journal_mode=WAL; CREATE TABLE k(v TEXT); INSERT INTO k VALUES (\x27t1\x27);");
+              tdb.close();
+              fs.writeFileSync(path.join(snapDataDir, "platform.secret"), `${crypto.randomBytes(32).toString("hex")}\n`, { mode: 0o600 });
+              fs.writeFileSync(path.join(snapDataDir, "tenants", ".tombstones", "tombstones.jsonl"), "{}\n", { mode: 0o600 });
+              fs.writeFileSync(path.join(snapDataDir, "tenants", ".exports", "transient.tar.gz"), "tmp");
+              fs.writeFileSync(path.join(snapDataDir, "tenants", "t1", "server.secret"), `${crypto.randomBytes(32).toString("hex")}\n`, { mode: 0o600 });
+              fs.writeFileSync(path.join(snapDataDir, "tenants", "t1", "config.json"), "{}\n", { mode: 0o600 });
+              fs.writeFileSync(path.join(snapDataDir, "tenants", "t1", "app.env"), "A=1\n", { mode: 0o600 });
+              fs.writeFileSync(path.join(snapDataDir, "tenants", "t1", "files", "blobs", "aa", "blob1"), "hello");
+
+              execFileSync("bash", ["cloud/deploy/deploy.sh", "backup"], {
+                env: {
+                  ...process.env,
+                  DRY_RUN: "0",
+                  ENV_FILE: "/dev/null",
+                  NODE_BIN: process.execPath,
+                  CLOUD_DATA_DIR: snapDataDir,
+                  BACKUP_ROOT: snapBackupRoot,
+                },
+                stdio: "pipe",
+              });
+
+              const snaps = fs.readdirSync(snapBackupRoot).filter((n) => n.startsWith("snapshot-"));
+              assert.equal(snaps.length, 1);
+              const snapDir = path.join(snapBackupRoot, snaps[0]);
+              for (const rel of [
+                "platform.db",
+                "platform.secret",
+                "tenants/.tombstones/tombstones.jsonl",
+                "tenants/t1/hub.db",
+                "tenants/t1/server.secret",
+                "tenants/t1/config.json",
+                "tenants/t1/app.env",
+                "tenants/t1/files/blobs/aa/blob1",
+                "manifest.json",
+              ]) {
+                assert.ok(fs.existsSync(path.join(snapDir, rel)), `snapshot missing ${rel}`);
+              }
+              assert.equal(fs.existsSync(path.join(snapDir, "tenants", ".exports")), false, "snapshot must exclude tenants/.exports");
+              const manifest = JSON.parse(fs.readFileSync(path.join(snapDir, "manifest.json"), "utf8"));
+              assert.equal(manifest.encrypted, false);
+              assert.equal(manifest.covered.platform_db, true);
+              assert.equal(manifest.covered.platform_secret, true);
+              assert.ok(manifest.covered.tombstone_ledgers.includes("tenants/.tombstones/tombstones.jsonl"));
+              assert.ok(manifest.not_covered.includes("/etc/a2a-hub-cloud/cloud.env"));
+              assert.ok(manifest.not_covered.includes("/etc/caddy/caddy.env"));
+              assert.ok(manifest.not_covered.includes("tenants/.exports/"));
+
+              // 非法制品（缺根 package.json 或夹带 .cloud-data）必须被拒绝且不留残留发布目录
+              const badArtifact = path.join(tmpRoot, "bad-artifact");
+              const fakeAppRoot = path.join(tmpRoot, "app-root");
+              fs.mkdirSync(path.join(badArtifact, "cloud"), { recursive: true });
+              fs.mkdirSync(path.join(badArtifact, "src"), { recursive: true });
+              fs.writeFileSync(path.join(badArtifact, "cloud", "server.mjs"), "");
+              fs.writeFileSync(path.join(badArtifact, "cloud", "package.json"), "{}");
+              fs.writeFileSync(path.join(badArtifact, "cloud", "package-lock.json"), "{}");
+              let badFailed = false;
+              try {
+                execFileSync("bash", ["cloud/deploy/deploy.sh", "deploy", badArtifact, "bad-rel-1", "--skip-backup"], {
+                  env: { ...process.env, DRY_RUN: "0", ENV_FILE: "/dev/null", APP_ROOT: fakeAppRoot, NODE_BIN: process.execPath },
+                  stdio: "pipe",
+                });
+              } catch {
+                badFailed = true;
+              }
+              assert.equal(badFailed, true, "deploy.sh must reject artifact missing root package.json");
+              assert.equal(fs.existsSync(path.join(fakeAppRoot, "releases", "bad-rel-1")), false, "failed deploy must not leave partial release dir");
+
+              fs.writeFileSync(path.join(badArtifact, "package.json"), "{\"type\":\"module\",\"dependencies\":{}}\n");
+              fs.mkdirSync(path.join(badArtifact, ".cloud-data"), { recursive: true });
+              let dirtyFailed = false;
+              try {
+                execFileSync("bash", ["cloud/deploy/deploy.sh", "deploy", badArtifact, "bad-rel-2", "--skip-backup"], {
+                  env: { ...process.env, DRY_RUN: "0", ENV_FILE: "/dev/null", APP_ROOT: fakeAppRoot, NODE_BIN: process.execPath },
+                  stdio: "pipe",
+                });
+              } catch {
+                dirtyFailed = true;
+              }
+              assert.equal(dirtyFailed, true, "deploy.sh must reject artifact bundling .cloud-data");
+              assert.equal(fs.existsSync(path.join(fakeAppRoot, "releases", "bad-rel-2")), false, "failed dirty deploy must not leave partial release dir");
+
+              console.log("Cloud deploy templates, env defaults, snapshot & artifact layout checks OK");
+            } finally {
+              fs.rmSync(tmpRoot, { recursive: true, force: true });
+            }
+          '
+
+      - name: verify root packaging & check-docs after cloud install
+        run: |
+          # 安装 cloud/node_modules 后复检：根包打包、肯定列表与根守门脚本仍与云端依赖完全隔离
+          node scripts/check-docs.mjs
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const packOut = execFileSync("npm", ["pack", "--dry-run", "--json"], { encoding: "utf8" });
+            const packed = JSON.parse(packOut)[0];
+            const paths = packed.files.map((f) => f.path);
+            const pathSet = new Set(paths);
+            const leaked = paths.filter((p) =>
+              p === "cloud" ||
+              p.startsWith("cloud/") ||
+              p === ".cloud-data" ||
+              p.startsWith(".cloud-data/") ||
+              p.includes("node_modules/")
+            );
+            if (leaked.length > 0) {
+              throw new Error(`Cloud or node_modules leaked into root npm pack: ${leaked.join(", ")}`);
+            }
+            for (const required of [
+              "package.json",
+              "bin/ah.mjs",
+              "src/core/hub-runtime.mjs",
+              "skills/ah/SKILL.md",
+              "scripts/export-legacy-playbooks.mjs",
+              "docs/cli.md",
+            ]) {
+              if (!pathSet.has(required)) {
+                throw new Error(`Post-install root pack missing required file: ${required}`);
+              }
+            }
+            console.log(`Post-install root pack isolation OK (${paths.length} files)`);
+          '

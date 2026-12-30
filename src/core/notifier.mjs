@@ -4,6 +4,17 @@
 import path from "node:path";
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT, readEnvFileCached } from "./config.mjs";
+import { createDisabledHostedOutboundSender, createHostedOutboundDisabledError } from "./hosted-policy.mjs";
+import {
+  EgressConcurrencyLimiter,
+  HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES,
+  HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+  HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+  HOSTED_EGRESS_DEFAULT_TIMEOUT_MS,
+  HOSTED_EGRESS_MAX_BODY_BYTES,
+  HOSTED_EGRESS_MAX_TIMEOUT_MS,
+  sendStrictPublicHttpsRequest,
+} from "./safe-https.mjs";
 import { isBareWrapperErrorText, normalizeFailureClass } from "./failure-classify.mjs";
 import { isEnLocale, localizeHubEventTitle, localizeHubSystemText, resolveHubLocale } from "./i18n.mjs";
 import {
@@ -38,6 +49,27 @@ function formatNotificationDeliverables(rawList, en = false) {
 
 const COORD_TASK_SOURCES = new Set(["coordinator", "coordinator_wakeup", "coordinator_subtask"]);
 const DEFAULT_RETRY_DELAYS_MS = [400, 1200];
+
+// 托管模式下已由严格公网 HTTPS 443 内核覆盖的通知渠道白名单；未覆盖的渠道默认关闭。
+export const HOSTED_COVERED_NOTIFY_CHANNELS = new Set(["feishu", "bark", "telegram", "webhook"]);
+export const HOSTED_NOTIFIER_MAX_ATTEMPTS = 3;
+const HOSTED_NOTIFIER_MAX_RETRY_DELAY_MS = 2000;
+const UNSAFE_TELEGRAM_TOKEN_RE = /[\s/?#@\r\n\0\\]/;
+
+const NON_RETRYABLE_NOTIFY_EGRESS_CODES = new Set([
+  "ssrf_blocked",
+  "ssrf_fake_ip_blocked",
+  "redirect_blocked",
+  "invalid_webhook_url",
+  "invalid_callback_url",
+  "invalid_check_url",
+  "invalid_proxy_config",
+  "response_body_too_large",
+  "egress_concurrency_limited",
+  "channel_disabled",
+  "hosted_outbound_disabled",
+  "CANCELLED_BY_CALLER",
+]);
 
 // 渠道报错与日志脱敏：除常规 Token 外，剥离 URL 路径密钥（Bark device_key / Telegram bot token / Webhook URL）
 export function sanitizeChannelError(raw, maxLen = 160) {
@@ -135,10 +167,24 @@ function applyTitleUrgencyPrefix(title, titlePrefix) {
   return `${titlePrefix}${base}`.slice(0, MAX_NOTIFY_TITLE_LEN);
 }
 
-function sleepMs(ms) {
+function sleepMs(ms, signal = null) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay === 0) return Promise.resolve();
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delay);
     if (typeof t.unref === "function") t.unref();
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -158,6 +204,19 @@ export class ExternalNotifier {
       onDeliverySettled = null,
       configDir = null,
       processEnv = null,
+      hosted = false,
+      outboundEnabled = undefined,
+      egress = null,
+      lookupFn = null,
+      requestFn = null,
+      httpSender = null,
+      timeoutMs = 8000,
+      maxResponseBytes = null,
+      maxAttempts = null,
+      maxConcurrent = null,
+      maxQueued = null,
+      allowedChannels = null,
+      disabledChannels = null,
     } = {}
   ) {
     this.env = { ...env };
@@ -166,11 +225,128 @@ export class ExternalNotifier {
     // (event) => 一次性审批链接 URL 或空串；未开启审批链接时返回空串
     this.approvalLinkResolver = approvalLinkResolver;
     this.logger = logger;
-    this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs.map((n) => Math.max(0, Number(n) || 0)) : DEFAULT_RETRY_DELAYS_MS;
+    this.hosted = Boolean(hosted);
+
+    const egressCfg = egress && typeof egress === "object" ? egress : {};
+    this._outboundDisabled = Boolean(
+      this.hosted &&
+      (outboundEnabled === false || egressCfg.outboundEnabled === false || egressCfg.disabled === true)
+    );
+    this._lookupFn = this._outboundDisabled
+      ? null
+      : (typeof lookupFn === "function" ? lookupFn : (typeof egressCfg.lookupFn === "function" ? egressCfg.lookupFn : null));
+    this._requestFn = this._outboundDisabled
+      ? null
+      : (typeof requestFn === "function" ? requestFn : (typeof egressCfg.requestFn === "function" ? egressCfg.requestFn : null));
+    this._httpSender = this._outboundDisabled
+      ? createDisabledHostedOutboundSender("notifier")
+      : typeof httpSender === "function"
+        ? httpSender
+        : typeof egressCfg.httpSender === "function"
+          ? egressCfg.httpSender
+          : sendStrictPublicHttpsRequest;
+
+    const rawTimeout = Number(egressCfg.timeoutMs ?? timeoutMs ?? HOSTED_EGRESS_DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = this.hosted
+      ? Math.min(Math.max(Number.isFinite(rawTimeout) ? Math.trunc(rawTimeout) : HOSTED_EGRESS_DEFAULT_TIMEOUT_MS, 100), HOSTED_EGRESS_MAX_TIMEOUT_MS)
+      : (Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.trunc(rawTimeout) : 8000);
+
+    const rawMaxBody = Number(maxResponseBytes ?? egressCfg.maxResponseBytes ?? HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES);
+    this.maxResponseBytes = this.hosted
+      ? Math.min(Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES, 1), HOSTED_EGRESS_MAX_BODY_BYTES)
+      : Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES, 1);
+
+    const rawDelays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
+    this.retryDelaysMs = this.hosted
+      ? rawDelays.slice(0, HOSTED_NOTIFIER_MAX_ATTEMPTS - 1).map((n) => Math.min(Math.max(0, Number(n) || 0), HOSTED_NOTIFIER_MAX_RETRY_DELAY_MS))
+      : rawDelays.map((n) => Math.max(0, Number(n) || 0));
+
+    const defaultMaxAttempts = 1 + this.retryDelaysMs.length;
+    const rawAttempts = Number(maxAttempts ?? egressCfg.maxAttempts ?? defaultMaxAttempts);
+    this.maxAttempts = this.hosted
+      ? Math.min(Math.max(Number.isFinite(rawAttempts) ? Math.trunc(rawAttempts) : defaultMaxAttempts, 1), HOSTED_NOTIFIER_MAX_ATTEMPTS)
+      : defaultMaxAttempts;
+
+    this._limiter = this.hosted
+      ? egressCfg.limiter instanceof EgressConcurrencyLimiter
+        ? egressCfg.limiter
+        : new EgressConcurrencyLimiter({
+            maxConcurrent: maxConcurrent ?? egressCfg.maxConcurrent ?? HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+            maxQueued: maxQueued ?? egressCfg.maxQueued ?? HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+            hosted: true,
+          })
+      : null;
+
+    // 托管渠道策略：仅放行已覆盖的公网 HTTPS 渠道，支持按渠道独立启停，互不影响其他渠道或租户。
+    const rawAllowed = allowedChannels ?? egressCfg.allowedChannels;
+    if (this.hosted) {
+      if (Array.isArray(rawAllowed) || rawAllowed instanceof Set) {
+        this._allowedChannels = new Set(
+          [...rawAllowed].map((c) => String(c || "").trim().toLowerCase()).filter((c) => HOSTED_COVERED_NOTIFY_CHANNELS.has(c))
+        );
+      } else {
+        this._allowedChannels = new Set(HOSTED_COVERED_NOTIFY_CHANNELS);
+      }
+    } else {
+      this._allowedChannels = null;
+    }
+
+    const rawDisabled = disabledChannels ?? egressCfg.disabledChannels;
+    this._disabledChannels = new Set(
+      Array.isArray(rawDisabled) || rawDisabled instanceof Set
+        ? [...rawDisabled].map((c) => String(c || "").trim().toLowerCase()).filter(Boolean)
+        : []
+    );
+
     this.onDeliverySettled = typeof onDeliverySettled === "function" ? onDeliverySettled : null;
     this.configDir = configDir || null;
     this.processEnv = processEnv && typeof processEnv === "object" ? processEnv : null;
+    this._stopped = false;
+    this._stopController = new AbortController();
     this._dedupe = new Map();
+  }
+
+  isChannelEnabled(channel) {
+    if (this._stopped || this._outboundDisabled) return false;
+    const ch = String(channel || "").trim().toLowerCase();
+    if (!ch) return false;
+    if (this._disabledChannels.has(ch)) return false;
+    if (this.hosted) {
+      return Boolean(this._allowedChannels && this._allowedChannels.has(ch));
+    }
+    return true;
+  }
+
+  _outboundDisabledChannelResult(channel, attempts = 0, startedAt = Date.now()) {
+    const err = createHostedOutboundDisabledError("notifier");
+    return {
+      channel,
+      ok: false,
+      status: 0,
+      business_code: null,
+      code: err.code,
+      disabled: true,
+      error: err.message,
+      attempts,
+      latency_ms: Math.max(0, Date.now() - startedAt),
+    };
+  }
+
+  setChannelEnabled(channel, enabled) {
+    const ch = String(channel || "").trim().toLowerCase();
+    if (!ch) return false;
+    if (enabled) {
+      this._disabledChannels.delete(ch);
+    } else {
+      this._disabledChannels.add(ch);
+    }
+    return this.isChannelEnabled(ch);
+  }
+
+  stop() {
+    if (this._stopped) return;
+    this._stopped = true;
+    this._stopController.abort();
   }
 
   // 从本实例已配置的 URL/Token 中提取敏感凭据片段，防止上游回显裸密钥（无 URL 前缀）时经报错外泄
@@ -304,10 +480,10 @@ export class ExternalNotifier {
     const e = this.env;
     const ns = this.getNotifyStatus();
     return {
-      feishu: Boolean(e.AH_FEISHU_WEBHOOK),
-      bark: Boolean(e.AH_BARK_URL),
-      telegram: Boolean(e.AH_TELEGRAM_BOT_TOKEN && e.AH_TELEGRAM_CHAT_ID),
-      webhook: Boolean(e.AH_NOTIFY_WEBHOOK),
+      feishu: Boolean(e.AH_FEISHU_WEBHOOK) && this.isChannelEnabled("feishu"),
+      bark: Boolean(e.AH_BARK_URL) && this.isChannelEnabled("bark"),
+      telegram: Boolean(e.AH_TELEGRAM_BOT_TOKEN && e.AH_TELEGRAM_CHAT_ID) && this.isChannelEnabled("telegram"),
+      webhook: Boolean(e.AH_NOTIFY_WEBHOOK) && this.isChannelEnabled("webhook"),
       notify_on: ns.notify_on,
       notify_muted: ns.notify_muted,
       notify_on_source: ns.notify_on_source,
@@ -328,6 +504,24 @@ export class ExternalNotifier {
 
   async sendAlert({ title, body, link = "", approvalUrl = "", bark = null, urgency = null, event = {} } = {}) {
     const e = this.env;
+    if (this._outboundDisabled) {
+      const err = createHostedOutboundDisabledError("notifier");
+      const channels = [];
+      if (e.AH_FEISHU_WEBHOOK) channels.push(this._outboundDisabledChannelResult("feishu"));
+      if (e.AH_BARK_URL) channels.push(this._outboundDisabledChannelResult("bark"));
+      if (e.AH_TELEGRAM_BOT_TOKEN && e.AH_TELEGRAM_CHAT_ID) channels.push(this._outboundDisabledChannelResult("telegram"));
+      if (e.AH_NOTIFY_WEBHOOK) channels.push(this._outboundDisabledChannelResult("webhook"));
+      return {
+        ok: false,
+        skipped: true,
+        disabled: true,
+        code: err.code,
+        error: err.message,
+        sent: 0,
+        total: channels.length,
+        channels,
+      };
+    }
     const en = this._isEn();
     const urgencyOpts = resolveUrgencyChannelOptions(urgency, bark, { locale: en ? "en" : "zh-CN" });
     if (urgencyOpts === null) {
@@ -342,129 +536,175 @@ export class ExternalNotifier {
     if (link) textLines.push(en ? `Open: ${link}` : `处理链接：${link}`);
     const fullText = textLines.join("\n");
 
+    const disabledChannelResult = (channel) =>
+      Promise.resolve({
+        channel,
+        ok: false,
+        status: 0,
+        business_code: null,
+        code: "channel_disabled",
+        disabled: true,
+        error: "通知渠道已停用",
+        attempts: 0,
+        latency_ms: 0,
+      });
+
     if (e.AH_FEISHU_WEBHOOK) {
-      const v = validateWebhookUrl(e.AH_FEISHU_WEBHOOK);
-      if (v.ok) {
-        channelTasks.push(
-          this._postJson(
-            v.url,
-            {
-              msg_type: "text",
-              content: { text: `【${textTitle}】\n${fullText}` },
-            },
-            { channel: "feishu" }
-          )
-        );
+      if (!this.isChannelEnabled("feishu")) {
+        channelTasks.push(disabledChannelResult("feishu"));
       } else {
-        this.logger?.warn?.(`[notifier] 已跳过非法 AH_FEISHU_WEBHOOK: ${v.error || "invalid_url"}`);
-        channelTasks.push(Promise.resolve({
-          channel: "feishu",
-          ok: false,
-          status: 0,
-          business_code: null,
-          error: sanitizeChannelError(v.error || "invalid_url"),
-          attempts: 0,
-          latency_ms: 0,
-        }));
+        const v = validateWebhookUrl(e.AH_FEISHU_WEBHOOK, { hosted: this.hosted, urlLabel: "飞书 Webhook URL" });
+        if (v.ok) {
+          channelTasks.push(
+            this._postJson(
+              v.url,
+              {
+                msg_type: "text",
+                content: { text: `【${textTitle}】\n${fullText}` },
+              },
+              { channel: "feishu" }
+            )
+          );
+        } else {
+          this.logger?.warn?.(`[notifier] 已跳过非法 AH_FEISHU_WEBHOOK: ${v.error || "invalid_url"}`);
+          channelTasks.push(Promise.resolve({
+            channel: "feishu",
+            ok: false,
+            status: 0,
+            business_code: null,
+            ...(v.code ? { code: v.code } : {}),
+            error: this._sanitizeError(v.error || "invalid_url"),
+            attempts: 0,
+            latency_ms: 0,
+          }));
+        }
       }
     }
 
     if (e.AH_BARK_URL) {
-      const v = validateWebhookUrl(e.AH_BARK_URL);
-      if (v.ok) {
-        const url = v.url.replace(/\/+$/, "");
-        // 手机上点通知直接打开审批确认页
-        const tapUrl = approvalUrl || link;
-        const barkExtras = effectiveBark && typeof effectiveBark === "object" && !Array.isArray(effectiveBark) ? effectiveBark : {};
-        const groupVal =
-          typeof barkExtras.group === "string" && !BARK_CONTROL_CHARS_RE.test(barkExtras.group)
-            ? barkExtras.group.trim()
-            : "";
-        const validGroup = groupVal && groupVal.length <= MAX_NOTIFY_BARK_GROUP_LEN ? groupVal : "";
-        const rawSound = typeof barkExtras.sound === "string" ? barkExtras.sound.trim() : "";
-        const validSound = rawSound && BARK_SOUND_RE.test(rawSound) ? rawSound : "";
-        const rawLevel = typeof barkExtras.level === "string" ? barkExtras.level.trim() : "";
-        const validLevel = rawLevel && BARK_LEVELS.has(rawLevel) ? rawLevel : "";
-        const hasVolume =
-          typeof barkExtras.volume === "number" &&
-          Number.isFinite(barkExtras.volume) &&
-          Number.isInteger(barkExtras.volume) &&
-          barkExtras.volume >= 0 &&
-          barkExtras.volume <= 10;
-        channelTasks.push(
-          this._postJson(
-            url,
-            {
-              title,
-              body: fullText,
-              ...(tapUrl ? { url: tapUrl } : {}),
-              ...(validSound ? { sound: validSound } : {}),
-              ...(validLevel ? { level: validLevel } : {}),
-              ...(barkExtras.call === true || barkExtras.call === "1" || barkExtras.call === 1 ? { call: "1" } : {}),
-              ...(validGroup ? { group: validGroup } : {}),
-              ...(hasVolume ? { volume: barkExtras.volume } : {}),
-            },
-            { channel: "bark" }
-          )
-        );
+      if (!this.isChannelEnabled("bark")) {
+        channelTasks.push(disabledChannelResult("bark"));
       } else {
-        this.logger?.warn?.(`[notifier] 已跳过非法 AH_BARK_URL: ${v.error || "invalid_url"}`);
-        channelTasks.push(Promise.resolve({
-          channel: "bark",
-          ok: false,
-          status: 0,
-          business_code: null,
-          error: sanitizeChannelError(v.error || "invalid_url"),
-          attempts: 0,
-          latency_ms: 0,
-        }));
+        const v = validateWebhookUrl(e.AH_BARK_URL, { hosted: this.hosted, urlLabel: "Bark URL" });
+        if (v.ok) {
+          const url = v.url.replace(/\/+$/, "");
+          // 手机上点通知直接打开审批确认页
+          const tapUrl = approvalUrl || link;
+          const barkExtras = effectiveBark && typeof effectiveBark === "object" && !Array.isArray(effectiveBark) ? effectiveBark : {};
+          const groupVal =
+            typeof barkExtras.group === "string" && !BARK_CONTROL_CHARS_RE.test(barkExtras.group)
+              ? barkExtras.group.trim()
+              : "";
+          const validGroup = groupVal && groupVal.length <= MAX_NOTIFY_BARK_GROUP_LEN ? groupVal : "";
+          const rawSound = typeof barkExtras.sound === "string" ? barkExtras.sound.trim() : "";
+          const validSound = rawSound && BARK_SOUND_RE.test(rawSound) ? rawSound : "";
+          const rawLevel = typeof barkExtras.level === "string" ? barkExtras.level.trim() : "";
+          const validLevel = rawLevel && BARK_LEVELS.has(rawLevel) ? rawLevel : "";
+          const hasVolume =
+            typeof barkExtras.volume === "number" &&
+            Number.isFinite(barkExtras.volume) &&
+            Number.isInteger(barkExtras.volume) &&
+            barkExtras.volume >= 0 &&
+            barkExtras.volume <= 10;
+          channelTasks.push(
+            this._postJson(
+              url,
+              {
+                title,
+                body: fullText,
+                ...(tapUrl ? { url: tapUrl } : {}),
+                ...(validSound ? { sound: validSound } : {}),
+                ...(validLevel ? { level: validLevel } : {}),
+                ...(barkExtras.call === true || barkExtras.call === "1" || barkExtras.call === 1 ? { call: "1" } : {}),
+                ...(validGroup ? { group: validGroup } : {}),
+                ...(hasVolume ? { volume: barkExtras.volume } : {}),
+              },
+              { channel: "bark" }
+            )
+          );
+        } else {
+          this.logger?.warn?.(`[notifier] 已跳过非法 AH_BARK_URL: ${v.error || "invalid_url"}`);
+          channelTasks.push(Promise.resolve({
+            channel: "bark",
+            ok: false,
+            status: 0,
+            business_code: null,
+            ...(v.code ? { code: v.code } : {}),
+            error: this._sanitizeError(v.error || "invalid_url"),
+            attempts: 0,
+            latency_ms: 0,
+          }));
+        }
       }
     }
 
     if (e.AH_TELEGRAM_BOT_TOKEN && e.AH_TELEGRAM_CHAT_ID) {
-      const tgUrl = `https://api.telegram.org/bot${e.AH_TELEGRAM_BOT_TOKEN}/sendMessage`;
-      channelTasks.push(
-        this._postJson(
-          tgUrl,
-          {
-            chat_id: e.AH_TELEGRAM_CHAT_ID,
-            // 不用 Markdown 解析：令牌里的 "_" 和任务标题会被当成格式符，导致链接被截断或发送失败
-            text: `${textTitle}\n${fullText}`,
-          },
-          { channel: "telegram" }
-        )
-      );
+      if (!this.isChannelEnabled("telegram")) {
+        channelTasks.push(disabledChannelResult("telegram"));
+      } else {
+        const tgToken = String(e.AH_TELEGRAM_BOT_TOKEN).trim();
+        if (this.hosted && (!tgToken || UNSAFE_TELEGRAM_TOKEN_RE.test(tgToken))) {
+          channelTasks.push(Promise.resolve({
+            channel: "telegram",
+            ok: false,
+            status: 0,
+            business_code: null,
+            code: "invalid_webhook_url",
+            error: "Telegram Bot Token 包含非法字符",
+            attempts: 0,
+            latency_ms: 0,
+          }));
+        } else {
+          const tgUrl = `https://api.telegram.org/bot${tgToken}/sendMessage`;
+          channelTasks.push(
+            this._postJson(
+              tgUrl,
+              {
+                chat_id: e.AH_TELEGRAM_CHAT_ID,
+                // 不用 Markdown 解析：令牌里的 "_" 和任务标题会被当成格式符，导致链接被截断或发送失败
+                text: `${textTitle}\n${fullText}`,
+              },
+              { channel: "telegram" }
+            )
+          );
+        }
+      }
     }
 
     if (e.AH_NOTIFY_WEBHOOK) {
-      const v = validateWebhookUrl(e.AH_NOTIFY_WEBHOOK);
-      if (v.ok) {
-        channelTasks.push(
-          this._postJson(
-            v.url,
-            {
-              title,
-              body,
-              link,
-              ...(urgencyOpts.webhookUrgency ? { urgency: urgencyOpts.webhookUrgency } : {}),
-              ...(approvalUrl ? { approval_url: approvalUrl } : {}),
-              event,
-              timestamp: Date.now(),
-            },
-            { channel: "webhook" }
-          )
-        );
+      if (!this.isChannelEnabled("webhook")) {
+        channelTasks.push(disabledChannelResult("webhook"));
       } else {
-        this.logger?.warn?.(`[notifier] 已跳过非法 AH_NOTIFY_WEBHOOK: ${v.error || "invalid_url"}`);
-        channelTasks.push(Promise.resolve({
-          channel: "webhook",
-          ok: false,
-          status: 0,
-          business_code: null,
-          error: sanitizeChannelError(v.error || "invalid_url"),
-          attempts: 0,
-          latency_ms: 0,
-        }));
+        const v = validateWebhookUrl(e.AH_NOTIFY_WEBHOOK, { hosted: this.hosted, urlLabel: "通知 Webhook URL" });
+        if (v.ok) {
+          channelTasks.push(
+            this._postJson(
+              v.url,
+              {
+                title,
+                body,
+                link,
+                ...(urgencyOpts.webhookUrgency ? { urgency: urgencyOpts.webhookUrgency } : {}),
+                ...(approvalUrl ? { approval_url: approvalUrl } : {}),
+                event,
+                timestamp: Date.now(),
+              },
+              { channel: "webhook" }
+            )
+          );
+        } else {
+          this.logger?.warn?.(`[notifier] 已跳过非法 AH_NOTIFY_WEBHOOK: ${v.error || "invalid_url"}`);
+          channelTasks.push(Promise.resolve({
+            channel: "webhook",
+            ok: false,
+            status: 0,
+            business_code: null,
+            ...(v.code ? { code: v.code } : {}),
+            error: this._sanitizeError(v.error || "invalid_url"),
+            attempts: 0,
+            latency_ms: 0,
+          }));
+        }
       }
     }
 
@@ -590,8 +830,24 @@ export class ExternalNotifier {
   }
 
   async _postJson(url, payload, { channel = "webhook" } = {}) {
+    if (this._outboundDisabled) {
+      return this._outboundDisabledChannelResult(channel);
+    }
+    if (!this.isChannelEnabled(channel)) {
+      return {
+        channel,
+        ok: false,
+        status: 0,
+        business_code: null,
+        code: "channel_disabled",
+        disabled: true,
+        error: "通知渠道已停用",
+        attempts: 0,
+        latency_ms: 0,
+      };
+    }
     const startedAt = Date.now();
-    const maxAttempts = 1 + this.retryDelaysMs.length;
+    const maxAttempts = this.hosted ? this.maxAttempts : (1 + this.retryDelaysMs.length);
     let lastResult = {
       channel,
       ok: false,
@@ -602,52 +858,137 @@ export class ExternalNotifier {
       latency_ms: 0,
     };
 
+    const headers = {
+      "Content-Type": "application/json; charset=utf-8",
+      "User-Agent": BROWSER_USER_AGENT,
+    };
+    const bodyText = JSON.stringify(payload);
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      if (typeof timer.unref === "function") timer.unref();
-      let retryable = false;
-      try {
-        const res = await this.fetchFn(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": BROWSER_USER_AGENT,
-          },
-          body: JSON.stringify(payload),
-          redirect: "manual",
-          signal: controller.signal,
-        });
-        const { rawText, parsed } = await this._parseResponsePayload(res);
-        const evalRes = this._evaluateChannelResponse(channel, res, parsed, rawText);
-        lastResult = {
-          channel,
-          ok: evalRes.ok,
-          status: evalRes.status,
-          business_code: evalRes.business_code,
-          error: evalRes.error,
-          attempts: attempt,
-          latency_ms: Math.max(0, Date.now() - startedAt),
-        };
-        if (evalRes.ok) return lastResult;
-        retryable = evalRes.retryable;
-      } catch (err) {
-        retryable = true;
-        lastResult = {
+      if (this._outboundDisabled) {
+        return this._outboundDisabledChannelResult(channel, attempt - 1, startedAt);
+      }
+      if (this._stopped || !this.isChannelEnabled(channel)) {
+        return {
           channel,
           ok: false,
           status: 0,
           business_code: null,
-          error: this._sanitizeError(err?.name === "AbortError" ? "请求超时 (AbortError)" : (err?.message || "网络异常")),
-          attempts: attempt,
+          code: "channel_disabled",
+          disabled: true,
+          error: "通知渠道已停用",
+          attempts: attempt - 1,
           latency_ms: Math.max(0, Date.now() - startedAt),
         };
-      } finally {
-        clearTimeout(timer);
+      }
+      let retryable = false;
+      if (this.hosted) {
+        try {
+          const rawRes = await this._httpSender({
+            url,
+            method: "POST",
+            headers,
+            body: bodyText,
+            timeoutMs: this.timeoutMs,
+            maxBodyBytes: this.maxResponseBytes,
+            signal: this._stopController.signal,
+            hosted: true,
+            outboundEnabled: !this._outboundDisabled,
+            env: {},
+            lookupFn: this._lookupFn,
+            requestFn: this._requestFn,
+            limiter: this._limiter,
+            urlLabel: `${channel} 通知 URL`,
+            errorCode: "invalid_webhook_url",
+          });
+          const status = Number(rawRes?.status || 0);
+          const rawText = typeof rawRes?.text === "string" ? rawRes.text : "";
+          let parsed = null;
+          const trimmed = rawText.trim();
+          if (trimmed && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+            try {
+              parsed = JSON.parse(trimmed);
+            } catch {
+              parsed = null;
+            }
+          }
+          const evalRes = this._evaluateChannelResponse(
+            channel,
+            { ok: status >= 200 && status < 300, status },
+            parsed,
+            rawText
+          );
+          lastResult = {
+            channel,
+            ok: evalRes.ok,
+            status: evalRes.status,
+            business_code: evalRes.business_code,
+            error: evalRes.error,
+            attempts: attempt,
+            latency_ms: Math.max(0, Date.now() - startedAt),
+          };
+          if (evalRes.ok) return lastResult;
+          retryable = evalRes.retryable;
+        } catch (err) {
+          const code = String(err?.code || "");
+          const nonRetryable = Boolean(err?.cancelledByCaller) || NON_RETRYABLE_NOTIFY_EGRESS_CODES.has(code);
+          retryable = !nonRetryable;
+          lastResult = {
+            channel,
+            ok: false,
+            status: 0,
+            business_code: null,
+            ...(code ? { code } : {}),
+            error: this._sanitizeError(
+              err?.name === "AbortError" ? "请求超时 (AbortError)" : (err?.message || "网络异常")
+            ),
+            attempts: attempt,
+            latency_ms: Math.max(0, Date.now() - startedAt),
+          };
+        }
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+        try {
+          const res = await this.fetchFn(url, {
+            method: "POST",
+            headers,
+            body: bodyText,
+            redirect: "manual",
+            signal: controller.signal,
+          });
+          const { rawText, parsed } = await this._parseResponsePayload(res);
+          const evalRes = this._evaluateChannelResponse(channel, res, parsed, rawText);
+          lastResult = {
+            channel,
+            ok: evalRes.ok,
+            status: evalRes.status,
+            business_code: evalRes.business_code,
+            error: evalRes.error,
+            attempts: attempt,
+            latency_ms: Math.max(0, Date.now() - startedAt),
+          };
+          if (evalRes.ok) return lastResult;
+          retryable = evalRes.retryable;
+        } catch (err) {
+          retryable = true;
+          lastResult = {
+            channel,
+            ok: false,
+            status: 0,
+            business_code: null,
+            error: this._sanitizeError(err?.name === "AbortError" ? "请求超时 (AbortError)" : (err?.message || "网络异常")),
+            attempts: attempt,
+            latency_ms: Math.max(0, Date.now() - startedAt),
+          };
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
-      if (!retryable || attempt >= maxAttempts) break;
-      await sleepMs(this.retryDelaysMs[attempt - 1] ?? 400);
+      if (!retryable || attempt >= maxAttempts || this._stopped) break;
+      await sleepMs(this.retryDelaysMs[attempt - 1] ?? 400, this._stopController.signal);
     }
 
     return lastResult;
@@ -655,6 +996,25 @@ export class ExternalNotifier {
 
   handleEvent(event) {
     if (!event) return;
+    if (this._stopped || this._outboundDisabled) {
+      if (
+        this._outboundDisabled &&
+        ((event.type === "workflow.completed" && event.early_stopped !== true && event.notify_suppressed !== true) ||
+          event.type === "workflow.paused_error")
+      ) {
+        const err = createHostedOutboundDisabledError("notifier");
+        this._notifyDeliverySettled({
+          event,
+          title: "",
+          status: "disabled",
+          reason: err.code,
+          error: err.message,
+          notifyOn: this.getNotifyStatus().notify_on,
+          result: null,
+        });
+      }
+      return;
+    }
     const en = this._isEn();
     const locale = en ? "en" : "zh-CN";
     const { notify_on: notifyMode, notify_muted: isMuted } = this.getNotifyStatus();

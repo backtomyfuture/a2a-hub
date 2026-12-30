@@ -1,0 +1,110 @@
+# a2a-hub 托管云 Caddy v2 反代配置模板（Cloudflare DNS-01 主站 + 通配租户证书）
+#
+# 前置要求：
+# 1. Caddy 二进制必须包含 github.com/caddy-dns/cloudflare 模块（由 xcaddy 构建或官方带插件下载）。
+# 2. Cloudflare DNS 必须为「仅 DNS（灰云）」，关闭 Cloudflare 代理，以免缓冲 SSE / 40s 长轮询或触发 WAF 拦截。
+# 3. 凭据隔离：CLOUDFLARE_API_TOKEN 仅放入 Caddy 独占环境文件（/etc/caddy/caddy.env，0600，属主 caddy:caddy），
+#    严禁写入 Node 进程环境文件 cloud.env；Token 权限收敛为目标域名 Zone:DNS:Edit。
+# 4. Node 进程仅监听回环 {$CLOUD_LISTEN:127.0.0.1:8788}，不暴露任何公网端口。
+# 5. 域名拆分：主站为 {$CLOUD_PORTAL_HOST}（样例 app.example.com），单层租户子域为 *.{$CLOUD_TENANT_BASE_DOMAIN}（样例 *.hub.example.com）。
+
+{
+	email {$ACME_EMAIL}
+	# 仅监听回环管理端口，供本机 `caddy reload` 热重载使用
+	admin 127.0.0.1:2019
+}
+
+(filtered_log) {
+	log {
+		output file /var/log/caddy/a2a-hub-cloud.log {
+			# 控制单机 30 GiB 磁盘的日志上限（最多约 250 MiB）
+			roll_size 50mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format filter {
+			wrap json
+			fields {
+				# 完全不记录请求 URI 与查询串（避免泄露审批短链、Hook 路径、OAuth 回调参数、slug 或令牌）
+				request>uri delete
+				request>raw_uri delete
+				request>orig_uri delete
+				request>uri_query delete
+
+				# 剥离所有可携带会话、凭据、CSRF 或跳转来源/目标的请求与响应头
+				request>headers>Authorization delete
+				request>headers>Proxy-Authorization delete
+				request>headers>Cookie delete
+				request>headers>Referer delete
+				request>headers>Origin delete
+				request>headers>X-Ah-Token delete
+				request>headers>X-Ah-Csrf delete
+				request>headers>X-Ah-Cloud-Csrf delete
+				request>headers>X-Api-Key delete
+				resp_headers>Set-Cookie delete
+				resp_headers>Location delete
+			}
+		}
+	}
+}
+
+(cloud_proxy) {
+	# 单文件硬限 10 MiB，留出 multipart / JSON 封装余量，超限在反代层即拦截
+	request_body {
+		max_size 15MB
+	}
+
+	# 基础安全头：使用 ?Referrer-Policy 仅在上游未设置时补默认 strict-origin，
+	# 严禁覆盖门户 HTML 所需的 strict-origin 策略，同时保留应用层敏感接口自行设置的 no-referrer。
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		?Referrer-Policy "strict-origin"
+		-Server
+	}
+
+	reverse_proxy {$CLOUD_LISTEN:127.0.0.1:8788} {
+		# 禁用响应缓冲，确保 SSE 实时事件与流式导出立即推送
+		flush_interval -1
+
+		# 重建来源头：先剥离客户端可伪造的转发头，再仅写入反代自身观测到的真实对端信息
+		header_up -X-Forwarded-For
+		header_up -X-Forwarded-Proto
+		header_up -X-Forwarded-Host
+		header_up -X-Real-IP
+		header_up -Forwarded
+		header_up -CF-Connecting-IP
+		header_up -True-Client-IP
+
+		header_up Host {http.request.host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {http.request.host}
+
+		transport http {
+			dial_timeout 5s
+			# 大于 Hub 长轮询上限（MAX_LONGPOLL_SEC=40s）并预留冷启动时间
+			response_header_timeout 75s
+			# 长连接 SSE / 大文件流式传输由应用层超时和租户生命周期治理
+			read_timeout 0
+			write_timeout 0
+			keepalive 90s
+			keepalive_idle_conns 64
+		}
+	}
+}
+
+# 同时覆盖固定主站（{$CLOUD_PORTAL_HOST}，样例 app.example.com）
+# 与单层租户通配子域（*.{$CLOUD_TENANT_BASE_DOMAIN}，样例 *.hub.example.com）；
+# 未知租户与非法多级子域由 cloud/server.mjs 在打开租户库前直接拒绝。
+{$CLOUD_PORTAL_HOST}, *.{$CLOUD_TENANT_BASE_DOMAIN} {
+	tls {
+		dns cloudflare {$CLOUDFLARE_API_TOKEN}
+		# 直接向公网权威递归解析器校验 TXT 记录，避免本地 DNS 缓存拖慢续签
+		resolvers 1.1.1.1 8.8.8.8
+	}
+
+	import filtered_log
+	import cloud_proxy
+}

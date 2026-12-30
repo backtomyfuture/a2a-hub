@@ -23,7 +23,7 @@ import {
   buildSetSessionCookieHeader,
   createSessionCookieValue,
   parseCookies,
-  resolveRequestActor,
+  resolveRequestActorAsync,
   timingSafeEqualStr,
 } from "../auth.mjs";
 import { MAX_JSON_BODY_BYTES, readRawBody, sendError, sendJson } from "./helpers.mjs";
@@ -140,7 +140,7 @@ function isHttpsRequest(req) {
   return proto === "https";
 }
 
-function buildCsrfCookieHeader(req, tokenValue) {
+function buildCsrfCookieHeader(req, tokenValue, { forceSecure = false } = {}) {
   const parts = [
     `${CSRF_COOKIE_NAME}=${encodeURIComponent(tokenValue)}`,
     "Path=/oauth/authorize",
@@ -148,7 +148,7 @@ function buildCsrfCookieHeader(req, tokenValue) {
     "SameSite=Lax",
     "Max-Age=900",
   ];
-  if (isHttpsRequest(req)) parts.push("Secure");
+  if (forceSecure || isHttpsRequest(req)) parts.push("Secure");
   return parts.join("; ");
 }
 
@@ -437,6 +437,7 @@ function renderConsentPage({
   errorMessage = "",
   extraSetCookies = [],
   locale = "zh-CN",
+  forceSecureCsrfCookie = false,
 }) {
   const en = isEnLocale(locale);
   const { csrfToken, browserCookieValue } = issueAuthorizeFormCsrf(oauthService, browserBinding, oauthParams);
@@ -526,7 +527,7 @@ ${identity}
 </form>
 <p class="muted">本授权仅开放 MCP 工具与附件接口，不包含系统设置与机主高危审批签名权限。</p>`;
 
-  const cookies = [buildCsrfCookieHeader(req, browserCookieValue), ...extraSetCookies].filter(Boolean);
+  const cookies = [buildCsrfCookieHeader(req, browserCookieValue, { forceSecure: forceSecureCsrfCookie }), ...extraSetCookies].filter(Boolean);
   return sendHtmlPage(
     res,
     status,
@@ -552,7 +553,12 @@ export async function handleOAuthRoutes(ctx) {
     configDir = null,
     env = null,
     processEnv = null,
+    hosted = false,
+    hostedPolicy = null,
+    hostedOrigin = "",
   } = ctx;
+  const isHosted = hosted === true;
+  const forceSecureCsrfCookie = isHosted && String(hostedOrigin || "").startsWith("https://");
 
   if (!isOAuthPath(pathname)) return false;
 
@@ -565,7 +571,7 @@ export async function handleOAuthRoutes(ctx) {
       res.end();
       return true;
     }
-    const origin = resolveOAuthOrigin(req, getHubUrl);
+    const origin = resolveOAuthOrigin(req, getHubUrl, { fixedOrigin: isHosted });
     const meta = discovery.surface === "prm"
       ? oauthService.getProtectedResourceMetadata(origin, discovery.agentId)
       : oauthService.getAuthorizationServerMetadata(origin);
@@ -690,7 +696,7 @@ export async function handleOAuthRoutes(ctx) {
       );
     }
 
-    const origin = resolveOAuthOrigin(req, getHubUrl);
+    const origin = resolveOAuthOrigin(req, getHubUrl, { fixedOrigin: isHosted });
     const oauthParams = {
       ...oauthIntent,
       client_id: client.client_id,
@@ -719,10 +725,12 @@ export async function handleOAuthRoutes(ctx) {
       });
     }
 
-    const sessionActor = resolveRequestActor(req, {
+    const sessionActor = await resolveRequestActorAsync(req, {
       ownerToken: curOwnerToken,
       store,
       serverSecret,
+      hosted: isHosted,
+      hostedPolicy: isHosted ? hostedPolicy : null,
     });
     const isOwnerLoggedIn = Boolean(sessionActor.authenticated && sessionActor.kind === "owner");
 
@@ -750,12 +758,26 @@ export async function handleOAuthRoutes(ctx) {
         agents: lockedAgent ? [] : store.listAgents().filter((ag) => ag.kind !== "device-worker"),
         locale,
         extraSetCookies,
+        forceSecureCsrfCookie,
       });
     };
 
     if (method === "GET") {
       const extraCookies = localeCookie ? [localeCookie] : [];
       if (!isOwnerLoggedIn) {
+        if (isHosted) {
+          // 托管模式由宿主登录流程接管交互 OAuth 续办，绝不展示机主静态口令表单。
+          await hostedPolicy.beginLogin(req, res, { returnTo: req.url || pathname, oauthParams, locale });
+          if (res.writableEnded || res.destroyed) return true;
+          return sendHtmlError(
+            res,
+            401,
+            en ? "Sign in required" : "请先登录",
+            en ? "Please sign in to your hosted account before authorizing this client." : "请先登录当前托管账号后再完成授权。",
+            {},
+            locale
+          );
+        }
         // 未登录仅校验格式，绝不查询目标 Agent 存在性，避免枚举泄漏。
         return renderLoginStepPage({
           req,
@@ -773,6 +795,18 @@ export async function handleOAuthRoutes(ctx) {
     }
 
     const decision = String(form.get("decision") || "").trim();
+    if (isHosted && !isOwnerLoggedIn) {
+      return sendHtmlError(
+        res,
+        401,
+        en ? "Session expired" : "登录状态已失效",
+        en
+          ? "Your hosted owner session is no longer active. Please restart authorization after signing in."
+          : "当前托管机主会话已失效，请重新登录后再从客户端发起授权。",
+        {},
+        locale
+      );
+    }
     if (decision === "deny") {
       // 多标签页共享浏览器绑定 Cookie，拒绝或完成单个标签时不清除，避免打断其他标签。
       return redirectWithOAuthParams(res, redirectUri, {
@@ -781,12 +815,12 @@ export async function handleOAuthRoutes(ctx) {
         state,
       });
     }
-    if (decision !== "login" && decision !== "approve") {
+    if ((isHosted && decision === "login") || (decision !== "login" && decision !== "approve")) {
       return sendHtmlError(
         res,
         400,
         en ? "Invalid action" : "无效操作",
-        en ? "Please submit approval, verification, or denial via the authorization form." : "请通过授权页面按钮提交同意、验证或拒绝。",
+        en ? "Please submit approval or denial via the authorization form." : "请通过授权页面按钮提交同意或拒绝。",
         {},
         locale
       );
@@ -962,7 +996,7 @@ export async function handleOAuthRoutes(ctx) {
     } catch (err) {
       return sendOAuthError(res, Number(err?.statusCode) || 400, "invalid_request", err?.message || "请求格式错误");
     }
-    const origin = resolveOAuthOrigin(req, getHubUrl);
+    const origin = resolveOAuthOrigin(req, getHubUrl, { fixedOrigin: isHosted });
     const clientId = String(body.client_id || "").trim() || extractBasicClientId(req);
     const grantType = String(body.grant_type || "").trim();
     if (grantType === "authorization_code") {
