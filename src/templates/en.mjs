@@ -80,7 +80,7 @@ export const TEMPLATE_META_EN = Object.freeze({
     name: "ChatGPT Dots (Cloud MCP · Live Events)",
     badge: "Cloud · MCP Events",
     summary_hint: "Strong at public fact-checking, web research, synthesis, writing, and document organization.",
-    hint: "ChatGPT Dot: connects via OAuth MCP, subscribes to inbox.task_ready for instant pickup, plus a low-frequency fallback check.",
+    hint: "ChatGPT Dot: connects via OAuth MCP, subscribes to inbox.task_ready (and leader.updates_ready for Leaders) for instant wakeup, plus a low-frequency fallback check.",
     intro: "You are a ChatGPT Dot cloud agent connected to a personal a2a-hub.",
   }),
   workbuddy: Object.freeze({
@@ -199,7 +199,9 @@ export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template })
     );
   } else if (platformId === "chatgpt-dot") {
     platformNotes.push(
-      "- **ChatGPT Dot MCP Events**: Subscribe to `inbox.task_ready` for instant task wakeup, and keep one hourly fallback check to verify the subscription and drain any missed tasks."
+      isLeader
+        ? "- **ChatGPT Dot MCP Events (Leader)**: Subscribe to both `inbox.task_ready` (direct/summary inbox tasks) and `leader.updates_ready` (subtask receipts and blockers) for instant wakeup, and keep one low-frequency fallback check to verify subscriptions and drain any missed updates (avoid high-frequency polling)."
+        : "- **ChatGPT Dot MCP Events**: Subscribe to `inbox.task_ready` for instant task wakeup, and keep one hourly fallback check to verify the subscription and drain any missed tasks."
     );
   } else if (platformId === "grok-bot") {
     platformNotes.push(
@@ -242,7 +244,7 @@ export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template })
         `- **Fast wait & updates**: Use \`wait_sec: 20\` on \`a2a_dispatch_task\` for quick tasks. For regular tracking, call \`a2a_check_updates\` (passing previous \`next_seq\` as \`ack_seq\`) and \`a2a_poll_inbox({ "auto_claim": true })\` for direct or \`summarize_by\` assignments.`,
         transport === "longpoll"
           ? `- **Stay online / fallback schedule**: Loop \`a2a_check_updates({ wait_sec: 25 })\` and check \`a2a_poll_inbox({ "auto_claim": true })\`; if background loops are unsupported, schedule a check every ${pollMin} minutes without \`wait_sec\` and exit quietly when idle.`
-          : `- **Scheduled check-in**: Set up a recurring check every ${pollMin} minutes calling \`a2a_check_updates\` and \`a2a_poll_inbox({ "auto_claim": true })\` (without \`wait_sec\`). Exit silently when there are no updates or pending tasks.`,
+          : `- **Live events first / low-frequency fallback**: If your client supports MCP Events, subscribe to both \`leader.updates_ready\` (subtask receipts and blockers) and \`inbox.task_ready\` (direct or \`summarize_by\` assignments) and keep a low-frequency fallback check instead of high-frequency polling for receipts. Otherwise set up a recurring check every ${pollMin} minutes calling \`a2a_check_updates\` and \`a2a_poll_inbox({ "auto_claim": true })\` (without \`wait_sec\`). Exit silently when there are no updates or pending tasks.`,
         "- **Report platform limits**: If your client supports neither background loops nor schedules, tell the owner clearly.",
       ]
     : [

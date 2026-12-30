@@ -369,7 +369,7 @@ export function buildAgentMcpPrompt({
         `- **快速等待与子任务跟单**：派发快速任务可在 \`a2a_dispatch_task\` 设 \`wait_sec: 20\` 原地拿结果；常规跟单调 \`a2a_check_updates\`（推荐将上次返回的 \`next_seq\` 作为 \`ack_seq\` 传入，实现至少投递一次），同步调 \`a2a_poll_inbox({ "auto_claim": true })\` 检查直接派给自己或 \`summarize_by\` 指派给自己的任务。`,
         transport === "longpoll"
           ? `- **维持在线与定时巡检兜底**：常驻循环可调 \`a2a_check_updates({ wait_sec: 25 })\` 并定期检查 \`a2a_poll_inbox({ "auto_claim": true })\`；若客户端不支持常驻循环，改为每 ${pollMin} 分钟定时巡检调用上述两项（不要传 \`wait_sec\`，无新回执且无待办时**静默结束，不要报空**）。`
-          : `- **必须建立周期巡检**：请配置每 ${pollMin} 分钟一次的定时巡检，依次调用 \`a2a_check_updates\` 与 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`），无新回执且无直派待办时**静默结束，不要报空**。`,
+          : `- **实时事件优先 / 定时巡检兜底（必须落实）**：若客户端支持 MCP Events，优先同时订阅 \`leader.updates_ready\`（实时收子任务回执与阻塞更新）与 \`inbox.task_ready\`（接直派/汇总单），并配 1 条每 60 分钟低频定时巡检兜底（避免高频空转轮询等回执）；若不支持事件触发，则**必须配置每 ${pollMin} 分钟一次的定时巡检**，依次调用 \`a2a_check_updates\` 与 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`），无新回执且无直派待办时**静默结束，不要报空**。`,
         "- **能力限制如实告知**：若当前客户端不支持定时器或后台持续循环，请在回复中明确告知机主。",
       ]
     : [

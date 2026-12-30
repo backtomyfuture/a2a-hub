@@ -208,13 +208,20 @@ function collectAgentRestrictions(agent, { isScript, commandError, blocking, onl
   }
   const mcpEv = agent?.mcp_events_health && typeof agent.mcp_events_health === "object" ? agent.mcp_events_health : null;
   if (mcpEv?.status === "degraded") {
+    const degradedEvents =
+      mcpEv.by_event && typeof mcpEv.by_event === "object"
+        ? Object.entries(mcpEv.by_event)
+            .filter(([, ev]) => ev?.status === "degraded")
+            .map(([name]) => name)
+        : [];
+    const evTag = degradedEvents.length ? ` (${degradedEvents.join(", ")})` : "";
     const suffix = pollNoteNeeded ? (en ? ", polling fallback still active" : "，仍可按周期轮询") : "";
     const detail = mcpEv.last_error ? (en ? `: ${mcpEv.last_error}` : `：${mcpEv.last_error}`) : "";
     notes.push({
       severity: "warning",
       kind: "mcp_events_degraded",
       text: `${en ? "Live events degraded" : "实时提醒异常"}${suffix}`,
-      title: `${en ? "Live events degraded" : "实时提醒异常"}${detail}${suffix}`,
+      title: `${en ? "Live events degraded" : "实时提醒异常"}${evTag}${detail}${suffix}`,
     });
   } else if (mcpEv?.status === "expired") {
     const suffix = onlineOrUsable ? (en ? ", polling still available" : "，当前仍可轮询") : "";
@@ -267,13 +274,17 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
 
   const wakeHealth = agent?.wake_health && typeof agent.wake_health === "object" ? agent.wake_health : null;
   const mcpEv = agent?.mcp_events_health && typeof agent.mcp_events_health === "object" ? agent.mcp_events_health : null;
+  const inboxEv =
+    mcpEv?.by_event && typeof mcpEv.by_event === "object" && mcpEv.by_event["inbox.task_ready"]
+      ? mcpEv.by_event["inbox.task_ready"]
+      : mcpEv;
   const hasWakeHealthy = Boolean(
     wakeHealth?.enabled && wakeHealth?.reachable && wakeHealth?.status !== "degraded"
   );
   const hasMcpEventsHealthy = Boolean(
     mcpEv?.enabled &&
       mcpEv?.reachable &&
-      !["degraded", "expired", "revoked", "paused"].includes(String(mcpEv.status || ""))
+      !["degraded", "expired", "revoked", "paused"].includes(String(inboxEv?.status || ""))
   );
   const hasWebhookReady = Boolean(agent?.transport === "webhook" && agent?.webhook_url);
   const isDeviceWorker = agent?.kind === "device-worker";

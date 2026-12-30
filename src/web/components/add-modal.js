@@ -185,6 +185,19 @@ export function renderAddModal(root, refreshFn) {
     const defaultTransportValueForTpl = (tpl) =>
       isMcpEventsPreferredTpl(tpl) ? "mcp_events" : (tpl?.transport || "poll");
 
+    const mcpEventsHintEl = formEl.querySelector("#agent-mcp-events-hint");
+    const syncMcpEventsHint = () => {
+      if (!mcpEventsHintEl) return;
+      const isLeaderRole = roleSelect?.value === "leader";
+      mcpEventsHintEl.innerHTML = isLeaderRole
+        ? isEn()
+          ? 'After creation, send the onboarding prompt to an MCP Events client (such as ChatGPT Dot) to auto-subscribe to <span class="mono">inbox.task_ready</span> and <span class="mono">leader.updates_ready</span>—no manual callback URL or secret needed. Infrequent polling acts only as a safety fallback.'
+          : '创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 与 <span class="mono">leader.updates_ready</span> 实时接单并收子任务回执，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。'
+        : isEn()
+          ? 'After creation, send the onboarding prompt to an MCP Events client (such as ChatGPT Dot) to auto-subscribe to <span class="mono">inbox.task_ready</span>—no manual callback URL or secret needed. Infrequent polling acts only as a safety fallback.'
+          : '创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 实时接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。';
+    };
+
     const syncWebhookVisibility = (tpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl) => {
       const groupOnly = tpl?.id === "doubao";
       for (const field of [transportSelect, pollInput]) {
@@ -198,6 +211,7 @@ export function renderAddModal(root, refreshFn) {
       if (webhookBox) webhookBox.classList.toggle("hidden", !isWh);
       if (imessageBox) imessageBox.classList.toggle("hidden", !isIm);
       if (mcpEventsBox) mcpEventsBox.classList.toggle("hidden", !isEv);
+      syncMcpEventsHint();
       if (webhookUrlInput) {
         // 允许先留空创建拿提示词（例如 Grok Bot 需先用提示词建 routine 再回填 POST to），服务端已支持空 URL。
         webhookUrlInput.required = groupOnly;
@@ -301,6 +315,9 @@ export function renderAddModal(root, refreshFn) {
         const details = formEl.querySelector("details.adv-details");
         if (details) details.open = true;
       }
+    });
+    roleSelect?.addEventListener("change", () => {
+      syncMcpEventsHint();
     });
     syncWebhookVisibility(activeTpl);
 
@@ -488,10 +505,14 @@ function renderAgentForm(templates, activeTpl) {
           </label>
         </div>
         <div id="agent-mcp-events-fields" class="${isEvTpl ? "" : "hidden"}" style="margin-top:10px">
-          <div class="muted" style="font-size:12px">${
-            isEn()
-              ? 'After creation, send the onboarding prompt to an MCP Events client (such as ChatGPT Dot) to auto-subscribe to <span class="mono">inbox.task_ready</span>—no manual callback URL or secret needed. Infrequent polling acts only as a safety fallback.'
-              : '创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 实时接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。'
+          <div id="agent-mcp-events-hint" class="muted" style="font-size:12px">${
+            activeTpl.role === "leader"
+              ? isEn()
+                ? 'After creation, send the onboarding prompt to an MCP Events client (such as ChatGPT Dot) to auto-subscribe to <span class="mono">inbox.task_ready</span> and <span class="mono">leader.updates_ready</span>—no manual callback URL or secret needed. Infrequent polling acts only as a safety fallback.'
+                : '创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 与 <span class="mono">leader.updates_ready</span> 实时接单并收子任务回执，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。'
+              : isEn()
+                ? 'After creation, send the onboarding prompt to an MCP Events client (such as ChatGPT Dot) to auto-subscribe to <span class="mono">inbox.task_ready</span>—no manual callback URL or secret needed. Infrequent polling acts only as a safety fallback.'
+                : '创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 实时接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。'
           }</div>
         </div>
         <div id="agent-imessage-fields" class="hidden" style="margin-top:10px">

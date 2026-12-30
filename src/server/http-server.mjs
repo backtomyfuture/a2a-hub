@@ -268,6 +268,7 @@ export function startHubHttpServer({
       fileStore,
       webhooks,
       wakeChannels,
+      mcpEvents,
       notifier,
       schedules,
       serverSecret,

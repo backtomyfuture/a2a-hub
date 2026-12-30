@@ -71,7 +71,7 @@ function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale 
 export async function handleAgentRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
-    store, taskService, broker, webhooks, wakeChannels, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
+    store, taskService, broker, webhooks, wakeChannels, mcpEvents, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
     env, processEnv,
   } = ctx;
   const reqLocale = resolveRequestLocale(req, { url, env, configDir, processEnv });
@@ -694,6 +694,12 @@ export async function handleAgentRoutes(ctx) {
       advance,
       full,
       includeWorking,
+    });
+    mcpEvents?.onLeaderUpdatesConsumed?.(agentId, {
+      grantId: actor?.oauthGrantId || "",
+      seenSeq: resUpd.next_seq,
+      watermark: resUpd.watermark,
+      hasCustomSinceSeq: since !== null && since !== undefined && String(since).trim() !== "",
     });
     return sendJson(res, 200, { ok: true, ...resUpd });
   }

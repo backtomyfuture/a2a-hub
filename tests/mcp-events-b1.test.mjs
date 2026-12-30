@@ -8,6 +8,7 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import {
   MCP_EVENT_INBOX_TASK_READY,
+  MCP_EVENT_LEADER_UPDATES_READY,
   MCP_PROTOCOL_VERSION,
   handleMcpRpcMessage,
   negotiateLegacyProtocolVersion,
@@ -244,7 +245,7 @@ test("MCP Events B1: 角色隔离能力声明、events/list 不刷 last_seen_at�
     assert.equal(init2025Nov.result.protocolVersion, "2025-11-25");
     assert.deepEqual(init2025Nov.result.capabilities.events, {});
 
-    // 3) Resident Leader 同样宣告 capabilities.events（面向自身收件箱）
+    // 3) Resident Leader 同样宣告 capabilities.events，并可见 inbox.task_ready + leader.updates_ready 双事件
     const initLeader = await leaderMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 3,
@@ -252,6 +253,30 @@ test("MCP Events B1: 角色隔离能力声明、events/list 不刷 last_seen_at�
       params: { protocolVersion: "2025-06-18" },
     });
     assert.deepEqual(initLeader.result.capabilities.events, {});
+
+    const leaderEvents = await leaderMcp.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 301,
+      method: "events/list",
+      params: {},
+    });
+    assert.deepEqual(
+      leaderEvents.result.events.map((e) => e.name),
+      [MCP_EVENT_INBOX_TASK_READY, MCP_EVENT_LEADER_UPDATES_READY]
+    );
+
+    const workerSubLeaderEv = await workerMcp.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 302,
+      method: "events/subscribe",
+      params: {
+        name: MCP_EVENT_LEADER_UPDATES_READY,
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://example.com/cb", secret: "whsec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+      },
+    });
+    assert.equal(workerSubLeaderEv.error?.code, -32024);
+    assert.equal(workerSubLeaderEv.error?.data?.error, "leader_required");
 
     // 4) Controller 无收件箱权限：不宣告 capabilities.events，events/list 为空，subscribe/unsubscribe 均 -32024
     const initCtl = await controllerMcp.post("/api/v1/mcp", {

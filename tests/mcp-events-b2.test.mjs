@@ -691,12 +691,17 @@ test("chatgpt-dot 与 generic MCP 模板契约: 精简围绕 MCP Events 保活�
   });
   assert.equal(leaderPrompt.includes("ah_ag_leader_never_leak"), false);
   assert.equal(FORBIDDEN_DOT_FALLBACK_RE.test(leaderPrompt), false);
-  assert.ok(leaderPrompt.includes("承担周期跟单"));
+  assert.ok(leaderPrompt.includes("三条自动化"));
+  assert.ok(leaderPrompt.includes("任务 A1") && leaderPrompt.includes("inbox.task_ready"));
+  assert.ok(leaderPrompt.includes("任务 A2") && leaderPrompt.includes("leader.updates_ready"));
+  assert.ok(leaderPrompt.includes("避免高频轮询等回执"));
   assert.ok(leaderPrompt.includes("edge_self_managed"));
   assert.ok(leaderPrompt.includes("若创建或更新失败") && leaderPrompt.includes("未验证"));
 
   const leaderRules = extractRuleBlock(leaderPrompt);
   assert.ok(leaderRules.includes("dot-leader") && leaderRules.includes("ahub.up.railway.app"));
+  assert.equal(leaderRules.includes("任务 A1"), false, "Leader 独立规则块内不得自指任务 A1");
+  assert.equal(leaderRules.includes("任务 A2"), false, "Leader 独立规则块内不得自指任务 A2");
   assert.equal(leaderRules.includes("任务 B"), false, "Leader 独立规则块内不得自指任务 B");
   const idxGuard = leaderRules.indexOf("通用安全与数据出站红线");
   const idxCheckUpdates = leaderRules.indexOf("a2a_check_updates");

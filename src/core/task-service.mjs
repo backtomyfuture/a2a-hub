@@ -3342,6 +3342,7 @@ export class TaskService {
         deviceId: agent.device_id ?? null,
         state,
         title: taskTitle,
+        source: "edge_cron",
         ...(isFail ? { error: errText } : { summary: receipt.summary }),
         ...(suppressNotify ? { suppressNotify: true } : {}),
         messageId: msg.id,
@@ -3964,6 +3965,8 @@ export class TaskService {
         deviceId: ag?.device_id ?? null,
         state: "canceled",
         title: task.title,
+        canceledBy: String(fromNode),
+        ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
         messageId: msg.id,
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
@@ -4548,9 +4551,12 @@ export class TaskService {
       }
     }
 
-    const effectiveSince = sinceSeq !== null && sinceSeq !== undefined && sinceSeq !== ""
-      ? Number(sinceSeq)
-      : storedWatermark;
+    const hasExplicitSince = sinceSeq !== null && sinceSeq !== undefined && sinceSeq !== "";
+    const parsedSince = hasExplicitSince ? Number(sinceSeq) : NaN;
+    const hasValidSince = hasExplicitSince && Number.isFinite(parsedSince);
+    const effectiveSince = hasValidSince ? Math.trunc(parsedSince) : storedWatermark;
+    // 显式传入高于当前水位的 since_seq 会跳过中间未读区间，绝不得借 advance 把跳过的回执静默标为已读。
+    const skippedUnreadWindow = hasValidSince && effectiveSince > storedWatermark;
 
     const filterNoise = !includeWorking && !full;
     const filterCoordSubtasks = !full;
@@ -4580,7 +4586,7 @@ export class TaskService {
     }
 
     const MAX_COMPACT_RECEIPT_CHARS = 4000;
-    let maxSeq = effectiveSince;
+    let maxSeq = skippedUnreadWindow ? storedWatermark : effectiveSince;
     const updates = rows.map((r) => {
       const task = serializeTask(r);
       if (task.changed_seq > maxSeq) maxSeq = task.changed_seq;
@@ -4772,16 +4778,19 @@ export class TaskService {
       }
     }
 
-    if (advance && maxSeq > storedWatermark) {
-      this.store.setWatermark(actorKey, maxSeq);
+    const latestSeqNow = this.store.currentSeq();
+    const clampedAdvance = Number.isFinite(maxSeq) ? Math.min(maxSeq, latestSeqNow) : storedWatermark;
+    const shouldAdvance = Boolean(advance && !skippedUnreadWindow && clampedAdvance > storedWatermark);
+    if (shouldAdvance) {
+      this.store.setWatermark(actorKey, clampedAdvance);
     }
 
     return {
       actor_id: actorKey,
       since_seq: effectiveSince,
-      watermark: advance ? Math.max(storedWatermark, maxSeq) : storedWatermark,
+      watermark: shouldAdvance ? Math.max(storedWatermark, clampedAdvance) : storedWatermark,
       next_seq: maxSeq,
-      ack_required: !advance && updates.length > 0,
+      ack_required: (!advance || skippedUnreadWindow) && updates.length > 0,
       updates,
       ...(pendingRequests.length ? { pending_requests: pendingRequests } : {}),
       ...(threadsSummary.length ? { threads_summary: threadsSummary } : {}),

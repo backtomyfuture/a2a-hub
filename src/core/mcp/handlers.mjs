@@ -1131,6 +1131,15 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       includeWorking: Boolean(args.include_working),
     };
     let resUpd = taskService.getLeaderUpdates(leaderId, updOpts);
+    const hasCustomSinceSeq =
+      args.since_seq !== undefined && args.since_seq !== null && String(args.since_seq).trim() !== "";
+    const callerGrantId = ctx.rawActor?.oauthGrantId || "";
+    ctx.mcpEvents?.onLeaderUpdatesConsumed?.(leaderId, {
+      grantId: callerGrantId,
+      seenSeq: resUpd.next_seq,
+      watermark: resUpd.watermark,
+      hasCustomSinceSeq,
+    });
 
     const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
     const waitSec = clampWaitSec(args.wait_sec, maxWait);
@@ -1150,6 +1159,12 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         onWake: () => {
           touchActorSeen(store, ctx, leaderId);
           resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
+          ctx.mcpEvents?.onLeaderUpdatesConsumed?.(leaderId, {
+            grantId: callerGrantId,
+            seenSeq: resUpd.next_seq,
+            watermark: resUpd.watermark,
+            hasCustomSinceSeq,
+          });
         },
       });
     }
