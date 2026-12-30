@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { api } from "../src/web/api.js";
 import { renderThreadDetailView } from "../src/web/components/thread-process.js";
-import { initLocale, setLocale } from "../src/web/i18n.js";
+import { initLocale, localizeHubSystemText, setLocale } from "../src/web/i18n.js";
 import { store } from "../src/web/state.js";
 import {
   buildMarkdownPreview,
@@ -768,4 +768,85 @@ test("纠偏结果不受普通进展数量限制，不能用最近里程碑的�
   assert.ok(model.displayItems.some(item => item.text === "指示已排队"));
   assert.equal(model.latestMeaningfulText, "阶段8");
   assert.equal(model.latestMeaningfulAt, 208);
+});
+
+test("en 模式下子任务四态里程碑空主体冒号形态本地化且不误伤自由文本", () => {
+  initLocale({ hubDefaultLocale: "en" });
+  setLocale("en");
+  try {
+    const cases = [
+      ["子任务启动", "Subagent started"],
+      ["子任务启动：", "Subagent started"],
+      ["子任务启动:", "Subagent started"],
+      ["子任务启动：   ", "Subagent started"],
+      ["子任务启动： /root/a ", "Subagent started: /root/a"],
+      ["子任务完成", "Subagent completed"],
+      ["子任务完成：", "Subagent completed"],
+      ["子任务完成:", "Subagent completed"],
+      ["子任务完成: worker-1", "Subagent completed: worker-1"],
+      ["子任务失败", "Subagent failed"],
+      ["子任务失败：", "Subagent failed"],
+      ["子任务失败:", "Subagent failed"],
+      ["子任务中断", "Subagent interrupted"],
+      ["子任务中断：", "Subagent interrupted"],
+      ["子任务中断:", "Subagent interrupted"],
+    ];
+    for (const [input, expected] of cases) {
+      assert.equal(localizeHubSystemText(input), expected, `localizeHubSystemText(${JSON.stringify(input)})`);
+    }
+
+    // 防误伤对照：无冒号的自由文本原样保留；zh-CN 模式原样保留
+    for (const freeText of ["子任务启动后进入校验", "子任务完成了全部检查", "子任务失败原因待排查", "子任务中断重跑中"]) {
+      assert.equal(localizeHubSystemText(freeText), freeText);
+    }
+
+    // 端到端渲染：空主体冒号四形态在 en 完整时间线与折叠态均零中文泄漏
+    const { agentMap } = makeIssue75Fixture();
+    const enTask = {
+      id: "tsk_en_empty_colon",
+      root_task_id: "tsk_en_empty_colon",
+      context_id: "ctx_en_empty_colon",
+      from_node: "muse",
+      to_agent_id: "mac-mini--t3",
+      title: "Empty-subject milestone check",
+      state: "completed",
+      source: "direct",
+      created_at: Date.parse("2026-12-26T12:29:44.086Z"),
+      completed_at: Date.parse("2026-12-26T12:43:00.631Z"),
+      receipt: { text: "Done." },
+      messages: [],
+    };
+    const emptyColonActs = [
+      { id: 1, task_id: enTask.id, actor_id: "mac-mini--t3", kind: "system", source_type: "runtime_transcript", transcript_meta: { seq: 0, time_source: "message", kind: "milestone" }, body: "子任务启动：", created_at: "2026-12-26T12:30:01.000Z" },
+      { id: 2, task_id: enTask.id, actor_id: "mac-mini--t3", kind: "system", source_type: "runtime_transcript", transcript_meta: { seq: 1, time_source: "message", kind: "milestone" }, body: "子任务完成:", created_at: "2026-12-26T12:30:02.000Z" },
+      { id: 3, task_id: enTask.id, actor_id: "mac-mini--t3", kind: "system", source_type: "runtime_transcript", transcript_meta: { seq: 2, time_source: "message", kind: "milestone" }, body: "子任务失败：", created_at: "2026-12-26T12:30:03.000Z" },
+      { id: 4, task_id: enTask.id, actor_id: "mac-mini--t3", kind: "system", source_type: "runtime_transcript", transcript_meta: { seq: 3, time_source: "message", kind: "milestone" }, body: "子任务中断:", created_at: "2026-12-26T12:30:04.000Z" },
+    ];
+    for (const act of emptyColonActs) {
+      const info = classifyProcessActivity(act);
+      assert.equal(info.milestoneKind, "subagent");
+      assert.equal(info.subject, "");
+    }
+    const vm = buildThreadViewModel(
+      { context_id: enTask.context_id, title: enTask.title, from_node: "muse", tasks: [enTask] },
+      { agentMap, activitiesByTask: new Map([[enTask.id, emptyColonActs]]) }
+    );
+    const htmlExpanded = renderThreadDetailView(vm, {
+      agentMap,
+      expandedNodeIds: new Set([enTask.id]),
+      expandedChainIds: new Set(),
+      renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, new Map(), { compactInNode: true }),
+      getNodeActivityStateFn: () => ({ loaded: true, items: emptyColonActs, hasMore: false }),
+    });
+    assert.equal(/[\u3400-\u9fff]/.test(htmlExpanded), false, `EN expanded HTML must contain no Chinese: ${htmlExpanded.match(/[\u3400-\u9fff]+/g)}`);
+    assert.ok(htmlExpanded.includes("Subagent started"));
+    assert.ok(htmlExpanded.includes("Subagent completed"));
+    assert.ok(htmlExpanded.includes("Subagent failed"));
+    assert.ok(htmlExpanded.includes("Subagent interrupted"));
+
+    setLocale("zh-CN");
+    assert.equal(localizeHubSystemText("子任务启动："), "子任务启动：");
+  } finally {
+    setLocale("zh-CN");
+  }
 });
