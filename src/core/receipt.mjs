@@ -4009,6 +4009,8 @@ export function extractDeliverables(text) {
 
 // 运行中纠偏投递结果统一契约（设备端与 Hub 共享同一白名单与固定中文文案，不信任设备端自由文本）。
 export const STEER_RESULT_DEDUPE_PREFIX = "sys:steer_result:";
+export const PROGRESS_WAKE_DEDUPE_PREFIX = "sys:coord_progress_wake:";
+export const HB_PROGRESS_DEDUPE_PREFIX = "sys:hb_progress:";
 export const STEER_TERMINAL_UNCONFIRMED_BODY = "任务已结束，运行中纠偏结果未确认";
 
 export const STEER_RESULT_STATUSES = new Set([
@@ -4062,6 +4064,14 @@ const STEER_RESULT_STATUS_COPY = {
 
 export function isReservedSteerResultDedupeKey(dedupeKey) {
   return String(dedupeKey ?? "").trim().toLowerCase().startsWith(STEER_RESULT_DEDUPE_PREFIX);
+}
+
+export function isReservedProgressWakeDedupeKey(dedupeKey) {
+  return String(dedupeKey ?? "").trim().toLowerCase().startsWith(PROGRESS_WAKE_DEDUPE_PREFIX);
+}
+
+export function isReservedHbProgressDedupeKey(dedupeKey) {
+  return String(dedupeKey ?? "").trim().toLowerCase().startsWith(HB_PROGRESS_DEDUPE_PREFIX);
 }
 
 export function normalizeSteerResultReason(rawReason, fallback = "steer_failed") {

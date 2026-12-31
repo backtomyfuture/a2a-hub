@@ -17,7 +17,7 @@ const GITLAB_MR_RE = /^https?:\/\/[^/\s]+\/(.+?)\/-\/merge_requests\/(\d+)(?:[/?
 // 严格匹配中台自动生成的交接/台账/发现汇总 .md 文件名；须配合 files.owner_node === "hub" 使用，
 // 避免把用户或 Agent 自行上传的同名业务 .md 误归类为内部交接文件。
 const INTERNAL_HANDOFF_FILENAME_RE =
-  /^(?:step_\d+_handoff\.md|handoff_[A-Za-z0-9_]+\.md|review_feedback_[a-z0-9]+\.md|r\d+_[A-Za-z0-9._-]+\.md|coord_round_\d+_handoff\.md|coord_(?:round_\d+_)?findings(?:_[A-Za-z0-9._-]+)?\.md|coord_goal\.md|coord_external_data\.md)$/i;
+  /^(?:step_\d+_handoff\.md|handoff_[A-Za-z0-9_]+\.md|review_feedback_[a-z0-9]+\.md|r\d+_[A-Za-z0-9._-]+\.md|coord_round_\d+_handoff\.md|coord_round_\d+_progress_wake\.md|coord_(?:round_\d+_)?findings(?:_[A-Za-z0-9._-]+)?\.md|coord_goal\.md|coord_external_data\.md)$/i;
 
 export function isInternalHandoffFilename(name) {
   const clean = String(name || "").trim();

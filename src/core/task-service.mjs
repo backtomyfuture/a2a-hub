@@ -5,6 +5,7 @@
 import crypto from "node:crypto";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanReadTask, deviceOwnsAgent, timingSafeEqualStr } from "./access.mjs";
 import {
+  PROGRESS_WAKE_HB_KEY,
   REPLAY_GUARD_PROGRESS_KEY,
   isHubScheduleTask,
   randomId,
@@ -34,12 +35,15 @@ import {
   CoordinatorService,
   DEFAULT_COORDINATOR_DEADLINE_SEC,
   DEFAULT_MAX_PROACTIVE_WAKES,
+  extractSubstantiveProgressFromHeartbeat,
+  extractSubstantiveProgressSummary,
   isCoordinatorRequested,
   isCoordinatorSubtask,
   isCoordinatorTask,
   stripCoordinatorGuideText,
   stripUntrustedCoordinatorParams,
   summarizeThreadCoordinators,
+  truncateWithoutBreakingRedacted,
 } from "./coordinator-service.mjs";
 import {
   classifyFailure,
@@ -47,7 +51,10 @@ import {
 } from "./failure-classify.mjs";
 import {
   formatSteerResultActivityBody,
+  HB_PROGRESS_DEDUPE_PREFIX,
   isActivityBodyWithinLimit,
+  isReservedHbProgressDedupeKey,
+  isReservedProgressWakeDedupeKey,
   isReservedSteerResultDedupeKey,
   normalizeSteerResultEntry,
   redactActivityEvidence,
@@ -93,7 +100,12 @@ import {
 export { hydrateTaskMessages, normalizeFlowAction };
 
 export function isReservedSystemActivityDedupeKey(dedupeKey) {
-  return isReservedTranscriptDedupeKey(dedupeKey) || isReservedSteerResultDedupeKey(dedupeKey);
+  return (
+    isReservedTranscriptDedupeKey(dedupeKey) ||
+    isReservedSteerResultDedupeKey(dedupeKey) ||
+    isReservedProgressWakeDedupeKey(dedupeKey) ||
+    isReservedHbProgressDedupeKey(dedupeKey)
+  );
 }
 
 export const MAX_STEERS_PER_TASK = 5;
@@ -152,12 +164,69 @@ function isReplayGuardArmedForClaim(rawProgressJson, storedClaimToken) {
   return timingSafeEqualStr(guard.claim_token_hash, hashClaimTokenForGuard(tok));
 }
 
+const HB_PROGRESS_GUARD_MAX_SEEN = 32;
+const HB_PROGRESS_MAX_ACTIVITIES_PER_CLAIM = 40;
+const HB_PROGRESS_FIELD_MAX_CHARS = 16384;
+
+// 在大心跳文本截断边界避免把跨界密钥/JWT/无空白连续串切半截：
+// 若边界恰好落在连续 token 字符内部，不限窗口向前回退到该 token 起始之前彻底剔除残缺片段；
+// 若整段 16KB 从索引 0 起全为单个无分隔符连续串（非人类可读进展），按 fail-closed 返回空串。
+const HB_BOUNDARY_TOKEN_CHAR_RE = /[A-Za-z0-9._~+/=:-]/;
+
+function boundRawHeartbeatField(raw, maxLen = HB_PROGRESS_FIELD_MAX_CHARS) {
+  const s = String(raw ?? "");
+  if (s.length <= maxLen) return s;
+  if (!HB_BOUNDARY_TOKEN_CHAR_RE.test(s[maxLen]) || !HB_BOUNDARY_TOKEN_CHAR_RE.test(s[maxLen - 1])) {
+    return s.slice(0, maxLen);
+  }
+  let cut = maxLen - 1;
+  while (cut > 0 && HB_BOUNDARY_TOKEN_CHAR_RE.test(s[cut - 1])) {
+    cut -= 1;
+  }
+  return cut > 0 ? s.slice(0, cut) : "";
+}
+
+function extractRawHbProgressGuard(rawProgressJson) {
+  if (typeof rawProgressJson !== "string" || !rawProgressJson.includes(PROGRESS_WAKE_HB_KEY)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawProgressJson);
+    const guard = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed[PROGRESS_WAKE_HB_KEY]
+      : null;
+    if (!guard || typeof guard !== "object" || Array.isArray(guard)) {
+      return null;
+    }
+    const claimTokenHash = typeof guard.claim_token_hash === "string" ? guard.claim_token_hash.trim() : "";
+    const lastTextHash = typeof guard.last_text_hash === "string" ? guard.last_text_hash.trim() : "";
+    const seenHashes = Array.isArray(guard.seen_hashes)
+      ? guard.seen_hashes
+          .filter((h) => typeof h === "string" && /^[a-f0-9]{64}$/i.test(h))
+          .slice(-HB_PROGRESS_GUARD_MAX_SEEN)
+      : [];
+    const rawEmitted = Number(guard.emitted_count);
+    const emittedCount = Number.isFinite(rawEmitted) && rawEmitted >= 0 ? Math.trunc(rawEmitted) : 0;
+    if (!lastTextHash && seenHashes.length === 0 && emittedCount === 0) return null;
+    return {
+      claim_token_hash: claimTokenHash,
+      last_text_hash: lastTextHash,
+      emitted_count: emittedCount,
+      ...(seenHashes.length > 0 ? { seen_hashes: seenHashes } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function preserveRawReplayGuard(rawProgressJson, nextProgress) {
   const guard = extractRawReplayGuard(rawProgressJson);
-  if (!guard) return nextProgress;
+  const hbGuard = extractRawHbProgressGuard(rawProgressJson);
+  if (!guard && !hbGuard) return nextProgress;
   return {
     ...(nextProgress && typeof nextProgress === "object" && !Array.isArray(nextProgress) ? nextProgress : {}),
-    [REPLAY_GUARD_PROGRESS_KEY]: guard,
+    ...(guard ? { [REPLAY_GUARD_PROGRESS_KEY]: guard } : {}),
+    ...(hbGuard ? { [PROGRESS_WAKE_HB_KEY]: hbGuard } : {}),
   };
 }
 // 严格收敛 evidence.type 为枚举白名单，堵住通过自由文本 type 字段带出短凭据的侧门。
@@ -281,7 +350,10 @@ function buildSearchSnippet(text, queryLower, maxLen = 120) {
 }
 
 export class TaskService {
-  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, fileStore = null, broker = null, findingCoalesceMs, logger = null } = {}) {
+  constructor(
+    store,
+    { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, fileStore = null, broker = null, findingCoalesceMs, progressWakeMinIntervalMs, logger = null } = {}
+  ) {
     this.store = store;
     this.defaultLeaseSec = defaultLeaseSec;
     this._broker = broker || null;
@@ -290,12 +362,17 @@ export class TaskService {
     this._transitionListeners = new Set();
     this._transcriptGrants = new Map();
     this._progressPublishState = new Map(); // taskId -> { at, stage, sig }（节流轻量 task.progress SSE）
-    this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker, findingCoalesceMs });
+    this.coordinatorService = new CoordinatorService(store, this, {
+      fileStore,
+      broker,
+      findingCoalesceMs,
+      progressWakeMinIntervalMs,
+    });
   }
 
-  setCoordinatorDeps({ fileStore = null, broker = null, findingCoalesceMs } = {}) {
+  setCoordinatorDeps({ fileStore = null, broker = null, findingCoalesceMs, progressWakeMinIntervalMs } = {}) {
     if (broker) this._broker = broker;
-    this.coordinatorService.setDeps({ fileStore, broker, findingCoalesceMs });
+    this.coordinatorService.setDeps({ fileStore, broker, findingCoalesceMs, progressWakeMinIntervalMs });
   }
 
   _pruneTranscriptGrants(now = Date.now()) {
@@ -1370,12 +1447,14 @@ export class TaskService {
             business_round: 1,
             wake_kind: "business",
             proactive_wake_used: 0,
+            progress_wake_used: 0,
             max_proactive_wakes: maxProactiveWakes,
             max_rounds: coordConfig.max_rounds,
             max_subtasks: coordConfig.max_subtasks,
             allowed_agents: coordConfig.allowed_agents,
             wake_policy: coordConfig.wake_policy || "all",
             ...(coordConfig.wake_on_failure === true ? { wake_on_failure: true } : {}),
+            ...(coordConfig.wake_on_progress === true ? { wake_on_progress: true } : {}),
             deadline_sec: deadlineSec,
             deadline_at: now + deadlineSec * 1000,
             guide_offset: finalInputText.length,
@@ -1568,17 +1647,20 @@ export class TaskService {
     // 每次认领签发唯一轮次令牌（Fencing Token），防止租约回收重领后遭旧会话迟到心跳/回执覆盖。
     const claimToken = randomId("clm");
 
-    // 新一轮认领时清理旧一轮遗留的 schema 校验失败标记与私有防重放保护标记，避免跨轮次残留影响后续状态判定。
+    // 新一轮认领时清理旧一轮遗留的 schema 校验失败标记与私有防重放/心跳进展去重标记，避免跨轮次残留影响后续状态判定。
     let nextProgressJson = row.progress_json || "{}";
     if (
       typeof row.progress_json === "string" &&
-      (row.progress_json.includes("receipt_schema_validation") || row.progress_json.includes(REPLAY_GUARD_PROGRESS_KEY))
+      (row.progress_json.includes("receipt_schema_validation") ||
+        row.progress_json.includes(REPLAY_GUARD_PROGRESS_KEY) ||
+        row.progress_json.includes(PROGRESS_WAKE_HB_KEY))
     ) {
       try {
         const parsedProgress = JSON.parse(row.progress_json);
         if (parsedProgress && typeof parsedProgress === "object" && !Array.isArray(parsedProgress)) {
           delete parsedProgress.receipt_schema_validation;
           delete parsedProgress[REPLAY_GUARD_PROGRESS_KEY];
+          delete parsedProgress[PROGRESS_WAKE_HB_KEY];
           nextProgressJson = JSON.stringify(parsedProgress);
         }
       } catch {}
@@ -1939,6 +2021,7 @@ export class TaskService {
       }
       const now = Date.now();
       const existingGuard = extractRawReplayGuard(rawGuardRow?.progress_json);
+      const existingHbGuard = extractRawHbProgressGuard(rawGuardRow?.progress_json);
       const alreadyArmedForClaim = isReplayGuardArmedForClaim(rawGuardRow?.progress_json, storedToken);
       const isLeaseExpired =
         rawGuardRow?.lease_until !== null && rawGuardRow?.lease_until !== undefined
@@ -1953,6 +2036,7 @@ export class TaskService {
         pending_steers: _ignoredPendingSteers,
         pending_instructions: _ignoredPendingInsts,
         [REPLAY_GUARD_PROGRESS_KEY]: _ignoredReplayGuard,
+        [PROGRESS_WAKE_HB_KEY]: _ignoredHbProgressGuard,
         ...safeProgress
       } = progress && typeof progress === "object" && !Array.isArray(progress) ? progress : {};
       if (Object.prototype.hasOwnProperty.call(safeProgress, "execution_mode")) {
@@ -2049,17 +2133,125 @@ export class TaskService {
         progressToPersist[REPLAY_GUARD_PROGRESS_KEY] = existingGuard;
       }
 
+      const prevProgressForSse = task.progress || {};
+      if (existingHbGuard) {
+        progressToPersist[PROGRESS_WAKE_HB_KEY] = existingHbGuard;
+      }
+      let hbActivity = null;
+      // 快路径：仅当任务为协调子任务且所属活跃根链显式开启 wake_on_progress 时才做文本提取、脱敏与正则过滤。
+      if (isCoordinatorSubtask(task)) {
+        const hbRootTaskId = rootTaskIdForSteer || this.resolveRootTaskId(task);
+        const hbRootTask = hbRootTaskId ? this.store.getTask(hbRootTaskId) : null;
+        const shouldTrackHbProgress = Boolean(
+          hbRootTask &&
+          isCoordinatorTask(hbRootTask) &&
+          !hbRootTask.params?.coordinator?.stopped &&
+          ACTIVE_COORDINATOR_STATUSES.has(hbRootTask.params?.coordinator?.status) &&
+          hbRootTask.params?.coordinator?.wake_on_progress === true
+        );
+        if (shouldTrackHbProgress) {
+          const curClaimHash = hashClaimTokenForGuard(storedToken || "");
+          const sameClaimGuard =
+            existingHbGuard && existingHbGuard.claim_token_hash === curClaimHash ? existingHbGuard : null;
+          const prevEmittedCount = Number(sameClaimGuard?.emitted_count || 0);
+          if (prevEmittedCount < HB_PROGRESS_MAX_ACTIVITIES_PER_CLAIM) {
+            const boundedHbInput = {
+              ...(typeof safeProgress.stage === "string"
+                ? { stage: safeProgress.stage.slice(0, 120) }
+                : {}),
+              ...(typeof safeProgress.summary === "string"
+                ? { summary: boundRawHeartbeatField(safeProgress.summary) }
+                : {}),
+              ...(typeof safeProgress.message === "string"
+                ? { message: boundRawHeartbeatField(safeProgress.message) }
+                : {}),
+              ...(typeof safeProgress.text === "string"
+                ? { text: boundRawHeartbeatField(safeProgress.text) }
+                : {}),
+              ...(typeof safeProgress.detail === "string"
+                ? { detail: boundRawHeartbeatField(safeProgress.detail) }
+                : {}),
+            };
+            const nextSub = extractSubstantiveProgressFromHeartbeat(boundedHbInput);
+            if (nextSub) {
+              const textHash = crypto.createHash("sha256").update(nextSub.text, "utf8").digest("hex");
+              const prevSeen = sameClaimGuard && Array.isArray(sameClaimGuard.seen_hashes) ? sameClaimGuard.seen_hashes : [];
+              const isDuplicateHb = Boolean(
+                sameClaimGuard && (sameClaimGuard.last_text_hash === textHash || prevSeen.includes(textHash))
+              );
+              if (!isDuplicateHb) {
+                const nextSeen = [...prevSeen.filter((h) => h !== textHash), textHash].slice(-HB_PROGRESS_GUARD_MAX_SEEN);
+                const hbBody = truncateWithoutBreakingRedacted(nextSub.text, MAX_ACTIVITY_BODY_CHARS);
+                if (hbBody) {
+                  const baseDedupeKey = `${HB_PROGRESS_DEDUPE_PREFIX}${now}:${textHash.slice(0, 16)}`;
+                  let appendRes = null;
+                  try {
+                    appendRes = this.store.appendTaskActivity({
+                      task_id: task.id,
+                      root_task_id: hbRootTaskId,
+                      context_id: task.context_id,
+                      actor_id: String(actorId || task.to_agent_id),
+                      claim_token: String(claimToken || storedToken || ""),
+                      kind: "progress",
+                      body: hbBody,
+                      evidence: [],
+                      dedupe_key: baseDedupeKey,
+                      created_at: new Date(now).toISOString(),
+                    });
+                  } catch (err) {
+                    if (err?.code === "dedupe_conflict") {
+                      appendRes = this.store.appendTaskActivity({
+                        task_id: task.id,
+                        root_task_id: hbRootTaskId,
+                        context_id: task.context_id,
+                        actor_id: String(actorId || task.to_agent_id),
+                        claim_token: String(claimToken || storedToken || ""),
+                        kind: "progress",
+                        body: hbBody,
+                        evidence: [],
+                        dedupe_key: `${baseDedupeKey}:${crypto.randomBytes(3).toString("hex")}`,
+                        created_at: new Date(now).toISOString(),
+                      });
+                    } else {
+                      throw err;
+                    }
+                  }
+                  if (appendRes && !appendRes.deduplicated) {
+                    hbActivity = appendRes.activity;
+                  }
+                  progressToPersist[PROGRESS_WAKE_HB_KEY] = {
+                    claim_token_hash: curClaimHash,
+                    last_text_hash: textHash,
+                    emitted_count: prevEmittedCount + (hbActivity ? 1 : 0),
+                    seen_hashes: nextSeen,
+                  };
+                }
+              }
+            }
+          }
+        }
+      }
+
       this._stmt(`
         UPDATE tasks SET lease_until = ?, progress_json = ?, updated_at = ? WHERE id = ?
       `).run(leaseUntil, JSON.stringify(progressToPersist), now, task.id);
 
       this.store.touchAgentSeen(actorId || task.to_agent_id, now);
-      if (insertedSteerActivity) {
+      if (insertedSteerActivity || hbActivity) {
         this.store.afterCommit(() => {
           this._publishActivitiesUpdated(task, { state: task.state });
         });
       }
-      const prevProgressForSse = task.progress || {};
+      if (hbActivity) {
+        this.store.afterCommit(() => {
+          this.coordinatorService.evaluateSubtaskProgressWake(task.id, {
+            summaryText: hbActivity.body,
+            activityId: hbActivity.id,
+            channel: "heartbeat",
+            now,
+          });
+        });
+      }
       this.store.afterCommit(() => {
         this._emitProgressIfChanged(task, prevProgressForSse, mergedProgress, now);
       });
@@ -2353,6 +2545,25 @@ export class TaskService {
         if (isActiveCoordChain) {
           this.store.afterCommit(() => {
             this.coordinatorService.scheduleFindingEvaluation(rootTaskId);
+          });
+        }
+      } else if (!deduplicated && normKind === "progress" && isCoordinatorSubtask(task)) {
+        const rootTask = rootTaskId ? this.store.getTask(rootTaskId) : null;
+        const isActiveProgressChain = Boolean(
+          rootTask &&
+          isCoordinatorTask(rootTask) &&
+          !rootTask.params?.coordinator?.stopped &&
+          ACTIVE_COORDINATOR_STATUSES.has(rootTask.params?.coordinator?.status) &&
+          rootTask.params?.coordinator?.wake_on_progress === true
+        );
+        if (isActiveProgressChain && extractSubstantiveProgressSummary(safeBody)) {
+          this.store.afterCommit(() => {
+            this._publishActivitiesUpdated(task, { state: task.state });
+            this.coordinatorService.evaluateSubtaskProgressWake(task.id, {
+              summaryText: safeBody,
+              activityId: activity.id,
+              channel: "activity",
+            });
           });
         }
       }
@@ -2682,13 +2893,13 @@ export class TaskService {
         messageId: msg.id,
       });
 
-      // 仅认可当前有效认领轮次的真实 progress / finding 自报；旧轮次、自动摘录及其他系统事件不得消除提示。
+      // 仅认可当前有效认领轮次的真实 progress / finding 自报；旧轮次、心跳衍生 progress、自动摘录及其他系统事件不得消除提示。
       const storedClaimToken = String(this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || "");
       const hasPriorActivity = Boolean(
         storedClaimToken
           ? this._stmt(
-              "SELECT 1 FROM task_activities WHERE task_id = ? AND kind IN ('progress', 'finding') AND claim_token = ? LIMIT 1"
-            ).get(task.id, storedClaimToken)
+              "SELECT 1 FROM task_activities WHERE task_id = ? AND kind IN ('progress', 'finding') AND claim_token = ? AND lower(substr(COALESCE(dedupe_key, ''), 1, ?)) != ? LIMIT 1"
+            ).get(task.id, storedClaimToken, HB_PROGRESS_DEDUPE_PREFIX.length, HB_PROGRESS_DEDUPE_PREFIX)
           : false
       );
       const deliveryHint = hasPriorActivity
@@ -2752,6 +2963,7 @@ export class TaskService {
       delete askProgress.pending_steers;
       delete askProgress.pending_instructions;
       delete askProgress[REPLAY_GUARD_PROGRESS_KEY];
+      delete askProgress[PROGRESS_WAKE_HB_KEY];
       this._stmt(`
         UPDATE tasks SET state = 'input-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(askProgress), now, seq, task.id);
@@ -2837,6 +3049,7 @@ export class TaskService {
       delete authProgress.pending_steers;
       delete authProgress.pending_instructions;
       delete authProgress[REPLAY_GUARD_PROGRESS_KEY];
+      delete authProgress[PROGRESS_WAKE_HB_KEY];
       this._stmt(`
         UPDATE tasks SET state = 'auth-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(authProgress), now, seq, task.id);
