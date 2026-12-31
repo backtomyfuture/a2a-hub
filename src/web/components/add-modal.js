@@ -200,9 +200,11 @@ export function renderAddModal(root, refreshFn) {
 
     const syncWebhookVisibility = (tpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl) => {
       const groupOnly = tpl?.id === "doubao";
+      const pickle = tpl?.id === "pickle" && !tpl.custom;
+      if (roleSelect) roleSelect.disabled = pickle;
       for (const field of [transportSelect, pollInput]) {
         if (!field) continue;
-        field.disabled = groupOnly;
+        field.disabled = groupOnly || pickle;
         field.closest("label")?.classList.toggle("hidden", groupOnly);
       }
       const isWh = transportSelect?.value === "webhook";

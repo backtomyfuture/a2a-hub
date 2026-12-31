@@ -2965,8 +2965,19 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
         assert.equal(field.disabled, true);
         assert.equal(field.labelHidden, true);
       }
+      tplSelectEl.value = "pickle";
+      listeners.get("tplSelect:change")();
+      assert.equal(roleSelectEl.value, "worker");
+      assert.equal(transportSelectEl.value, "poll");
+      assert.equal(pollInputEl.value, "5");
+      assert.equal(webhookUrlEl.required, false);
+      assert.equal(roleSelectEl.disabled, true);
+      assert.equal(transportSelectEl.disabled, true);
+      assert.equal(pollInputEl.disabled, true);
       tplSelectEl.value = "grok-build";
       listeners.get("tplSelect:change")();
+      assert.equal(roleSelectEl.disabled, false);
+      assert.equal(pollInputEl.disabled, false);
       assert.equal(webhookUrlEl.required, false);
       assert.equal(transportSelectEl.disabled, false);
       assert.equal(pollInputEl.labelHidden, false);
