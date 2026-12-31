@@ -24,34 +24,376 @@ const RECEIPT_META_DATA_KEYS = new Set([
 ]);
 
 // 前端脱敏规则（零依赖纯函数，线性时间安全正则，仅用于技术区/原始日志/失败证据的数据卫生兜底）。
-const REDACT_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie)`;
-const REDACT_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${REDACT_KV_KEY_INNER}["']?)`;
-const REDACT_KV_DQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
-const REDACT_KV_SQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
-const REDACT_KV_UNCLOSED_DQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
-const REDACT_KV_UNCLOSED_SQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
-const REDACT_QUERY_KV_RE = new RegExp(`([?&])(${REDACT_KV_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
-const REDACT_COOKIE_ARRAY_OPEN_RE =
-  /(?<![A-Za-z0-9_-])(["']?(?:set[_-])?cookie["']?)([ \t]*:[ \t]*)\[/gi;
-const MAX_REDACT_COOKIE_ARRAY_SCAN_LEN = 8192;
-const REDACT_COOKIE_QUOTED_MULTI_RE =
-  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?=["'])([^\r\n]+)/gi;
-const REDACT_COOKIE_HEADER_RE =
-  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?!["'{[\r\n]|\[REDACTED\])([^\r\n]+)/gi;
-const REDACT_COOKIE_EQ_MULTI_RE =
-  /(?<![A-Za-z0-9_-])((?:set[_-])?cookie)([ \t]*=[ \t]*)(?!\[REDACTED\])([^\r\n]+)/gi;
-const REDACT_KV_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${REDACT_KV_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
+// 与后端 src/core/receipt.mjs 的 redactSensitiveText 保持严格两层架构同步、逐字节输出一致。
+const REDACT_BASE_PREFIX = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}`;
+const REDACT_EXT_ONLY_PREFIX = String.raw`(?:_{1,2}|--)(?:[A-Za-z0-9]{1,24}[_-]){0,6}`;
+const REDACT_ALL_PREFIX = String.raw`(?:_{1,2}|--)?(?:[A-Za-z0-9]{1,24}[_-]){0,6}`;
+const REDACT_CORE_BODY = String.raw`api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie`;
+const REDACT_SESSION_BODY = String.raw`(?:j|php)?session(?:[_-]?id)?|(?:php)?sess[_-]?id|sid|auth`;
+const REDACT_BASE_CORE_KEY_INNER = `${REDACT_BASE_PREFIX}(?:${REDACT_CORE_BODY})`;
+const REDACT_EXT_KEY_INNER = `(?:${REDACT_EXT_ONLY_PREFIX}(?:${REDACT_CORE_BODY})|${REDACT_ALL_PREFIX}(?:${REDACT_SESSION_BODY}))`;
+const REDACT_ALL_KEY_INNER = `${REDACT_ALL_PREFIX}(?:${REDACT_CORE_BODY}|${REDACT_SESSION_BODY})`;
+const REDACT_BUILTIN_NESTED_KEY_RE = /^(?:(?:x[-_]|__host-|__secure-|_|--)?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie|(?:j|php)?session(?:[_-]?id)?|(?:php)?sess[_-]?id|sid|auth)|(?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥))$/i;
 
-function redactCookieArraysVM(text) {
+// Layer 1：与 HEAD 完全一致的核心键正则（无 (?<=\\[nrt])、无让路、无缩窄）。
+const REDACT_BASE_CORE_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${REDACT_BASE_CORE_KEY_INNER}["']?)`;
+const REDACT_BASE_CORE_DQ_RE = new RegExp(`${REDACT_BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const REDACT_BASE_CORE_SQ_RE = new RegExp(`${REDACT_BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const REDACT_BASE_CORE_UNCLOSED_DQ_RE = new RegExp(`${REDACT_BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const REDACT_BASE_CORE_UNCLOSED_SQ_RE = new RegExp(`${REDACT_BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const REDACT_BASE_CORE_QUERY_RE = new RegExp(`([?&#])(${REDACT_BASE_CORE_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
+const REDACT_BASE_CORE_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${REDACT_BASE_CORE_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
+
+// Layer 2：纯增量边界与扩展规则。
+const REDACT_KV_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))`;
+const REDACT_KV_BARE_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9_?&-])|(?<=\\[nrt]))`;
+const REDACT_ESC_NL_BOUNDARY = String.raw`(?<=\\[nrt])`;
+const REDACT_EXT_QUOTED_KEY_SRC = `(?:${REDACT_KV_BOUNDARY}(["']?${REDACT_EXT_KEY_INNER}["']?)|${REDACT_ESC_NL_BOUNDARY}(["']?${REDACT_BASE_CORE_KEY_INNER}["']?))`;
+const REDACT_EXT_DQ_RE = new RegExp(`${REDACT_EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const REDACT_EXT_SQ_RE = new RegExp(`${REDACT_EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const REDACT_EXT_UNCLOSED_DQ_RE = new RegExp(`${REDACT_EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const REDACT_EXT_UNCLOSED_SQ_RE = new RegExp(`${REDACT_EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const REDACT_EXT_QUERY_HEAD_RE = new RegExp(`([?&#])(${REDACT_EXT_KEY_INNER})([ \\t]*=[ \\t]*)`, "gi");
+const REDACT_EXT_BARE_HEAD_RE = new RegExp(
+  `(?:${REDACT_KV_BARE_BOUNDARY}(["']?${REDACT_EXT_KEY_INNER}["']?)|${REDACT_ESC_NL_BOUNDARY}(["']?${REDACT_BASE_CORE_KEY_INNER}["']?))([ \\t]*[:=：][ \\t]*)`,
+  "gi"
+);
+const REDACT_ESC_EN_KEY_RE = new RegExp(`${REDACT_KV_BOUNDARY}(${REDACT_ALL_KEY_INNER})`, "gi");
+const REDACT_ESC_ZH_KEY_RE = /((?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥))/g;
+const REDACT_BASE_COOKIE_ARRAY_OPEN_RE =
+  /(?<![A-Za-z0-9_-])(["']?(?:set[_-])?cookie["']?)([ \t]*:[ \t]*)\[/gi;
+const REDACT_ESC_COOKIE_ARRAY_OPEN_RE =
+  new RegExp(`${REDACT_KV_BOUNDARY}((?:set[_-])?cookie)`, "gi");
+const MAX_REDACT_COOKIE_ARRAY_SCAN_LEN = 8192;
+
+function skipEscapedWhitespaceVM(text, pos) {
+  let p = pos;
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      p += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      let j = p;
+      while (j < text.length && text[j] === "\\") j += 1;
+      if (j < text.length && (text[j] === "n" || text[j] === "r" || text[j] === "t")) {
+        p = j + 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return p;
+}
+
+function matchKeyQuoteEndVM(text, keyStart, keyEnd, { allowUnpairedPlainQuote = false } = {}) {
+  let p = keyEnd;
+  let kCloseBs = 0;
+  while (p < text.length && text[p] === "\\") {
+    kCloseBs += 1;
+    p += 1;
+  }
+  if (p < text.length && (text[p] === '"' || text[p] === "'")) {
+    const kQuote = text[p];
+    if (kCloseBs === 0 && allowUnpairedPlainQuote) {
+      return { endPos: p + 1, kCloseBs: 0, kQuote };
+    }
+    const leftQuoteIdx = keyStart - 1;
+    if (leftQuoteIdx >= 0 && text[leftQuoteIdx] === kQuote) {
+      let leftBs = 0;
+      let li = leftQuoteIdx - 1;
+      while (li >= 0 && text[li] === "\\") {
+        leftBs += 1;
+        li -= 1;
+      }
+      if (leftBs >= kCloseBs) {
+        return { endPos: p + 1, kCloseBs, kQuote };
+      }
+    } else if (keyStart === 0 && kCloseBs >= 1) {
+      return { endPos: p + 1, kCloseBs, kQuote };
+    }
+  }
+  return { endPos: keyEnd, kCloseBs: 0, kQuote: "" };
+}
+
+function splitTrailingQuoteEscapeVM(val, fullStr, endOffset) {
+  if (
+    endOffset < fullStr.length &&
+    (fullStr[endOffset] === '"' || fullStr[endOffset] === "'") &&
+    val.endsWith("\\")
+  ) {
+    let k = val.length;
+    while (k > 0 && val[k - 1] === "\\") k -= 1;
+    return { core: val.slice(0, k), trailingBs: val.slice(k) };
+  }
+  return { core: val, trailingBs: "" };
+}
+
+const REDACT_STD_URL_SCHEME_PREFIX_RE = /(?:^|[^A-Za-z0-9+.-]|(?<=\\[nrt]))(?:https?|wss?|grpc|redis|tcp|postgres(?:ql)?|mysql):\/\/$/i;
+const REDACT_URL_SCHEME_BODY_RE = /^[a-z][a-z0-9+.-]{0,15}$/i;
+const REDACT_URL_USERINFO_STOP_RE = /[\s/?#"'<>]/;
+
+function hasUrlSchemePrefixVM(text, offset) {
+  if (offset < 4 || text.slice(offset - 3, offset) !== "://") return false;
+  const end = offset - 3;
+  const startMin = Math.max(0, end - 16);
+  for (let i = startMin; i < end; i += 1) {
+    const ch = text[i];
+    if (!((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"))) continue;
+    if (i > 0 && /[A-Za-z0-9_]/.test(text[i - 1])) continue;
+    if (REDACT_URL_SCHEME_BODY_RE.test(text.slice(i, end))) return true;
+  }
+  return false;
+}
+
+function extendToUrlUserinfoAtVM(text, offset, sep, startPos, noAtState) {
+  if (sep !== ":" || startPos < noAtState.limit || !hasUrlSchemePrefixVM(text, offset)) return -1;
+  let q = startPos;
+  let lastAt = -1;
+  let lastValidAt = -1;
+  const len = text.length;
+  while (q < len && !REDACT_URL_USERINFO_STOP_RE.test(text[q])) {
+    if (text[q] === "@") {
+      lastAt = q;
+    } else if (lastAt >= startPos) {
+      lastValidAt = lastAt;
+    }
+    q += 1;
+  }
+  if (lastValidAt >= startPos) return lastValidAt;
+  if (q > noAtState.limit) noAtState.limit = q;
+  return -1;
+}
+
+function isStdUrlHostPortVM(str, offset, sep, core) {
+  return (
+    offset >= 6 &&
+    REDACT_STD_URL_SCHEME_PREFIX_RE.test(str.slice(Math.max(0, offset - 16), offset)) &&
+    sep.trim() === ":" &&
+    /^\d{1,5}(?:[/?#]|$)/.test(core)
+  );
+}
+
+const REDACT_STRICT_SCOPE_AFTER_DOUBLE_COLON_RE = /^:[A-Za-z_][A-Za-z0-9_:]*$/;
+const REDACT_STRICT_SCOPE_INNER_DOUBLE_COLON_RE = /^:[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_]/;
+
+function isStrictDoubleColonScopeVM(text, offset, sep, core, endOffset) {
+  return (
+    sep === ":" &&
+    core.startsWith(":") &&
+    ((offset >= 2 &&
+      text.slice(offset - 2, offset) === "::" &&
+      REDACT_STRICT_SCOPE_AFTER_DOUBLE_COLON_RE.test(core)) ||
+      REDACT_STRICT_SCOPE_INNER_DOUBLE_COLON_RE.test(core) ||
+      (endOffset < text.length &&
+        text[endOffset] === "(" &&
+        REDACT_STRICT_SCOPE_AFTER_DOUBLE_COLON_RE.test(core)))
+  );
+}
+
+function trimTrailingPunctuationVM(s) {
+  let end = s.length;
+  while (end > 0) {
+    const ch = s[end - 1];
+    if (ch === "." || ch === "," || ch === "!" || ch === "?") end -= 1;
+    else break;
+  }
+  return s.slice(0, end);
+}
+
+function skipHorizontalWsVM(text, pos) {
+  let p = pos;
+  while (p < text.length && (text[p] === " " || text[p] === "\t")) p += 1;
+  return p;
+}
+
+function isFollowingKeySeparatorVM(text, pos) {
+  const p = skipHorizontalWsVM(text, pos);
+  if (p >= text.length) return false;
+  const ch = text[p];
+  return ch === ":" || ch === "：" || (ch === "=" && text[p + 1] !== ">");
+}
+
+const REDACT_EXT_QUERY_STOP_CHARS = new Set([
+  '"', "'", ",", "}", "&", "#", ";", "|", "(", ")", "[", "]", "{", "<", ">",
+]);
+const REDACT_EXT_BARE_STOP_CHARS = new Set([
+  '"', "'", ",", "}", ";", "|", "(", ")", "[", "]", "{", "<", ">",
+]);
+
+function scanExtValueVM(text, valStart, isQuery) {
+  const stopSet = isQuery ? REDACT_EXT_QUERY_STOP_CHARS : REDACT_EXT_BARE_STOP_CHARS;
+  let p = valStart;
+  const len = text.length;
+  while (p < len) {
+    const ch = text[p];
+    const code = ch.charCodeAt(0);
+    if (
+      code >= 128 ||
+      (code <= 32 && (code === 32 || code === 9 || code === 10 || code === 11 || code === 12 || code === 13)) ||
+      stopSet.has(ch)
+    ) {
+      break;
+    }
+    if (ch === "\\") {
+      let j = p;
+      while (j < len && text[j] === "\\") j += 1;
+      if (j < len && (text[j] === "n" || text[j] === "r" || text[j] === "t")) {
+        const runLen = j - p;
+        const splitAt = (runLen & (runLen - 1)) === 0 ? p : j - 1;
+        if (splitAt - valStart >= 8) {
+          return { valEnd: splitAt, split: true };
+        }
+        p = j + 1;
+        continue;
+      }
+      p = j;
+      continue;
+    }
+    p += 1;
+  }
+  return { valEnd: p, split: false };
+}
+
+function scanEscapedCookieArrayBodyVM(text, scanStart, scanLimit, elemB, elemQ) {
+  const isStdJsonLayer = (elemB & (elemB + 1)) === 0;
+  const step = elemB + 1;
+  let depth = 1;
+  let closeIdx = -1;
+  let outerStopIdx = -1;
+  let inQuote = false;
+  for (let i = scanStart; i < scanLimit; i += 1) {
+    const ch = text[i];
+    if (ch === elemQ) {
+      outerStopIdx = i;
+      break;
+    }
+    if (ch === "\\") {
+      let j = i;
+      while (j < scanLimit && text[j] === "\\") j += 1;
+      const runLen = j - i;
+      if (j < scanLimit && text[j] === elemQ) {
+        if (runLen < elemB) {
+          outerStopIdx = i;
+          break;
+        }
+        if (inQuote) {
+          if (runLen === elemB) {
+            inQuote = false;
+          } else if (isStdJsonLayer) {
+            const extra = runLen - elemB;
+            if (extra % step === 0 && ((extra / step) % 2) === 0) {
+              inQuote = false;
+            }
+          }
+        } else if (runLen === elemB) {
+          inQuote = true;
+        }
+        i = j;
+        continue;
+      }
+      i = j - 1;
+      continue;
+    }
+    if (inQuote) continue;
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  return { closeIdx, outerStopIdx };
+}
+
+function findOuterClosingTailStartVM(text) {
+  let i = text.length;
+  while (i > 0) {
+    const ch = text[i - 1];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "}" || ch === "]" || ch === ")") {
+      i -= 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function redactBaseCookieArraysVM(text) {
   if (!text || !text.includes("[")) return text;
-  REDACT_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  REDACT_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  let tailStart = -1;
   let out = "";
   let cursor = 0;
   let m;
-  while ((m = REDACT_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
+  while ((m = REDACT_BASE_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
     const openBracketIdx = m.index + m[0].length - 1;
     const scanStart = openBracketIdx + 1;
     const scanLimit = Math.min(text.length, scanStart + MAX_REDACT_COOKIE_ARRAY_SCAN_LEN);
+
+    let handledEscaped = false;
+    let firstIdx = scanStart;
+    while (
+      firstIdx < scanLimit &&
+      (text[firstIdx] === " " || text[firstIdx] === "\t" || text[firstIdx] === "\r" || text[firstIdx] === "\n")
+    ) {
+      firstIdx += 1;
+    }
+    if (firstIdx < scanLimit && text[firstIdx] === "\\") {
+      if (tailStart < 0) tailStart = findOuterClosingTailStartVM(text);
+      if (scanLimit + 1 >= tailStart) {
+        let j = firstIdx;
+        while (j < scanLimit && text[j] === "\\") j += 1;
+        if (j < scanLimit && (text[j] === '"' || text[j] === "'")) {
+          const elemB = j - firstIdx;
+          const elemQ = text[j];
+          const { closeIdx, outerStopIdx } = scanEscapedCookieArrayBodyVM(text, scanStart, scanLimit, elemB, elemQ);
+          if (closeIdx >= 0) {
+            let tailPos = closeIdx + 1;
+            if (tailPos < text.length && (text[tailPos] === '"' || text[tailPos] === "'")) tailPos += 1;
+            if (tailPos >= tailStart) {
+              const endIdx = closeIdx + 1;
+              const inner = text.slice(scanStart, closeIdx);
+              const trimmed = inner.trim();
+              const escQ = "\\".repeat(elemB) + elemQ;
+              out += text.slice(cursor, openBracketIdx);
+              if (!trimmed || trimmed === "REDACTED" || trimmed === `${escQ}[REDACTED]${escQ}`) {
+                out += text.slice(openBracketIdx, endIdx);
+              } else {
+                out += `[${escQ}[REDACTED]${escQ}]`;
+              }
+              cursor = endIdx;
+              REDACT_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+              handledEscaped = true;
+            }
+          } else if (
+            outerStopIdx >= 0 &&
+            (text[outerStopIdx] === '"' || text[outerStopIdx] === "'") &&
+            outerStopIdx + 1 >= tailStart
+          ) {
+            const endIdx = outerStopIdx;
+            const inner = text.slice(scanStart, endIdx);
+            const trimmed = inner.trim();
+            const escQ = "\\".repeat(elemB) + elemQ;
+            out += text.slice(cursor, openBracketIdx);
+            if (!trimmed || trimmed === "REDACTED" || trimmed === `${escQ}[REDACTED]${escQ}`) {
+              out += text.slice(openBracketIdx, endIdx);
+            } else {
+              out += `[${escQ}[REDACTED]${escQ}]`;
+            }
+            cursor = endIdx;
+            REDACT_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+            handledEscaped = true;
+          }
+        }
+      }
+    }
+    if (handledEscaped) continue;
+
     let quote = "";
     let esc = false;
     let depth = 1;
@@ -90,10 +432,60 @@ function redactCookieArraysVM(text) {
       out += '["[REDACTED]"]';
     }
     cursor = endIdx;
-    REDACT_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+    REDACT_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
   }
   return cursor === 0 ? text : out + text.slice(cursor);
 }
+
+function redactEscapedCookieArraysVM(text) {
+  if (!text || !text.includes("[") || (!text.includes('\\"') && !text.includes("\\'"))) return text;
+  REDACT_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = REDACT_ESC_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
+    if (m.index < cursor) continue;
+    const { endPos, kCloseBs, kQuote } = matchKeyQuoteEndVM(text, m.index, m.index + m[0].length);
+    if (kCloseBs < 1) continue;
+    let p = skipEscapedWhitespaceVM(text, endPos);
+    if (p >= text.length || text[p] !== ":") {
+      REDACT_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = Math.max(REDACT_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex, p);
+      continue;
+    }
+    p = skipEscapedWhitespaceVM(text, p + 1);
+    if (p >= text.length || text[p] !== "[") {
+      REDACT_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = Math.max(REDACT_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex, p);
+      continue;
+    }
+    const openBracketIdx = p;
+    const scanStart = openBracketIdx + 1;
+    const scanLimit = Math.min(text.length, scanStart + MAX_REDACT_COOKIE_ARRAY_SCAN_LEN);
+    const elemB = kCloseBs;
+    const elemQ = kQuote || '"';
+    const { closeIdx, outerStopIdx } = scanEscapedCookieArrayBodyVM(text, scanStart, scanLimit, elemB, elemQ);
+    const endIdx = closeIdx >= 0 ? closeIdx + 1 : outerStopIdx >= 0 ? outerStopIdx : scanLimit;
+    const inner = text.slice(scanStart, closeIdx >= 0 ? closeIdx : endIdx);
+    const trimmed = inner.trim();
+    const escQ = "\\".repeat(elemB) + elemQ;
+    out += text.slice(cursor, openBracketIdx);
+    if (!trimmed || trimmed === "REDACTED" || trimmed === `${escQ}[REDACTED]${escQ}`) {
+      out += text.slice(openBracketIdx, endIdx);
+    } else {
+      out += `[${escQ}[REDACTED]${escQ}]`;
+    }
+    cursor = endIdx;
+    REDACT_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+const REDACT_COOKIE_QUOTED_MULTI_RE =
+  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?=["'])([^\r\n]+)/gi;
+const REDACT_COOKIE_HEADER_RE =
+  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?!["'{[\r\n]|\[REDACTED\])([^\r\n]+)/gi;
+const REDACT_COOKIE_EQ_MULTI_RE =
+  /(?<![A-Za-z0-9_-])((?:set[_-])?cookie)([ \t]*=[ \t]*)(?!\[REDACTED\])([^\r\n]+)/gi;
+const REDACT_IDENT_CALL_RE = /^[A-Za-z_$][A-Za-z_$]*$/;
 
 const REDACT_ZH_KEY_SRC = String.raw`(["']?(?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥)["']?)`;
 const REDACT_ZH_DQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "g");
@@ -107,6 +499,12 @@ const REDACT_ZH_UNCLOSED_CN_CORNER_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=
 const REDACT_ZH_BARE_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([A-Za-z0-9._~+/=!@$%^*#:-]{8,})`, "g");
 const REDACT_ZH_QUOTED_SECRET_RE = /^[\x20-\x7e]{4,}$/;
 const REDACT_HTTP_URL_RE = /^https?:\/\//i;
+const REDACT_PLAIN_HTTP_URL_RE = /^https?:\/\/[^\s?#"'<>\\@]+$/i;
+const REDACT_NON_ASCII_CHAR_RE = /[^\x00-\x7f]/;
+const REDACT_ASCII_ALNUM_RE = /[A-Za-z0-9]/;
+const REDACT_STARTS_NON_PRINTABLE_ASCII_RE = /^[^\x21-\x7e]/;
+const REDACT_LEADING_PRINTABLE_ASCII_RE = /^([\x21-\x7e]+)/;
+const REDACT_PROSE_SESSION_AUTH_WORD_RE = /^[a-z]{8,15}$/;
 
 function isZhQuotedSecretVM(val) {
   const trimmed = String(val || "").trim();
@@ -116,6 +514,310 @@ function isZhQuotedSecretVM(val) {
     /[A-Za-z0-9]/.test(trimmed) &&
     !REDACT_HTTP_URL_RE.test(trimmed)
   );
+}
+
+function shouldKeepProseSessionAuthQuotedVM(rawKey, sep, val) {
+  if (rawKey !== "session" && rawKey !== "auth") return false;
+  if (!sep.includes("=") && REDACT_PLAIN_HTTP_URL_RE.test(val)) return true;
+  if (REDACT_NON_ASCII_CHAR_RE.test(val) && !REDACT_ASCII_ALNUM_RE.test(val)) return true;
+  return false;
+}
+
+function isBuiltinNestedBareKeyVM(text, core, valEnd) {
+  if ((core.endsWith(":") || core.endsWith("=")) && REDACT_BUILTIN_NESTED_KEY_RE.test(core.slice(0, -1))) {
+    return true;
+  }
+  if (REDACT_BUILTIN_NESTED_KEY_RE.test(core) && isFollowingKeySeparatorVM(text, valEnd)) {
+    return true;
+  }
+  return false;
+}
+
+function redactExtQuotedPassVM(text, re, quoteChar, closed) {
+  if (!text) return text;
+  re.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const full = m[0];
+    const key = m[1] ?? m[2];
+    const sep = m[3];
+    const val = m[4];
+    const offset = m.index;
+    const endOffset = offset + full.length;
+    if (closed && REDACT_BUILTIN_NESTED_KEY_RE.test(val) && isFollowingKeySeparatorVM(text, endOffset)) {
+      re.lastIndex = offset + key.length + sep.length;
+      continue;
+    }
+    if (val.length < 4) continue;
+    const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
+    if (shouldKeepProseSessionAuthQuotedVM(rawKey, sep, val)) continue;
+    out += text.slice(cursor, offset) + `${key}${sep}${quoteChar}[REDACTED]${closed ? quoteChar : ""}`;
+    cursor = endOffset;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function redactExtQuotedKVVM(text) {
+  const step1 = redactExtQuotedPassVM(text, REDACT_EXT_DQ_RE, '"', true);
+  const step2 = redactExtQuotedPassVM(step1, REDACT_EXT_SQ_RE, "'", true);
+  const step3 = redactExtQuotedPassVM(step2, REDACT_EXT_UNCLOSED_DQ_RE, '"', false);
+  return redactExtQuotedPassVM(step3, REDACT_EXT_UNCLOSED_SQ_RE, "'", false);
+}
+
+function redactExtQueryKVVM(text) {
+  if (!text) return text;
+  REDACT_EXT_QUERY_HEAD_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = REDACT_EXT_QUERY_HEAD_RE.exec(text)) !== null) {
+    const [, prefix, key, sep] = m;
+    const offset = m.index;
+    const valStart = offset + prefix.length + key.length + sep.length;
+    const { valEnd, split } = scanExtValueVM(text, valStart, true);
+    const rawVal = text.slice(valStart, valEnd);
+    const { core, trailingBs } = split ? { core: rawVal, trailingBs: "" } : splitTrailingQuoteEscapeVM(rawVal, text, valEnd);
+    if (isBuiltinNestedBareKeyVM(text, core, valEnd)) {
+      REDACT_EXT_QUERY_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    if (core.length < 8) {
+      REDACT_EXT_QUERY_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    const preserveTrailingColon = core.endsWith(":") && core.slice(0, -1).length >= 8;
+    out += text.slice(cursor, offset) + `${prefix}${key}${sep}[REDACTED]${preserveTrailingColon ? ":" : ""}${trailingBs}`;
+    cursor = valEnd;
+    REDACT_EXT_QUERY_HEAD_RE.lastIndex = valEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function redactExtBareKVVM(text) {
+  if (!text) return text;
+  REDACT_EXT_BARE_HEAD_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  const noAtState = { limit: 0 };
+  let m;
+  while ((m = REDACT_EXT_BARE_HEAD_RE.exec(text)) !== null) {
+    const key = m[1] ?? m[2];
+    const sep = m[3];
+    const offset = m.index;
+    const valStart = offset + key.length + sep.length;
+    if (text.startsWith("[REDACTED]@", valStart)) continue;
+    const { valEnd, split } = scanExtValueVM(text, valStart, false);
+    const rawVal = text.slice(valStart, valEnd);
+    const { core, trailingBs } = split ? { core: rawVal, trailingBs: "" } : splitTrailingQuoteEscapeVM(rawVal, text, valEnd);
+    if (isBuiltinNestedBareKeyVM(text, core, valEnd)) {
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    if (core.length < 8) {
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    if (isStdUrlHostPortVM(text, offset, sep, core)) {
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    if (isStrictDoubleColonScopeVM(text, offset, sep, core, valEnd)) {
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    const sepHasOuterSpaces =
+      (sep.startsWith(" ") || sep.startsWith("\t")) &&
+      (sep.endsWith(" ") || sep.endsWith("\t"));
+    if (sepHasOuterSpaces && valEnd < text.length && text[valEnd] === "(" && REDACT_IDENT_CALL_RE.test(core)) {
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
+    const isCookieKey = rawKey === "cookie" || rawKey === "set-cookie" || rawKey === "set_cookie";
+    if (isCookieKey && !sep.includes("=") && /^[a-z]+$/.test(rawVal)) {
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    const preserveTrailingColon = core.endsWith(":") && core.slice(0, -1).length >= 8;
+    if ((rawKey === "session" || rawKey === "auth") && !sep.includes("=")) {
+      if (REDACT_PLAIN_HTTP_URL_RE.test(core) || REDACT_STARTS_NON_PRINTABLE_ASCII_RE.test(core)) {
+        REDACT_EXT_BARE_HEAD_RE.lastIndex = valEnd;
+        continue;
+      }
+      const leadMatch = REDACT_LEADING_PRINTABLE_ASCII_RE.exec(core);
+      const lead = leadMatch ? leadMatch[1] : "";
+      if (lead.length < 8) {
+        REDACT_EXT_BARE_HEAD_RE.lastIndex = valStart + lead.length;
+        continue;
+      }
+      const word = trimTrailingPunctuationVM(lead);
+      if (word.length < 8 || REDACT_PROSE_SESSION_AUTH_WORD_RE.test(word)) {
+        REDACT_EXT_BARE_HEAD_RE.lastIndex = valStart + lead.length;
+        continue;
+      }
+      const leadEnd = valStart + lead.length;
+      const atEnd = extendToUrlUserinfoAtVM(text, offset, sep, leadEnd, noAtState);
+      if (atEnd >= 0) {
+        out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]`;
+        cursor = atEnd;
+        REDACT_EXT_BARE_HEAD_RE.lastIndex = atEnd;
+        continue;
+      }
+      const keepColon = lead.endsWith(":") && lead.slice(0, -1).length >= 8;
+      out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]${keepColon ? ":" : ""}`;
+      cursor = leadEnd;
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = leadEnd;
+      continue;
+    }
+    const atEnd = extendToUrlUserinfoAtVM(text, offset, sep, valEnd, noAtState);
+    if (atEnd >= 0) {
+      out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]`;
+      cursor = atEnd;
+      REDACT_EXT_BARE_HEAD_RE.lastIndex = atEnd;
+      continue;
+    }
+    out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]${preserveTrailingColon ? ":" : ""}${trailingBs}`;
+    cursor = valEnd;
+    REDACT_EXT_BARE_HEAD_RE.lastIndex = valEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function redactEscapedQuotedKVVM(text, keyRe, isZhKey) {
+  if (!text || (!text.includes('\\"') && !text.includes("\\'"))) return text;
+  keyRe.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = keyRe.exec(text)) !== null) {
+    if (m.index < cursor) continue;
+    const rawKey = isZhKey ? m[1] : m[1].toLowerCase();
+    const { endPos, kCloseBs } = matchKeyQuoteEndVM(text, m.index, m.index + m[0].length);
+    let p = skipEscapedWhitespaceVM(text, endPos);
+    if (p >= text.length || (text[p] !== ":" && text[p] !== "=" && text[p] !== "：")) {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, p);
+      continue;
+    }
+    const sepChar = text[p];
+    p = skipEscapedWhitespaceVM(text, p + 1);
+    const valQuoteStart = p;
+    let vBs = 0;
+    while (p < text.length && text[p] === "\\") {
+      vBs += 1;
+      p += 1;
+    }
+    if (p >= text.length || (text[p] !== '"' && text[p] !== "'")) {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, valQuoteStart);
+      continue;
+    }
+    if (vBs === 0 && kCloseBs === 0) {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, p + 1);
+      continue;
+    }
+    const q = text[p];
+    const B = vBs;
+    const valContentStart = p + 1;
+    let closed = false;
+    let valContentEnd = text.length;
+    let afterEnd = text.length;
+
+    if (B === 0) {
+      let i = valContentStart;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "\r" || ch === "\n") {
+          valContentEnd = i;
+          afterEnd = i;
+          break;
+        }
+        if (ch === "\\") {
+          i = Math.min(text.length, i + 2);
+          continue;
+        }
+        if (ch === q) {
+          closed = true;
+          valContentEnd = i;
+          afterEnd = i + 1;
+          break;
+        }
+        i += 1;
+      }
+    } else {
+      const isStdJsonLayer = (B & (B + 1)) === 0;
+      const step = B + 1;
+      let i = valContentStart;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "\r" || ch === "\n") {
+          valContentEnd = i;
+          afterEnd = i;
+          break;
+        }
+        if (ch === q) {
+          valContentEnd = i;
+          afterEnd = i;
+          break;
+        }
+        if (ch === "\\") {
+          let j = i;
+          while (j < text.length && text[j] === "\\") j += 1;
+          const runLen = j - i;
+          if (j < text.length && text[j] === q) {
+            if (runLen < B) {
+              valContentEnd = i;
+              afterEnd = i;
+              break;
+            }
+            if (runLen === B) {
+              closed = true;
+              valContentEnd = i;
+              afterEnd = j + 1;
+              break;
+            }
+            if (isStdJsonLayer) {
+              const extra = runLen - B;
+              if (extra % step === 0 && ((extra / step) % 2) === 0) {
+                closed = true;
+                valContentEnd = j - B;
+                afterEnd = j + 1;
+                break;
+              }
+            }
+            i = j + 1;
+            continue;
+          }
+          i = j;
+          continue;
+        }
+        i += 1;
+      }
+    }
+
+    const rawVal = text.slice(valContentStart, valContentEnd);
+    if (closed && REDACT_BUILTIN_NESTED_KEY_RE.test(rawVal)) {
+      const nextIdx = skipEscapedWhitespaceVM(text, afterEnd);
+      if (
+        nextIdx < text.length &&
+        (text[nextIdx] === ":" || text[nextIdx] === "：" || (text[nextIdx] === "=" && text[nextIdx + 1] !== ">"))
+      ) {
+        keyRe.lastIndex = Math.max(keyRe.lastIndex, valQuoteStart);
+        continue;
+      }
+    }
+    const shouldRedact = isZhKey
+      ? isZhQuotedSecretVM(rawVal)
+      : rawVal.length >= 4 && !shouldKeepProseSessionAuthQuotedVM(rawKey, sepChar, rawVal);
+    if (shouldRedact) {
+      out += text.slice(cursor, valContentStart) + "[REDACTED]" + (closed ? "\\".repeat(B) + q : "");
+      cursor = afterEnd;
+      keyRe.lastIndex = afterEnd;
+    } else {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, afterEnd);
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
 }
 
 // 脱敏技术区、失败原始证据与原始执行日志中的常见凭据模式（保留 hub://files/<hex> 引用与常规文本）。
@@ -136,9 +838,14 @@ export function redactSensitiveDisplayText(input) {
     .replace(/(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@?#"'<>]*:)([^\s/?#"'<>]+)(@[^@\s/?#"'<>]+)/gi, "$1[REDACTED]$3")
-    .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
+    .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, (m, prefix, val, offset, str) => {
+      const { core, trailingBs } = splitTrailingQuoteEscapeVM(val, str, offset + m.length);
+      if (!core) return m;
+      return `${prefix}[REDACTED]${trailingBs}`;
+    })
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]");
-  return redactCookieArraysVM(step1)
+  // Layer 1：完整原基线脱敏（Cookie 数组/头 + 核心键引号/Query/BARE + 全部中文规则，零缩窄、零让路）
+  const layer1 = redactBaseCookieArraysVM(step1)
     .replace(REDACT_COOKIE_QUOTED_MULTI_RE, (m, key, sep, val) =>
       /^["'][^\r\n"']*["'][ \t]*;/.test(val) ? `${key}${sep}[REDACTED]` : m
     )
@@ -155,28 +862,42 @@ export function redactSensitiveDisplayText(input) {
     .replace(REDACT_COOKIE_EQ_MULTI_RE, (m, key, sep, val) =>
       val.includes(";") ? `${key}${sep}[REDACTED]` : m
     )
-    .replace(REDACT_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
-    .replace(REDACT_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
-    .replace(REDACT_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
-    .replace(REDACT_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
-    .replace(REDACT_QUERY_KV_RE, "$1$2$3[REDACTED]")
-    .replace(REDACT_KV_BARE_RE, (m, key, sep, val) => {
+    .replace(REDACT_BASE_CORE_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
+    .replace(REDACT_BASE_CORE_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(REDACT_BASE_CORE_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
+    .replace(REDACT_BASE_CORE_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]` : m))
+    .replace(REDACT_BASE_CORE_QUERY_RE, (m, prefix, key, sep, val, offset, str) => {
+      const { core, trailingBs } = splitTrailingQuoteEscapeVM(val, str, offset + m.length);
+      if (!core) return m;
+      return `${prefix}${key}${sep}[REDACTED]${trailingBs}`;
+    })
+    .replace(REDACT_BASE_CORE_BARE_RE, (m, key, sep, val, offset, str) => {
+      const { core, trailingBs } = splitTrailingQuoteEscapeVM(val, str, offset + m.length);
+      if (!core) return m;
       const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
       const isCookieKey = rawKey === "cookie" || rawKey === "set-cookie" || rawKey === "set_cookie";
       if (isCookieKey && !sep.includes("=") && /^[a-z]+$/.test(val)) {
         return m;
       }
-      return `${key}${sep}[REDACTED]`;
+      return `${key}${sep}[REDACTED]${trailingBs}`;
     })
     .replace(REDACT_ZH_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}"[REDACTED]"` : m))
     .replace(REDACT_ZH_SQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}'[REDACTED]'` : m))
     .replace(REDACT_ZH_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}“[REDACTED]”` : m))
     .replace(REDACT_ZH_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}「[REDACTED]」` : m))
     .replace(REDACT_ZH_UNCLOSED_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}"[REDACTED]` : m))
-    .replace(REDACT_ZH_UNCLOSED_SQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(REDACT_ZH_UNCLOSED_SQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}'[REDACTED]` : m))
     .replace(REDACT_ZH_UNCLOSED_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}“[REDACTED]` : m))
     .replace(REDACT_ZH_UNCLOSED_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}「[REDACTED]` : m))
     .replace(REDACT_ZH_BARE_RE, (m, key, sep, val) => (REDACT_HTTP_URL_RE.test(val) ? m : `${key}${sep}[REDACTED]`));
+
+  // Layer 2：纯增量扩展（转义 Cookie 数组 → 英文转义引号 → 扩展引号/未闭合 → 扩展 Query → 扩展/转义换行 BARE → 中文转义引号）
+  const step20 = redactEscapedCookieArraysVM(layer1);
+  const step21 = redactEscapedQuotedKVVM(step20, REDACT_ESC_EN_KEY_RE, false);
+  const step22 = redactExtQuotedKVVM(step21);
+  const step23 = redactExtQueryKVVM(step22);
+  const step24 = redactExtBareKVVM(step23);
+  return redactEscapedQuotedKVVM(step24, REDACT_ESC_ZH_KEY_RE, true);
 }
 
 const TRANSFER_FIELDS = ["decisions", "files", "commands", "conclusions"];

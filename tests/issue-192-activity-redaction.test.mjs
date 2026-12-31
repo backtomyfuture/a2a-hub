@@ -868,3 +868,630 @@ test("Issue #233: ah_ls_ / ah_csrf_ 脱敏、Cookie 整行脱敏回归与全仓�
     );
   }
 });
+
+// ───────────────────────── 8. Issue #283 裸会话类键名与转义 JSON 脱敏 ─────────────────────────
+
+test("Issue #283: 裸会话类键名全形态覆盖、精准防误伤与前后端一致/幂等", () => {
+  const secretCases = [
+    // 五种裸会话键名 + 大小写/前缀变体 + jsessionid/phpsessid/sessid/sess_id/connect.sid
+    ["session=probe12345678", "probe12345678"],
+    ["session: probe12345678", "probe12345678"],
+    ["session：probe12345678", "probe12345678"],
+    ['{"session": "probe12345678"}', "probe12345678"],
+    ["session='probe12345678'", "probe12345678"],
+    ['session="unclosedprobe1234', "unclosedprobe1234"],
+    ["session='unclosedprobe1234", "unclosedprobe1234"],
+    ["https://a.test/?session=probe12345678&page=2", "probe12345678"],
+    ['curl -b "session=probe12345678"', "probe12345678"],
+    ['document.cookie="session=probe12345678"', "probe12345678"],
+    ['document.cookie="session=probe12345678; sid=other98765432"', "probe12345678"],
+    ['document.cookie="session=probe12345678; sid=other98765432"', "other98765432"],
+    ["sid=sidprobe1234", "sidprobe1234"],
+    ["sid: sidprobe1234", "sidprobe1234"],
+    ["sid：sidprobe1234", "sidprobe1234"],
+    ['{"sid": "sidprobe1234"}', "sidprobe1234"],
+    ["sid='sid1'", "sid1"],
+    ['sid="unclosedsid1', "unclosedsid1"],
+    ["https://a.test/?sid=sidprobe1234#top", "sidprobe1234"],
+    ["connect.sid=s%3Aprobe123456", "s%3Aprobe123456"],
+    ["auth=authprobe1234", "authprobe1234"],
+    ["auth: authprobe1234", "authprobe1234"],
+    ["auth：authprobe1234", "authprobe1234"],
+    ['{"auth": "authprobe1234"}', "authprobe1234"],
+    ["auth='auth1234'", "auth1234"],
+    ['auth="unclosedauth1234', "unclosedauth1234"],
+    ["https://a.test/?auth=authprobe1234&ok=1", "authprobe1234"],
+    ["session_id=sid_val_12345", "sid_val_12345"],
+    ["session-id: sid-val-12345", "sid-val-12345"],
+    ["sessionid：sidval12345", "sidval12345"],
+    ['{"sessionId": "sidCamel1234"}', "sidCamel1234"],
+    ["SESSION_ID='short'", "short"],
+    ["jsessionid=JSESS12345678", "JSESS12345678"],
+    ["JSESSIONID: JSESS99887766", "JSESS99887766"],
+    ["phpsessid=phpsess123456", "phpsess123456"],
+    ["PHPSESSID: phpsess654321", "phpsess654321"],
+    ["sessid=rawsess123456", "rawsess123456"],
+    ["sess_id=rawsess654321", "rawsess654321"],
+    ["app_session=appsess123456", "appsess123456"],
+    ["user_session_id: usersess12345", "usersess12345"],
+    ["ah_local_session=localprobe123", "localprobe123"],
+    ["x-auth: xauthprobe123", "xauthprobe123"],
+    ["x-session-id: xsessprobe123", "xsessprobe123"],
+    // 裸 session / auth 精准边界：= 形态、>= 16 位纯小写、带数字/大写、sid / session_id / 前缀键均照常脱敏
+    ["session=recording", "recording"],
+    ["auth=required", "required"],
+    ["session: abcdefghijklmnop", "abcdefghijklmnop"],
+    ["session: Recording", "Recording"],
+    ["sid: recording", "recording"],
+    ["session_id: recording", "recording"],
+    ["sessionid: recording", "recording"],
+    ["app_session: recording", "recording"],
+    ['{"sid": "录制完成"}', "录制完成"],
+    ['{"session": "录制完成 token123"}', "token123"],
+    // 中文与凭据混写：仅脱敏前导 ASCII 凭据并保留中文标点/正文
+    ["session：probe12345678，请勿外传", "probe12345678"],
+    // auth URL 内嵌敏感参数仍被脱敏
+    ['{"auth": "https://a.test/?token=secret123456&p=1"}', "secret123456"],
+    ["auth: https://a.test/?sid=secret123456", "secret123456"],
+  ];
+
+  for (const [input, secret] of secretCases) {
+    const out = redactSensitiveText(input);
+    const ui = redactSensitiveDisplayText(input);
+    assert.equal(out.includes(secret), false, `后端应脱敏 ${secret}: ${input} => ${out}`);
+    assert.equal(ui, out, `前后端脱敏应逐字节一致: ${input}`);
+    assert.equal(redactSensitiveText(out), out, `后端应严格幂等: ${input} => ${out}`);
+    assert.equal(redactSensitiveDisplayText(ui), ui, `前端应严格幂等: ${input} => ${ui}`);
+  }
+
+  assert.equal(
+    redactSensitiveText("session：probe12345678，请勿外传"),
+    "session：[REDACTED]，请勿外传",
+  );
+  assert.equal(
+    redactSensitiveText("https://a.test/?session=probe12345678&page=2"),
+    "https://a.test/?session=[REDACTED]&page=2",
+  );
+  assert.equal(
+    redactSensitiveText('{"auth": "https://a.test/?token=secret123456&p=1"}'),
+    '{"auth": "[REDACTED]"}',
+  );
+  assert.equal(
+    redactSensitiveText("auth: https://a.test/?sid=secret123456"),
+    "auth: [REDACTED][REDACTED]",
+  );
+
+  // 防误伤对照组：原样保留且前后端一致、幂等
+  const safeCases = [
+    "session: recording started",
+    "session: completed",
+    "session: terminated",
+    "session：录制完成后自动归档",
+    "session: 录制v2完成后归档",
+    "session：v2版本录制完成后归档",
+    "auth: required",
+    "auth: disabled",
+    "auth: anonymous",
+    "auth: authenticated",
+    "auth：需要机主审批才能继续",
+    "auth: true",
+    '{"auth": false}',
+    '{"session": null}',
+    '{"session": "录制完成"}',
+    '{"auth": "需要机主审批"}',
+    "auth: https://example.com/login",
+    '{"auth": "https://example.com/login"}',
+    "session_timeout=3600",
+    'session_count: "12"',
+    'session_name: "demo"',
+    'auth_mode: "oauth"',
+    'auth_type: "bearer"',
+    'author: "backtomyfuture"',
+    'authority: "root"',
+    'oauth: "enabled"',
+    'sidebar: "open"',
+    'consider: "something"',
+    'recession: "data"',
+  ];
+
+  for (const safe of safeCases) {
+    assert.equal(redactSensitiveText(safe), safe, `后端不得误伤: ${safe}`);
+    assert.equal(redactSensitiveDisplayText(safe), safe, `前端不得误伤: ${safe}`);
+    assert.equal(redactSensitiveText(redactSensitiveText(safe)), safe, `应严格幂等: ${safe}`);
+  }
+});
+
+test("Issue #283: 转义 JSON（单/双/三重、等号、内嵌引号、尾反斜杠、截断、Cookie 数组与叠加形态）及 50 KiB 性能", () => {
+  const innerSecretObj = {
+    token: "tokEsc123456",
+    api_key: "keyEsc123456",
+    password: "pwdEsc123456",
+    session: "sessEsc12345",
+    sid: "sidEsc123456",
+    auth: "authEsc12345",
+    session_id: "sessIdEsc123",
+    sessionid: "sessidEsc123",
+    数据库密码: "zhDbPass1234",
+  };
+  const layer1 = JSON.stringify({ payload: JSON.stringify(innerSecretObj) });
+  const layer2 = JSON.stringify({ wrap: JSON.stringify({ payload: JSON.stringify(innerSecretObj) }) });
+  const layer3 = JSON.stringify({ l1: JSON.stringify({ l2: JSON.stringify({ payload: JSON.stringify(innerSecretObj) }) }) });
+
+  for (const [label, input, depth] of [
+    ["单层转义", layer1, 1],
+    ["双重转义", layer2, 2],
+    ["三重转义", layer3, 3],
+  ]) {
+    const out = redactSensitiveText(input);
+    const ui = redactSensitiveDisplayText(input);
+    assert.equal(ui, out, `${label} 前后端必须一致`);
+    assert.equal(redactSensitiveText(out), out, `${label} 必须严格幂等`);
+    for (const secret of Object.values(innerSecretObj)) {
+      assert.equal(out.includes(secret), false, `${label} 不得漏出 ${secret}: ${out}`);
+    }
+    // 验证每一层 JSON.parse 均合法
+    let cur = JSON.parse(out);
+    for (let i = 0; i < depth; i += 1) {
+      const nextStr = cur.l1 ?? cur.l2 ?? cur.wrap ?? cur.payload;
+      cur = JSON.parse(nextStr);
+    }
+    assert.equal(cur.token, "[REDACTED]");
+    assert.equal(cur.session, "[REDACTED]");
+    assert.equal(cur.数据库密码, "[REDACTED]");
+  }
+
+  // 值内嵌转义引号 & 值尾带反斜杠（单/双/三重嵌套均保持外层及内层 JSON 合法）
+  const embeddedRaw = String.raw`\"my\\\"pass1234\"`;
+  const embeddedEq = `password=${embeddedRaw}`;
+  const embeddedOut = redactSensitiveText(embeddedEq);
+  assert.equal(embeddedOut.includes("pass1234"), false, `内嵌转义引号不得漏出: ${embeddedOut}`);
+  assert.equal(redactSensitiveDisplayText(embeddedEq), embeddedOut);
+  assert.equal(redactSensitiveText(embeddedOut), embeddedOut);
+
+  const nestedEmbedded1 = JSON.stringify({ s: JSON.stringify({ password: 'my"pass1234' }) });
+  const nestedEmbedded2 = JSON.stringify({ a: JSON.stringify({ b: JSON.stringify({ password: 'my"pass1234' }) }) });
+  for (const sample of [nestedEmbedded1, nestedEmbedded2]) {
+    const out = redactSensitiveText(sample);
+    assert.equal(out.includes("pass1234"), false, `嵌套内嵌引号不得漏出: ${out}`);
+    assert.equal(redactSensitiveDisplayText(sample), out);
+    assert.equal(redactSensitiveText(out), out);
+    assert.doesNotThrow(() => JSON.parse(out));
+  }
+  assert.equal(JSON.parse(JSON.parse(redactSensitiveText(nestedEmbedded1)).s).password, "[REDACTED]");
+  assert.equal(JSON.parse(JSON.parse(JSON.parse(redactSensitiveText(nestedEmbedded2)).a).b).password, "[REDACTED]");
+
+  const tailBs1 = JSON.stringify({ s: JSON.stringify({ token: "abc\\" }) });
+  const tailBs2 = JSON.stringify({ a: JSON.stringify({ b: JSON.stringify({ token: "abc\\" }) }) });
+  const tailBs3 = JSON.stringify({ a: JSON.stringify({ b: JSON.stringify({ c: JSON.stringify({ token: "abc\\" }) }) }) });
+  for (const [sample, levels] of [[tailBs1, 2], [tailBs2, 3], [tailBs3, 4]]) {
+    const out = redactSensitiveText(sample);
+    assert.equal(out.includes("abc"), false, `尾反斜杠值不得漏出: ${out}`);
+    assert.equal(redactSensitiveDisplayText(sample), out);
+    assert.equal(redactSensitiveText(out), out);
+    let parsed = JSON.parse(out);
+    for (let i = 1; i < levels; i += 1) {
+      parsed = JSON.parse(parsed.a ?? parsed.b ?? parsed.c ?? parsed.s);
+    }
+    assert.equal(parsed.token, "[REDACTED]");
+  }
+
+  // 转义等号形态、截断未闭合转义 JSON、转义 set-cookie 数组、叠加形态与中文防误伤
+  const extraCases = [
+    ['token=\\"eqSecret1234\\"', "eqSecret1234", 'token=\\"[REDACTED]\\"'],
+    ['token=\\\\\\"eqSecret5678\\\\\\"', "eqSecret5678", 'token=\\\\\\"[REDACTED]\\\\\\"'],
+    ["token=\\'sqSecret1234\\'", "sqSecret1234", "token=\\'[REDACTED]\\'"],
+    ['{"msg": "{\\"token\\": \\"truncSecret1234"}', "truncSecret1234", '{"msg": "{\\"token\\": \\"[REDACTED]"}'],
+    ['{"outer": "{\\"inner\\": \\"{\\\\\\"session\\\\\\": \\\\\\"truncDouble12\\"}"}', "truncDouble12", '{"outer": "{\\"inner\\": \\"{\\\\\\"session\\\\\\": \\\\\\"[REDACTED]\\"}"}'],
+    ['{"raw": "{\\"set-cookie\\": [\\"foo=secret123456; Path=/\\", \\"bar=secret654321\\"]}"}', "secret123456", '{"raw": "{\\"set-cookie\\": [\\"[REDACTED]\\"]}"}'],
+    ['{"raw": "{\\\\\\"set-cookie\\\\\\": [\\\\\\"foo=deepSecret1234\\\\\\"]}"}', "deepSecret1234", '{"raw": "{\\\\\\"set-cookie\\\\\\": [\\\\\\"[REDACTED]\\\\\\"]}"}'],
+    ['{"raw": "set-cookie: [\\"foo=unquotedKeySecret\\"]"}', "unquotedKeySecret", '{"raw": "set-cookie: [\\"[REDACTED]\\"]"}'],
+    ['{"raw": "{\\"set-cookie\\": [\\"foo=a]bSecret123; Path=/\\", \\"bar=bSecret456\\"]}"}', "bSecret456", '{"raw": "{\\"set-cookie\\": [\\"[REDACTED]\\"]}"}'],
+    ['{"cmd": "curl -b \\"session=probe12345678\\""}', "probe12345678", '{"cmd": "curl -b \\"session=[REDACTED]\\""}'],
+    ['{"url": "https://a.test/?session=probe12345678\\""}', "probe12345678", '{"url": "https://a.test/?session=[REDACTED]\\""}'],
+    ['{"h": "Authorization: Bearer abc1234567890\\""}', "abc1234567890", '{"h": "Authorization: Bearer [REDACTED]\\""}'],
+    ['{"outer": "{\\"auth\\": \\"https://a.test/?token=secret123456\\"}"}', "secret123456", '{"outer": "{\\"auth\\": \\"[REDACTED]\\"}"}'],
+    ['{"a": "{\\"session\\": \\"录制完成\\", \\"sid\\": \\"录制完成\\"}"}', null, '{"a": "{\\"session\\": \\"录制完成\\", \\"sid\\": \\"[REDACTED]\\"}"}'],
+    ['{"a": "{\\"密码\\": \\"这是中文说明\\"}"}', null, '{"a": "{\\"密码\\": \\"这是中文说明\\"}"}'],
+    ['{"cmd": "curl -b \\"session=abcdefg\\""}', null, '{"cmd": "curl -b \\"session=abcdefg\\""}'],
+    ['{"raw": "{\\"set-cookie\\": []}"}', null, '{"raw": "{\\"set-cookie\\": []}"}'],
+    ['{"raw": "{\\"set-cookie\\": [\\"[REDACTED]\\"]}"}', null, '{"raw": "{\\"set-cookie\\": [\\"[REDACTED]\\"]}"}'],
+    ['{"raw": "{\\\\\\"set-cookie\\\\\\": [\\\\\\"[REDACTED]\\\\\\"]}"}', null, '{"raw": "{\\\\\\"set-cookie\\\\\\": [\\\\\\"[REDACTED]\\\\\\"]}"}'],
+    // 截断的转义 set-cookie 数组不吞外层 "}
+    ['{"raw": "{\\"set-cookie\\": [\\"foo=truncCookie99"}', "truncCookie99", '{"raw": "{\\"set-cookie\\": [\\"[REDACTED]\\"]"}'],
+    // fuzz 回归：中文转义键混写值内含英文 BARE 键时保持首轮即幂等
+    ['密钥:\\"x-access-token:#api_key口令', "api_key", '密钥:\\"[REDACTED]'],
+  ];
+
+  for (const [input, secret, expected] of extraCases) {
+    const out = redactSensitiveText(input);
+    const ui = redactSensitiveDisplayText(input);
+    assert.equal(out, expected, `输出不符: ${input}`);
+    assert.equal(ui, out, `前后端必须一致: ${input}`);
+    if (secret) assert.equal(out.includes(secret), false, `不得包含明文 ${secret}: ${out}`);
+    assert.equal(redactSensitiveText(out), out, `必须严格幂等: ${input} => ${out}`);
+    if (input.startsWith("{") && input.endsWith("}")) {
+      assert.doesNotThrow(() => JSON.parse(out), `不得破坏外层 JSON.parse: ${out}`);
+    }
+  }
+
+  // 50 KiB 转义/反斜杠对抗噪声：前后端单次均 < 100ms 且严格幂等
+  const N = 50 * 1024;
+  const rep = (s, n) => s.repeat(Math.ceil(n / s.length)).slice(0, n);
+  const hostile = [
+    `token=\\"${rep("\\\\", N)}`,
+    rep('token=\\"a\\" ', N),
+    rep('{\\"token\\": \\"ab\\"} ', N),
+    rep('token=\\"' + '\\\\\\"', N),
+    `token=\\"${rep('\\\\\\"', N)}`,
+    rep('{\\"set-cookie\\": [\\"a=', N),
+    rep("session   ", N) + '\\"x\\"',
+    rep("set-cookie   ", N) + "[",
+    rep('auth=\\"https://a.test/?x=', N),
+  ];
+  for (const p of hostile) {
+    const t0 = performance.now();
+    const out = redactSensitiveText(p);
+    const dt = performance.now() - t0;
+    const t1 = performance.now();
+    const ui = redactSensitiveDisplayText(p);
+    const dtUi = performance.now() - t1;
+    assert.ok(dt < 100, `后端 50 KiB 对抗耗时 ${dt.toFixed(1)}ms >= 100ms`);
+    assert.ok(dtUi < 100, `前端 50 KiB 对抗耗时 ${dtUi.toFixed(1)}ms >= 100ms`);
+    assert.equal(ui, out, "对抗输入前后端必须一致");
+    assert.equal(redactSensitiveText(out), out, "对抗输入必须严格幂等");
+  }
+});
+
+test("Issue #283 红队回归: P0-1/P0-2/P1-1/P1-2/P1-3/P1-4/P2-4/P2-5 全覆盖、50 KiB 性能与 5 万次跨端 fuzz", () => {
+  // 1) 必须脱敏样本（不得残留明文 secret，且前后端一致、严格幂等）
+  const secretCases = [
+    // P0-1: YAML 跨行、同行嵌套会话键、Base64 凭据
+    ["auth:\n  password: secret1234", "secret1234", "auth:\n  password: [REDACTED]"],
+    ["auth:\n  sid: secret1234", "secret1234", "auth:\n  sid: [REDACTED]"],
+    ["session:\n  token: secret1234", "secret1234", "session:\n  token: [REDACTED]"],
+    ["session: session_id: secret1234", "secret1234", "session: session_id: [REDACTED]"],
+    ["auth: jsessionid: secret1234", "secret1234", "auth: jsessionid: [REDACTED]"],
+    ["auth: bG9naW46cGFzcw==", "bG9naW46cGFzcw==", "auth: [REDACTED]"],
+    // P0-2: 中文标点/分号/结构字符串联
+    ["session：已过期，sid=probe12345678", "probe12345678", "session：已过期，sid=[REDACTED]"],
+    ["session：abc12345x，password=secret1234", "secret1234", "session：[REDACTED]，password=[REDACTED]"],
+    ["session：abc12345x，password=secret1234", "abc12345x", "session：[REDACTED]，password=[REDACTED]"],
+    ["auth：失败；token=secret1234", "secret1234", "auth：失败；token=[REDACTED]"],
+    ["auth: {password: secret1234}", "secret1234", "auth: {password: [REDACTED]}"],
+    ['curl -b "session=probe12345678;theme=dark"', "probe12345678", 'curl -b "session=[REDACTED];theme=dark"'],
+    ["session: abc12345.", "abc12345", "session: [REDACTED]"],
+    // P1-1: URL 放行收紧（含空格、= 赋值、? 参数、# 锚点凭据）
+    ['{"auth": "https://a.test/ Xsecret12"}', "Xsecret12", '{"auth": "[REDACTED]"}'],
+    ['session="https://a.test/s/Xsecret12"', "Xsecret12", 'session="[REDACTED]"'],
+    ['{"auth": "https://a.test/?code=Xsecret12"}', "Xsecret12", '{"auth": "[REDACTED]"}'],
+    ['session=\\"https://a.test/s/Xsecret12\\"', "Xsecret12", 'session=\\"[REDACTED]\\"'],
+    ["auth: https://app.example/cb#access_token=Xsecret12", "Xsecret12", "auth: [REDACTED][REDACTED]"],
+    ["session: https://h/p;token=Xsecret12", "Xsecret12", "session: https://h/p;token=[REDACTED]"],
+    // P1-2 / P2-4: 前导单双下划线与 CLI --flag 前缀
+    ["_session_id=probe12345678", "probe12345678", "_session_id=[REDACTED]"],
+    ["_gitlab_session=probe12345678", "probe12345678", "_gitlab_session=[REDACTED]"],
+    ["__Host-session=probe12345678", "probe12345678", "__Host-session=[REDACTED]"],
+    ["__Secure-sid=probe12345678", "probe12345678", "__Secure-sid=[REDACTED]"],
+    ["--session-id=probe12345678", "probe12345678", "--session-id=[REDACTED]"],
+    ["--sid=probe12345678", "probe12345678", "--sid=[REDACTED]"],
+    ["--token=probe12345678", "probe12345678", "--token=[REDACTED]"],
+    ["--api-key=probe12345678", "probe12345678", "--api-key=[REDACTED]"],
+    ["--password=probe12345678", "probe12345678", "--password=[REDACTED]"],
+    // P1-3: JSON 字符串内字面 \n/\r/\t、转义空白与头部截断容错
+    ['{"log":"a\\nsession=probe12345678\\ntoken=tok98765432"}', "probe12345678", '{"log":"a\\nsession=[REDACTED]\\ntoken=[REDACTED]"}'],
+    ['{"log":"a\\nsession=probe12345678\\ntoken=tok98765432"}', "tok98765432", '{"log":"a\\nsession=[REDACTED]\\ntoken=[REDACTED]"}'],
+    ['{"log":"a\\rsession=probe12345678\\ttoken=tok98765432"}', "probe12345678", '{"log":"a\\rsession=[REDACTED]\\ttoken=[REDACTED]"}'],
+    ['{"log":"a\\nsession=\\"probe12345678\\""}', "probe12345678", '{"log":"a\\nsession=\\"[REDACTED]\\""}'],
+    ['{\\"session\\":\\n \\"probe12345678\\"}', "probe12345678", '{\\"session\\":\\n \\"[REDACTED]\\"}'],
+    ['{\\\\\\"session\\\\\\":\\\\n  \\\\\\"probe12345678\\\\\\"}', "probe12345678", '{\\\\\\"session\\\\\\":\\\\n  \\\\\\"[REDACTED]\\\\\\"}'],
+    ['{\\"set-cookie\\":\\n [\\"a=probe12345678\\"]}', "probe12345678", '{\\"set-cookie\\":\\n [\\"[REDACTED]\\"]}'],
+    ['session\\": \\"probe12345678\\"', "probe12345678", 'session\\": \\"[REDACTED]\\"'],
+    ['set-cookie\\": [\\"a=probe12345678\\"]', "probe12345678", 'set-cookie\\": [\\"[REDACTED]\\"]'],
+    // P2-5: 中文未闭合单引号前后端逐字节一致（不补尾引号）
+    ["密码：'abcd1234", "abcd1234", "密码：'[REDACTED]"],
+    ["数据库密码：'unclosed12", "unclosed12", "数据库密码：'[REDACTED]"],
+  ];
+
+  for (const [input, secret, expected] of secretCases) {
+    const out = redactSensitiveText(input);
+    const ui = redactSensitiveDisplayText(input);
+    assert.equal(out, expected, `输出不符: ${input}`);
+    assert.equal(ui, out, `前后端必须一致: ${input}`);
+    assert.equal(out.includes(secret), false, `不得残留明文 ${secret}: ${out}`);
+    assert.equal(redactSensitiveText(out), out, `必须严格幂等: ${input} => ${out}`);
+    assert.equal(redactSensitiveDisplayText(ui), ui, `前端必须严格幂等: ${input} => ${ui}`);
+  }
+
+  // 2) 防误伤对照组（原样保留且前后端一致、幂等）
+  const safeCases = [
+    "session: Authorization: [REDACTED]",
+    "auth: password：[REDACTED]",
+    "(auth: required)",
+    "const auth = authenticate(req);",
+    "const sid = getSessionId(ctx);",
+    "session: completed.",
+    "session: expired.",
+    "http://auth:8080/v1/health",
+    "http://auth:8080/report",
+    "http://session:8080/status",
+    "use crate::auth::verify_token;",
+    "auth::v1::Handler",
+    "auth::verify_token(req)",
+    "https://app.example/cb#section",
+    "auth: https://example.com/login",
+    '{"auth": "https://example.com/login"}',
+  ];
+  for (const safe of safeCases) {
+    assert.equal(redactSensitiveText(safe), safe, `后端不得误伤: ${safe}`);
+    assert.equal(redactSensitiveDisplayText(safe), safe, `前端不得误伤: ${safe}`);
+    assert.equal(redactSensitiveText(redactSensitiveText(safe)), safe, `应严格幂等: ${safe}`);
+  }
+
+  // 3) 新增/改写规则 50 KiB 对抗性能 < 100ms
+  const N = 50 * 1024;
+  const rep = (s, n) => s.repeat(Math.ceil(n / s.length)).slice(0, n);
+  const newHostile = [
+    rep('{\\"session\\":\\n ', N) + '\\"x\\"',
+    rep("auth: session_id: ", N),
+    rep("a\\nsession=", N),
+    rep("--session-id=", N) + "x",
+    rep("?access_token=", N),
+    rep("#access_token=", N),
+    `session:\\n${rep("\\\\n", N)}\\"x\\"`,
+  ];
+  for (const p of newHostile) {
+    const t0 = performance.now();
+    const out = redactSensitiveText(p);
+    const dt = performance.now() - t0;
+    const t1 = performance.now();
+    const ui = redactSensitiveDisplayText(p);
+    const dtUi = performance.now() - t1;
+    assert.ok(dt < 100, `后端新增规则 50 KiB 耗时 ${dt.toFixed(1)}ms >= 100ms`);
+    assert.ok(dtUi < 100, `前端新增规则 50 KiB 耗时 ${dtUi.toFixed(1)}ms >= 100ms`);
+    assert.equal(ui, out, "新增规则对抗输入前后端必须一致");
+    assert.equal(redactSensitiveText(out), out, "新增规则对抗输入必须严格幂等");
+  }
+
+  // 4) 50,000 次跨端一致性 + 严格幂等随机 fuzz
+  let seed = 0x5f3759df;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+  const tokens = [
+    "session", "auth", "sid", "token", "api_key", "password", "set-cookie", "cookie",
+    "session_id", "jsessionid", "phpsessid", "_gitlab_session", "__Host-session",
+    "--session-id", "--token", "Authorization", "密码", "密钥", "数据库密码",
+    ":", "=", "：", ": ", " = ", " ", "\t", "\n", "\\n", "\\r", "\\t", "\\\\n",
+    '"', '\\"', '\\\\\\"', "'", "\\'", "{", "}", "[", "]", "(", ")", ";", "；", "，", "。", "、", ",", "<", ">",
+    "?", "&", "#", "://", "::", "@", ".", "!", "_", "-", "--", "__", "\\", "\\\\",
+    "probe12345678", "secret1234", "abcd", "abcdefgh", "completed", "required", "expired",
+    "https://a.test/", "https://a.test/?code=", "https://a.test/#", "8080/health",
+    "录制完成", "已过期", "失败", "[REDACTED]", "x-access-token", "Bearer ",
+    "authenticate", "getSessionId",
+  ];
+  for (let i = 0; i < 50_000; i += 1) {
+    const len = 2 + Math.floor(rand() * 9);
+    let s = "";
+    for (let j = 0; j < len; j += 1) s += pick(tokens);
+    const out = redactSensitiveText(s);
+    const ui = redactSensitiveDisplayText(s);
+    assert.equal(ui, out, `fuzz#${i} 前后端不一致: ${JSON.stringify(s)}`);
+    assert.equal(redactSensitiveText(out), out, `fuzz#${i} 后端非幂等: ${JSON.stringify(s)} => ${JSON.stringify(out)}`);
+  }
+});
+
+test("Issue #283 第二轮终审收口: P0-1/P0-2/P1-1/P1-2/P1-3/P2 零回归、100 KiB 性能与基线对齐", () => {
+  // P0-1: 嵌套引号/转义引号/跨行键名不得被外层 auth/sid/session 吞噬
+  // P1-1: 竖线分隔的会话键与后续敏感键同时脱敏
+  // P1-2: 嵌套扩展键名（= / : / 空格分隔）让路保护
+  // P1-3: BASE_CORE 短前段后接字面 \n/\r/\t 保持基线整段脱敏，长前段后接合法 KV 时精准分行脱敏
+  // P2: 紧贴函数调用括号、裸 ::、非标准协议 host:port 与核心键基线行为对齐
+  const cases = [
+    // P0-1
+    ['auth: "password": "secret1234"', "secret1234", 'auth: "password": "[REDACTED]"'],
+    ['auth:\n  "password": "secret1234"', "secret1234", 'auth:\n  "password": "[REDACTED]"'],
+    ['auth: "set-cookie": "a=secret1234; Path=/"', "secret1234", 'auth: "set-cookie": "[REDACTED]"'],
+    ['auth: \\"password\\": \\"secret1234\\"', "secret1234", 'auth: \\"password\\": \\"[REDACTED]\\"'],
+    ['auth: "session_id": "secret1234"', "secret1234", 'auth: "session_id": "[REDACTED]"'],
+    ['sid: "数据库密码": "secret1234"', "secret1234", 'sid: "数据库密码": "[REDACTED]"'],
+    ['auth: \\"数据库密码\\": \\"secret1234\\"', "secret1234", 'auth: \\"数据库密码\\": \\"[REDACTED]\\"'],
+    ['auth: "password": "abcd"', "abcd", 'auth: "password": "[REDACTED]"'],
+    // P1-1
+    ["sid=abc12345|密码: secret1234", "secret1234", "sid=[REDACTED]|密码: [REDACTED]"],
+    ["sid=abc12345|密码: secret1234", "abc12345", "sid=[REDACTED]|密码: [REDACTED]"],
+    ["?sid=abc12345|密码: secret1234", "secret1234", "?sid=[REDACTED]|密码: [REDACTED]"],
+    // P1-2
+    ["auth: session_id= secret1234", "secret1234", "auth: session_id= [REDACTED]"],
+    ["auth: session_id = secret1234", "secret1234", "auth: session_id = [REDACTED]"],
+    ["auth: session_id : secret1234", "secret1234", "auth: session_id : [REDACTED]"],
+    ["session: PHPSESSID = secret1234", "secret1234", "session: PHPSESSID = [REDACTED]"],
+    ["auth: jsessionid = secret1234", "secret1234", "auth: jsessionid = [REDACTED]"],
+    ["?sid=password: secret1234", "secret1234", "?sid=password: [REDACTED]"],
+    ["?sid=session_id = secret1234", "secret1234", "?sid=session_id = [REDACTED]"],
+    // P1-3
+    ["password=Ab\\nsecret1234", "secret1234", "password=[REDACTED]"],
+    ["AH_API_TOKEN=tok_123\\n", "tok_123", "AH_API_TOKEN=[REDACTED]"],
+    ["password=Pa55word\\nsecret1234", "secret1234", "password=[REDACTED]"],
+    // 严格两层收口：Layer 1 完整按原基线 HEAD 脱敏核心键（不做条件 \n 切分，密文全部清除且零基线回归）
+    ['{"log":"token=tok12345678\\npassword=pwd12345678"}', "tok12345678", '{"log":"token=[REDACTED]"}'],
+    ['{"log":"token=tok12345678\\npassword=pwd12345678"}', "pwd12345678", '{"log":"token=[REDACTED]"}'],
+    // 多层转义 JSON 内核心键字面 \\n 保持基线整段脱敏且合法 JSON
+    [
+      JSON.stringify({ a: JSON.stringify({ b: "token=tok12345678\npassword=pwd12345678" }) }),
+      "pwd12345678",
+      JSON.stringify({ a: JSON.stringify({ b: "token=[REDACTED]" }) }),
+    ],
+    // P2 & 核心键严格对齐 HEAD 基线（绝不放过 :: 或非标准协议）
+    ["sid=secret1234(expired)", "secret1234", "sid=[REDACTED](expired)"],
+    ["session_id=f14e9a8b7c6d(user=bob)", "f14e9a8b7c6d", "session_id=[REDACTED](user=bob)"],
+    ["auth::secret1234", "secret1234", "auth:[REDACTED]"],
+    ["password::secret1234", "secret1234", "password:[REDACTED]"],
+    ["token::secret1234", "secret1234", "token:[REDACTED]"],
+    ["client_secret::secret1234", "secret1234", "client_secret:[REDACTED]"],
+    ["x://token:12345/secret1234", "secret1234", "x://token:[REDACTED]"],
+    ["http://token:8080/health", "8080/health", "http://token:[REDACTED]"],
+    ["std::token::KindToken", "KindToken", "std::token:[REDACTED]"],
+    // 200k 差分 fuzz 回归：字面 \n 核心键与嵌套值均脱敏、Base64 末尾 == 不误触发分行、严格 :: 作用域幂等
+    [
+      "required\\napi_key:access_key_idsession_token : __Tok987654321access_key_id",
+      "Tok987654321",
+      "required\\napi_key:[REDACTED] : [REDACTED]",
+    ],
+    [
+      "api_key:12345678---token\\tauthorizationbG9naW46cGFzcw==",
+      "bG9naW46cGFzcw==",
+      "api_key:[REDACTED]",
+    ],
+    [
+      "session-id::cookiecompleted密码://::jsessionid://?",
+      "jsessionid",
+      "session-id:[REDACTED]密码:[REDACTED]?",
+    ],
+    [
+      "session::jsessionid令牌_token=sidphpsessidx://",
+      "sidphpsessidx",
+      "session:[REDACTED]令牌_token=[REDACTED]",
+    ],
+    [
+      "auth = required令牌 = passwordK5_SESS_44332",
+      "K5_SESS_44332",
+      "auth = [REDACTED]令牌 = [REDACTED]",
+    ],
+    [
+      "\ntoken=(cookieclient_secret\\rpostgres://K5_SESS_44332",
+      "K5_SESS_44332",
+      "\ntoken=[REDACTED]",
+    ],
+    [
+      "Authorization:token: M2_PASS_88776set-cookieexpired;令牌phpsessid",
+      "M2_PASS_88776",
+      "Authorization:token: [REDACTED]",
+    ],
+    ["auth: sid: secret1234", "secret1234", "auth: sid: [REDACTED]"],
+    ["auth: sid = secret1234", "secret1234", "auth: sid = [REDACTED]"],
+  ];
+
+  for (const [input, secret, expected] of cases) {
+    const out = redactSensitiveText(input);
+    const ui = redactSensitiveDisplayText(input);
+    assert.equal(out, expected, `终审回归输出不符: ${input}`);
+    assert.equal(ui, out, `终审回归前后端不一致: ${input}`);
+    assert.equal(out.includes(secret), false, `终审回归不得泄露 ${secret}: ${out}`);
+    assert.equal(redactSensitiveText(out), out, `终审回归后端非幂等: ${input} => ${out}`);
+    assert.equal(redactSensitiveDisplayText(ui), ui, `终审回归前端非幂等: ${input} => ${ui}`);
+  }
+
+  // P0-2: 50 KiB / 100 KiB 尾标点与最坏重复输入性能断言均 < 100ms
+  const K50 = 50 * 1024;
+  const K100 = 100 * 1024;
+  const worstCases = [
+    "auth: " + "!".repeat(K50) + "a",
+    "auth: " + "!".repeat(K100) + "a",
+    "auth: " + ".".repeat(K100) + "a",
+    "auth: " + "?".repeat(K100) + "a",
+    "auth: " + "!".repeat(K100),
+    "auth: ".repeat(Math.ceil(K100 / 6)).slice(0, K100),
+    "token:\n".repeat(Math.ceil(K100 / 7)).slice(0, K100),
+    "token=tok12345\\n".repeat(Math.ceil(K100 / 16)).slice(0, K100),
+    "token=tok12345678\\\\n".repeat(Math.ceil(K100 / 20)).slice(0, K100),
+    "password: api_key: ".repeat(Math.ceil(K100 / 19)).slice(0, K100),
+  ];
+  for (const payload of worstCases) {
+    const t0 = performance.now();
+    const out = redactSensitiveText(payload);
+    const dt = performance.now() - t0;
+    const t1 = performance.now();
+    const ui = redactSensitiveDisplayText(payload);
+    const dtUi = performance.now() - t1;
+    assert.ok(dt < 100, `后端 50/100 KiB 最坏输入耗时 ${dt.toFixed(1)}ms >= 100ms (${payload.slice(0, 24)})`);
+    assert.ok(dtUi < 100, `前端 50/100 KiB 最坏输入耗时 ${dtUi.toFixed(1)}ms >= 100ms (${payload.slice(0, 24)})`);
+    assert.equal(ui, out, `最坏输入前后端必须一致 (${payload.slice(0, 24)})`);
+    assert.equal(redactSensitiveText(out), out, `最坏输入后端必须幂等 (${payload.slice(0, 24)})`);
+  }
+});
+
+test("Issue #283 第三轮严格两层收口: P0-A/P0-B/P1-C/P1-D/P1-E/P2 全回归与幂等护栏", () => {
+  const S = "Zx9qK2mP7vL4";
+  const cases = [
+    // P0-A: 形似自定义前缀敏感键名的值不得被误判为嵌套键名而跳过
+    ["password=Summer2024-secret: invalid credentials", "Summer2024-secret", "password=[REDACTED] invalid credentials"],
+    ["token: my-service-token = expired", "my-service-token", "token: [REDACTED] = expired"],
+    ["client_secret=Zq9x-Kf3L-sid: denied", "Zq9x-Kf3L-sid", "client_secret=[REDACTED] denied"],
+    ["api_key=prod-k8s-auth: rejected", "prod-k8s-auth", "api_key=[REDACTED] rejected"],
+    // P0-B: 非内置键名的尾冒号/全角冒号/引号/转义引号值照常脱敏且保留外层标点
+    [`sid=${S}: session expired`, S, "sid=[REDACTED]: session expired"],
+    ["session_id=f14e8a9c3b2d7e61：会话已过期", "f14e8a9c3b2d7e61", "session_id=[REDACTED]：会话已过期"],
+    ["session_id=f47ac10b-58cc-4372: not found", "f47ac10b-58cc-4372", "session_id=[REDACTED]: not found"],
+    [`sid="${S}": expired`, S, 'sid="[REDACTED]": expired'],
+    [`sid=\\"${S}\\": expired`, S, 'sid=\\"[REDACTED]\\": expired'],
+    // 短于 8 位的尾冒号值整段脱敏，绝不漏明文
+    ["sid=abcdefg: session expired", "abcdefg", "sid=[REDACTED] session expired"],
+    // P1-C: 扩展 Query（? / # / &）在中文标点、分号与非 ASCII 处精准截断，不跳键不吞后续敏感键
+    [`?sid=abc12345，密码: ${S}`, S, "?sid=[REDACTED]，密码: [REDACTED]"],
+    [`#auth=abc12345（密码: ${S}）`, S, "#auth=[REDACTED]（密码: [REDACTED]）"],
+    [`&session_id=abc12345;密码: ${S}`, S, "&session_id=[REDACTED];密码: [REDACTED]"],
+    // P1-D: 短值/分隔符后的紧邻核心键照常在 Layer 1 命中，多行 Cookie 放行后仍由 Layer 1 命中
+    [`token=$token : ${S}`, S, "token=$token : [REDACTED]"],
+    [`password=a|token = ${S}`, S, "password=a|token = [REDACTED]"],
+    [`?token=a?token = ${S}`, S, "?token=a?token = [REDACTED]"],
+    [`Cookie: token:\n  ${S}`, S, "Cookie: token:\n  [REDACTED]"],
+    // P1-E: 中文规则先在 Layer 1 执行，避免转义引号值跨行漏掉密码
+    [`sid=\\"abc12345 密码:\n${S}`, S, 'sid=\\"[REDACTED]\n[REDACTED]'],
+    // P2: 单侧普通引号 Cookie 数组、7 位值尾反斜杠与字面 \n 核心键
+    [`foo cookie": ["a=${S}"]`, S, 'foo cookie": ["[REDACTED]"]'],
+    [`'cookie": ["a=${S}"]`, S, '\'cookie": ["[REDACTED]"]'],
+    ['password=abcdefg\\"', "abcdefg", 'password=[REDACTED]\\"'],
+    [`x\\ntoken=abcdefgh;password : ${S}`, S, "x\\ntoken=[REDACTED];password : [REDACTED]"],
+    [`password=abcdefgh\\nrecovery=${S}`, S, "password=[REDACTED]"],
+    // 第四轮红队 P1/P2 回归：Cookie 头不因前导 [REDACTED] 跳过后续 cookie，数组扩展形态不抢跑 Layer 1
+    [`Cookie: [REDACTED] remember_me=${S}`, S, "Cookie:[REDACTED]"],
+    [`cookie: \\"ghp_abcdefghijklmnopqrstuvwx\\"; remember_me=${S}`, S, "cookie: [REDACTED]"],
+    [`Set-Cookie: \\"sk-proj-abcdefghij1234567890\\"; csrftoken=${S}; Path=/`, S, "Set-Cookie: [REDACTED]"],
+    [`cookie:\n[a=1];remember_me=${S}`, S, "cookie:\n[REDACTED]"],
+    [`Cookie:[\\"\\"]remember_me=${S}`, S, 'Cookie:["[REDACTED]"]'],
+    [`Set-Cookie:[\\\\\\"@host]"?\\"${S}`, S, 'Set-Cookie:["[REDACTED]"]'],
+    [`set-cookie: [\\"a=1\\"]\nremember_me=${S}`, S, 'set-cookie: ["[REDACTED]"]'],
+    ['Cookie: \\"secret123456\\"', "secret123456", "Cookie: [REDACTED]"],
+    ['{"raw": "{\\"cookie\\": \\"secret123456\\"}"}', "secret123456", '{"raw": "{\\"cookie\\": \\"[REDACTED]\\"}"}'],
+    // 200k 差分 fuzz 回归：非标准协议 URL userinfo 边界幂等与 \nhttp:// 端口保护
+    ['\\nhttp://auth:8080/auth$my-service-token}@abcd--"', null, '\\nhttp://auth:8080/auth$my-service-token}@abcd--"'],
+    ["aZq9x-Kf3L-sidhttp://auth:8080/sessionsession口令@K5_SESS_44332 = ;", "8080/sessionsession", "aZq9x-Kf3L-sidhttp://auth:[REDACTED]@K5_SESS_44332 = ;"],
+    ["abcdhttp://auth:8080/session、_密钥@abcdZq9x-Kf3L-sid\\\\", "8080/session", "abcdhttp://auth:[REDACTED]@abcdZq9x-Kf3L-sid\\\\"],
+    // Cookie 头回溯与转义边界回归
+    ['Cookie: \\"abc 1234', "1234", 'Cookie: \\"[REDACTED]'],
+    ['password=cookie:\\"[REDACTED]\\\\\\"\\tZq9x-Kf3L-sida ', "Zq9x-Kf3L-sid", "password=[REDACTED]"],
+    // 仍正确保留内置嵌套键名让路（不含任意自定义前缀）
+    [`auth: "x-api-key": "${S}"`, S, 'auth: "x-api-key": "[REDACTED]"'],
+    [`auth: "__Host-session": "${S}"`, S, 'auth: "__Host-session": "[REDACTED]"'],
+    [`auth: \\"__Secure-sid\\": \\"${S}\\"`, S, 'auth: \\"__Secure-sid\\": \\"[REDACTED]\\"'],
+    [`auth: --token = ${S}`, S, "auth: --token = [REDACTED]"],
+    [`auth: _secret: ${S}`, S, "auth: _secret: [REDACTED]"],
+  ];
+
+  for (const [input, secret, expected] of cases) {
+    const out = redactSensitiveText(input);
+    const ui = redactSensitiveDisplayText(input);
+    assert.equal(out, expected, `第三轮回归输出不符: ${input}`);
+    assert.equal(ui, out, `第三轮回归前后端不一致: ${input}`);
+    if (secret) assert.equal(out.includes(secret), false, `第三轮回归不得泄露 ${secret}: ${out}`);
+    assert.equal(redactSensitiveText(out), out, `第三轮回归后端非幂等: ${input} => ${out}`);
+    assert.equal(redactSensitiveDisplayText(ui), ui, `第三轮回归前端非幂等: ${input} => ${ui}`);
+  }
+
+  // 畸形转义引号 Cookie 头紧跟短尾串：不漏明文、前后端一致且两轮稳定收敛（绝不为了短尾串放行含后续凭据的整行 Cookie）
+  for (const malformed of [
+    'cookie:\\"password : \\"k3',
+    'Cookie: \\"）\\\\\\"Authorization: Bearer \\"Zq9x-Kf3L-sid[',
+  ]) {
+    const r1 = redactSensitiveText(malformed);
+    const r2 = redactSensitiveText(r1);
+    const r3 = redactSensitiveText(r2);
+    assert.equal(redactSensitiveDisplayText(malformed), r1);
+    assert.equal(redactSensitiveDisplayText(r1), r2);
+    assert.equal(r1.includes("password"), false);
+    assert.equal(r1.includes("Authorization"), false);
+    assert.equal(r3, r2, `畸形 Cookie 头应两轮稳定收敛: ${malformed} => ${r1} => ${r2} => ${r3}`);
+  }
+});
