@@ -16,7 +16,11 @@ jobs:
       ((github.event.action == 'opened' || github.event.action == 'reopened') && github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'ai-quick')) ||
       (github.event.action == 'labeled' && github.event.label.name == 'ai-quick' && github.event.issue.state == 'open') ||
       (github.event.action == 'unlabeled' && github.event.label.name == 'ai-quick') ||
-      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'ai-quick'))
+      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'ai-quick')) ||
+      ((github.event.action == 'opened' || github.event.action == 'reopened') && github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'grok-fix')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'grok-fix' && github.event.issue.state == 'open') ||
+      (github.event.action == 'unlabeled' && github.event.label.name == 'grok-fix') ||
+      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'grok-fix'))
     # 仅对命中 if 的相关事件生效，按 issue 分组且不中断在途请求，
     # 用于降低 fire/cancel 退避重试时的跨动作干扰；GitHub 并发组仅保留 1 个待跑任务，不承诺绝对顺序。
     concurrency:
@@ -35,12 +39,16 @@ jobs:
           AH_HOOK_TOKEN: ${{ secrets.AH_HOOK_TOKEN }}
           AH_HOOK_URL_QUICK: ${{ secrets.AH_HOOK_URL_QUICK }}
           AH_HOOK_TOKEN_QUICK: ${{ secrets.AH_HOOK_TOKEN_QUICK }}
+          AH_HOOK_URL_GROK: ${{ secrets.AH_HOOK_URL_GROK }}
+          AH_HOOK_TOKEN_GROK: ${{ secrets.AH_HOOK_TOKEN_GROK }}
         run: |
           node --input-type=module <<'AH_HOOK_SCRIPT'
           import fs from "node:fs";
 
           const LABEL = "ai-todo";
           const QUICK = "ai-quick";
+          const GROK = "grok-fix";
+          const DEEP = "ai-deep";
           const OK_STATUS = {
             fire: {
               202: ["fired", "scheduled", "queued_overlap"],
@@ -70,6 +78,8 @@ jobs:
           const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
           const isTodoLabel = (name) => name.toLowerCase() === LABEL;
           const isQuickLabel = (name) => name.toLowerCase() === QUICK;
+          const isGrokLabel = (name) => name.toLowerCase() === GROK;
+          const isDeepLabel = (name) => name.toLowerCase() === DEEP;
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
           function sliceCp(v, n) {
@@ -175,16 +185,29 @@ jobs:
             const evIsTodo = isTodoLabel(evLabel);
             const hasQuick = labels.some(isQuickLabel);
             const evIsQuick = isQuickLabel(evLabel);
-            // labeled/unlabeled 按事件标签定车道；其余动作看 Issue 标签，双标签时重车道 ai-todo 优先。
+            const hasGrok = labels.some(isGrokLabel);
+            const evIsGrok = isGrokLabel(evLabel);
+            const hasDeep = labels.some(isDeepLabel);
+            // 四档互斥、多标签取最高档：ai-deep ＞ ai-todo ＞ ai-quick ＞ grok-fix。
+            // ai-deep 只占位定档，不 fire 任何车道。
+            // labeled/unlabeled 仍按事件标签定车道；其余动作看 Issue 标签。
+            // 双标签 ai-todo+ai-quick 仍走 B；grok-fix 与更高档并存时不走 grok。
+            if (hasDeep) return emit("ignored", { ok: true });
             let lane = "todo";
             if (gh === "labeled" || gh === "unlabeled") {
               if (evIsQuick) lane = "quick";
+              else if (evIsGrok) lane = "grok";
             } else if (!hasTodoLabel && hasQuick) {
               lane = "quick";
+            } else if (!hasTodoLabel && !hasQuick && hasGrok) {
+              lane = "grok";
             }
-            const isLaneLabel = lane === "quick" ? isQuickLabel : isTodoLabel;
-            const hasLaneLabel = lane === "quick" ? hasQuick : hasTodoLabel;
-            const evIsLane = lane === "quick" ? evIsQuick : evIsTodo;
+            if (lane === "grok" && (hasTodoLabel || hasQuick)) {
+              return emit("ignored", { ok: true });
+            }
+            const isLaneLabel = lane === "grok" ? isGrokLabel : lane === "quick" ? isQuickLabel : isTodoLabel;
+            const hasLaneLabel = lane === "grok" ? hasGrok : lane === "quick" ? hasQuick : hasTodoLabel;
+            const evIsLane = lane === "grok" ? evIsGrok : lane === "quick" ? evIsQuick : evIsTodo;
             const isFire =
               ((gh === "opened" || gh === "reopened") && state === "open" && hasLaneLabel) ||
               (gh === "labeled" && evIsLane && state === "open");
@@ -197,10 +220,18 @@ jobs:
 
             const key = `issue-${issue.number}`;
             const rawUrl = String(
-              (lane === "quick" ? process.env.AH_HOOK_URL_QUICK : process.env.AH_HOOK_URL) ?? "",
+              (lane === "grok"
+                ? process.env.AH_HOOK_URL_GROK
+                : lane === "quick"
+                  ? process.env.AH_HOOK_URL_QUICK
+                  : process.env.AH_HOOK_URL) ?? "",
             ).trim();
             const token = String(
-              (lane === "quick" ? process.env.AH_HOOK_TOKEN_QUICK : process.env.AH_HOOK_TOKEN) ?? "",
+              (lane === "grok"
+                ? process.env.AH_HOOK_TOKEN_GROK
+                : lane === "quick"
+                  ? process.env.AH_HOOK_TOKEN_QUICK
+                  : process.env.AH_HOOK_TOKEN) ?? "",
             ).trim();
             if (!rawUrl && !token) {
               return event.repository?.fork === true
