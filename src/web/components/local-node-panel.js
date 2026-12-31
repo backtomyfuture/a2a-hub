@@ -37,6 +37,7 @@ export function mountLocalNodePanel(container, {
   let state = {
     session: null,
     connection: null,
+    hostedPolicy: null,
     workers: [],
     presets: [],
     t3Items: [],
@@ -48,6 +49,10 @@ export function mountLocalNodePanel(container, {
     t3Fallback: null,
     upgradePreview: null,
   };
+
+  function isHostedMode() {
+    return Boolean(state.session?.hosted || state.connection?.hosted || state.hostedPolicy?.hosted);
+  }
 
   async function reqJson(subPath, { method = "GET", body = null } = {}) {
     const headers = {
@@ -101,15 +106,22 @@ export function mountLocalNodePanel(container, {
       const ses = await reqJson("/session");
       state.session = ses;
       if (ses.csrf_token) csrfToken = ses.csrf_token;
-      const [connRes, workersRes, t3Res] = await Promise.all([
+      const reqs = [
         reqJson("/connection"),
         reqJson("/workers"),
-        reqJson("/t3-auth"),
-      ]);
+        ses.hosted ? reqJson("/hosted-policy") : reqJson("/t3-auth"),
+      ];
+      const [connRes, workersRes, thirdRes] = await Promise.all(reqs);
       state.connection = connRes.connection || null;
       state.workers = workersRes.workers || [];
       state.presets = workersRes.presets || [];
-      state.t3Items = t3Res.items || [];
+      if (ses.hosted) {
+        state.hostedPolicy = thirdRes.policy || null;
+        state.t3Items = [];
+      } else {
+        state.hostedPolicy = null;
+        state.t3Items = thirdRes.items || [];
+      }
     } catch (err) {
       if (err.status === 403 && err.payload?.error) {
         effectiveReadOnly = true;
@@ -136,6 +148,46 @@ export function mountLocalNodePanel(container, {
     const svcText = svc.installed
       ? (svc.kind ? `${esc(svc.kind)}${svcDetail ? ` (${esc(svcDetail)})` : ""}` : esc(svcDetail || tr("已安装", "Installed")))
       : tr("未安装", "Not installed");
+
+    if (isHostedMode()) {
+      const hp = state.hostedPolicy || {};
+      const statusText = hp.revoked
+        ? tr("已撤权（需重新配对）", "Revoked (re-pair required)")
+        : hp.disabled
+          ? tr("已离线停用", "Disabled offline")
+          : tr("受限运行就绪", "Restricted mode active");
+      const allowedCount = Object.keys(hp.allowed_workers || {}).length;
+      const wsCount = Object.keys(hp.authorized_workspaces || {}).length;
+      const pendingCount = Array.isArray(hp.pending_confirmations) ? hp.pending_confirmations.length : 0;
+      const cancelNote = en
+        ? (hp.cancellation_notice?.en || "Disabling or revoking immediately stops new tasks and signals active local subprocesses; completed external side effects cannot be rolled back.")
+        : (hp.cancellation_notice?.zh || "停用或撤权会立即阻止新任务并向运行中的本机子进程发送中止信号；已完成的外部副作用无法自动回滚。");
+      return `
+        <div class="ln-card">
+          <h4>${tr("托管受限模式连接与撤权", "Hosted Restricted Connection & Revocation")}</h4>
+          <div class="ln-meta-grid">
+            <div><span class="ln-label">${tr("托管状态", "Hosted Status")}</span><strong>${statusText}</strong></div>
+            <div><span class="ln-label">${tr("目标中台", "Target Hub")}</span><strong>${esc(c.hub_url || hp.hub_url || "-")}</strong></div>
+            <div><span class="ln-label">${tr("已授权工具 / 隔离目录", "Authorized Tools / Dirs")}</span><strong>${allowedCount} / ${wsCount}</strong></div>
+            <div><span class="ln-label">${tr("待本机确认", "Pending Confirmations")}</span><strong>${pendingCount}</strong></div>
+            <div><span class="ln-label">${tr("凭据状态", "Credentials")}</span><strong>${c.has_token ? tr("已配对（0600 app.env）", "Paired (0600 app.env)") : tr("已清除 / 未配对", "Wiped / Unpaired")}</strong></div>
+            <div><span class="ln-label">${tr("Daemon 锁", "Daemon Lock")}</span><strong>${lockText}</strong></div>
+          </div>
+          <p class="ln-muted">${tr(
+            "托管连接使用独立隔离目录与配对协议，禁止在此填写长期凭据或直接切换中台；如需重连或切换中台，请在终端重新运行 <code>ah join --pair</code>。",
+            "Hosted connections use an isolated config directory and pairing exchange; manual long-lived tokens and direct Hub switching are disabled. Run <code>ah join --pair</code> to reconnect."
+          )}</p>
+          <div class="ln-actions" style="margin-top:10px">
+            ${!hp.revoked && !hp.disabled ? `<button type="button" id="ln-hosted-disable" class="btn" ${dis}>${tr("离线停用", "Disable Offline")}</button>` : ""}
+            ${!hp.revoked && hp.disabled ? `<button type="button" id="ln-hosted-enable" class="btn primary" ${dis}>${tr("重新启用", "Re-enable")}</button>` : ""}
+            <button type="button" id="ln-hosted-revoke" class="btn danger" ${dis}>${tr("本机撤权并清除凭据", "Revoke & Wipe Credentials")}</button>
+            <button type="button" id="ln-hosted-test" class="btn" ${dis}>${tr("测试连通性", "Test Connection")}</button>
+          </div>
+          <p class="ln-muted" style="margin-top:8px">${esc(cancelNote)}</p>
+        </div>
+      `;
+    }
+
     return `
       <div class="ln-card">
         <h4>${tr("节点连接与重连", "Node Connection & Reconnect")}</h4>
@@ -228,7 +280,141 @@ export function mountLocalNodePanel(container, {
     return map[reason] || String(reason || "");
   }
 
+  function renderHostedWorkersTab() {
+    const dis = effectiveReadOnly ? "disabled" : "";
+    const en = isEn();
+    const hp = state.hostedPolicy || {};
+    const pending = Array.isArray(hp.pending_confirmations) ? hp.pending_confirmations : [];
+    const workspaces = Object.values(hp.authorized_workspaces || {});
+    const tools = Array.isArray(hp.discovered_tools) ? hp.discovered_tools : [];
+    const allowedMap = hp.allowed_workers || {};
+
+    return `
+      <div class="ln-card">
+        <div class="ln-head-row">
+          <h4>${tr("待本机确认的任务执行轮次", "Pending Local Execution Confirmations")} (${pending.length})</h4>
+          <button type="button" id="ln-hosted-refresh" class="btn" ${dis}>${tr("刷新", "Refresh")}</button>
+        </div>
+        ${pending.length ? `
+          <div class="ln-worker-list">
+            ${pending.map((p) => `
+              <div class="ln-worker-item" style="flex-direction:column;align-items:stretch" data-pending-key="${esc(p.confirmation_key)}">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+                  <div>
+                    <strong>${esc(p.worker_key)}</strong>
+                    <span class="ln-badge">${esc(p.access_level)}</span>
+                    <span class="ln-badge">${esc(p.workspace)}</span>
+                    <div class="ln-code">${en ? "Task" : "任务"}: ${esc(p.task_id)} · ${en ? "Round" : "轮次"}: ${esc(String(p.execution_round || "").slice(0, 16))}</div>
+                    <div class="ln-muted">${en ? "Directory" : "隔离目录"}: <code>${esc(p.workspace_real_path)}</code></div>
+                    ${p.input_preview ? `<div class="ln-muted" style="margin-top:4px">${esc(p.input_preview)}</div>` : ""}
+                  </div>
+                  <div class="ln-actions" style="flex-shrink:0">
+                    <button type="button" class="btn primary ln-hosted-decide" data-key="${esc(p.confirmation_key)}" data-decision="approved" ${dis}>${tr("批准本次执行", "Approve Run")}</button>
+                    <button type="button" class="btn danger ln-hosted-decide" data-key="${esc(p.confirmation_key)}" data-decision="rejected" ${dis}>${tr("拒绝", "Reject")}</button>
+                  </div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        ` : `<p class="ln-muted">${tr("当前无待确认的任务轮次。所有托管执行均绑定任务 ID、执行轮次、目录与实际参数，并由本机私钥签名校验。", "No pending task rounds. Every hosted execution is HMAC-bound locally to task ID, execution round, isolated directory, and exact parameters.")}</p>`}
+      </div>
+
+      <div class="ln-card">
+        <h4>${tr("本机已授权隔离目录", "Locally Authorized Isolated Directories")} (${workspaces.length})</h4>
+        ${workspaces.length ? `
+          <div class="ln-worker-list" style="margin-bottom:10px">
+            ${workspaces.map((ws) => `
+              <div class="ln-worker-item">
+                <div>
+                  <strong>${esc(ws.name)}</strong>
+                  <div class="ln-code">${esc(ws.real_path || ws.path)}</div>
+                </div>
+                <button type="button" class="btn danger ln-hosted-del-ws" data-name="${esc(ws.name)}" ${dis}>${tr("移除授权", "Revoke Dir")}</button>
+              </div>
+            `).join("")}
+          </div>
+        ` : `<p class="ln-muted">${tr("尚未授权任何隔离目录。托管模式禁止默认访问主目录或文稿目录，必须先在此添加隔离项目目录。", "No isolated directories authorized yet. Default home/Documents access is blocked in hosted mode.")}</p>`}
+        <form id="ln-hosted-ws-form" class="ln-form">
+          <div class="ln-row">
+            <label>${tr("目录别名", "Workspace Alias")}
+              <input name="name" type="text" required placeholder="${tr("例如 sandbox-proj", "e.g. sandbox-proj")}" ${dis}>
+            </label>
+            <label>${tr("本机绝对路径（禁止符号链接、根目录与主目录）", "Absolute Local Path (no symlinks, / or $HOME)")}
+              <input name="path" type="text" required placeholder="/path/to/isolated-project" ${dis}>
+            </label>
+          </div>
+          <div class="ln-actions">
+            <button type="submit" class="btn primary" ${dis}>${tr("授权隔离目录", "Authorize Directory")}</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="ln-card">
+        <div class="ln-head-row">
+          <h4>${tr("本机发现的工具（空权限起步，默认全部关闭）", "Locally Discovered Tools (Empty Start, All Disabled by Default)")}</h4>
+          <button type="button" id="ln-scan-workers" class="btn" ${dis}>${tr("重新扫描本机工具", "Rescan Local Tools")}</button>
+        </div>
+        <p class="ln-muted">${tr(
+          "仅开放具备可验证沙箱能力的 CLI；脚本 Worker、全权限参数、远程设置与过程摘录均已硬锁定关闭。",
+          "Only CLIs with verifiable sandbox flags can be enabled; script workers, full-permission flags, remote settings, and transcript excerpts are permanently locked off."
+        )}</p>
+        ${tools.length ? `
+          <div class="ln-worker-list" style="margin-top:8px">
+            ${tools.map((t) => {
+              const grant = allowedMap[t.key] || null;
+              const isEnabled = Boolean(grant && grant.enabled === true);
+              const curLevel = grant?.access_level || t.default_access_level || "read-only";
+              const curWs = new Set(Array.isArray(grant?.workspaces) ? grant.workspaces : []);
+              const levels = Array.isArray(t.supported_access_levels) ? t.supported_access_levels : [];
+              return `
+                <div class="ln-worker-item" style="flex-direction:column;align-items:stretch" data-hosted-tool="${esc(t.key)}">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+                    <div>
+                      <strong>${esc(t.name || t.key)}</strong>
+                      <span class="ln-badge">${esc(t.key)}</span>
+                      ${t.sandbox_supported
+                        ? `<span class="ln-badge" style="background:${isEnabled ? "rgba(34,197,94,0.18);color:#22c55e" : "rgba(127,127,127,0.2)"}">${isEnabled ? tr("已本机授权", "Authorized") : tr("未启用", "Disabled")}</span>`
+                        : `<span class="ln-badge" style="background:rgba(239,68,68,0.16);color:#ef4444">${tr("无法保证沙箱 · 保持关闭", "Sandbox unverified · Locked off")}</span>`}
+                      <div class="ln-muted" style="margin-top:4px">${esc(en ? (t.sandbox_summary_en || "") : (t.sandbox_summary_zh || ""))}</div>
+                    </div>
+                  </div>
+                  ${t.sandbox_supported ? `
+                    <form class="ln-hosted-worker-auth-form ln-form" data-key="${esc(t.key)}" style="margin-top:8px">
+                      <div class="ln-row">
+                        <label>${tr("沙箱权限级别", "Sandbox Access Level")}
+                          <select name="access_level" ${dis}>
+                            ${levels.map((lv) => `<option value="${esc(lv)}" ${curLevel === lv ? "selected" : ""}>${esc(lv)}${lv === "workspace-write" ? tr("（高权限：需机主审批+本机确认）", " (high-priv: owner approval + local confirm)") : tr("（只读）", " (read-only)")}</option>`).join("")}
+                          </select>
+                        </label>
+                        <div>
+                          <span class="ln-label">${tr("允许访问的隔离目录", "Allowed Isolated Directories")}</span>
+                          ${workspaces.length
+                            ? workspaces.map((ws) => `
+                                <label class="ln-checkbox" style="margin-top:4px">
+                                  <input type="checkbox" name="ws" value="${esc(ws.name)}" ${curWs.has(ws.name) ? "checked" : ""} ${dis}>
+                                  <span>${esc(ws.name)}</span>
+                                </label>
+                              `).join("")
+                            : `<div class="ln-muted">${tr("请先在上方添加隔离目录", "Authorize an isolated directory above first")}</div>`}
+                        </div>
+                      </div>
+                      <div class="ln-actions">
+                        <button type="submit" class="btn primary" data-enable="1" ${dis || workspaces.length === 0 ? "disabled" : ""}>${isEnabled ? tr("保存授权", "Update Authorization") : tr("本机授权启用", "Authorize & Enable")}</button>
+                        ${isEnabled ? `<button type="button" class="btn danger ln-hosted-disable-worker" data-key="${esc(t.key)}" ${dis}>${tr("停用此工具", "Disable Tool")}</button>` : ""}
+                      </div>
+                    </form>
+                  ` : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `<p class="ln-muted">${tr("尚未在本机发现可用 CLI 工具。", "No local CLI tools discovered yet.")}</p>`}
+      </div>
+    `;
+  }
+
   function renderWorkersTab() {
+    if (isHostedMode()) return renderHostedWorkersTab();
     const dis = effectiveReadOnly ? "disabled" : "";
     const preview = state.upgradePreview;
     return `
@@ -358,6 +544,18 @@ export function mountLocalNodePanel(container, {
   }
 
   function renderAuthTab() {
+    if (isHostedMode()) {
+      return `
+        <div class="ln-card">
+          <h4>${tr("托管受限安全边界说明", "Hosted Restricted Security Boundaries")}</h4>
+          <ul class="ln-check-list">
+            <li class="ln-check"><strong>${tr("空权限起步", "Empty Permissions at Start")}</strong><span>${tr("自动发现的工具不会自动启用或上报云端；需先在本机显式授权隔离目录与沙箱工具。", "Discovered tools are never auto-enabled or exposed to cloud; authorize isolated directories and sandboxed tools locally first.")}</span></li>
+            <li class="ln-check"><strong>${tr("本机确认不可冒充", "Unforgeable Local Confirmation")}</strong><span>${tr("每次执行轮次由仅存本机的 0600 密钥做 HMAC-SHA256 签名绑定，内容变更、离线、取消、过期或重试一律不放行。", "Every execution round is signed with a local-only 0600 HMAC-SHA256 secret; modified content, offline state, cancellation, expiry, or retries are blocked.")}</span></li>
+            <li class="ln-check"><strong>${tr("远端改权与过程摘录已锁定关闭", "Remote Settings & Transcripts Locked Off")}</strong><span>${tr("云端无权修改本机权限、工作区目录、过程摘录开关、脚本 Worker 或 iMessage 通道。", "Cloud cannot modify local permissions, workspace roots, transcript excerpts, scripts, or iMessage channels.")}</span></li>
+          </ul>
+        </div>
+      `;
+    }
     const dis = effectiveReadOnly ? "disabled" : "";
     const en = isEn();
     const isDarwin = (state.session?.platform || state.connection?.platform) === "darwin";
@@ -453,6 +651,21 @@ export function mountLocalNodePanel(container, {
             ${tr(
               "<strong>只读提示：</strong>当前不是通过本机回环地址访问，已禁用本机高权写操作。请在该主机终端执行 <code>ah ui</code> 打开本机管理面。",
               "<strong>Read-only notice:</strong> You are not accessing via local loopback, so privileged local write actions are disabled. Run <code>ah ui</code> in the host terminal to open local management."
+            )}
+          </div>
+        ` : ""}
+        ${isHostedMode() && state.hostedPolicy?.revoked ? `
+          <div class="ln-callout err">
+            ${tr(
+              "<strong>设备已撤权：</strong>本机已停止连接并清除凭据。如需恢复请重新通过配对协议 <code>ah join --pair</code> 连接。",
+              "<strong>Device revoked:</strong> Polling has stopped and local credentials were wiped. Run <code>ah join --pair</code> to reconnect."
+            )}
+          </div>
+        ` : isHostedMode() && state.hostedPolicy?.disabled ? `
+          <div class="ln-callout warn">
+            ${tr(
+              "<strong>设备已离线停用：</strong>当前阻止一切新任务执行；可在「连接与撤权」中重新启用或彻底撤权。",
+              "<strong>Disabled offline:</strong> All new task execution is blocked. Re-enable or revoke in the Connection tab."
             )}
           </div>
         ` : ""}
@@ -567,6 +780,7 @@ export function mountLocalNodePanel(container, {
         try {
           const res = await reqJson("/workers/scan", { method: "POST", body: {} });
           state.workers = res.workers || [];
+          if (res.policy) state.hostedPolicy = res.policy;
           setFlash("ok", isEn()
             ? `Scan complete: ${(res.added || []).length} added, ${(res.updated || []).length} updated, ${(res.repaired || []).length} repaired`
             : `扫描完成：新增 ${(res.added || []).length} 个，更新 ${(res.updated || []).length} 个，修复 ${(res.repaired || []).length} 个`);
@@ -828,6 +1042,198 @@ export function mountLocalNodePanel(container, {
         }
       });
     }
+
+    // ---- 托管受限模式事件绑定 ----
+    const hostedRefreshBtn = container.querySelector("#ln-hosted-refresh");
+    if (hostedRefreshBtn) {
+      hostedRefreshBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/hosted-policy");
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          render();
+        } catch (err) {
+          setFlash("err", err.message || tr("刷新策略失败", "Failed to refresh policy"));
+        }
+      });
+    }
+
+    const hostedDisableBtn = container.querySelector("#ln-hosted-disable");
+    if (hostedDisableBtn) {
+      hostedDisableBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/hosted-policy/disable", { method: "POST", body: { reason: "disabled_by_user" } });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          state.connection = res.connection || state.connection;
+          setFlash("ok", tr("已在本机离线停用该设备，立即阻止新任务执行。", "Device disabled offline. New task execution is blocked immediately."));
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("停用失败", "Failed to disable"));
+        }
+      });
+    }
+
+    const hostedEnableBtn = container.querySelector("#ln-hosted-enable");
+    if (hostedEnableBtn) {
+      hostedEnableBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/hosted-policy/enable", { method: "POST", body: {} });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          state.connection = res.connection || state.connection;
+          setFlash("ok", tr("已重新启用该托管设备。", "Hosted device re-enabled."));
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("重新启用失败", "Failed to re-enable"));
+        }
+      });
+    }
+
+    const hostedRevokeBtn = container.querySelector("#ln-hosted-revoke");
+    if (hostedRevokeBtn) {
+      hostedRevokeBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/hosted-policy/revoke", {
+            method: "POST",
+            body: { reason: "revoked_locally", wipe_credentials: true, clear_sessions: true },
+          });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          state.connection = res.connection || state.connection;
+          setFlash("ok", tr("已完成本机撤权、清空所有授权与会话并清除凭据。", "Device revoked locally; all grants, sessions, and credentials were wiped."));
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("撤权失败", "Failed to revoke"));
+        }
+      });
+    }
+
+    const hostedTestBtn = container.querySelector("#ln-hosted-test");
+    if (hostedTestBtn) {
+      hostedTestBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/connection/test", { method: "POST", body: {} });
+          if (res.ok) {
+            setFlash("ok", isEn()
+              ? `Hub reachable (${res.latency_ms}ms, HTTP ${res.status})`
+              : `Hub 连通正常（${res.latency_ms}ms，HTTP ${res.status}）`);
+          } else {
+            setFlash("err", res.error || tr("连通性测试失败", "Connectivity test failed"));
+          }
+        } catch (err) {
+          setFlash("err", err.message || tr("连通性测试失败", "Connectivity test failed"));
+        }
+      });
+    }
+
+    const hostedWsForm = container.querySelector("#ln-hosted-ws-form");
+    if (hostedWsForm) {
+      hostedWsForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (effectiveReadOnly) return;
+        const fd = new FormData(hostedWsForm);
+        try {
+          const res = await reqJson("/hosted-policy/workspaces", {
+            method: "PUT",
+            body: {
+              name: String(fd.get("name") || "").trim(),
+              path: String(fd.get("path") || "").trim(),
+            },
+          });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          setFlash("ok", tr("已添加本机隔离目录授权。", "Isolated directory authorized."));
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("授权目录失败", "Failed to authorize directory"));
+        }
+      });
+    }
+
+    container.querySelectorAll(".ln-hosted-del-ws").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const wsName = btn.dataset.name;
+        try {
+          const res = await reqJson(`/hosted-policy/workspaces/${encodeURIComponent(wsName)}`, { method: "DELETE" });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          setFlash("ok", isEn() ? `Revoked isolated directory "${wsName}"` : `已移除隔离目录「${wsName}」授权`);
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("移除目录失败", "Failed to revoke directory"));
+        }
+      });
+    });
+
+    container.querySelectorAll(".ln-hosted-worker-auth-form").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (effectiveReadOnly) return;
+        const key = form.dataset.key;
+        const fd = new FormData(form);
+        const workspaces = fd.getAll("ws").map((v) => String(v)).filter(Boolean);
+        try {
+          const res = await reqJson(`/hosted-policy/workers/${encodeURIComponent(key)}`, {
+            method: "PUT",
+            body: {
+              enabled: true,
+              access_level: String(fd.get("access_level") || "read-only"),
+              workspaces,
+            },
+          });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          state.workers = res.workers || state.workers;
+          setFlash("ok", isEn() ? `Authorized sandboxed tool "${key}"` : `已本机授权启用受限工具「${key}」`);
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("更新工具授权失败", "Failed to update tool authorization"));
+        }
+      });
+    });
+
+    container.querySelectorAll(".ln-hosted-disable-worker").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const key = btn.dataset.key;
+        try {
+          const res = await reqJson(`/hosted-policy/workers/${encodeURIComponent(key)}`, {
+            method: "PUT",
+            body: { enabled: false, workspaces: [] },
+          });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          state.workers = res.workers || state.workers;
+          setFlash("ok", isEn() ? `Disabled tool "${key}"` : `已停用工具「${key}」`);
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("停用工具失败", "Failed to disable tool"));
+        }
+      });
+    });
+
+    container.querySelectorAll(".ln-hosted-decide").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const key = btn.dataset.key;
+        const decision = btn.dataset.decision;
+        try {
+          const res = await reqJson(`/hosted-policy/confirmations/${encodeURIComponent(key)}/decide`, {
+            method: "POST",
+            body: { decision },
+          });
+          state.hostedPolicy = res.policy || state.hostedPolicy;
+          setFlash(
+            "ok",
+            decision === "approved"
+              ? tr("已批准该执行轮次（单次有效，HMAC 绑定本机确认）。", "Execution round approved (single-use, locally HMAC-bound).")
+              : tr("已拒绝该执行轮次。", "Execution round rejected.")
+          );
+          if (typeof onChanged === "function") onChanged("hosted_policy");
+        } catch (err) {
+          setFlash("err", err.message || tr("提交本机确认失败", "Failed to submit confirmation"));
+        }
+      });
+    });
   }
 
   void loadAll();

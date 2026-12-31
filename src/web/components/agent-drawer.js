@@ -1,8 +1,9 @@
 import { resolveAgentAvailability } from "../agent-view-model.js";
 import { api } from "../api.js";
+import { buildHostedMuseJoinCommand, buildHostedMusePrompt, resolveHostedHubUrl } from "../hosted-pair.js";
 import { agentAvatar } from "../icons.js";
 import { isEn, tr } from "../i18n.js";
-import { getAgentById, setState, store } from "../state.js";
+import { getAgentById, isHostedMode, setState, store } from "../state.js";
 import { redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import {
   agentConfiguredModel,
@@ -653,7 +654,7 @@ export function renderAgentDrawer(root, refreshFn) {
                         : ""
                     }
                     <option value="poll" ${initialNotifyMode === "poll" ? "selected" : ""}>${tr("定时检查", "Scheduled polling")}</option>
-                    <option value="wake" ${initialNotifyMode === "wake" ? "selected" : ""}>${tr("Mac 信息提醒（iMessage 唤醒）", "Mac iMessage wake")}</option>
+                    ${isHostedMode() ? "" : `<option value="wake" ${initialNotifyMode === "wake" ? "selected" : ""}>${tr("Mac 信息提醒（iMessage 唤醒）", "Mac iMessage wake")}</option>`}
                   </select>
                 </label>
                 ${
@@ -786,23 +787,45 @@ export function renderAgentDrawer(root, refreshFn) {
 
         ${
           !isDeviceWorker
-            ? `
+            ? (() => {
+                const hosted = isHostedMode();
+                const hostedNonMcp = hosted && !isMcpTemplate;
+                return `
           <div class="section-header" style="margin-top:20px">
-            <h3 style="margin:0;font-size:14px">${isMcpTemplate ? tr("MCP 接入说明", "MCP Setup Guide") : tr("连接密码与接入说明", "Access Token & Setup Guide")}</h3>
+            <h3 style="margin:0;font-size:14px">${
+              isMcpTemplate
+                ? tr("MCP 接入说明", "MCP Setup Guide")
+                : hostedNonMcp
+                  ? tr("配对与重新连接", "Pairing & Reconnect")
+                  : tr("连接密码与接入说明", "Access Token & Setup Guide")
+            }</h3>
             <div class="row">
               <button class="btn btn-secondary btn-sm" id="drawer-view-onboarding">${tr("查看说明", "View guide")}</button>
-              ${isMcpTemplate ? "" : `<button class="btn btn-secondary btn-sm" id="drawer-rotate-token">${tr("重设密码", "Reset token")}</button>`}
+              ${isMcpTemplate || hostedNonMcp ? "" : `<button class="btn btn-secondary btn-sm" id="drawer-rotate-token">${tr("重设密码", "Reset token")}</button>`}
+              ${hostedNonMcp ? `<a class="btn btn-secondary btn-sm" href="/_cloud/pair" target="_blank" rel="noopener">${tr("打开配对核对页", "Open Pairing Page")}</a>` : ""}
             </div>
           </div>
-          ${isMcpTemplate ? "" : `<div class="muted mono">${tr("当前密码前缀：", "Current token prefix: ")}${escapeHtml(agent.token_prefix || tr("无", "None"))}</div>`}
-          ${agent.platform === "doubao" && !isMcpTemplate && !agent.token_prefix ? `<div class="muted">${tr(
+          ${
+            isMcpTemplate
+              ? ""
+              : hostedNonMcp
+                ? `<div class="muted" style="font-size:12px" data-hosted-repair-hint>${tr(
+                    "托管模式下不通过网页签发或显示长期口令。如需更换凭据或迁移 VM，请在目标机器重新运行无口令配对命令并在核对页确认（旧凭据将自动轮换作废）。",
+                    "Long-term tokens are never issued or shown in the browser in hosted mode. To rotate credentials or move VMs, re-run the secret-free pairing command on the machine and confirm on the verification page."
+                  )}</div>`
+                : `<div class="muted mono">${tr("当前密码前缀：", "Current token prefix: ")}${escapeHtml(agent.token_prefix || tr("无", "None"))}</div>`
+          }
+          ${agent.platform === "doubao" && !isMcpTemplate && !hostedNonMcp && !agent.token_prefix ? `<div class="muted">${tr(
             "此豆包助手还没有 curl 接入密码。切换时点「重设密码」，再把新说明私发给豆包。重设会断开此助手已有的 OAuth 连接。",
             "This Doubao agent has no token for curl yet. To switch, select Reset token and privately send the new guide to Doubao. Resetting revokes existing OAuth connections for this agent."
           )}</div>` : ""}
-          <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
-          ${
-            showOAuthSection
-              ? `
+          <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>`;
+              })()
+            : ""
+        }
+        ${
+          !isDeviceWorker && showOAuthSection
+            ? `
           <div class="section-header" style="margin-top:16px">
             <h3 style="margin:0;font-size:14px">${tr("已授权的 MCP 连接", "Authorized MCP Connections")}</h3>
           </div>
@@ -828,9 +851,6 @@ export function renderAgentDrawer(root, refreshFn) {
               : `<div class="muted" style="font-size:12px">${tr("暂无通过 OAuth 授权的连接。在支持登录授权的客户端填入中台 MCP 地址后，可直接在网页绑定此助手。", "No OAuth connections yet. Enter this hub's MCP URL in a compatible client to bind this agent via browser sign-in.")}</div>`
           }
           `
-              : ""
-          }
-        `
             : ""
         }
 
@@ -1263,6 +1283,13 @@ export function renderAgentDrawer(root, refreshFn) {
 
   root.querySelector("#drawer-view-onboarding")?.addEventListener("click", async () => {
     try {
+      if (isHostedMode() && !isMcpTemplate) {
+        const hubUrl = resolveHostedHubUrl(store.state);
+        const prompt = buildHostedMusePrompt({ hubUrl, nodeId: agent.id, role: agent.role || "leader" });
+        const cmd = buildHostedMuseJoinCommand({ hubUrl, nodeId: agent.id, role: agent.role || "leader" });
+        renderPromptBox(`${cmd}\n\n${prompt}`, "", null, "http");
+        return;
+      }
       const r = await api.agentOnboarding(agent.id);
       const mode = r.connect_mode || (r.mcp_onboarding ? "mcp" : "http");
       renderPromptBox(r.onboarding_prompt, "", mode === "mcp" ? (r.mcp_onboarding || null) : null, mode);

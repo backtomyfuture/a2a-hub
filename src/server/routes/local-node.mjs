@@ -18,6 +18,7 @@ import {
   loadWorkersJson,
   planWorkerTemplateUpgrade,
   saveConfigJson,
+  saveWorkersJson,
   writeLockedAppEnvVars,
 } from "../../core/config.mjs";
 import {
@@ -26,6 +27,23 @@ import {
   supportsTranscriptExcerpts,
 } from "../../core/cli-catalog.mjs";
 import { readDaemonLockState } from "../../core/daemon-lock.mjs";
+import {
+  authorizeHostedWorkspace,
+  buildHostedDiscoveredWorkers,
+  buildSanitizedHostedPolicyView,
+  decideHostedPendingConfirmation,
+  disableHostedDeviceOffline,
+  enableHostedDeviceLocal,
+  HOSTED_CANCELLATION_NOTICE,
+  isHostedDeviceConfig,
+  loadHostedPolicy,
+  normalizeHostedHubUrl,
+  readHostedLocalSecret,
+  revokeHostedDeviceLocal,
+  revokeHostedWorkspace,
+  saveHostedPolicy,
+  setHostedWorkerAuthorization,
+} from "../../core/hosted-device-policy.mjs";
 import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import {
   mutateWorkersJson,
@@ -95,7 +113,10 @@ function redactDeep(val) {
         lower === "access_token" ||
         lower === "pairingcredential" ||
         lower === "pairing_credential" ||
-        lower === "ah_api_token"
+        lower === "ah_api_token" ||
+        lower === "local_secret" ||
+        lower === "hosted_local_secret" ||
+        lower === "signature"
       ) {
         continue;
       }
@@ -189,8 +210,11 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
   }
   const imessageEnabled = resolveImessageWakeEnabled(effectiveEnv, false);
   const imessageTargets = parseImessageWakeTargets(effectiveEnv.AH_IMESSAGE_WAKE_TARGETS || "");
+  const hosted = isHostedDeviceConfig(configDir, { cfg });
+  const hostedPolicy = hosted ? buildSanitizedHostedPolicyView(configDir) : null;
   return {
     mode,
+    hosted,
     config_dir: configDir,
     hub_url: stripUrlCredentials(cfg.hubUrl || ""),
     listen: String(cfg.listen || ""),
@@ -201,10 +225,27 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
     daemon_lock: daemonLock,
     service: redactDeep(service),
     platform,
+    ...(hostedPolicy
+      ? {
+          hosted_status: {
+            disabled: Boolean(hostedPolicy.disabled),
+            disabled_reason: hostedPolicy.disabled_reason || "",
+            revoked: Boolean(hostedPolicy.revoked),
+            revoked_by: hostedPolicy.revoked_by || "",
+            revoked_reason: hostedPolicy.revoked_reason || "",
+            corrupted: Boolean(hostedPolicy.corrupted),
+            allowed_worker_count: Object.keys(hostedPolicy.allowed_workers || {}).length,
+            authorized_workspace_count: Object.keys(hostedPolicy.authorized_workspaces || {}).length,
+            pending_confirmation_count: Array.isArray(hostedPolicy.pending_confirmations)
+              ? hostedPolicy.pending_confirmations.length
+              : 0,
+          },
+        }
+      : {}),
     imessage: {
-      supported: platform === "darwin",
-      enabled: imessageEnabled,
-      targets: imessageTargets,
+      supported: !hosted && platform === "darwin",
+      enabled: hosted ? false : imessageEnabled,
+      targets: hosted ? [] : imessageTargets,
     },
   };
 }
@@ -212,6 +253,8 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
 function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.platform }) {
   const raw = loadWorkersJson(configDir);
   const workersList = Array.isArray(raw) ? raw : [];
+  const hosted = isHostedDeviceConfig(configDir);
+  const hostedPolicy = hosted ? loadHostedPolicy(configDir) : null;
   const items = workersList
     .filter((w) => w && typeof w === "object" && w.key)
     .map((w) => {
@@ -235,6 +278,15 @@ function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.p
         model: String(w.default_model || w.model || ""),
         enabled: w.enabled !== false,
       };
+      if (hosted) {
+        const grant = hostedPolicy?.allowed_workers?.[key] || null;
+        item.hosted_sandbox_supported = Boolean(w.hosted_sandbox_supported);
+        item.hosted_sandbox_reason = String(w.hosted_sandbox_reason || "");
+        item.hosted_authorized = Boolean(grant && grant.enabled === true);
+        item.hosted_access_level = String(grant?.access_level || w.hosted_access_level || "");
+        item.hosted_workspaces = Array.isArray(grant?.workspaces) ? [...grant.workspaces] : [];
+        return item;
+      }
       if (kind !== "script") {
         const upPlan = planWorkerTemplateUpgrade(w, { env, platform });
         if (upPlan && upPlan.reason !== "not_upgradable_builtin") {
@@ -259,7 +311,7 @@ function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.p
     type: "agent",
     default_command: String(def?.command || def?.key || ""),
   }));
-  return { workers: items, presets };
+  return { workers: items, presets, ...(hosted ? { hosted: true } : {}) };
 }
 
 function listT3AuthItems({ configDir, env, homeDir }) {
@@ -340,9 +392,11 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   if (method === "GET" && subPath === "/session") {
     const cfg = loadConfigJson(configDir) || {};
     const mode = opts.mode || (cfg.mode === "hub" ? "hub" : "device");
+    const hosted = isHostedDeviceConfig(configDir, { cfg });
     return sendJson(res, 200, {
       ok: true,
       mode,
+      hosted,
       csrf_token: getCsrfToken(),
       platform,
       config_dir: configDir,
@@ -365,12 +419,38 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
     }
     const cfg = { ...(loadConfigJson(configDir) || {}) };
+    const hosted = isHostedDeviceConfig(configDir, { cfg });
     const envUpdates = {};
 
     const rawHubUrl = body.hub_url !== undefined ? body.hub_url : body.hubUrl;
     if (rawHubUrl !== undefined) {
       const s = String(rawHubUrl || "").trim();
-      if (!s) {
+      if (hosted) {
+        if (s) {
+          let parsed;
+          try {
+            parsed = parseJoinHubUrl(s);
+          } catch (err) {
+            return sendError(res, 400, redactLocalNodeText(err?.message || "Hub 地址格式非法"), "invalid_hub_url");
+          }
+          if (parsed.token) {
+            return sendError(
+              res,
+              403,
+              "托管受限模式禁止在 Hub 地址中写入长期凭据，请使用配对协议重连",
+              "hosted_url_token_forbidden"
+            );
+          }
+          if (cfg.hubUrl && normalizeHostedHubUrl(parsed.baseUrl) !== normalizeHostedHubUrl(cfg.hubUrl)) {
+            return sendError(
+              res,
+              403,
+              "托管受限模式切换中台必须通过配对协议（ah join --pair）重新建立独立配置",
+              "hosted_hub_change_requires_repair"
+            );
+          }
+        }
+      } else if (!s) {
         cfg.hubUrl = "";
       } else {
         try {
@@ -386,6 +466,14 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
     }
 
     if (body.token !== undefined && body.token !== null && String(body.token).trim() !== "") {
+      if (hosted) {
+        return sendError(
+          res,
+          403,
+          "托管受限模式禁止手动覆盖长期凭据，请通过配对协议重新配对",
+          "hosted_manual_token_forbidden"
+        );
+      }
       envUpdates.AH_API_TOKEN = String(body.token).trim();
     }
 
@@ -522,6 +610,20 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       platform,
       locale: reqLocale,
     });
+    if (isHostedDeviceConfig(configDir) && report && Array.isArray(report.checks)) {
+      const enReq = isEnLocale(reqLocale);
+      const hp = buildSanitizedHostedPolicyView(configDir);
+      const hasSecret = Boolean(readHostedLocalSecret(configDir));
+      const allowedCount = Object.keys(hp?.allowed_workers || {}).length;
+      const wsCount = Object.keys(hp?.authorized_workspaces || {}).length;
+      report.checks.push({
+        level: hp?.corrupted ? "ERROR" : hp?.revoked || hp?.disabled ? "WARN" : "OK",
+        category: "hosted_policy",
+        message: enReq
+          ? `Hosted restricted mode: ${hp?.revoked ? "revoked" : hp?.disabled ? "disabled offline" : "active"} · authorized workers=${allowedCount}, isolated dirs=${wsCount}, local HMAC key=${hasSecret ? "present" : "missing"}, remote settings & transcripts=locked off`
+          : `托管受限模式：${hp?.revoked ? "已撤权" : hp?.disabled ? "已离线停用" : "运行就绪"} · 已授权工具=${allowedCount}，隔离目录=${wsCount}，本机确认密钥=${hasSecret ? "已就绪" : "缺失"}，远程设置与过程摘录=已锁定关闭`,
+      });
+    }
     return sendJson(res, 200, {
       ok: true,
       report: redactDeep(report),
@@ -548,6 +650,42 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   // 8. POST /workers/scan
   if (method === "POST" && subPath === "/workers/scan") {
     const discovered = await discoverLocalWorkersFn({ platform });
+    if (isHostedDeviceConfig(configDir)) {
+      // 托管受限模式：扫描只刷新本机发现清单，绝不自动启用任何工具，已授权工具保持既有受限模板。
+      const policy = loadHostedPolicy(configDir);
+      if (!policy || policy.corrupted) {
+        return sendError(res, 400, "托管策略未初始化或已损坏", "hosted_policy_unavailable");
+      }
+      const { workers: scannedWorkers, discoveredTools } = buildHostedDiscoveredWorkers(discovered);
+      const existingWorkers = loadWorkersJson(configDir);
+      const existingByKey = new Map(existingWorkers.filter((w) => w && w.key).map((w) => [w.key, w]));
+      const added = [];
+      const nextWorkers = [];
+      for (const sw of scannedWorkers) {
+        const prev = existingByKey.get(sw.key);
+        const grant = policy.allowed_workers?.[sw.key];
+        if (prev && grant && grant.enabled === true && sw.hosted_sandbox_supported) {
+          nextWorkers.push(prev);
+        } else {
+          if (!prev) added.push(sw.key);
+          nextWorkers.push({ ...sw, enabled: false });
+        }
+      }
+      saveWorkersJson(configDir, nextWorkers);
+      policy.discovered_tools = discoveredTools;
+      saveHostedPolicy(configDir, policy);
+      return sendJson(res, 200, {
+        ok: true,
+        hosted: true,
+        added,
+        updated: [],
+        repaired: [],
+        discovered_count: discoveredTools.length,
+        restart_required: false,
+        policy: buildSanitizedHostedPolicyView(configDir),
+        ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+      });
+    }
     const { merged } = applyScannedWorkers(configDir, discovered);
     return sendJson(res, 200, {
       ok: true,
@@ -563,6 +701,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   // 8b. PATCH /workers/:key/transcript-excerpts（严格只修改单个布尔开关，不重建条目、不经由网络回传 command）
   const transcriptToggleMatch = /^\/workers\/([^/]+)\/transcript-excerpts$/.exec(subPath);
   if (transcriptToggleMatch && method === "PATCH") {
+    if (isHostedDeviceConfig(configDir)) {
+      return sendError(res, 403, "托管受限模式禁止开启或修改过程摘录开关", "hosted_transcript_forbidden");
+    }
     let workerKey = "";
     try {
       workerKey = decodeURIComponent(transcriptToggleMatch[1]).trim();
@@ -620,6 +761,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   // 8c. POST /workers/:key/upgrade（按单个助手预览或执行安全模板升级；写前重读并校验指纹，保留所有个性化设置）
   const upgradeMatch = /^\/workers\/([^/]+)\/upgrade$/.exec(subPath);
   if (upgradeMatch && method === "POST") {
+    if (isHostedDeviceConfig(configDir)) {
+      return sendError(res, 403, "托管受限模式固定使用受限沙箱模板，不支持普通全权限模板升级", "hosted_template_upgrade_forbidden");
+    }
     let workerKey = "";
     try {
       workerKey = decodeURIComponent(upgradeMatch[1]).trim();
@@ -685,6 +829,17 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
       }
       const kind = String(body.kind || body.type || "agent").trim().toLowerCase();
+      if (isHostedDeviceConfig(configDir)) {
+        if (kind === "script") {
+          return sendError(res, 403, "托管受限模式不开放脚本 Worker", "hosted_script_forbidden");
+        }
+        return sendError(
+          res,
+          403,
+          "托管受限模式禁止自定义或覆盖 Worker 执行命令，请在受限策略面板中授权已验证沙箱工具",
+          "hosted_custom_command_forbidden"
+        );
+      }
       if (kind !== "agent" && kind !== "script") {
         return sendError(res, 400, "kind 仅支持 agent 或 script", "invalid_worker_kind");
       }
@@ -983,6 +1138,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
   // 13. PUT /imessage
   if (method === "PUT" && subPath === "/imessage") {
+    if (isHostedDeviceConfig(configDir)) {
+      return sendError(res, 403, "托管受限模式不开放 iMessage 唤醒通道", "hosted_imessage_forbidden");
+    }
     if (platform !== "darwin") {
       return sendError(res, 400, "iMessage 本机提醒仅支持 macOS（darwin）设备", "unsupported_platform");
     }
@@ -1022,6 +1180,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
   // 14. POST /imessage/test
   if (method === "POST" && subPath === "/imessage/test") {
+    if (isHostedDeviceConfig(configDir)) {
+      return sendError(res, 403, "托管受限模式不开放 iMessage 唤醒通道", "hosted_imessage_forbidden");
+    }
     if (platform !== "darwin") {
       return sendError(res, 400, "iMessage 本机提醒仅支持 macOS（darwin）设备", "unsupported_platform");
     }
@@ -1062,6 +1223,208 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
           }
         : {}),
     });
+  }
+
+  // 15. 托管受限执行策略与本机确认接口（仅 hosted=true 的本机回环节点开放）
+  if (subPath === "/hosted-policy" || subPath.startsWith("/hosted-policy/")) {
+    if (!isHostedDeviceConfig(configDir)) {
+      return sendError(res, 400, "当前节点不是托管受限设备", "not_hosted_device");
+    }
+
+    if (method === "GET" && subPath === "/hosted-policy") {
+      return sendJson(res, 200, {
+        ok: true,
+        hosted: true,
+        policy: buildSanitizedHostedPolicyView(configDir),
+      });
+    }
+
+    if (method === "PUT" && subPath === "/hosted-policy/workspaces") {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+      }
+      try {
+        authorizeHostedWorkspace(configDir, {
+          name: body.name,
+          path: body.path,
+          homeDir,
+          platform,
+        });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "授权隔离目录失败"),
+          err?.code || "invalid_workspace"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        policy: buildSanitizedHostedPolicyView(configDir),
+      });
+    }
+
+    const hostedWsDelMatch = /^\/hosted-policy\/workspaces\/([^/]+)$/.exec(subPath);
+    if (hostedWsDelMatch && method === "DELETE") {
+      let wsName = "";
+      try {
+        wsName = decodeURIComponent(hostedWsDelMatch[1]).trim();
+      } catch {
+        return sendError(res, 400, "工作区名称编码非法", "invalid_workspace");
+      }
+      try {
+        revokeHostedWorkspace(configDir, wsName);
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "移除隔离目录失败"),
+          err?.code || "workspace_revoke_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        removed: wsName,
+        policy: buildSanitizedHostedPolicyView(configDir),
+      });
+    }
+
+    const hostedWorkerMatch = /^\/hosted-policy\/workers\/([^/]+)$/.exec(subPath);
+    if (hostedWorkerMatch && method === "PUT") {
+      let workerKey = "";
+      try {
+        workerKey = decodeURIComponent(hostedWorkerMatch[1]).trim();
+      } catch {
+        return sendError(res, 400, "Worker key 编码非法", "invalid_worker_key");
+      }
+      if (!WORKER_KEY_RE.test(workerKey)) {
+        return sendError(res, 400, "Worker key 仅允许字母、数字与 . _ -（最多 64 字符）", "invalid_worker_key");
+      }
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+      }
+      const badCtrl = controlKeysIn(body);
+      if (badCtrl.length > 0) {
+        return sendError(res, 400, `禁止传入执行控制字段: ${badCtrl.join(", ")}`, "exec_control_key_forbidden");
+      }
+      let out;
+      try {
+        out = setHostedWorkerAuthorization(configDir, workerKey, {
+          enabled: Boolean(body.enabled),
+          accessLevel: body.access_level ?? body.accessLevel ?? "read-only",
+          workspaces: Array.isArray(body.workspaces) ? body.workspaces : [],
+          homeDir,
+          platform,
+        });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "更新 Worker 授权失败"),
+          err?.code || "worker_auth_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        worker: redactDeep(out.worker),
+        policy: buildSanitizedHostedPolicyView(configDir),
+        ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+      });
+    }
+
+    const confirmDecideMatch = /^\/hosted-policy\/confirmations\/([^/]+)\/decide$/.exec(subPath);
+    if (confirmDecideMatch && method === "POST") {
+      let confirmKey = "";
+      try {
+        confirmKey = decodeURIComponent(confirmDecideMatch[1]).trim();
+      } catch {
+        return sendError(res, 400, "确认键编码非法", "invalid_confirmation_key");
+      }
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+      }
+      const decision = String(body.decision || "").trim().toLowerCase();
+      if (decision !== "approved" && decision !== "rejected") {
+        return sendError(res, 400, "decision 必须是 approved 或 rejected", "invalid_decision");
+      }
+      let record;
+      try {
+        record = decideHostedPendingConfirmation(configDir, confirmKey, {
+          decision,
+          ...(body.ttl_ms !== undefined ? { ttlMs: Number(body.ttl_ms) } : {}),
+        });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "处理本机确认失败"),
+          err?.code || "confirmation_decide_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        decision: record.decision,
+        confirmation_id: record.confirmation_id,
+        task_id: record.task_id,
+        execution_round: record.execution_round,
+        policy: buildSanitizedHostedPolicyView(configDir),
+      });
+    }
+
+    if (method === "POST" && subPath === "/hosted-policy/disable") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      try {
+        disableHostedDeviceOffline(configDir, {
+          reason: String(body?.reason || "disabled_by_user"),
+        });
+      } catch (err) {
+        return sendError(res, Number(err?.statusCode) || 400, redactLocalNodeText(err?.message || "离线停用失败"), err?.code || "disable_failed");
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        policy: buildSanitizedHostedPolicyView(configDir),
+        connection: buildConnectionSummary({ configDir, env: processEnv, platform, homeDir }),
+        cancellation_notice: HOSTED_CANCELLATION_NOTICE,
+      });
+    }
+
+    if (method === "POST" && subPath === "/hosted-policy/enable") {
+      try {
+        enableHostedDeviceLocal(configDir);
+      } catch (err) {
+        return sendError(res, Number(err?.statusCode) || 400, redactLocalNodeText(err?.message || "重新启用失败"), err?.code || "enable_failed");
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        policy: buildSanitizedHostedPolicyView(configDir),
+        connection: buildConnectionSummary({ configDir, env: processEnv, platform, homeDir }),
+      });
+    }
+
+    if (method === "POST" && subPath === "/hosted-policy/revoke") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      let out;
+      try {
+        out = revokeHostedDeviceLocal(configDir, {
+          reason: String(body?.reason || "revoked_locally"),
+          wipeCredentials: body?.wipe_credentials !== false,
+          clearSessions: body?.clear_sessions !== false,
+        });
+      } catch (err) {
+        return sendError(res, Number(err?.statusCode) || 400, redactLocalNodeText(err?.message || "撤权失败"), err?.code || "revoke_failed");
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        credentials_wiped: out.credentials_wiped,
+        sessions_cleared: out.sessions_cleared,
+        policy: buildSanitizedHostedPolicyView(configDir),
+        connection: buildConnectionSummary({ configDir, env: processEnv, platform, homeDir }),
+        cancellation_notice: out.cancellation_notice,
+      });
+    }
   }
 
   return sendError(res, 404, `未知本机节点接口: ${method} ${subPath}`, "not_found");

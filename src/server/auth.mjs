@@ -84,10 +84,54 @@ export function parseCookies(req) {
   return out;
 }
 
+function hasExplicitAuthorizationHeader(req) {
+  const headers = req?.headers;
+  if (!headers || typeof headers !== "object") return false;
+  return Object.prototype.hasOwnProperty.call(headers, "authorization") && headers.authorization !== undefined;
+}
+
 function extractHeaderBearer(req) {
-  const auth = String(req.headers.authorization || "");
+  const raw = req?.headers?.authorization;
+  const auth = Array.isArray(raw) ? String(raw[0] || "") : String(raw || "");
   const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
   return m ? m[1].trim() : "";
+}
+
+function normalizeHostedOwnerActor(resolved) {
+  if (!resolved || typeof resolved !== "object") return null;
+  if (resolved.authenticated !== true || resolved.kind !== "owner" || resolved.id !== "owner") {
+    return null;
+  }
+  return {
+    id: "owner",
+    kind: "owner",
+    authenticated: true,
+    viaCookie: resolved.viaCookie !== false,
+    csrfToken: typeof resolved.csrfToken === "string" ? resolved.csrfToken : "",
+  };
+}
+
+function resolveBearerActor(req, { ownerToken = "", store, now = Date.now(), recordOAuthUsage = true, hosted = false } = {}) {
+  const headerBearer = extractHeaderBearer(req);
+  if (!headerBearer) {
+    return { kind: "anonymous", authenticated: false, invalidToken: true };
+  }
+  if (!hosted && ownerToken && timingSafeEqualStr(headerBearer, ownerToken)) {
+    return { kind: "owner", id: "owner", authenticated: true };
+  }
+  if (headerBearer.startsWith("ah_oa_")) {
+    const oaMatch = typeof store?.authenticateOAuthAccessToken === "function"
+      ? store.authenticateOAuthAccessToken(headerBearer, now, { recordUsage: recordOAuthUsage })
+      : null;
+    if (oaMatch?.ok) {
+      const actor = actorFromDbMatch(oaMatch);
+      if (actor) return actor;
+    }
+    return { kind: "anonymous", authenticated: false, invalidToken: true };
+  }
+  const actor = actorFromDbMatch(store?.authenticateToken?.(headerBearer, now));
+  if (actor) return actor;
+  return { kind: "anonymous", authenticated: false, invalidToken: true };
 }
 
 function actorFromDbMatch(dbMatch) {
@@ -137,26 +181,14 @@ function actorFromDbMatch(dbMatch) {
 
 export function resolveRequestActor(
   req,
-  { ownerToken = "", store, serverSecret = "", now = Date.now(), recordOAuthUsage = true } = {}
+  { ownerToken = "", store, serverSecret = "", now = Date.now(), recordOAuthUsage = true, hosted = false } = {}
 ) {
-  const headerBearer = extractHeaderBearer(req);
-  if (headerBearer) {
-    if (ownerToken && timingSafeEqualStr(headerBearer, ownerToken)) {
-      return { kind: "owner", id: "owner", authenticated: true };
-    }
-    if (headerBearer.startsWith("ah_oa_")) {
-      const oaMatch = typeof store?.authenticateOAuthAccessToken === "function"
-        ? store.authenticateOAuthAccessToken(headerBearer, now, { recordUsage: recordOAuthUsage })
-        : null;
-      if (oaMatch?.ok) {
-        const actor = actorFromDbMatch(oaMatch);
-        if (actor) return actor;
-      }
-      return { kind: "anonymous", authenticated: false, invalidToken: true };
-    }
-    const actor = actorFromDbMatch(store.authenticateToken(headerBearer, now));
-    if (actor) return actor;
-    return { kind: "anonymous", authenticated: false, invalidToken: true };
+  // 显式携带 Authorization（含空串、非 Bearer 或非法令牌）一律不得降级为 Cookie 会话。
+  if (hasExplicitAuthorizationHeader(req)) {
+    return resolveBearerActor(req, { ownerToken, store, now, recordOAuthUsage, hosted });
+  }
+  if (hosted) {
+    return { kind: "anonymous", authenticated: false, invalidToken: false };
   }
 
   const cookies = parseCookies(req);
@@ -165,6 +197,35 @@ export function resolveRequestActor(
   }
 
   return { kind: "anonymous", authenticated: false, invalidToken: false };
+}
+
+export async function resolveRequestActorAsync(
+  req,
+  {
+    ownerToken = "",
+    store,
+    serverSecret = "",
+    now = Date.now(),
+    recordOAuthUsage = true,
+    hosted = false,
+    hostedPolicy = null,
+  } = {}
+) {
+  // 显式携带 Authorization（含空串、非 Bearer 或非法令牌）一律不得降级为 Cookie 或托管会话。
+  if (hasExplicitAuthorizationHeader(req)) {
+    return resolveBearerActor(req, { ownerToken, store, now, recordOAuthUsage, hosted });
+  }
+
+  if (hosted) {
+    if (hostedPolicy && typeof hostedPolicy.resolveOwner === "function") {
+      const resolved = await hostedPolicy.resolveOwner(req);
+      const owner = normalizeHostedOwnerActor(resolved);
+      if (owner) return owner;
+    }
+    return { kind: "anonymous", authenticated: false, invalidToken: false };
+  }
+
+  return resolveRequestActor(req, { ownerToken, store, serverSecret, now, recordOAuthUsage, hosted: false });
 }
 
 export function checkSpoofedHeader(req, actor) {

@@ -37,8 +37,9 @@ import {
   checkSpoofedHeader,
   createSessionCookieValue,
   parseCookies,
-  resolveRequestActor,
+  resolveRequestActorAsync,
 } from "./auth.mjs";
+import { verifyHostedCookieWriteCsrf } from "../core/hosted-policy.mjs";
 import { handleApprovalLinkRequest } from "./approval-page.mjs";
 import {
   enrichStateSnapshot as enrichStateSnapshotView,
@@ -81,8 +82,8 @@ function isJsonRpcProtocolError(rpcRes) {
   return code === -32700 || code === -32600 || code === -32601 || code === -32602;
 }
 
-function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false, agentId = "" } = {}) {
-  const origin = resolveOAuthOrigin(req, getHubUrl);
+function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false, agentId = "", fixedOrigin = false } = {}) {
+  const origin = resolveOAuthOrigin(req, getHubUrl, { fixedOrigin });
   const resourceMetaUrl = buildProtectedResourceMetadataUrl(origin, agentId);
   const wwwAuth = invalidToken
     ? `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}", error="invalid_token"`
@@ -99,9 +100,13 @@ function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false, agentI
   );
 }
 
-export function startHubHttpServer({
+export function createHubRequestHandler({
   configDir,
   hubDeviceId = "",
+  hosted = false,
+  hostedPolicy = null,
+  hostedOrigin = "",
+  hostedOutboundEnabled = false,
   store,
   taskService,
   workflowService = null,
@@ -117,40 +122,53 @@ export function startHubHttpServer({
   serverSecret = "",
   ownerToken = "",
   listen = "0.0.0.0:8787",
+  getListeningPort = null,
   hubUrlResolver = null,
   controllerPresence = null,
   oauthService = null,
   telemetry = null,
-  env = process.env,
-  processEnv = process.env,
+  env = undefined,
+  processEnv = undefined,
   envResolver = null,
   refreshLocalCapabilities = null,
   localNodeOpts = null,
+  lifecycle = null,
   logger = console,
 } = {}) {
-  const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
+  const isHosted = hosted === true;
+  const effectiveEnv = isHosted ? (env && typeof env === "object" ? env : {}) : (env ?? process.env);
+  const effectiveProcessEnv = isHosted ? (processEnv && typeof processEnv === "object" ? processEnv : {}) : (processEnv ?? process.env);
+  const effectiveHubDeviceId = isHosted ? "" : hubDeviceId;
+  const getOwnerToken = isHosted
+    ? () => ""
+    : () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
   const oaService = oauthService || new OAuthService({
     store,
     controllerPresence: presence,
     serverSecret,
   });
-  const loopbackLogin = createLoopbackLoginIssuer();
+  const loopbackLogin = isHosted ? null : createLoopbackLoginIssuer();
   const handleHookRoutes = createHookRouteHandler();
-  const getListeningPort = () => {
-    const addr = server.address();
-    if (typeof addr === "object" && addr && Number.isInteger(addr.port) && addr.port > 0) {
-      return addr.port;
+  const resolveListeningPort = () => {
+    if (typeof getListeningPort === "function") {
+      const p = getListeningPort();
+      if (Number.isInteger(p) && p > 0) return p;
     }
     const m = /:(\d+)$/.exec(String(listen || ""));
     return m ? Number(m[1]) : 8787;
   };
   const getHubUrl = () => {
-    if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
-    return `http://127.0.0.1:${getListeningPort()}`;
+    if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "").replace(/\/+$/, "");
+    return `http://127.0.0.1:${resolveListeningPort()}`;
   };
+  const resolvedHostedOrigin = isHosted
+    ? (String(hostedOrigin || "").trim().replace(/\/+$/, "") || resolveOAuthOrigin(null, getHubUrl, { fixedOrigin: true }))
+    : "";
   const maybeLogMcpProbe = ({ req, rpcPayload = null, rpcRes = null, httpStatus = 200, startedAt = 0, mcpCtx = null }) => {
-    const activeEnv = typeof envResolver === "function" ? (envResolver() || env || processEnv) : (env || processEnv);
+    const activeEnv = typeof envResolver === "function"
+      ? (envResolver() || effectiveEnv || effectiveProcessEnv)
+      : (effectiveEnv || effectiveProcessEnv);
     if (!isMcpEventsProbeEnabled(activeEnv)) return;
     const entry = buildMcpProbeEntry({
       req,
@@ -163,6 +181,26 @@ export function startHubHttpServer({
     emitMcpProbeLog(entry, logger);
   };
 
+  const activeSseClosers = new Set();
+  const activeLongPolls = new Set();
+  const registerSse = (closeFn) => {
+    if (typeof closeFn !== "function") return () => {};
+    activeSseClosers.add(closeFn);
+    const unregLife = lifecycle?.registerSse?.(closeFn) || (() => {});
+    return () => {
+      activeSseClosers.delete(closeFn);
+      unregLife();
+    };
+  };
+  const registerLongPoll = (ac) => {
+    if (!ac || typeof ac.abort !== "function") return () => {};
+    activeLongPolls.add(ac);
+    const unregLife = lifecycle?.registerLongPoll?.(ac) || (() => {});
+    return () => {
+      activeLongPolls.delete(ac);
+      unregLife();
+    };
+  };
 
   const viewDeps = {
     store,
@@ -170,25 +208,25 @@ export function startHubHttpServer({
     wakeChannels,
     mcpEvents,
     configDir,
-    hubDeviceId,
+    hubDeviceId: effectiveHubDeviceId,
     taskService,
     schedules,
     getHubUrl,
-    getOwnerToken,
+    getOwnerToken: isHosted ? () => "hosted" : getOwnerToken,
     notifier,
     telemetry,
-    processEnv,
+    processEnv: effectiveProcessEnv,
   };
   const enrichStateSnapshot = (now, resolvedOwnerToken) =>
     enrichStateSnapshotView(
-      resolvedOwnerToken !== undefined ? { ...viewDeps, getOwnerToken: () => resolvedOwnerToken } : viewDeps,
+      !isHosted && resolvedOwnerToken !== undefined ? { ...viewDeps, getOwnerToken: () => resolvedOwnerToken } : viewDeps,
       now
     );
   // /api/v1/state 短 TTL (500ms) 预序列化缓存：绝不以 seq 作为长缓存键；
   // DB 提交、presence 变更、broker 能力/状态变更、本机 workers.json 变化与任何写路由均立即失效，
   // 缓存仅保存不可变 UTF-8 JSON Buffer 与弱 ETag，既防可变引用污染又避免重复 JSON.stringify。
   const STATE_CACHE_TTL_MS = 500;
-  const localWorkersPath = configDir ? path.join(configDir, "workers.json") : "";
+  const localWorkersPath = !isHosted && configDir ? path.join(configDir, "workers.json") : "";
   const readLocalWorkersSig = () => {
     if (!localWorkersPath) return "none";
     try {
@@ -206,7 +244,7 @@ export function startHubHttpServer({
   };
   const stateCacheStats = { computes: 0, hits: 0 };
   const getCachedStatePayload = (resolvedOwnerToken) => {
-    const authEnabled = Boolean(resolvedOwnerToken);
+    const authEnabled = isHosted ? true : Boolean(resolvedOwnerToken);
     const now = Date.now();
     const workersSig = readLocalWorkersSig();
     if (
@@ -222,7 +260,7 @@ export function startHubHttpServer({
     const startVer = stateCacheVersion;
     stateCacheStats.computes += 1;
     const snap = enrichStateSnapshot(now, resolvedOwnerToken);
-    const payload = { ok: true, ...snap };
+    const payload = isHosted ? { ok: true, hosted: true, ...snap } : { ok: true, ...snap };
     const jsonBuf = Buffer.from(JSON.stringify(payload), "utf8");
     // 基于真实响应内容摘要生成弱 ETag（排除逐毫秒递增的 now/server_time/overdue_ms/duration_ms），
     // 既能命中 304 省流，又能即时感知仅依赖时间或内存 presence 的在线状态/定时健康变化。
@@ -253,7 +291,7 @@ export function startHubHttpServer({
   async function handleApi(req, res, url, preResolvedOwnerToken = undefined) {
     const method = req.method || "GET";
     const pathname = url.pathname;
-    const curOwnerToken = preResolvedOwnerToken !== undefined ? preResolvedOwnerToken : getOwnerToken();
+    const curOwnerToken = isHosted ? "" : (preResolvedOwnerToken !== undefined ? preResolvedOwnerToken : getOwnerToken());
 
     const ctxBase = {
       req,
@@ -261,6 +299,10 @@ export function startHubHttpServer({
       url,
       method,
       pathname,
+      hosted: isHosted,
+      hostedPolicy: isHosted ? hostedPolicy : null,
+      hostedOrigin: resolvedHostedOrigin,
+      hostedOutboundEnabled: isHosted ? Boolean(hostedOutboundEnabled) : true,
       store,
       taskService,
       workflowService,
@@ -274,7 +316,7 @@ export function startHubHttpServer({
       serverSecret,
       feishuApproval,
       configDir,
-      hubDeviceId,
+      hubDeviceId: effectiveHubDeviceId,
       getOwnerToken: () => curOwnerToken,
       getHubUrl,
       curOwnerToken,
@@ -285,12 +327,14 @@ export function startHubHttpServer({
       formatAgentsPublicList,
       controllerPresence: presence,
       oauthService: oaService,
-      env,
-      processEnv,
+      env: effectiveEnv,
+      processEnv: effectiveProcessEnv,
       envResolver,
-      refreshLocalCapabilities,
-      issueLoopbackLoginCode: loopbackLogin.issue,
-      getListeningPort,
+      refreshLocalCapabilities: isHosted ? null : refreshLocalCapabilities,
+      issueLoopbackLoginCode: loopbackLogin ? loopbackLogin.issue : null,
+      getListeningPort: resolveListeningPort,
+      registerSse,
+      registerLongPoll,
     };
 
     const mcpRoute = parseMcpEndpointPath(pathname);
@@ -315,19 +359,22 @@ export function startHubHttpServer({
     if (await handleHookRoutes(ctxBase)) return;
 
     // ---- 2. 全局鉴权与防冒充校验 ----
-    const actor = resolveRequestActor(req, {
+    const actor = await resolveRequestActorAsync(req, {
       ownerToken: curOwnerToken,
       store,
       serverSecret,
       now: oaService.now(),
       // 专属地址核对身份后才记录最近使用时间，避免错配的客户端看起来已连通。
       recordOAuthUsage: !mcpRoute?.agentId,
+      hosted: isHosted,
+      hostedPolicy: isHosted ? hostedPolicy : null,
     });
     if (!actor.authenticated) {
       if (mcpRoute) {
         return sendMcpUnauthorized(req, res, getHubUrl, {
           invalidToken: Boolean(actor.invalidToken),
           agentId: mcpRoute.agentId,
+          fixedOrigin: isHosted,
         });
       }
       return sendError(res, 401, actor.invalidToken ? "无效的访问令牌" : "未登录或缺少 Bearer Token", "unauthorized");
@@ -336,6 +383,7 @@ export function startHubHttpServer({
       return sendMcpUnauthorized(req, res, getHubUrl, {
         invalidToken: Boolean(req.headers.authorization),
         agentId: mcpRoute.agentId,
+        fixedOrigin: isHosted,
       });
     }
     if (mcpRoute?.kind === "agent" && (actor.kind !== "agent" || actor.id !== mcpRoute.agentId)) {
@@ -355,6 +403,19 @@ export function startHubHttpServer({
         /^\/api\/v1\/files\/[a-f0-9]{16,64}(?:\/meta)?$/.test(pathname);
       if (!oauthAllowed) {
         return sendError(res, 403, "OAuth 令牌仅允许访问 MCP 与附件接口", "oauth_scope_forbidden");
+      }
+    }
+
+    const isWriteMethod = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    // 托管模式 Cookie 会话写请求统一强制精确 Origin + X-AH-CSRF 校验。
+    if (isHosted && isWriteMethod && actor.viaCookie) {
+      const csrfCheck = verifyHostedCookieWriteCsrf(req, {
+        expectedOrigin: resolvedHostedOrigin,
+        expectedCsrfToken: actor.csrfToken,
+        requireCsrfToken: true,
+      });
+      if (!csrfCheck.ok) {
+        return sendError(res, 403, csrfCheck.error, csrfCheck.reason || "csrf_forbidden");
       }
     }
 
@@ -491,6 +552,7 @@ export function startHubHttpServer({
           if (typeof res.flushHeaders === "function") res.flushHeaders();
 
           const ac = new AbortController();
+          const unregLongPoll = registerLongPoll(ac);
           const onAbort = () => {
             if (!res.writableEnded) ac.abort();
           };
@@ -504,11 +566,33 @@ export function startHubHttpServer({
           let progressSeq = 0;
           let lastProgressState = { total: undefined, message: "waiting" };
           const writeSseFrame = (obj) => {
-            if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+            if (ac.signal.aborted) {
+          if (!res.destroyed && !res.writableEnded && !req.destroyed && !req.aborted) {
+            return sendJson(
+              res,
+              503,
+              { ok: false, error: "runtime_draining", message: "租户运行时正在排空，请稍后重试" },
+              { "Retry-After": "1" }
+            );
+          }
+          return;
+        }
+        if (res.destroyed || res.writableEnded) return;
             res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`);
           };
           const emitProgress = (ev = {}) => {
-            if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+            if (ac.signal.aborted) {
+          if (!res.destroyed && !res.writableEnded && !req.destroyed && !req.aborted) {
+            return sendJson(
+              res,
+              503,
+              { ok: false, error: "runtime_draining", message: "租户运行时正在排空，请稍后重试" },
+              { "Retry-After": "1" }
+            );
+          }
+          return;
+        }
+        if (res.destroyed || res.writableEnded) return;
             if (validProgressToken === null) {
               // 客户端未传合法 progressToken 时发送标准 SSE 注释保活，不伪造非法 progressToken
               res.write(": keepalive\n\n");
@@ -551,7 +635,7 @@ export function startHubHttpServer({
               schedules,
               notifier,
               configDir,
-              processEnv,
+              processEnv: effectiveProcessEnv,
               logger,
               hubUrlResolver: getHubUrl,
               formatAgentsPublicList,
@@ -566,21 +650,24 @@ export function startHubHttpServer({
               touchControllerPresence(clientLabel);
             }
             maybeLogMcpProbe({ req, rpcPayload, rpcRes, httpStatus: 200, startedAt, mcpCtx });
-            if (!ac.signal.aborted && !res.destroyed && !res.writableEnded) {
-              if (rpcRes !== null) writeSseFrame(rpcRes);
+            if (!res.destroyed && !res.writableEnded) {
+              if (!ac.signal.aborted && rpcRes !== null) writeSseFrame(rpcRes);
               res.end();
             }
           } catch (err) {
-            if (!ac.signal.aborted && !res.destroyed && !res.writableEnded) {
-              writeSseFrame({
-                jsonrpc: "2.0",
-                id: rpcPayload?.id ?? null,
-                error: { code: -32603, message: err?.message || "Internal error" },
-              });
+            if (!res.destroyed && !res.writableEnded) {
+              if (!ac.signal.aborted) {
+                writeSseFrame({
+                  jsonrpc: "2.0",
+                  id: rpcPayload?.id ?? null,
+                  error: { code: -32603, message: err?.message || "Internal error" },
+                });
+              }
               res.end();
             }
           } finally {
             clearInterval(keepaliveTimer);
+            unregLongPoll();
             req.off("close", onAbort);
             res.off("close", onAbort);
           }
@@ -588,6 +675,7 @@ export function startHubHttpServer({
         }
 
         const ac = new AbortController();
+        const unregLongPoll = registerLongPoll(ac);
         const onAbort = () => ac.abort();
         req.once("close", onAbort);
         let rpcRes;
@@ -605,7 +693,7 @@ export function startHubHttpServer({
             schedules,
             notifier,
             configDir,
-            processEnv,
+            processEnv: effectiveProcessEnv,
             logger,
             hubUrlResolver: getHubUrl,
             formatAgentsPublicList,
@@ -619,9 +707,21 @@ export function startHubHttpServer({
             touchControllerPresence(clientLabel);
           }
         } finally {
+          unregLongPoll();
           req.off("close", onAbort);
         }
-        if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+        if (ac.signal.aborted) {
+          if (!res.destroyed && !res.writableEnded && !req.destroyed && !req.aborted) {
+            return sendJson(
+              res,
+              503,
+              { ok: false, error: "runtime_draining", message: "租户运行时正在排空，请稍后重试" },
+              { "Retry-After": "1" }
+            );
+          }
+          return;
+        }
+        if (res.destroyed || res.writableEnded) return;
         if (rpcRes === null) {
           maybeLogMcpProbe({ req, rpcPayload, rpcRes: null, httpStatus: 202, startedAt, mcpCtx });
           res.writeHead(202, { "Cache-Control": "no-store" });
@@ -635,10 +735,13 @@ export function startHubHttpServer({
 
 
     if (pathname === "/api/v1/local-node" || pathname.startsWith("/api/v1/local-node/")) {
+      if (isHosted) {
+        return sendError(res, 403, "托管模式已禁用本机节点管理接口", "hosted_feature_disabled");
+      }
       if (actor.kind !== "owner") {
         return sendError(res, 403, "仅机主可访问本机节点管理接口", "owner_only");
       }
-      const localCheck = checkStrictLocalControlRequest(req, getListeningPort());
+      const localCheck = checkStrictLocalControlRequest(req, resolveListeningPort());
       if (!localCheck.ok) {
         return sendError(res, 403, localCheck.error, localCheck.reason || "local_control_forbidden");
       }
@@ -665,7 +768,6 @@ export function startHubHttpServer({
       }
     }
 
-    const isWriteMethod = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
     const finalize = () => {
       if (isWriteMethod) invalidateStateCache();
     };
@@ -681,7 +783,20 @@ export function startHubHttpServer({
     return sendError(res, 404, `未知接口: ${method} ${pathname}`, "not_found");
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handleRequest(req, res) {
+    if (lifecycle && !lifecycle.isAcceptingRequests()) {
+      return sendJson(
+        res,
+        503,
+        {
+          ok: false,
+          error: "runtime_draining",
+          message: "租户运行时正在排空或已停止，请稍后重试",
+        },
+        { "Retry-After": "1" }
+      );
+    }
+    const reqRef = lifecycle ? lifecycle.beginHttpRequest(req, res) : null;
     res._acceptEncoding = String(req.headers["accept-encoding"] || "");
     try {
       const rawUrl = req.url || "/";
@@ -690,39 +805,44 @@ export function startHubHttpServer({
       const check = parseRawMcpRoute(rawUrl, pathname);
       if (!check.ok) return sendError(res, check.status, check.message, check.code);
 
-      // 本机一次性登录码（?login=）：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /（白名单 next 仅放行 local-node）。
+      // 本机一次性登录码（?login=）：托管模式完全禁用；自托管核验后种入 HttpOnly 会话 Cookie，302 到干净的 /（白名单 next 仅放行 local-node）。
       if ((req.method || "GET") === "GET" && pathname === "/") {
-        const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
-        if (loginCode) {
-          const curOwnerToken = getOwnerToken();
-          if (curOwnerToken) {
-            const consumed = loopbackLogin.consume(loginCode, req);
-            if (consumed.ok) {
-              const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
-              const nextRaw = String(url.searchParams.get("next") || "").trim();
-              const targetLocation = ALLOWED_LOGIN_NEXT.get(nextRaw) || "/";
-              res.writeHead(302, {
-                Location: targetLocation,
-                "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
-                "Cache-Control": "no-store",
-              });
-              res.end();
-              return;
-            }
+        if (url.searchParams.has(LOOPBACK_LOGIN_QUERY)) {
+          if (isHosted) {
+            return sendError(res, 403, "托管模式已禁用本机一次性登录码", "hosted_feature_disabled");
           }
-          // 失败、过期、非法 Host 或尚无机主口令：302 到干净的 /，剥离 ?login=。
-          // 不种 Cookie，也不向远端泄露码的具体失败原因。
-          res.writeHead(302, {
-            Location: "/",
-            "Cache-Control": "no-store",
-          });
-          res.end();
-          return;
+          const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
+          if (loginCode) {
+            const curOwnerToken = getOwnerToken();
+            if (curOwnerToken && loopbackLogin) {
+              const consumed = loopbackLogin.consume(loginCode, req);
+              if (consumed.ok) {
+                const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
+                const nextRaw = String(url.searchParams.get("next") || "").trim();
+                const targetLocation = ALLOWED_LOGIN_NEXT.get(nextRaw) || "/";
+                res.writeHead(302, {
+                  Location: targetLocation,
+                  "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
+                  "Cache-Control": "no-store",
+                });
+                res.end();
+                return;
+              }
+            }
+            // 失败、过期、非法 Host 或尚无机主口令：302 到干净的 /，剥离 ?login=。
+            // 不种 Cookie，也不向远端泄露码的具体失败原因。
+            res.writeHead(302, {
+              Location: "/",
+              "Cache-Control": "no-store",
+            });
+            res.end();
+            return;
+          }
         }
         return serveStaticFile(res, WEB_ROOT, "index.html", req);
       }
 
-      // 一次性审批链接：令牌本身就是凭据，不走机主鉴权
+      // 一次性审批链接：自托管令牌本身就是凭据；托管模式仅定位待办，必须校验本户已登录机主与 CSRF。
       const approveMatch = /^\/approve\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(pathname);
       if (approveMatch) {
         await handleApprovalLinkRequest(req, res, approveMatch[1], {
@@ -731,8 +851,11 @@ export function startHubHttpServer({
           store,
           url,
           configDir,
-          env,
-          processEnv,
+          env: effectiveEnv,
+          processEnv: effectiveProcessEnv,
+          hosted: isHosted,
+          hostedPolicy: isHosted ? hostedPolicy : null,
+          hostedOrigin: resolvedHostedOrigin,
         });
         return;
       }
@@ -753,8 +876,11 @@ export function startHubHttpServer({
           curOwnerToken,
           serverSecret,
           configDir,
-          env,
-          processEnv,
+          env: effectiveEnv,
+          processEnv: effectiveProcessEnv,
+          hosted: isHosted,
+          hostedPolicy: isHosted ? hostedPolicy : null,
+          hostedOrigin: resolvedHostedOrigin,
         })) {
           return;
         }
@@ -776,8 +902,55 @@ export function startHubHttpServer({
       const status = Number(err?.statusCode) || 500;
       const code = err?.code || "internal_error";
       sendError(res, status, err?.message || "服务器内部错误", code, err);
+    } finally {
+      reqRef?.markHandlerDone();
     }
+  }
+
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    unsubStateBroker();
+    unsubStateCommit();
+    stateCacheEntry = null;
+    for (const ac of [...activeLongPolls]) {
+      try { ac.abort(); } catch {}
+    }
+    activeLongPolls.clear();
+    for (const closeFn of [...activeSseClosers]) {
+      try { closeFn(); } catch {}
+    }
+    activeSseClosers.clear();
+  };
+
+  return {
+    handleRequest,
+    dispose,
+    enrichStateSnapshot,
+    issueLoopbackLoginCode: loopbackLogin ? loopbackLogin.issue : null,
+    controllerPresence: presence,
+    oauthService: oaService,
+  };
+}
+
+export function startHubHttpServer(deps = {}) {
+  const listen = deps?.listen ?? "0.0.0.0:8787";
+  let server = null;
+  const handler = createHubRequestHandler({
+    ...deps,
+    listen,
+    getListeningPort: () => {
+      const addr = server?.address?.();
+      if (typeof addr === "object" && addr && Number.isInteger(addr.port) && addr.port > 0) {
+        return addr.port;
+      }
+      const m = /:(\d+)$/.exec(String(listen || ""));
+      return m ? Number(m[1]) : 8787;
+    },
   });
+
+  server = http.createServer(handler.handleRequest);
 
   // 长轮询hold最高 40s，Node HTTP requestTimeout 设充裕但不过长。
   server.requestTimeout = 90_000;
@@ -785,10 +958,17 @@ export function startHubHttpServer({
   // headersTimeout 须严格大于 keepAliveTimeout，避免与 Railway/Envoy 等上游代理长连接复用竞态触发 502。
   server.headersTimeout = 66_000;
   server.once("close", () => {
-    unsubStateBroker();
-    unsubStateCommit();
-    stateCacheEntry = null;
+    handler.dispose();
   });
 
-  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService };
+  return {
+    server,
+    listen,
+    enrichStateSnapshot: handler.enrichStateSnapshot,
+    issueLoopbackLoginCode: handler.issueLoopbackLoginCode,
+    controllerPresence: handler.controllerPresence,
+    oauthService: handler.oauthService,
+    handleRequest: handler.handleRequest,
+    dispose: handler.dispose,
+  };
 }

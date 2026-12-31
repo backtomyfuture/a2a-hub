@@ -144,7 +144,9 @@ const HELP_COMMANDS = {
   join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
       将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
-      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
+      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）
+  ah join <https://tenant-hub> --pair --agent --node muse --agent-role leader [--no-daemon] [--config <dir>]
+      托管云无长期口令配对：展示短码与固定核对地址，机主网页确认后自动单次兑换并加密落盘`,
   setup: `  ah setup [--mode hub|device|agent] [--config <dir>]
       运行配置向导`,
   daemon: `  ah daemon [--config <dir>]
@@ -188,7 +190,9 @@ const HELP_COMMANDS_ALL = {
   join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
       将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
-      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
+      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）
+  ah join <https://tenant-hub> --pair --agent --node muse --agent-role leader [--no-daemon] [--config <dir>]
+      托管云无长期口令配对（电脑模式须服务端启用 AH_CLOUD_ENABLE_DEVICES=1 后支持 --pair --device <id>）`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--config <dir>]
       运行配置向导`,
 };
@@ -199,7 +203,9 @@ const HELP_COMMANDS_EN = {
   join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
       Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
-      Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
+      Connect this environment as a standalone agent (supports credential file + ah service --ensure)
+  ah join <https://tenant-hub> --pair --agent --node muse --agent-role leader [--no-daemon] [--config <dir>]
+      Hosted secret-free pairing: displays a short code and fixed verification URL, exchanges credentials once after confirmation`,
   setup: `  ah setup [--mode hub|device|agent] [--lang en|zh] [--config <dir>]
       Run the interactive setup wizard`,
   daemon: `  ah daemon [--config <dir>]
@@ -241,7 +247,9 @@ const HELP_COMMANDS_ALL_EN = {
   join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
       Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
-      Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
+      Connect this environment as a standalone agent (supports credential file + ah service --ensure)
+  ah join <https://tenant-hub> --pair --agent --node muse --agent-role leader [--no-daemon] [--config <dir>]
+      Hosted secret-free pairing (device pairing with --pair --device <id> requires AH_CLOUD_ENABLE_DEVICES=1 on the server)`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--lang en|zh] [--config <dir>]
       Run the interactive setup wizard`,
 };
@@ -528,61 +536,92 @@ async function main() {
 
   if (cmd === "join") {
     const en = isEnLocale(cliLocale);
-    const { parseMaxConcurrent, runAgentSetup, runDeviceJoin } = await import("../src/cli/setup.mjs");
     const agentArgUrl = typeof flags.agent === "string" && /^https?:\/\//i.test(flags.agent) ? flags.agent : "";
-    const joinUrl = flags._[1] || flags.hub || agentArgUrl;
+    const pairArgUrl = typeof flags.pair === "string" && /^https?:\/\//i.test(flags.pair) ? flags.pair : "";
+    const joinUrl = flags._[1] || flags.hub || agentArgUrl || pairArgUrl;
     if (!joinUrl) {
       throw new Error(
         en
-          ? "Usage: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]"
-          : "用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]"
+          ? "Usage: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]  |  ah join https://<hub> --pair --agent --node muse --agent-role leader"
+          : "用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]  或  ah join https://<hub> --pair --agent --node muse --agent-role leader"
       );
     }
     const explicitLocale = flags.lang ? String(flags.lang) : "";
-    if (Boolean(flags.agent) || flags.kind === "agent") {
-      if (flags["max-concurrent"] !== undefined) {
-        throw new Error(
-          en
-            ? "--max-concurrent is only supported for device mode, not standalone agent mode"
-            : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
-        );
-      }
+    let effectiveConfigDir = configDir;
+    if (Boolean(flags.pair)) {
+      const { runPairJoin } = await import("../src/cli/pair.mjs");
+      const isAgentPair = Boolean(flags.agent) || flags.kind === "agent";
       const explicitAgentId =
         typeof flags.agent === "string" && !/^https?:\/\//i.test(flags.agent) ? flags.agent : "";
-      await runAgentSetup({
+      const explicitConfigDir = Boolean(flags.config || (process.env.AH_HOME && process.env.AH_HOME.trim()));
+      const pairRes = await runPairJoin({
         configDir,
+        explicitConfigDir,
         joinUrl,
-        agentId: explicitAgentId || flags.node || flags.device || "",
+        kind: isAgentPair ? "agent" : "device",
+        nodeId: isAgentPair
+          ? (explicitAgentId || flags.node || flags.device || "muse")
+          : (flags.device || flags.node || ""),
+        name: typeof flags.name === "string" ? flags.name : "",
+        agentRole: flags["agent-role"] || (isAgentPair ? "leader" : "worker"),
+        platform: typeof flags.platform === "string" ? flags.platform : "",
+        summary: typeof flags.summary === "string" ? flags.summary : "",
         token: flags.token || "",
         tokenFile: flags["token-file"] || "",
-        agentRole: flags["agent-role"] || "worker",
         command: flags.command || "",
-        skipSkill: Boolean(flags["skip-skill"]),
-        locale: explicitLocale,
-      });
-    } else {
-      const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: cliLocale });
-      await runDeviceJoin({
-        configDir,
-        joinUrl,
-        deviceId: flags.device || flags.node || "",
-        token: flags.token || "",
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
-        maxConcurrent,
+        maxConcurrent: flags["max-concurrent"],
         locale: explicitLocale,
       });
+      effectiveConfigDir = pairRes.configDir;
+    } else {
+      const { parseMaxConcurrent, runAgentSetup, runDeviceJoin } = await import("../src/cli/setup.mjs");
+      if (Boolean(flags.agent) || flags.kind === "agent") {
+        if (flags["max-concurrent"] !== undefined) {
+          throw new Error(
+            en
+              ? "--max-concurrent is only supported for device mode, not standalone agent mode"
+              : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
+          );
+        }
+        const explicitAgentId =
+          typeof flags.agent === "string" && !/^https?:\/\//i.test(flags.agent) ? flags.agent : "";
+        await runAgentSetup({
+          configDir,
+          joinUrl,
+          agentId: explicitAgentId || flags.node || flags.device || "",
+          token: flags.token || "",
+          tokenFile: flags["token-file"] || "",
+          agentRole: flags["agent-role"] || "worker",
+          command: flags.command || "",
+          skipSkill: Boolean(flags["skip-skill"]),
+          locale: explicitLocale,
+        });
+      } else {
+        const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: cliLocale });
+        await runDeviceJoin({
+          configDir,
+          joinUrl,
+          deviceId: flags.device || flags.node || "",
+          token: flags.token || "",
+          force: Boolean(flags.force),
+          skipSkill: Boolean(flags["skip-skill"]),
+          maxConcurrent,
+          locale: explicitLocale,
+        });
+      }
     }
     if (flags.service) {
       const { service } = await import("../src/cli/service.mjs");
       return await service(
-        configDir,
+        effectiveConfigDir,
         { scope: flags.system ? "system" : flags.user ? "user" : "auto" },
         appDir
       );
     }
     if (flags["no-daemon"] || flags["setup-only"]) return 0;
-    return await runDaemon({ configDir, flags });
+    return await runDaemon({ configDir: effectiveConfigDir, flags });
   }
 
   if (cmd === "setup") {

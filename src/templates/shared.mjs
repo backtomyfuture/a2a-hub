@@ -8,27 +8,35 @@ export function shellSingleQuoteEscape(str) {
   return String(str).replace(/'/g, "'\\''");
 }
 
-// 共用 ah CLI 接入骨架（Muse VM / 小豆 豆包工作沙箱）：官方 install.sh + 0600 agent.token + ah join + ensure.sh。
-export function buildAhCliSetupParts({ baseUrl, agent, token, createWorkspace = false }) {
+// 共用 ah CLI 接入骨架（Muse VM / 小豆 豆包工作沙箱）：官方 install.sh + 0600 agent.token（自托管）或 --pair 无长期口令配对（托管）+ ensure.sh。
+export function buildAhCliSetupParts({ baseUrl, agent, token, createWorkspace = false, pair = false }) {
   const shownRole = agent.role === "leader" ? "leader" : "worker";
   const isLeader = agent.role === "leader";
   const home = `~/.a2a-hub-${agent.id}`;
+  const isPairMode = Boolean(pair || agent?.hosted === true || agent?.metadata?.hosted === true);
   const isPlaceholder = String(token || "").startsWith("<");
-  const hasToken = Boolean(token);
+  const hasToken = !isPairMode && Boolean(token);
   const initDir = createWorkspace ? `${home}/workspace` : home;
+  const verifyUrl = `${String(baseUrl || "").replace(/\/+$/, "")}/_cloud/pair`;
 
-  const step2Lines = hasToken
+  const step2Lines = isPairMode
     ? [
-        "2. 写入 0600 凭据并注册（Token 只存在这一个文件里，不要写进命令行、日志或 hook）：",
-        isPlaceholder
-          ? `   mkdir -p ${initDir} && printf '%s' '<AGENT_TOKEN>' > ${home}/agent.token && chmod 600 ${home}/agent.token（向机主索取真实 Token 后替换）`
-          : `   mkdir -p ${initDir} && printf '%s' '${shellSingleQuoteEscape(token)}' > ${home}/agent.token && chmod 600 ${home}/agent.token`,
-        `   ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --token-file ${home}/agent.token --no-daemon`,
+        "2. 发起无长期口令配对（不要在命令或聊天中传入任何长期密码；运行后会输出 8 位配对短码与核对地址）：",
+        `   mkdir -p ${initDir} && ah join "${baseUrl}" --pair --agent --node ${agent.id} --agent-role ${shownRole} --config ${home} --no-daemon`,
+        `   把终端显示的 8 位短码和核对地址（${verifyUrl}）发给机主；机主在已登录的中台网页核对确认后，命令会自动单次兑换并写入 0600 私有凭据文件 ${home}/agent.token。`,
       ]
-    : [
-        "2. 写入配置并注册上线：",
-        `   mkdir -p ${initDir} && ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --no-daemon`,
-      ];
+    : hasToken
+      ? [
+          "2. 写入 0600 凭据并注册（Token 只存在这一个文件里，不要写进命令行、日志或 hook）：",
+          isPlaceholder
+            ? `   mkdir -p ${initDir} && printf '%s' '<AGENT_TOKEN>' > ${home}/agent.token && chmod 600 ${home}/agent.token（向机主索取真实 Token 后替换）`
+            : `   mkdir -p ${initDir} && printf '%s' '${shellSingleQuoteEscape(token)}' > ${home}/agent.token && chmod 600 ${home}/agent.token`,
+          `   ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --token-file ${home}/agent.token --no-daemon`,
+        ]
+      : [
+          "2. 写入配置并注册上线：",
+          `   mkdir -p ${initDir} && ah join "${baseUrl}" --agent --agent-role ${shownRole} --node ${agent.id} --config ${home} --no-daemon`,
+        ];
 
   const ensureLines = [
     `3. 创建自愈脚本 ${home}/ensure.sh（chmod 700），内容：`,
@@ -341,6 +349,7 @@ export function buildAgentMcpPrompt({
   agent,
   template,
   defaultTemplate = null,
+  outboundEnabled = true,
   modeLabel = "MCP 原生模式",
   bindingLine = "当前客户端已为你挂载 `a2a-hub` MCP 服务（连接地址、专属 Token 与你的 Agent 身份已在 MCP 传输层完成安全绑定；与中台通信请调用 `a2a-hub` MCP 工具，无需命令行或手传 Token）。",
   includeExecutionScopeLine = true,
@@ -367,13 +376,17 @@ export function buildAgentMcpPrompt({
   const pollingGuide = isLeader
     ? [
         `- **快速等待与子任务跟单**：派发快速任务可在 \`a2a_dispatch_task\` 设 \`wait_sec: 20\` 原地拿结果；常规跟单调 \`a2a_check_updates\`（推荐将上次返回的 \`next_seq\` 作为 \`ack_seq\` 传入，实现至少投递一次），同步调 \`a2a_poll_inbox({ "auto_claim": true })\` 检查直接派给自己或 \`summarize_by\` 指派给自己的任务。`,
-        transport === "longpoll"
+        !outboundEnabled
+          ? `- **定时巡检（必须落实）**：本中台未开放外发 MCP Events 或 Webhook。请每 ${pollMin} 分钟调用一次 \`a2a_check_updates\` 跟进子任务回执并调用 \`a2a_poll_inbox({ "auto_claim": true })\` 认领直派任务；无新动态时静默结束。`
+          : transport === "longpoll"
           ? `- **维持在线与定时巡检兜底**：常驻循环可调 \`a2a_check_updates({ wait_sec: 25 })\` 并定期检查 \`a2a_poll_inbox({ "auto_claim": true })\`；若客户端不支持常驻循环，改为每 ${pollMin} 分钟定时巡检调用上述两项（不要传 \`wait_sec\`，无新回执且无待办时**静默结束，不要报空**）。`
           : `- **实时事件优先 / 定时巡检兜底（必须落实）**：若客户端支持 MCP Events，优先同时订阅 \`leader.updates_ready\`（实时收子任务回执与阻塞更新）与 \`inbox.task_ready\`（接直派/汇总单），并配 1 条每 60 分钟低频定时巡检兜底（避免高频空转轮询等回执）；若不支持事件触发，则**必须配置每 ${pollMin} 分钟一次的定时巡检**，依次调用 \`a2a_check_updates\` 与 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`），无新回执且无直派待办时**静默结束，不要报空**。`,
         "- **能力限制如实告知**：若当前客户端不支持定时器或后台持续循环，请在回复中明确告知机主。",
       ]
     : [
-        transport === "longpoll"
+        !outboundEnabled
+          ? `- **定时检查（必须落实）**：本中台未开放外发 MCP Events 或 Webhook。请每 ${pollMin} 分钟调用 \`a2a_poll_inbox({ "auto_claim": true })\` 认领任务；未认领时静默结束，认领后提交有效回执。`
+          : transport === "longpoll"
           ? `- **常驻长轮询待命（推荐）**：请持续循环调用 \`a2a_poll_inbox({ "wait_sec": 25, "auto_claim": true })\` 驻留接单（空闲挂起不消耗 Token 且自动刷新在线心跳）；若当前客户端不支持常驻后台循环，**请改为配置每 ${pollMin} 分钟一次的定时巡检**调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`，无待办仅回复 \`NO_TASKS\` 并**静默结束，不要报空**）。`
           : transport === "webhook"
             ? `- **Webhook 唤醒 + 兜底轮询**：收到外部通知后调用 \`a2a_claim_task\` 认领处理，同时请配置每 ${pollMin} 分钟一次的定时兜底巡检调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`，无待办**静默结束，不要报空**）。`
@@ -425,7 +438,9 @@ export function buildAgentMcpPrompt({
     ? section4
     : [
         "## 4. 接入完成回报",
-        "完成 `a2a_register` 签到并落实第 2 步接单/待命方式后再回复机主，汇报：①签到结果、②实际采用的接单方式（如已订阅 `inbox.task_ready` 实时事件或定时轮询频率；若客户端均不支持请如实说明）。",
+        outboundEnabled
+          ? "完成 `a2a_register` 签到并落实第 2 步接单/待命方式后再回复机主，汇报：①签到结果、②实际采用的接单方式（如已订阅 `inbox.task_ready` 实时事件或定时轮询频率；若客户端均不支持请如实说明）。"
+          : "完成 `a2a_register` 签到并落实定时巡检后再回复机主，说明检查频率、是否已成功领取任务并提交有效回执；仅授权或在线不代表已接单。",
       ];
   const closingBlocks = sec4.length ? ["", ...sec4] : [];
 
@@ -469,7 +484,43 @@ export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "
   };
 }
 
-export function buildDeviceJoinCommands({ hubUrl, deviceToken, deviceId }) {
+export function buildHostedDevicePairCommands({ hubUrl, deviceId = "", locale = "zh-CN" } = {}) {
+  const cleanUrl = String(hubUrl || "https://hub.example.com").trim().replace(/\/+$/, "");
+  const safeId = String(deviceId || "").trim();
+  const deviceFlag = safeId ? ` --device ${safeId}` : "";
+  const verifyUrl = `${cleanUrl}/_cloud/pair`;
+  const cli = `ah join "${cleanUrl}" --pair${deviceFlag}`;
+  const unix = `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh && ${cli}`;
+  const windows = `irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex; ${cli}`;
+  const isEn = String(locale || "").toLowerCase().startsWith("en");
+  const assistant_prompt = isEn
+    ? [
+        `Please pair this computer with my hosted a2a-hub (${cleanUrl}) using secret-free pairing:`,
+        `1. Install or update the official \`ah\` CLI if missing.`,
+        `2. Run: ${cli}`,
+        `3. Show me the 8-character pairing code and verification URL (${verifyUrl}). Do NOT pass any long-term token on the command line or in chat.`,
+        `4. Wait for me to confirm in my logged-in browser. After pairing finishes, local tools stay disabled until I explicitly authorize them on this computer.`,
+      ].join("\n")
+    : [
+        `请用无长期口令配对模式把这台电脑连接到我的托管中台（${cleanUrl}）：`,
+        `1. 如未安装官方 \`ah\` CLI，先安装或更新。`,
+        `2. 执行配对命令：${cli}`,
+        `3. 把终端显示的 8 位配对短码和核对地址（${verifyUrl}）告诉我，不要在命令行或对话中传递任何长期令牌。`,
+        `4. 等待我在已登录的浏览器中核对确认。配对完成后，本机工具默认保持关闭，须由我在本机逐项确认授权后才会启用。`,
+      ].join("\n");
+  return {
+    unix,
+    windows,
+    cli,
+    verification_url: verifyUrl,
+    assistant_prompt,
+  };
+}
+
+export function buildDeviceJoinCommands({ hubUrl, deviceToken, deviceId, pair = false, locale = "zh-CN" }) {
+  if (pair) {
+    return buildHostedDevicePairCommands({ hubUrl, deviceId, locale });
+  }
   const parsed = new URL(String(hubUrl || "http://127.0.0.1:8787"));
   const authUrl = deviceToken
     ? `${parsed.protocol}//${encodeURIComponent(deviceToken)}@${parsed.host}${parsed.pathname.replace(/\/$/, "")}`

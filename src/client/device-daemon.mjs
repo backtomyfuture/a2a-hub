@@ -13,6 +13,7 @@ import path from "node:path";
 import {
   applyResolvedBuiltinBinary,
   clampTimeoutSec,
+  controlKeysIn,
   enrichWorkerSyncEntry,
   expandWorkerCwdPath,
   extractLeadingCommandToken,
@@ -154,6 +155,24 @@ import { collectDoctorReport } from "../cli/doctor.mjs";
 import { sanitizeDoctorReport, validateRemoteDeviceSettingsPatch } from "../core/device-settings.mjs";
 import { isEnLocale } from "../core/i18n.mjs";
 import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
+import {
+  buildHostedSessionContextKey,
+  computeHostedCommandHash,
+  computeHostedTaskParamsHash,
+  findForbiddenHostedCloudParamKeys,
+  HOSTED_CANCELLATION_NOTICE,
+  hostedPolicyPath,
+  isHostedDeviceConfig,
+  listHostedWorkspacesForWorker,
+  loadHostedPolicy,
+  markHostedDeviceRevokedByHub,
+  normalizeHostedHubUrl,
+  removeHostedPendingConfirmation,
+  resolveHostedWorkspaceDir,
+  upsertHostedPendingConfirmation,
+  validateHostedWorkerCommand,
+  verifyHostedLocalConfirmation,
+} from "../core/hosted-device-policy.mjs";
 import {
   mutateWorkersJson,
   patchNodeAppEnv,
@@ -1262,6 +1281,9 @@ export class DeviceDaemon {
     codexAppServerTransportFactory = createCodexAppServerAdapter,
     claudeStreamTransportFactory = createClaudeStreamAdapter,
     probeCodexAppServerModelsFn = undefined,
+    hosted = undefined,
+    hostedConfirmWaitMs = undefined,
+    hostedConfirmPollMs = 150,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -1271,6 +1293,17 @@ export class DeviceDaemon {
     this.fsImpl = fsImpl;
     this.execFileSyncFn = execFileSyncFn;
     const cfg = loadConfigJson(configDir);
+    this.isHosted = hosted !== undefined
+      ? Boolean(hosted)
+      : isHostedDeviceConfig(configDir, { cfg, fsImpl: this.fsImpl });
+    this.hostedConfirmWaitMs = hostedConfirmWaitMs !== undefined
+      ? Math.max(0, Number(hostedConfirmWaitMs) || 0)
+      : 120_000;
+    this.hostedConfirmPollMs = Math.max(20, Number(hostedConfirmPollMs) || 150);
+    this._hostedRevoked = false;
+    this._hostedRevokedReason = "";
+    this._hostedDisabled = false;
+    this._hostedPolicySig = "";
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
     // 外部注入自定义 client 且未显式给出 hubUrl/baseUrl 时留空，避免“已连接”日志误拼本机默认地址
     this.hubUrl = String(hubUrl || cfg.hubUrl || client?.baseUrl || (client ? "" : "http://127.0.0.1:8787")).replace(/\/+$/, "");
@@ -1332,8 +1365,9 @@ export class DeviceDaemon {
     this.logger = logger;
     // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
     // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
-    this._allowRemoteWorkspaceEditDefault = allowRemoteWorkspaceEdit === true;
-    this._imessageWakeEnabledOverride = imessageWakeEnabled;
+    // 托管受限模式强制关闭所有远程设置、工作区编辑与 iMessage 唤醒。
+    this._allowRemoteWorkspaceEditDefault = this.isHosted ? false : allowRemoteWorkspaceEdit === true;
+    this._imessageWakeEnabledOverride = this.isHosted ? false : imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
     this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
     // 未显式注入时，仅真实 runner 默认执行内置 CLI 登录探测，避免单测误调本机真实 CLI。
@@ -1685,7 +1719,79 @@ export class DeviceDaemon {
     }
   }
 
+  _sessionContextKey(contextId) {
+    if (!this.isHosted) return contextId;
+    return buildHostedSessionContextKey(this.hubUrl, contextId);
+  }
+
+  _isHubRevocationError(err) {
+    if (!err) return false;
+    const status = Number(err?.status);
+    if (status === 401 || status === 403) return true;
+    const code = String(err?.code || "").trim().toLowerCase();
+    return (
+      code === "device_revoked" ||
+      code === "token_revoked" ||
+      code === "unauthorized" ||
+      code === "forbidden" ||
+      code === "tenant_suspended" ||
+      code === "device_not_found"
+    );
+  }
+
+  _handleHostedRevokedByHub(err) {
+    if (!this.isHosted) return;
+    const reason = String(err?.code || (err?.status ? `http_${err.status}` : "revoked_by_hub"));
+    this._hostedRevoked = true;
+    this._hostedRevokedReason = reason;
+    this._hostedDisabled = true;
+    markHostedDeviceRevokedByHub(this.configDir, {
+      reason,
+      wipeToken: true,
+      fsImpl: this.fsImpl,
+    });
+    this.logger.warn?.(
+      `[device-daemon] 托管设备 ${this.deviceId} 已被服务端撤权（${reason}），已停止轮询并清除本机失效凭据。${HOSTED_CANCELLATION_NOTICE.zh}`
+    );
+    this._running = false;
+    this._pollAbort.abort();
+    this._taskAbort.abort();
+  }
+
+  _checkHostedLocalStop() {
+    if (!this.isHosted) return { stopped: false, reason: "" };
+    const policy = loadHostedPolicy(this.configDir, { fsImpl: this.fsImpl });
+    if (!policy || policy.corrupted) {
+      const reason = policy?.disabled_reason || "hosted_policy_unavailable";
+      this._hostedDisabled = true;
+      this._running = false;
+      this._pollAbort.abort();
+      this._taskAbort.abort();
+      return { stopped: true, reason };
+    }
+    if (policy.revoked) {
+      this._hostedRevoked = true;
+      this._hostedRevokedReason = policy.revoked_reason || "revoked";
+      this._hostedDisabled = true;
+      this._running = false;
+      this._pollAbort.abort();
+      this._taskAbort.abort();
+      return { stopped: true, reason: this._hostedRevokedReason };
+    }
+    if (policy.disabled) {
+      this._hostedDisabled = true;
+      this._running = false;
+      this._pollAbort.abort();
+      this._taskAbort.abort();
+      return { stopped: true, reason: policy.disabled_reason || "disabled" };
+    }
+    this._hostedDisabled = false;
+    return { stopped: false, reason: "" };
+  }
+
   _isTranscriptEnabledForWorker(workerKey, fallbackWorker = null) {
+    // 托管受限模式一律禁止采集和上传过程摘录
+    if (this.isHosted) return false;
     try {
       if (this._workersMtime > 0 || fs.existsSync(path.join(this.configDir, "workers.json"))) {
         this._loadWorkersIfChanged();
@@ -1718,6 +1824,7 @@ export class DeviceDaemon {
     isCompleted = true,
     resumeAfterQuestion = false,
   } = {}) {
+    if (this.isHosted) return;
     if (!task?.id || !worker || !supportsTranscriptExcerpts(worker)) return;
     if (abortedByToggle) return;
     if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
@@ -2163,14 +2270,22 @@ export class DeviceDaemon {
     } catch {
       mtime = 0;
     }
+    let hostedPolicyChanged = false;
+    if (this.isHosted) {
+      const nextPolicySig = this._statSig(hostedPolicyPath(this.configDir));
+      if (nextPolicySig !== this._hostedPolicySig) {
+        this._hostedPolicySig = nextPolicySig;
+        hostedPolicyChanged = true;
+      }
+    }
     // workers 为空时也要比较 mtime，否则每轮都判定“已变更”并重复同步，形成热循环
-    if (mtime === this._workersMtime) return false;
+    if (mtime === this._workersMtime && !hostedPolicyChanged) return false;
     this._workersMtime = mtime;
     const prevEnabled = this._lastTranscriptEnabledByKey;
     const nextWorkers = loadWorkersJson(this.configDir);
     const nextEnabled = new Map();
     for (const w of nextWorkers) {
-      if (w?.key) nextEnabled.set(w.key, resolveTranscriptExcerptsEnabled(w));
+      if (w?.key) nextEnabled.set(w.key, this.isHosted ? false : resolveTranscriptExcerptsEnabled(w));
     }
     this.workers = nextWorkers;
     this._lastTranscriptEnabledByKey = nextEnabled;
@@ -2365,6 +2480,78 @@ export class DeviceDaemon {
   }
 
   _buildSyncPayload() {
+    if (this.isHosted) {
+      // 托管受限模式：仅上报本机显式授权、通过沙箱校验且已绑定隔离目录的 Worker；
+      // 未授权工具、脚本与未授权目录绝不上报云端，避免暴露本机工具清单或自动启用。
+      const policy = loadHostedPolicy(this.configDir, { fsImpl: this.fsImpl });
+      if (!policy || policy.corrupted || policy.disabled || policy.revoked) {
+        return [];
+      }
+      if (policy.hub_url && normalizeHostedHubUrl(this.hubUrl) && policy.hub_url !== normalizeHostedHubUrl(this.hubUrl)) {
+        return [];
+      }
+      const cliEnv = this._effectiveCliEnv();
+      const synced = [];
+      for (const w of this.workers) {
+        if (!w || !w.key || w.enabled === false || isScriptWorker(w)) continue;
+        const grant = policy.allowed_workers?.[w.key];
+        if (!grant || grant.enabled !== true) continue;
+        const sandboxCheck = validateHostedWorkerCommand(w, {
+          accessLevel: grant.access_level || "read-only",
+          platform: this.platform,
+        });
+        if (!sandboxCheck.ok) continue;
+        const allowedWorkspaces = listHostedWorkspacesForWorker(policy, w.key, {
+          configDir: this.configDir,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+        });
+        if (allowedWorkspaces.length === 0) continue;
+        let commandError = "";
+        if (typeof this.validateWorker === "function") {
+          const check = this.validateWorker(w);
+          if (check && check.ok === false && check.blocking !== false) {
+            commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
+          }
+        }
+        const entry = enrichWorkerSyncEntry(
+          {
+            ...w,
+            save_transcript_excerpts: false,
+            workspace_root: "",
+            approval_policy: grant.access_level === "workspace-write" ? "always" : "risk",
+          },
+          {
+            homeDir: this.homeDir,
+            env: cliEnv,
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+            commandError,
+            omitCapabilityCard: true,
+            workspaceEdit: { remote_edit: false },
+          }
+        );
+        entry.workspaces = allowedWorkspaces;
+        entry.workspace_state = {
+          root_mode: "hosted_allowlist",
+          root_path: "",
+          suggestions: [],
+        };
+        entry.save_transcript_excerpts = false;
+        entry.metadata = {
+          ...(entry.metadata || {}),
+          hosted_restricted: true,
+          hosted_access_level: grant.access_level || "read-only",
+          require_local_confirmation: true,
+          transcript_excerpts_supported: false,
+          save_transcript_excerpts: false,
+          remote_settings_forbidden: true,
+        };
+        synced.push(entry);
+      }
+      return synced;
+    }
     const cliEnv = this._effectiveCliEnv();
     const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
     for (const k of this._capabilityCards.keys()) {
@@ -2499,8 +2686,11 @@ export class DeviceDaemon {
       const workerKey = String(req?.worker_key || "");
       const root = req?.root || {};
       let res;
-      if (!this.remoteWorkspaceEdit) res = { ok: false, code: "remote_edit_disabled" };
-      else {
+      if (this.isHosted) {
+        res = { ok: false, code: "hosted_remote_control_forbidden" };
+      } else if (!this.remoteWorkspaceEdit) {
+        res = { ok: false, code: "remote_edit_disabled" };
+      } else {
         res = applyWorkspaceRoot(this.configDir, workerKey, root, {
           homeDir: this.homeDir,
           env: this._effectiveCliEnv(),
@@ -2541,7 +2731,16 @@ export class DeviceDaemon {
       const operator = String(req?.operator || "owner");
       let result;
       try {
-        if (!this.remoteWorkspaceEdit) {
+        if (this.isHosted) {
+          result = {
+            request_id: requestId,
+            at: Date.now(),
+            ok: false,
+            code: "hosted_remote_control_forbidden",
+            message: "托管受限模式禁止远端更改本机权限、设置或过程摘录",
+            operator,
+          };
+        } else if (!this.remoteWorkspaceEdit) {
           result = {
             request_id: requestId,
             at: Date.now(),
@@ -2831,21 +3030,24 @@ export class DeviceDaemon {
       : { mergedEnv: this._mergedRuntimeEnv(), overrides: [] };
     const mergedEnv = envState.mergedEnv || this._mergedRuntimeEnv();
     const remoteRes = resolveRemoteDeviceSettingsWithSource(mergedEnv, this._allowRemoteWorkspaceEditDefault);
-    this.remoteWorkspaceEdit = Boolean(remoteRes.enabled);
-    this.remoteSettingsSource = remoteRes.source || "default";
-    this.nativeCodexEnabled = resolveNativeCodexEnabled(mergedEnv, true);
-    this.nativeClaudeEnabled = resolveNativeClaudeEnabled(mergedEnv, true);
-    this.imessageOverriddenByEnv = (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
-      (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
-    );
-    this.imessageWakeEnabled =
-      this._imessageWakeEnabledOverride !== undefined
+    this.remoteWorkspaceEdit = this.isHosted ? false : Boolean(remoteRes.enabled);
+    this.remoteSettingsSource = this.isHosted ? "hosted_locked" : (remoteRes.source || "default");
+    this.nativeCodexEnabled = this.isHosted ? false : resolveNativeCodexEnabled(mergedEnv, true);
+    this.nativeClaudeEnabled = this.isHosted ? false : resolveNativeClaudeEnabled(mergedEnv, true);
+    this.imessageOverriddenByEnv = this.isHosted
+      ? []
+      : (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
+          (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
+        );
+    this.imessageWakeEnabled = this.isHosted
+      ? false
+      : this._imessageWakeEnabledOverride !== undefined
         ? Boolean(this._imessageWakeEnabledOverride)
         : resolveImessageWakeEnabled(mergedEnv, false);
-    this.imessageWakeTargets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
+    this.imessageWakeTargets = this.isHosted ? [] : parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
     // 开启开关但白名单为空时视为未就绪，防止远程任意号码触发本机 Messages。
     this.imessageWakeReady = Boolean(
-      this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
+      !this.isHosted && this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
     );
 
     const nextTargetsSig = this.imessageWakeTargets.join(",");
@@ -2952,6 +3154,14 @@ export class DeviceDaemon {
   }
 
   async _executeSyncDeviceOnce({ onlyIfChanged = false } = {}) {
+    if (this.isHosted) {
+      const stopCheck = this._checkHostedLocalStop();
+      if (stopCheck.stopped) {
+        const err = new Error(`托管设备已停用或撤权（${stopCheck.reason}）`);
+        err.code = this._hostedRevoked ? "hosted_device_revoked" : "hosted_device_disabled";
+        throw err;
+      }
+    }
     this._refreshAppEnvState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
@@ -2970,18 +3180,21 @@ export class DeviceDaemon {
       max_concurrent: this.maxConcurrent,
       capabilities: {
         // 上方刚执行过 _refreshAppEnvState()，直接读取最新结果避免重复读取 app.env。
-        imessage_wake_enabled: Boolean(this.imessageWakeReady),
-        remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
-        remote_settings_source: this.remoteSettingsSource || "default",
-        supports_worker_transcript_toggle: true,
-        transcript_excerpts_sources: [...TRANSCRIPT_EXCERPTS_SOURCES],
-        imessage_config: {
-          supported: this.platform === "darwin",
-          enabled: Boolean(this.imessageWakeEnabled),
-          ready: Boolean(this.imessageWakeReady),
-          targets: Array.isArray(this.imessageWakeTargets) ? [...this.imessageWakeTargets] : [],
-          overridden_by_env: Array.isArray(this.imessageOverriddenByEnv) ? [...this.imessageOverriddenByEnv] : [],
-        },
+        ...(this.isHosted ? { hosted_restricted: true } : {}),
+        imessage_wake_enabled: this.isHosted ? false : Boolean(this.imessageWakeReady),
+        remote_settings_enabled: this.isHosted ? false : Boolean(this.remoteWorkspaceEdit),
+        remote_settings_source: this.isHosted ? "hosted_locked" : (this.remoteSettingsSource || "default"),
+        supports_worker_transcript_toggle: this.isHosted ? false : true,
+        transcript_excerpts_sources: this.isHosted ? [] : [...TRANSCRIPT_EXCERPTS_SOURCES],
+        imessage_config: this.isHosted
+          ? { supported: false, enabled: false, ready: false, targets: [], overridden_by_env: [] }
+          : {
+              supported: this.platform === "darwin",
+              enabled: Boolean(this.imessageWakeEnabled),
+              ready: Boolean(this.imessageWakeReady),
+              targets: Array.isArray(this.imessageWakeTargets) ? [...this.imessageWakeTargets] : [],
+              overridden_by_env: Array.isArray(this.imessageOverriddenByEnv) ? [...this.imessageOverriddenByEnv] : [],
+            },
         ...(this._lastSettingsApply ? { settings_apply: this._lastSettingsApply } : {}),
       },
     };
@@ -3239,9 +3452,14 @@ export class DeviceDaemon {
 
   async _checkLocalConfigWatchTick() {
     if (!this._running || this._pollAbort.signal.aborted) return;
+    if (this.isHosted && this._checkHostedLocalStop().stopped) return;
     try {
       await this._flushLocalConfigChanges();
     } catch (err) {
+      if (this.isHosted && this._isHubRevocationError(err)) {
+        this._handleHostedRevokedByHub(err);
+        return;
+      }
       if (!this._pollAbort.signal.aborted && !err?._configSyncLogged) {
         this.logger.warn?.(`[device-daemon] 本地配置变更同步失败，将在下轮自动重试: ${err?.message || err}`);
       }
@@ -3798,9 +4016,326 @@ export class DeviceDaemon {
     }
   }
 
+  async _verifyAndWaitHostedExecutionGate(task, worker, { claimToken, claimTokenOpt } = {}) {
+    const failGate = async (code, message) => {
+      try {
+        await this.client.fail(task.id, {
+          error: String(message || code),
+          retryable: false,
+          data: {
+            worker_key: worker?.key || "",
+            hosted_policy_error: String(code || "hosted_policy_denied"),
+            ...(task.workspace ? { workspace: String(task.workspace) } : {}),
+          },
+          ...claimTokenOpt,
+        });
+      } catch {}
+      return { ok: false, code };
+    };
+
+    const badControlKeys = controlKeysIn(task?.params);
+    if (badControlKeys.length > 0) {
+      return await failGate("exec_control_key_forbidden", `托管受限模式拒绝任务参数携带执行控制字段: ${badControlKeys.join(", ")}`);
+    }
+    const spoofKeys = findForbiddenHostedCloudParamKeys(task?.params);
+    if (spoofKeys.length > 0) {
+      return await failGate("hosted_cloud_spoof_forbidden", `禁止云端传入伪造本机确认或策略字段: ${spoofKeys.join(", ")}`);
+    }
+
+    const policy = loadHostedPolicy(this.configDir, { fsImpl: this.fsImpl });
+    if (!policy || policy.corrupted) {
+      return await failGate("hosted_policy_unavailable", "本机托管授权策略缺失或损坏，拒绝执行");
+    }
+    if (policy.revoked) {
+      this._hostedRevoked = true;
+      return await failGate("hosted_device_revoked", "该设备已被撤权，拒绝执行任务");
+    }
+    if (policy.disabled) {
+      this._hostedDisabled = true;
+      return await failGate("hosted_device_disabled", "该设备已在本机停用，拒绝执行任务");
+    }
+
+    const normHub = normalizeHostedHubUrl(this.hubUrl);
+    if (!policy.hub_url || !normHub || policy.hub_url !== normHub || policy.device_id !== this.deviceId) {
+      return await failGate("hosted_binding_mismatch", "本机托管策略绑定的中台或设备 ID 与当前连接不一致，拒绝执行");
+    }
+
+    if (isScriptWorker(worker)) {
+      return await failGate("script_worker_forbidden", "托管受限模式禁止执行脚本 Worker");
+    }
+
+    const grant = policy.allowed_workers?.[worker.key];
+    if (!grant || grant.enabled !== true || worker.enabled === false) {
+      return await failGate("worker_not_authorized", `Worker「${worker.key}」尚未在本机显式授权启用`);
+    }
+
+    const accessLevel = String(grant.access_level || "read-only");
+    const cmdCheck = validateHostedWorkerCommand(worker, { accessLevel, platform: this.platform });
+    if (!cmdCheck.ok) {
+      return await failGate(cmdCheck.code, cmdCheck.message);
+    }
+
+    const requestedIsolation = String(task.params?.isolation || "").trim().toLowerCase();
+    if (requestedIsolation === "worktree") {
+      return await failGate("hosted_worktree_forbidden", "托管受限模式禁止创建隔离目录之外的 git worktree");
+    }
+
+    const requestedWorkspace = String(task.workspace || "").trim();
+    const wsRes = resolveHostedWorkspaceDir(policy, worker.key, requestedWorkspace, {
+      configDir: this.configDir,
+      homeDir: this.homeDir,
+      platform: this.platform,
+      fsImpl: this.fsImpl,
+    });
+    if (!wsRes.ok) {
+      return await failGate(wsRes.code, wsRes.message);
+    }
+
+    const executionRound = String(claimToken || "").trim();
+    if (!executionRound) {
+      return await failGate("missing_execution_round", "托管受限模式要求任务携带有效的 claim_token 执行轮次");
+    }
+
+    const paramsHash = computeHostedTaskParamsHash(task);
+    const commandHash = computeHostedCommandHash(worker, accessLevel);
+
+    // 高权限动作（workspace-write）、命中高危正则或已发起审批请求时，必须同时满足原机主审批与本机确认。
+    const authReq = extractLastAuthRequest(task);
+    const isHighPrivilege = accessLevel === "workspace-write";
+    const msgs = Array.isArray(task.messages) ? task.messages : [];
+    const riskHitInitial = [
+      String(task.input_text || ""),
+      ...msgs.filter((m) => m?.kind === "answer" && m.body).map((m) => String(m.body)),
+    ].some((txt) => DEFAULT_RISK_PATTERNS.some((re) => re.test(txt)));
+    const needOwnerApproval = isHighPrivilege || Boolean(authReq) || riskHitInitial;
+    let expectedAuthRequestId = "";
+
+    if (needOwnerApproval) {
+      if (!authReq) {
+        await this.client.requestAuth(task.id, {
+          reason: isHighPrivilege
+            ? `托管受限模式高权限目录写入（${worker.key} · ${wsRes.name}）需要原机主审批及本机确认`
+            : `托管受限模式任务命中高危关键词（${worker.key} · ${wsRes.name}）需要原机主审批及本机确认`,
+          commandPreview: `${worker.key} [${accessLevel}] @ ${wsRes.name}`,
+          riskLevel: "high",
+          ...claimTokenOpt,
+        });
+        return { ok: false, code: "owner_approval_requested" };
+      }
+      const verdict = isTaskApproved(task);
+      if (!verdict.ok) {
+        return await failGate("owner_approval_required", verdict.error || "高权限操作未获机主批准");
+      }
+      const postApproveAnswers = msgs
+        .slice(verdict.approvedIndex + 1)
+        .filter((m) => m?.kind === "answer" && m.body);
+      if (
+        postApproveAnswers.length > 0 &&
+        (isHighPrivilege || postApproveAnswers.some((m) => DEFAULT_RISK_PATTERNS.some((re) => re.test(String(m.body)))))
+      ) {
+        await this.client.requestAuth(task.id, {
+          reason: "审批后追加了新的指令内容，需要重新审批并重新完成本机确认",
+          commandPreview: String(postApproveAnswers[postApproveAnswers.length - 1]?.body || "").slice(0, 200),
+          riskLevel: "high",
+          ...claimTokenOpt,
+        });
+        return { ok: false, code: "owner_approval_re_requested" };
+      }
+      expectedAuthRequestId = String(authReq.data?.request_id || "default");
+    }
+
+    const verifyArgs = {
+      hubUrl: this.hubUrl,
+      deviceId: this.deviceId,
+      workerKey: worker.key,
+      taskId: task.id,
+      executionRound,
+      workspace: wsRes.name,
+      workspaceRealPath: wsRes.realPath,
+      accessLevel,
+      paramsHash,
+      commandHash,
+      authRequestId: expectedAuthRequestId,
+      fsImpl: this.fsImpl,
+    };
+
+    const checkOnlineAndNotCanceled = async (signal) => {
+      if (typeof this.client?.heartbeat !== "function") return { ok: true };
+      try {
+        const hbRes = await this.client.heartbeat(task.id, {
+          progress: { stage: "confirming" },
+          leaseSec: taskLivenessLeaseSec(),
+          signal,
+          ...claimTokenOpt,
+        });
+        const st = hbRes?.task?.state;
+        if (st && ["canceled", "rejected", "failed", "completed"].includes(st)) {
+          return { ok: false, code: "task_canceled_or_terminal", message: `任务状态已变为 ${st}，拒绝放行` };
+        }
+        return { ok: true };
+      } catch (err) {
+        if (this._isHubRevocationError(err)) {
+          this._handleHostedRevokedByHub(err);
+          return { ok: false, code: "hosted_device_revoked", message: "设备已被服务端撤权，拒绝放行" };
+        }
+        if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
+          return { ok: false, code: "task_canceled_or_stale", message: "任务已取消或认领轮次已失效，拒绝放行" };
+        }
+        return { ok: false, code: "hosted_offline_unconfirmed", message: "设备当前离线或无法核验中台任务状态，拒绝放行" };
+      }
+    };
+
+    const probe = verifyHostedLocalConfirmation(this.configDir, { ...verifyArgs, consume: false });
+    if (probe.status === "approved") {
+      const online = await checkOnlineAndNotCanceled(this._taskAbort.signal);
+      if (!online.ok) {
+        return await failGate(online.code, online.message);
+      }
+      const liveWs = resolveHostedWorkspaceDir(
+        loadHostedPolicy(this.configDir, { fsImpl: this.fsImpl }),
+        worker.key,
+        requestedWorkspace,
+        { configDir: this.configDir, homeDir: this.homeDir, platform: this.platform, fsImpl: this.fsImpl }
+      );
+      if (!liveWs.ok || liveWs.realPath !== wsRes.realPath) {
+        return await failGate(liveWs.code || "workspace_realpath_changed", liveWs.message || "隔离目录真实路径已变更");
+      }
+      const consumed = verifyHostedLocalConfirmation(this.configDir, { ...verifyArgs, consume: true });
+      if (!consumed.ok) {
+        return await failGate(consumed.code, consumed.message);
+      }
+      return {
+        ok: true,
+        grant,
+        accessLevel,
+        workspaceName: wsRes.name,
+        workspaceRealPath: wsRes.realPath,
+        executionRound,
+        paramsHash,
+        commandHash,
+        authRequestId: expectedAuthRequestId,
+        confirmationId: consumed.confirmation_id,
+      };
+    }
+
+    if (probe.status !== "missing") {
+      return await failGate(probe.code, probe.message);
+    }
+
+    // 登记待本机确认条目，供本机回环控制台 ah ui 展示并由用户显式确认或拒绝。
+    upsertHostedPendingConfirmation(this.configDir, {
+      hubUrl: this.hubUrl,
+      deviceId: this.deviceId,
+      workerKey: worker.key,
+      taskId: task.id,
+      executionRound,
+      workspace: wsRes.name,
+      workspaceRealPath: wsRes.realPath,
+      accessLevel,
+      paramsHash,
+      commandHash,
+      authRequestId: expectedAuthRequestId,
+      title: task.title || "",
+      inputPreview: task.input_text || "",
+      ttlMs: Math.max(this.hostedConfirmWaitMs, 60_000),
+      fsImpl: this.fsImpl,
+    });
+
+    if (this.hostedConfirmWaitMs <= 0) {
+      return await failGate("local_confirmation_required", "等待本机显式确认该任务执行轮次，请在本机控制台批准后重试");
+    }
+
+    const waitHb = startTaskHeartbeat({
+      client: this.client,
+      taskId: task.id,
+      leaseSec: taskLivenessLeaseSec(),
+      claimToken,
+      intervalMs: this.heartbeatIntervalMs,
+      baseSignal: this._taskAbort.signal,
+    });
+    const unregisterWaitHook = () => {
+      this._taskControlHooks.delete(task.id);
+    };
+    this._taskControlHooks.set(task.id, {
+      deliverSteers: () => false,
+      abortRemote: (reason) => {
+        unregisterWaitHook();
+        waitHb.abort(reason);
+      },
+      getSeenSteerIds: () => [],
+    });
+
+    const deadline = Date.now() + this.hostedConfirmWaitMs;
+    try {
+      while (Date.now() < deadline) {
+        if (waitHb.isAborted() || this._taskAbort.signal.aborted || this._hostedRevoked) {
+          removeHostedPendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+          return { ok: false, code: "local_confirmation_aborted" };
+        }
+        const curPolicy = loadHostedPolicy(this.configDir, { fsImpl: this.fsImpl });
+        if (!curPolicy || curPolicy.corrupted || curPolicy.disabled || curPolicy.revoked) {
+          removeHostedPendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+          return await failGate(
+            curPolicy?.revoked ? "hosted_device_revoked" : "hosted_device_disabled",
+            curPolicy?.revoked ? "设备已被撤权，已取消待确认任务" : "设备已在本机停用，已取消待确认任务"
+          );
+        }
+        const liveWs = resolveHostedWorkspaceDir(curPolicy, worker.key, requestedWorkspace, {
+          configDir: this.configDir,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+        });
+        if (!liveWs.ok || liveWs.realPath !== wsRes.realPath) {
+          removeHostedPendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+          return await failGate(liveWs.code || "workspace_realpath_changed", liveWs.message || "隔离目录状态已变化");
+        }
+
+        const cur = verifyHostedLocalConfirmation(this.configDir, { ...verifyArgs, consume: false });
+        if (cur.status === "approved") {
+          const online = await checkOnlineAndNotCanceled(waitHb.signal);
+          if (!online.ok) {
+            removeHostedPendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+            return await failGate(online.code, online.message);
+          }
+          const consumed = verifyHostedLocalConfirmation(this.configDir, { ...verifyArgs, consume: true });
+          if (!consumed.ok) {
+            return await failGate(consumed.code, consumed.message);
+          }
+          return {
+            ok: true,
+            grant,
+            accessLevel,
+            workspaceName: wsRes.name,
+            workspaceRealPath: wsRes.realPath,
+            executionRound,
+            paramsHash,
+            commandHash,
+            authRequestId: expectedAuthRequestId,
+            confirmationId: consumed.confirmation_id,
+          };
+        }
+        if (cur.status !== "missing") {
+          removeHostedPendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+          return await failGate(cur.code, cur.message);
+        }
+        await sleepAbortable(this.hostedConfirmPollMs, waitHb.signal);
+      }
+
+      removeHostedPendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+      return await failGate("local_confirmation_expired", "本机确认超时未批准，已拒绝执行");
+    } finally {
+      unregisterWaitHook();
+      waitHb.stop();
+    }
+  }
+
   async executeTask(task) {
     // 每次启动新任务前热刷新本机开关（如 AH_NATIVE_CODEX / AH_NATIVE_CLAUDE），已运行任务保持原通道收尾。
     this._refreshAppEnvState();
+    if (this.isHosted) {
+      this._loadWorkersIfChanged();
+    }
     const claimToken = task.claim_token || undefined;
     const claimTokenOpt = claimToken ? { claimToken } : {};
     let worker = this._findWorkerByAgentId(task.to_agent_id);
@@ -3813,11 +4348,19 @@ export class DeviceDaemon {
       return;
     }
 
-    // 校验高危审批或预检放行（快捷命令不再支持 risk 正则扫描，存量 risk 统一按 always 安全收紧）
+    let hostedGate = null;
+    if (this.isHosted) {
+      hostedGate = await this._verifyAndWaitHostedExecutionGate(task, worker, { claimToken, claimTokenOpt });
+      if (!hostedGate.ok) {
+        return;
+      }
+    }
+
+    // 校验高危审批或预检放行（托管模式已由 _verifyAndWaitHostedExecutionGate 完成双审批+本机确认校验；快捷命令不再支持 risk 正则扫描）
     const isScript = isScriptWorker(worker);
     const policyAlways = isScript ? scriptRequiresApproval(worker) : worker.approval_policy === "always";
     const authReq = extractLastAuthRequest(task);
-    const needApproval = policyAlways || Boolean(authReq);
+    const needApproval = !this.isHosted && (policyAlways || Boolean(authReq));
     let lastApprovedDecisionIdx = -1;
 
     if (needApproval) {
@@ -3863,7 +4406,7 @@ export class DeviceDaemon {
     }
 
     // 快捷命令仅支持 never / always 二元硬开关，绝不运行针对自然语言 Prompt 的高危正则扫描。
-    if (!isScript && worker.approval_policy === "risk") {
+    if (!this.isHosted && !isScript && worker.approval_policy === "risk") {
       // 独立检查未覆盖在已批准签名之后的新增文本：
       // 1) 首次未审批时扫描原始指令与全部追问补答；
       // 2) 曾经审批过但后续（如机主或发起方补答）又追加了新的高危指令时，也必须重新发起审批。
@@ -3895,7 +4438,9 @@ export class DeviceDaemon {
     const requestedIsolation = String(task.params?.isolation || "").trim().toLowerCase() === "worktree" ? "worktree" : "shared";
     const requestedBaseRef = String(task.params?.base_ref || "").trim();
     let resolvedWorkspaceDir = "";
-    if (requestedWorkspace) {
+    if (this.isHosted && hostedGate?.workspaceRealPath) {
+      resolvedWorkspaceDir = hostedGate.workspaceRealPath;
+    } else if (requestedWorkspace) {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
@@ -3921,7 +4466,8 @@ export class DeviceDaemon {
       }
     }
 
-    const prevSess = this.sessionStore.get(task.context_id, worker.key);
+    const sessionCtxKey = this._sessionContextKey(task.context_id);
+    const prevSess = this.sessionStore.get(sessionCtxKey, worker.key);
     const prevModel = String(prevSess?.model || "").trim();
     const prevWorkspace = String(prevSess?.workspace || "").trim();
     const prevWorkspaceDir = String(prevSess?.workspace_dir || "").trim();
@@ -3967,7 +4513,7 @@ export class DeviceDaemon {
       });
       return;
     }
-    if (isRealRunner && builtinBinInfo?.resolvedBin && builtinBinInfo.source !== "configured") {
+    if (!this.isHosted && isRealRunner && builtinBinInfo?.resolvedBin && builtinBinInfo.source !== "configured") {
       worker = {
         ...worker,
         command: applyResolvedBuiltinBinary(worker.command, builtinBinInfo.resolvedBin, { platform: this.platform }),
@@ -4053,27 +4599,27 @@ export class DeviceDaemon {
       isRealRunner && builtinBinInfo?.resolvedBin && rawFallbackResumeCmd
         ? applyResolvedBuiltinBinary(rawFallbackResumeCmd, builtinBinInfo.resolvedBin, { platform: this.platform })
         : rawFallbackResumeCmd;
-    const effectiveResumeCmd = worker.resume_command || resolvedFallbackResumeCmd || "";
-    const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
-    const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
+    const effectiveResumeCmd = this.isHosted ? "" : (worker.resume_command || resolvedFallbackResumeCmd || "");
+    const t3McpStatus = !this.isHosted && isT3 ? this._inspectT3Mcp(worker) : null;
+    const t3McpReady = Boolean(!this.isHosted && isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
     const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };
-    let codexSupport = !isT3 && specKey === "codex"
+    let codexSupport = !this.isHosted && !isT3 && specKey === "codex"
       ? this._evaluateCodexAppServerSupport(workerForRender, supportOpts)
       : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
-    let claudeSupport = !isT3 && specKey === "claude"
+    let claudeSupport = !this.isHosted && !isT3 && specKey === "claude"
       ? this._evaluateClaudeStreamSupport(workerForRender, supportOpts)
       : { ready: false, reason: "not_claude", eligibility: null, binPath: "", version: "" };
     // 只在派单时补齐启动中或本机升级失效的版本，周期巡检不启动 CLI。
     const support = specKey === "codex" ? codexSupport : claudeSupport;
-    if (support.reason === "cli_version_unknown" && !support.version && support.binPath &&
+    if (!this.isHosted && support.reason === "cli_version_unknown" && !support.version && support.binPath &&
         (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn) &&
         (this._running || this._cliVersionCache.has(support.binPath))) {
       await this._probeAndCacheCliVersion(support.binPath, { cliEnv, signal: this._taskAbort.signal });
       if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(workerForRender, supportOpts);
       else claudeSupport = this._evaluateClaudeStreamSupport(workerForRender, supportOpts);
     }
-    const codexAppServerReady = Boolean(codexSupport.ready);
-    const claudeStreamReady = Boolean(claudeSupport.ready);
+    const codexAppServerReady = Boolean(!this.isHosted && codexSupport.ready);
+    const claudeStreamReady = Boolean(!this.isHosted && claudeSupport.ready);
     let expectingNativeExecution = Boolean(t3McpReady || codexAppServerReady || claudeStreamReady);
     const gatedBuiltin = isGatedBuiltinCliWorker(worker, { cliSpec, platform: this.platform });
     const coldCandidate = {
@@ -4087,29 +4633,32 @@ export class DeviceDaemon {
     if (gatedBuiltin && String(worker?.steer_mode ?? worker?.metadata?.steer_mode ?? "").trim().toLowerCase() === "native") {
       coldCandidate.steer_mode = "";
     }
-    const coldBaseSteerMode = resolveWorkerSteerMode(coldCandidate);
+    const coldBaseSteerMode = this.isHosted ? "none" : resolveWorkerSteerMode(coldCandidate);
     const initWarmProtocol = String(
       worker.warm_protocol || (worker.transport_mode === "ndjson-stdio" ? "ndjson-stdio" : "")
     ).trim();
     const initWarmWillSkip = Boolean(
-      !t3McpReady &&
-      !codexAppServerReady &&
-      !claudeStreamReady &&
-      initWarmProtocol &&
-      (!this.warmPool?.enabled ||
-        this.runner !== runDetachedCommand ||
-        requestedIsolation === "worktree" ||
-        Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)))
+      this.isHosted ||
+      (!t3McpReady &&
+        !codexAppServerReady &&
+        !claudeStreamReady &&
+        initWarmProtocol &&
+        (!this.warmPool?.enabled ||
+          this.runner !== runDetachedCommand ||
+          requestedIsolation === "worktree" ||
+          Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema))))
     );
-    let workerSteerMode = (codexAppServerReady || claudeStreamReady)
-      ? "native"
-      : (initWarmWillSkip || gatedBuiltin
-          ? coldBaseSteerMode
-          : resolveWorkerSteerMode({
-              ...worker,
-              ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
-              ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
-            }));
+    let workerSteerMode = this.isHosted
+      ? "none"
+      : (codexAppServerReady || claudeStreamReady)
+        ? "native"
+        : (initWarmWillSkip || gatedBuiltin
+            ? coldBaseSteerMode
+            : resolveWorkerSteerMode({
+                ...worker,
+                ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
+                ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
+              }));
     if (initWarmWillSkip) {
       expectingNativeExecution = false;
     }
@@ -5009,8 +5558,9 @@ export class DeviceDaemon {
       ).trim();
       const bypassWarmForWorktree = requestedIsolation === "worktree" || Boolean(wtInfo);
       const bypassWarmForSchema = Boolean(rawReceiptSchema);
+      const bypassWarmForHosted = Boolean(this.isHosted);
       let guardCheckedInWarm = false;
-      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
+      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema && !bypassWarmForHosted) {
         const coldSteerMode = coldBaseSteerMode;
         const warmTracker = createRunStreamTracker({
           warmMode: warmProtocol === "claude-stream-json",
@@ -6393,7 +6943,11 @@ export class DeviceDaemon {
                 sawStageOutput ||
                 (Boolean(firstParsed.stageText) && !firstIsLegacyClaudeStale) ||
                 (!firstParsed.isError && firstParsed.hasExtractedText && String(firstParsed.text || "").trim())));
-          if (isStaleSession && replayGuardArmed) {
+          if (isStaleSession && this.isHosted) {
+            this.logger.warn?.(
+              `[device-daemon] 托管受限模式单次确认仅允许执行一次，禁止因 stale session 自动重建重跑任务 ${task.id}`
+            );
+          } else if (isStaleSession && replayGuardArmed) {
             this.logger.warn?.(
               `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止因 stale session 自动清除会话并重建重跑`
             );
@@ -6405,8 +6959,8 @@ export class DeviceDaemon {
             this.logger.warn?.(
               `[device-daemon] 会话 ${effectivePrevSessionId} 已失效，清除旧会话并新建线程重试任务 ${task.id}`
             );
-            this.sessionStore.delete(task.context_id, worker.key);
-            this.warmPool?.evictByContext?.(worker.key, task.context_id, "stale_session");
+            this.sessionStore.delete(sessionCtxKey, worker.key);
+            this.warmPool?.evictByContext?.(worker.key, sessionCtxKey, "stale_session");
             effectivePrevSessionId = "";
             streamedSessionId = "";
             cliObservedRunIds.clear();
@@ -6522,7 +7076,7 @@ export class DeviceDaemon {
             if (h?.task_id) histIds.push(h.task_id);
           }
           const maxKnownSeq = Math.max(0, ...seqNums.filter((n) => Number.isFinite(n) && n > 0));
-          this.sessionStore.save(task.context_id, worker.key, {
+          this.sessionStore.save(sessionCtxKey, worker.key, {
             sessionId,
             taskId: task.id,
             model: requestedModel,
@@ -6636,9 +7190,11 @@ export class DeviceDaemon {
           // Issue #157：本地预检未通过时，默认严禁重跑全权限 resume_command（防止工具重复产生副作用）；
           // 仅当本地 workers.json 配置了专用只读/无工具 repair_command，或机主对非高危 Worker 显式开启
           // allow_schema_repair: true（尽力而为）时，在保持心跳存活下最多做 1 次纯格式整理；仍失败则立刻 fail(retryable=false)。
-          const repairCfg = resolveWorkerSchemaRepairConfig(worker, {
-            resumeTemplate: workerForRender.resume_command || effectiveResumeCmd,
-          });
+          const repairCfg = this.isHosted
+            ? { mode: "disabled", template: "" }
+            : resolveWorkerSchemaRepairConfig(worker, {
+                resumeTemplate: workerForRender.resume_command || effectiveResumeCmd,
+              });
           const isStrictBeforeRepair = isStrictCliStream({
             outputMode: effectiveOutputModeFor(res, lastExecutedTpl),
             workerPlatform: cliSpec?.platform || worker.platform || "",
@@ -7446,10 +8002,38 @@ export class DeviceDaemon {
     const capacity = this.maxConcurrent - this._activeTasks.size;
     if (capacity <= 0) return 0;
 
-    const enabledAgentIds = this.workers
-      .filter((w) => w && w.enabled !== false)
-      .map((w) => `${this.deviceId}--${w.key}`);
+    let enabledAgentIds;
+    if (this.isHosted) {
+      const policy = loadHostedPolicy(this.configDir, { fsImpl: this.fsImpl });
+      if (!policy || policy.corrupted || policy.disabled || policy.revoked) {
+        return 0;
+      }
+      if (policy.hub_url && normalizeHostedHubUrl(this.hubUrl) && policy.hub_url !== normalizeHostedHubUrl(this.hubUrl)) {
+        return 0;
+      }
+      enabledAgentIds = this.workers
+        .filter((w) => {
+          if (!w || !w.key || w.enabled === false || isScriptWorker(w)) return false;
+          const grant = policy.allowed_workers?.[w.key];
+          if (!grant || grant.enabled !== true) return false;
+          if (!validateHostedWorkerCommand(w, { accessLevel: grant.access_level || "read-only", platform: this.platform }).ok) {
+            return false;
+          }
+          return listHostedWorkspacesForWorker(policy, w.key, {
+            configDir: this.configDir,
+            homeDir: this.homeDir,
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+          }).length > 0;
+        })
+        .map((w) => `${this.deviceId}--${w.key}`);
+    } else {
+      enabledAgentIds = this.workers
+        .filter((w) => w && w.enabled !== false)
+        .map((w) => `${this.deviceId}--${w.key}`);
+    }
     if (enabledAgentIds.length === 0) return 0;
+    const enabledAgentSet = new Set(enabledAgentIds);
 
     const list = Array.isArray(candidates) ? candidates : [];
     if (list.length === 0) return 0;
@@ -7460,6 +8044,7 @@ export class DeviceDaemon {
     for (const candidate of list) {
       if (started >= capacity) break;
       if (!candidate?.id) continue;
+      if (this.isHosted && candidate.to_agent_id && !enabledAgentSet.has(candidate.to_agent_id)) continue;
       if (this._activeTasks.has(candidate.id)) continue;
       // 同 (context_id, to_agent_id) 正在本地串行执行时，先不向 Hub 认领后续排队任务，避免提前消耗 120s 租约和并发槽位
       if (candidate.context_id && candidate.to_agent_id) {
@@ -7475,7 +8060,11 @@ export class DeviceDaemon {
           started += 1;
           this._enqueueExecution(r.task);
         }
-      } catch {
+      } catch (err) {
+        if (this.isHosted && this._isHubRevocationError(err)) {
+          this._handleHostedRevokedByHub(err);
+          break;
+        }
         // 已被并发认领或状态已变化时跳过，继续尝试下一条候选任务
       }
     }
@@ -7637,7 +8226,9 @@ export class DeviceDaemon {
       };
       const localTargets = new Set(this.imessageWakeTargets.map(normalizeWakeTarget).filter(Boolean));
       let result;
-      if (isExpired) {
+      if (this.isHosted) {
+        result = { ok: false, error_code: "hosted_remote_control_forbidden", error: "托管受限模式禁止远端触发本机唤醒通道" };
+      } else if (isExpired) {
         result = { ok: false, error_code: "expired", error: "唤醒指令已过期" };
       } else if (channel !== "imessage") {
         result = { ok: false, error_code: "unsupported_channel", error: `不支持的设备唤醒通道: ${channel}` };
@@ -7692,21 +8283,33 @@ export class DeviceDaemon {
   }
 
   async runOnce() {
+    if (this.isHosted && this._checkHostedLocalStop().stopped) {
+      return 0;
+    }
     if (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged()) {
       this._markConfigSyncDirty({ force: true });
     }
     await this._flushLocalConfigChanges();
     const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();
     const pollStartedAt = Date.now();
-    const pollRes = await this.client.pollDevice(this.deviceId, {
-      since: this._seq,
-      timeout: this.pollTimeoutSec,
-      mode: "full",
-      activeTaskIds,
-      seenSteerIds,
-      imessageWake: this._reportImessageWake(),
-      signal: this._pollAbort.signal,
-    });
+    let pollRes;
+    try {
+      pollRes = await this.client.pollDevice(this.deviceId, {
+        since: this._seq,
+        timeout: this.pollTimeoutSec,
+        mode: "full",
+        activeTaskIds,
+        seenSteerIds,
+        imessageWake: this._reportImessageWake(),
+        signal: this._pollAbort.signal,
+      });
+    } catch (err) {
+      if (this.isHosted && this._isHubRevocationError(err)) {
+        this._handleHostedRevokedByHub(err);
+        return 0;
+      }
+      throw err;
+    }
     const pollDurationMs = Date.now() - pollStartedAt;
     const applied = await this._applyControlSignals(pollRes);
     if (applied.syncFailed === true) {
@@ -7752,6 +8355,12 @@ export class DeviceDaemon {
 
   async start() {
     if (this._running) return;
+    if (this.isHosted && this._checkHostedLocalStop().stopped) {
+      this.logger.warn?.(
+        `[device-daemon] 托管设备 ${this.deviceId} 当前处于停用或撤权状态，拒绝建立连接。`
+      );
+      return;
+    }
     if (this._pollAbort.signal.aborted) this._pollAbort = new AbortController();
     if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
     if (this._transcriptAbort.signal.aborted) this._transcriptAbort = new AbortController();
@@ -7761,11 +8370,16 @@ export class DeviceDaemon {
     let syncErrCount = 0;
     let initialSynced = false;
     while (this._running) {
+      if (this.isHosted && this._checkHostedLocalStop().stopped) break;
       try {
         await this.syncNow();
         initialSynced = true;
         break;
       } catch (err) {
+        if (this.isHosted && this._isHubRevocationError(err)) {
+          this._handleHostedRevokedByHub(err);
+          break;
+        }
         if (!this._running || this._pollAbort.signal.aborted) break;
         syncErrCount += 1;
         const waitMs = this._backoffWithJitterMs(syncErrCount);
@@ -7951,6 +8565,10 @@ export class DeviceDaemon {
           skipStreak = 0;
         }
       } catch (err) {
+        if (this.isHosted && this._isHubRevocationError(err)) {
+          this._handleHostedRevokedByHub(err);
+          break;
+        }
         if (!this._running || this._pollAbort.signal.aborted) break;
         hadPollDisconnect = true;
         pollErrCount += 1;

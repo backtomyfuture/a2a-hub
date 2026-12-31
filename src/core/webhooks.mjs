@@ -1,9 +1,22 @@
 // Webhook 门铃派发器（WebhookDispatcher）。
 // 当任务状态变化需要通知远程 Agent（新任务待认领、等待结果恢复、或 Leader 需关注的终态/阻塞态）时，
 // 发送带 HMAC-SHA256 签名的轻量门铃 POST；严格禁止跟随 HTTP 重定向，屏蔽云元数据地址。
+// 托管模式（options.hosted === true）复用 safe-https 严格公网 HTTPS 443 出站内核，执行并发、超时、响应体与重试上限。
 
 import crypto from "node:crypto";
 import { BROWSER_USER_AGENT } from "./config.mjs";
+import { createDisabledHostedOutboundSender, createHostedOutboundDisabledError } from "./hosted-policy.mjs";
+import {
+  EgressConcurrencyLimiter,
+  HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES,
+  HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+  HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+  HOSTED_EGRESS_DEFAULT_TIMEOUT_MS,
+  HOSTED_EGRESS_MAX_BODY_BYTES,
+  HOSTED_EGRESS_MAX_TIMEOUT_MS,
+  assertStaticSafeHttpsUrl,
+  sendStrictPublicHttpsRequest,
+} from "./safe-https.mjs";
 
 const BLOCKED_METADATA_HOSTS = new Set([
   "169.254.169.254",
@@ -12,7 +25,67 @@ const BLOCKED_METADATA_HOSTS = new Set([
   "100.100.100.200",
 ]);
 
-export function validateWebhookUrl(rawUrl) {
+export const HOSTED_WEBHOOK_MAX_ATTEMPTS = 2;
+const HOSTED_WEBHOOK_DEFAULT_RETRY_DELAYS_MS = [200];
+const HOSTED_WEBHOOK_MAX_RETRY_DELAY_MS = 2000;
+
+const NON_RETRYABLE_EGRESS_ERROR_CODES = new Set([
+  "ssrf_blocked",
+  "ssrf_fake_ip_blocked",
+  "redirect_blocked",
+  "invalid_webhook_url",
+  "invalid_callback_url",
+  "invalid_check_url",
+  "invalid_proxy_config",
+  "response_body_too_large",
+  "egress_concurrency_limited",
+  "channel_disabled",
+  "hosted_outbound_disabled",
+  "CANCELLED_BY_CALLER",
+]);
+
+function sleepAbortable(ms, signal = null) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isTransientHttpStatus(status) {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+export function validateWebhookUrl(rawUrl, { hosted = false, urlLabel = "Webhook URL" } = {}) {
+  if (hosted) {
+    try {
+      const target = assertStaticSafeHttpsUrl(rawUrl, {
+        hosted: true,
+        urlLabel,
+        errorCode: "invalid_webhook_url",
+      });
+      return { ok: true, url: target.url };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err?.message || "Webhook URL 不符合托管公网 HTTPS 安全策略",
+        code: err?.code || "ssrf_blocked",
+      };
+    }
+  }
   const s = String(rawUrl || "").trim();
   if (!s) return { ok: false, error: "Webhook URL 不能为空" };
   let u;
@@ -48,13 +121,114 @@ export function signWebhookPayload(secret, bodyText) {
 }
 
 export class WebhookDispatcher {
-  constructor(store, { fetchFn = globalThis.fetch, hubUrlResolver = null, timeoutMs = 8000 } = {}) {
+  constructor(
+    store,
+    {
+      fetchFn = globalThis.fetch,
+      hubUrlResolver = null,
+      timeoutMs = 8000,
+      hosted = false,
+      outboundEnabled = undefined,
+      egress = null,
+      lookupFn = null,
+      requestFn = null,
+      httpSender = null,
+      maxAttempts = null,
+      maxResponseBytes = null,
+      maxConcurrent = null,
+      maxQueued = null,
+      retryDelaysMs = null,
+      disabled = false,
+    } = {}
+  ) {
     this.store = store;
     this.fetchFn = fetchFn;
     this.hubUrlResolver = hubUrlResolver;
-    this.timeoutMs = timeoutMs;
+    this.hosted = Boolean(hosted);
+
+    const egressCfg = egress && typeof egress === "object" ? egress : {};
+    this._outboundDisabled = Boolean(
+      this.hosted &&
+      (outboundEnabled === false || egressCfg.outboundEnabled === false)
+    );
+    this._lookupFn = this._outboundDisabled
+      ? null
+      : (typeof lookupFn === "function" ? lookupFn : (typeof egressCfg.lookupFn === "function" ? egressCfg.lookupFn : null));
+    this._requestFn = this._outboundDisabled
+      ? null
+      : (typeof requestFn === "function" ? requestFn : (typeof egressCfg.requestFn === "function" ? egressCfg.requestFn : null));
+    this._httpSender = this._outboundDisabled
+      ? createDisabledHostedOutboundSender("webhook")
+      : typeof httpSender === "function"
+        ? httpSender
+        : typeof egressCfg.httpSender === "function"
+          ? egressCfg.httpSender
+          : sendStrictPublicHttpsRequest;
+
+    const rawTimeout = Number(egressCfg.timeoutMs ?? timeoutMs ?? HOSTED_EGRESS_DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = this.hosted
+      ? Math.min(Math.max(Number.isFinite(rawTimeout) ? Math.trunc(rawTimeout) : HOSTED_EGRESS_DEFAULT_TIMEOUT_MS, 100), HOSTED_EGRESS_MAX_TIMEOUT_MS)
+      : (Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.trunc(rawTimeout) : 8000);
+
+    const rawMaxBody = Number(maxResponseBytes ?? egressCfg.maxResponseBytes ?? HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES);
+    this.maxResponseBytes = this.hosted
+      ? Math.min(Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES, 1), HOSTED_EGRESS_MAX_BODY_BYTES)
+      : Math.max(Number.isFinite(rawMaxBody) ? Math.trunc(rawMaxBody) : HOSTED_EGRESS_DEFAULT_MAX_BODY_BYTES, 1);
+
+    const rawAttempts = Number(maxAttempts ?? egressCfg.maxAttempts ?? HOSTED_WEBHOOK_MAX_ATTEMPTS);
+    this.maxAttempts = this.hosted
+      ? Math.min(Math.max(Number.isFinite(rawAttempts) ? Math.trunc(rawAttempts) : HOSTED_WEBHOOK_MAX_ATTEMPTS, 1), HOSTED_WEBHOOK_MAX_ATTEMPTS)
+      : 2;
+
+    const rawRetryDelays = retryDelaysMs ?? egressCfg.retryDelaysMs ?? HOSTED_WEBHOOK_DEFAULT_RETRY_DELAYS_MS;
+    this.retryDelaysMs = Array.isArray(rawRetryDelays)
+      ? rawRetryDelays.map((n) => Math.min(Math.max(0, Number(n) || 0), HOSTED_WEBHOOK_MAX_RETRY_DELAY_MS))
+      : [...HOSTED_WEBHOOK_DEFAULT_RETRY_DELAYS_MS];
+
+    this._limiter = this.hosted
+      ? egressCfg.limiter instanceof EgressConcurrencyLimiter
+        ? egressCfg.limiter
+        : new EgressConcurrencyLimiter({
+            maxConcurrent: maxConcurrent ?? egressCfg.maxConcurrent ?? HOSTED_EGRESS_DEFAULT_MAX_CONCURRENT,
+            maxQueued: maxQueued ?? egressCfg.maxQueued ?? HOSTED_EGRESS_DEFAULT_MAX_QUEUED,
+            hosted: true,
+          })
+      : null;
+
+    this._disabled = Boolean(disabled || egressCfg.disabled);
+    this._stopped = false;
+    this._stopController = new AbortController();
     this._dedupe = new Map();
     this._maxDedupe = 2000;
+  }
+
+  isEnabled() {
+    return !this._outboundDisabled && !this._disabled && !this._stopped;
+  }
+
+  _outboundDisabledResult(attempts = 0, startedAt = Date.now()) {
+    const err = createHostedOutboundDisabledError("webhook");
+    return {
+      ok: false,
+      skipped: true,
+      disabled: true,
+      status: 0,
+      attempts,
+      latency_ms: Math.max(0, Date.now() - startedAt),
+      code: err.code,
+      error: err.message,
+    };
+  }
+
+  setEnabled(enabled) {
+    this._disabled = !enabled;
+    return this.isEnabled();
+  }
+
+  stop() {
+    if (this._stopped) return;
+    this._stopped = true;
+    this._stopController.abort();
   }
 
   _remember(key) {
@@ -74,11 +248,117 @@ export class WebhookDispatcher {
     return "";
   }
 
+  async _sendStrictHosted(url, headers, bodyText, startedAt) {
+    if (this._outboundDisabled) {
+      return this._outboundDisabledResult(0, startedAt);
+    }
+    let lastResult = { ok: false, status: 0, latency_ms: 0, attempts: 0, error: "unknown_error" };
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      if (this._outboundDisabled) {
+        return this._outboundDisabledResult(attempt - 1, startedAt);
+      }
+      if (this._stopped || this._disabled) {
+        return {
+          ok: false,
+          skipped: true,
+          disabled: true,
+          status: 0,
+          attempts: attempt - 1,
+          latency_ms: Math.max(0, Date.now() - startedAt),
+          code: "channel_disabled",
+          error: "Webhook 出站已停用",
+        };
+      }
+      let retryable = false;
+      try {
+        const res = await this._httpSender({
+          url,
+          method: "POST",
+          headers,
+          body: bodyText,
+          timeoutMs: this.timeoutMs,
+          maxBodyBytes: this.maxResponseBytes,
+          signal: this._stopController.signal,
+          hosted: true,
+          outboundEnabled: !this._outboundDisabled,
+          env: {},
+          lookupFn: this._lookupFn,
+          requestFn: this._requestFn,
+          limiter: this._limiter,
+          urlLabel: "Webhook URL",
+          errorCode: "invalid_webhook_url",
+        });
+        const status = Number(res?.status || 0);
+        const latency_ms = Math.max(0, Date.now() - startedAt);
+        if (status >= 300 && status < 400) {
+          return {
+            ok: false,
+            status,
+            attempts: attempt,
+            latency_ms,
+            code: "redirect_blocked",
+            error: "安全策略拒绝 Webhook 重定向",
+          };
+        }
+        if (status >= 200 && status < 300) {
+          return { ok: true, status, attempts: attempt, latency_ms };
+        }
+        lastResult = {
+          ok: false,
+          status,
+          attempts: attempt,
+          latency_ms,
+          error: `HTTP ${status}`,
+        };
+        retryable = isTransientHttpStatus(status);
+      } catch (err) {
+        const code = String(err?.code || "");
+        const latency_ms = Math.max(0, Date.now() - startedAt);
+        const nonRetryable = Boolean(err?.cancelledByCaller) || NON_RETRYABLE_EGRESS_ERROR_CODES.has(code);
+        lastResult = {
+          ok: false,
+          status: 0,
+          attempts: attempt,
+          latency_ms,
+          ...(code ? { code } : {}),
+          error: err?.message || String(err),
+        };
+        retryable = !nonRetryable;
+      }
+
+      if (!retryable || attempt >= this.maxAttempts || this._stopped) break;
+      await sleepAbortable(this.retryDelaysMs[attempt - 1] ?? 200, this._stopController.signal);
+    }
+    return lastResult;
+  }
+
   async sendToAgent(agentId, payload) {
+    if (this._outboundDisabled) {
+      return this._outboundDisabledResult(0);
+    }
+    if (this._stopped || this._disabled) {
+      return {
+        ok: false,
+        skipped: true,
+        disabled: true,
+        status: 0,
+        attempts: 0,
+        code: "channel_disabled",
+        error: "Webhook 出站已停用",
+      };
+    }
     const cfg = this.store.getAgentWebhookSecret(agentId);
     if (!cfg || !cfg.url) return { ok: false, skipped: true, reason: "no_webhook" };
-    const valid = validateWebhookUrl(cfg.url);
-    if (!valid.ok) return { ok: false, error: valid.error };
+    const valid = validateWebhookUrl(cfg.url, { hosted: this.hosted });
+    if (!valid.ok) {
+      return {
+        ok: false,
+        status: 0,
+        attempts: 0,
+        ...(valid.code ? { code: valid.code } : {}),
+        error: valid.error,
+      };
+    }
 
     const bodyText = JSON.stringify(payload);
     const headers = {
@@ -101,6 +381,10 @@ export class WebhookDispatcher {
     }
 
     const startedAt = Date.now();
+    if (this.hosted) {
+      return this._sendStrictHosted(valid.url, headers, bodyText, startedAt);
+    }
+
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -132,6 +416,9 @@ export class WebhookDispatcher {
   }
 
   async testAgentWebhook(agentId) {
+    if (this._outboundDisabled) {
+      return this._outboundDisabledResult(0);
+    }
     const agent = this.store.getAgent(agentId);
     if (!agent) return { ok: false, error: "Agent 不存在" };
     return this.sendToAgent(agentId, {
@@ -144,7 +431,7 @@ export class WebhookDispatcher {
   }
 
   handleEvent(event) {
-    if (!event) return;
+    if (!event || this._stopped || this._disabled || this._outboundDisabled) return;
     const hasCustomSender = this.sendToAgent !== WebhookDispatcher.prototype.sendToAgent;
     if (
       event.runId &&

@@ -1,0 +1,71 @@
+# 仅排除托管云目录与秘密/运行时临时文件，保留根包历史已随包发布的自托管文件
+# （包含 bin/、src/、skills/、scripts/export-legacy-playbooks.mjs、docs/ 等既有发布内容）。
+# 注意：一旦存在 .npmignore，npm 不再回退读取 .gitignore，因此这里完整镜像所有敏感与运行时忽略项。
+
+# 托管云目录与托管运行数据（含独立依赖、部署模板、测试与临时数据，严禁打入根包）
+cloud/
+.cloud-data/
+.tombstones/
+.exports/
+
+# 依赖与编辑器杂项
+node_modules/
+*.log
+.DS_Store
+*.local.json
+__pycache__/
+
+# 运行时、配对目录、备份状态与凭据（无论位于根目录或任意自定义目录，绝不进发布包）
+.a2a-hub/
+.a2a-hub-hosted/
+.a2a-hub-*/
+.hub-node/
+app.env
+*.env
+.env
+.env.*
+config.json
+workers.json
+server.secret
+platform.secret
+hosted-local.secret
+hosted-policy.json
+*.secret
+agent.token
+*.token
+tombstones.jsonl
+backup-manifest.json
+*.enc
+sessions/
+daemon.lock
+cloud.lock
+hub.db
+hub.db-wal
+hub.db-shm
+hub_runtime.json
+*.db
+*.db-wal
+*.db-shm
+*.bak-*
+*_state.json
+approval_state.json
+present_state.json
+present_queue.jsonl
+present_queue.jsonl.lock
+stale_state.json
+schedule_state.json
+schedule_local_state.json
+schedules.json
+agent_tokens.json
+agent_webhooks.json
+agent_templates.json
+agent_inbox.jsonl
+retry_state.json
+approval_key.pem
+*.pem
+*.key
+t3-mcp-auth.json
+files/blobs/
+**/files/blobs/
+runs/
+references/

@@ -11,12 +11,14 @@ import {
   defaultTestPrompt,
   formatHomeProgressText,
   getTaskActionRequestId,
+  ONBOARDING_QUEUED_TIMEOUT_MS,
+  ONBOARDING_WORKING_TIMEOUT_MS,
 } from "../home-view-model.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { normalizeScheduleFilter } from "../schedule-filter.js";
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
-import { getUiModule, requestModalReset, setState, store } from "../state.js";
+import { getUiModule, isHostedDevicesEnabled, isHostedMode, requestModalReset, setState, store } from "../state.js";
 import {
   actorDisplayName,
   agentDisplayName,
@@ -36,12 +38,23 @@ import {
 } from "../utils.js";
 
 const ONBOARDING_SKIP_KEY = "ah_onboarding_skipped";
+const ONBOARDING_TEST_TASK_KEY = "ah_onboarding_test_task_id";
 
 const homeReplyPendingFiles = new Map(); // taskId -> File[]
 const homeReplyDrafts = new Map(); // taskId -> string
 const homeAuthNoteDrafts = new Map(); // taskId -> string
 const homeInFlightKeys = new Set(); // actionKey，跨重渲染防双击
-const homeOnboardingDraft = { targetId: "", prompt: "", touched: false };
+const homeOnboardingDraft = { targetId: "", prompt: "", touched: false, idempotencyKey: "", lastTestTaskId: "" };
+
+function ensureOnboardingIdempotencyKey(targetId, prompt) {
+  const sig = `${String(targetId || "").trim()}::${String(prompt || "").trim()}`;
+  if (homeOnboardingDraft._sig === sig && homeOnboardingDraft.idempotencyKey) {
+    return homeOnboardingDraft.idempotencyKey;
+  }
+  homeOnboardingDraft._sig = sig;
+  homeOnboardingDraft.idempotencyKey = `onboard_test_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return homeOnboardingDraft.idempotencyKey;
+}
 
 let extraPendingActions = [];
 let extraPendingConfirms = [];
@@ -61,6 +74,7 @@ let lastObservedSeq = null;
 let lastObservedCompletenessKey = "";
 let lastObservedPollConnected = null;
 let onboardingSending = false;
+let onboardingWaitTimer = null;
 let workflowActionsLoadPromise = null;
 let workflowActionsLoadFailed = false;
 let pendingWorkflowDeferredRefresh = false;
@@ -225,6 +239,55 @@ function writeOnboardingSkipped(val) {
   } catch {}
 }
 
+function readOnboardingTestTaskId() {
+  if (homeOnboardingDraft.lastTestTaskId) return homeOnboardingDraft.lastTestTaskId;
+  try {
+    const stored = String(globalThis.sessionStorage?.getItem(ONBOARDING_TEST_TASK_KEY) || "").trim();
+    if (stored) {
+      homeOnboardingDraft.lastTestTaskId = stored;
+      return stored;
+    }
+  } catch {}
+  return "";
+}
+
+function writeOnboardingTestTaskId(taskId) {
+  const clean = String(taskId || "").trim();
+  homeOnboardingDraft.lastTestTaskId = clean;
+  try {
+    if (clean) globalThis.sessionStorage?.setItem(ONBOARDING_TEST_TASK_KEY, clean);
+    else globalThis.sessionStorage?.removeItem(ONBOARDING_TEST_TASK_KEY);
+  } catch {}
+}
+
+function clearOnboardingWaitTimer() {
+  if (onboardingWaitTimer) {
+    clearTimeout(onboardingWaitTimer);
+    onboardingWaitTimer = null;
+  }
+}
+
+function scheduleOnboardingWaitTimer(container, refreshFn, onboarding, renderGen) {
+  clearOnboardingWaitTimer();
+  if (!onboarding || onboarding.phase !== "waiting_result" || onboarding.waitingTimedOut) return;
+  const setTimer = globalThis.window?.setTimeout;
+  if (typeof setTimer !== "function") return;
+  const thresholdMs =
+    onboarding.waitingTaskState === "submitted"
+      ? ONBOARDING_QUEUED_TIMEOUT_MS
+      : onboarding.waitingTaskState === "working"
+        ? ONBOARDING_WORKING_TIMEOUT_MS
+        : 0;
+  if (!thresholdMs) return;
+  const delayMs = Math.max(1000, thresholdMs - Number(onboarding.waitingTaskAgeMs || 0) + 200);
+  onboardingWaitTimer = setTimer(() => {
+    onboardingWaitTimer = null;
+    if (renderGen !== homeRenderGen || store.activeTab !== "home" || !store.state || !container) return;
+    renderHomeView(container, refreshFn);
+  }, delayMs);
+  onboardingWaitTimer?.unref?.();
+}
+
 export function resetHomePagingCache(comp = null) {
   extraPendingActions = [];
   extraPendingConfirms = [];
@@ -252,6 +315,10 @@ export function clearHomeTransientState() {
   homeOnboardingDraft.targetId = "";
   homeOnboardingDraft.prompt = "";
   homeOnboardingDraft.touched = false;
+  homeOnboardingDraft.idempotencyKey = "";
+  homeOnboardingDraft._sig = "";
+  writeOnboardingTestTaskId("");
+  clearOnboardingWaitTimer();
   resetHomePagingCache();
   lastHomeScrollY = 0;
   onboardingSending = false;
@@ -392,6 +459,8 @@ async function loadMorePending(refreshFn) {
     hasSyncedOnce: store.hasSyncedOnce !== false,
     lastSyncedAt: store.lastSyncedAt || 0,
     onboardingSkipped: readOnboardingSkipped(),
+    onboardingTestTaskId: readOnboardingTestTaskId(),
+    devicesEnabled: isHostedDevicesEnabled(),
     extraPendingActions,
     extraPendingConfirms,
     extraFailedTasks,
@@ -551,7 +620,7 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
   const disconnected = !pollConnected;
   getUiModule("workflow-actions")?.updateWorkflowActionDisabledState?.(container, { prefix: "wf", pollConnected });
   container.querySelectorAll(
-    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
+    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-cancel-and-retry], [data-home-cancel-thread]"
   ).forEach((btn) => {
     const tid =
       btn.getAttribute("data-decide-approve") ||
@@ -560,6 +629,7 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
       btn.getAttribute("data-retry-task") ||
       btn.getAttribute("data-resolve-task") ||
       btn.getAttribute("data-cancel-task") ||
+      btn.getAttribute("data-cancel-and-retry") ||
       btn.closest?.("[data-reply-form]")?.getAttribute?.("data-reply-form") ||
       "";
     const homeCid = btn.getAttribute("data-home-cancel-thread") || "";
@@ -592,6 +662,8 @@ export function updateHomeSyncBanner(container) {
     hasSyncedOnce: store.hasSyncedOnce !== false,
     lastSyncedAt: store.lastSyncedAt || 0,
     onboardingSkipped: readOnboardingSkipped(),
+    onboardingTestTaskId: readOnboardingTestTaskId(),
+    devicesEnabled: isHostedDevicesEnabled(),
     extraPendingActions,
     extraPendingConfirms,
     extraFailedTasks,
@@ -639,20 +711,75 @@ function renderHeadline(headline, syncStatus) {
 
 function renderOnboardingSection(onboarding, agentMap) {
   if (!onboarding.show) return "";
+  const hosted = isHostedMode();
+  const devicesAllowed = isHostedDevicesEnabled();
   const skipBtn = onboarding.canSkip
     ? `<button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-skip">${tr("跳过引导", "Skip guide")}</button>`
     : "";
 
   if (onboarding.phase === "connect_first") {
-    return `
-      <section class="hm-onboarding" id="home-onboarding" data-onboarding="fresh" data-onboarding-phase="connect_first">
+    const controllerOnlyNote = onboarding.controllerOnly
+      ? hosted
+        ? devicesAllowed
+          ? tr(
+              "已检测到外部控制端接入，但还没有可接单的执行助手。请先连接 Muse、一位 MCP 助手或一台电脑，再发送测试任务。",
+              "An external controller is connected, but no executable agent is added yet. Connect Muse, an MCP agent, or a computer first before sending a test task."
+            )
+          : tr(
+              "已检测到外部控制端接入，但还没有可接单的执行助手。请先连接 Muse 或一位 MCP 助手，再发送测试任务。",
+              "An external controller is connected, but no executable agent is added yet. Connect Muse or an MCP agent first before sending a test task."
+            )
+        : tr(
+            "已检测到外部控制端接入，但还没有可接单的执行助手。请先接入一位执行助手或挂载本机电脑，再发送测试任务。",
+            "An external controller is connected, but no executable agent is added yet. Connect an agent or link a computer first before sending a test task."
+          )
+      : "";
+    if (hosted) {
+      return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="fresh" data-onboarding-phase="connect_first"${onboarding.controllerOnly ? ' data-controller-only="1"' : ""}>
         <div class="hm-onboarding-head">
-          <h2 class="hm-onboarding-title">${tr("下一步：接入第一个助手或电脑", "Next step: Connect your first agent or device")}</h2>
+          <h2 class="hm-onboarding-title">${
+            onboarding.controllerOnly
+              ? tr("下一步：添加一位可执行的助手", "Next step: Add an executable agent")
+              : tr("下一步：连接 Muse 或其他助手", "Next step: Connect Muse or another agent")
+          }</h2>
           <button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-skip">${tr("跳过引导", "Skip guide")}</button>
         </div>
-        <p class="hm-onboarding-desc">${tr("连接一个云端助手或挂载本机电脑后，就可以发出一条无副作用的测试任务确认链路畅通。", "Connect a cloud agent or link this computer, then send a safe test task to verify everything works.")}</p>
+        <p class="hm-onboarding-desc">${escapeHtml(
+          controllerOnlyNote ||
+            tr(
+              "先接通你的 Muse（免长期口令配对）或任意支持 OAuth 2.1 的 MCP 助手，再手动发出一条测试任务确认链路畅通。",
+              "Connect your Muse VM (via secret-free pairing) or any OAuth 2.1 MCP assistant first, then click to send a test task and verify end-to-end delivery."
+            )
+        )}</p>
+        <div class="hm-onboarding-actions" style="flex-wrap:wrap">
+          <button type="button" class="btn btn-primary" id="home-onboarding-add-muse">${uiIcon("plus", 14)} ${tr("连接 Muse", "Connect Muse")}</button>
+          <button type="button" class="btn btn-secondary" id="home-onboarding-add-mcp">${uiIcon("link", 14)} ${tr("连接其他助手", "Connect other agents")}</button>
+          ${devicesAllowed ? `<button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-add-device">${tr("连接电脑", "Connect a computer")}</button>` : ""}
+        </div>
+      </section>
+    `;
+    }
+    return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="fresh" data-onboarding-phase="connect_first"${onboarding.controllerOnly ? ' data-controller-only="1"' : ""}>
+        <div class="hm-onboarding-head">
+          <h2 class="hm-onboarding-title">${
+            onboarding.controllerOnly
+              ? tr("下一步：添加一位可执行的助手", "Next step: Add an executable agent")
+              : tr("下一步：接入第一个助手或电脑", "Next step: Connect your first agent or device")
+          }</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-skip">${tr("跳过引导", "Skip guide")}</button>
+        </div>
+        <p class="hm-onboarding-desc">${escapeHtml(
+          controllerOnlyNote ||
+            tr("连接一个云端助手或挂载本机电脑后，就可以发出一条无副作用的测试任务确认链路畅通。", "Connect a cloud agent or link this computer, then send a safe test task to verify everything works.")
+        )}</p>
         <div class="hm-onboarding-actions">
-          <button type="button" class="btn btn-primary" id="home-onboarding-add">${uiIcon("plus", 14)} ${tr("接入第一个助手或电脑", "Connect your first agent or device")}</button>
+          <button type="button" class="btn btn-primary" id="home-onboarding-add">${uiIcon("plus", 14)} ${
+            onboarding.controllerOnly
+              ? tr("添加执行助手或电脑", "Add an agent or device")
+              : tr("接入第一个助手或电脑", "Connect your first agent or device")
+          }</button>
         </div>
       </section>
     `;
@@ -687,15 +814,71 @@ function renderOnboardingSection(onboarding, agentMap) {
   }
 
   if (onboarding.phase === "waiting_result") {
+    const taskState = onboarding.waitingTaskState || "submitted";
+    const isClaimed = taskState !== "submitted";
+    const waitDesc =
+      taskState === "auth-required"
+        ? tr(
+            "助手已领取测试任务，正在等待你在下方「待你处理」中审批放行。",
+            "The agent has claimed the test task and is waiting for your approval in Needs Your Attention below."
+          )
+        : taskState === "input-required"
+          ? tr(
+              "助手已领取测试任务并向你提问，请在下方「待你处理」中补充回复。",
+              "The agent has claimed the test task and asked a question — reply in Needs Your Attention below."
+            )
+          : isClaimed
+            ? tr(
+                "助手已领取测试任务，正在处理中；收到非空终态回执后引导会自动结束。",
+                "The agent has claimed the test task and is working on it. This guide completes once a substantive receipt arrives."
+              )
+            : tr(
+                "任务已入队，正在等待助手实际领取（仅保持在线保活但未领取时不会算完成）。",
+                "The test task is queued and waiting to be claimed by the agent (online keepalive alone never counts as completion)."
+              );
+    const diagHtml = onboarding.waitingTimedOut
+      ? `<div class="card" style="padding:10px 12px;margin:8px 0;background:var(--bg);font-size:12px" data-onboarding-timeout-diag="1">
+          <div style="font-weight:600;margin-bottom:4px">${
+            isClaimed
+              ? tr("等待终态回执时间较长", "Taking longer than expected for a final receipt")
+              : tr("等待领取超时 — 排查建议", "Timed out waiting for claim — troubleshooting")
+          }</div>
+          <div class="muted">${
+            isClaimed
+              ? tr(
+                  "对方已领取任务但尚未回报终态。你可以点「查看进展」查看详情，或取消当前测试后重试。",
+                  "The agent claimed the task but has not submitted a final receipt yet. Open View progress for details, or cancel and retry."
+                )
+              : tr(
+                  "助手可能只保持了在线心跳，尚未配置收件箱取单（如 Muse 的 runtime hook / ah inbox --pop，或 MCP 客户端的实时事件/定时巡检）。检查配置后可取消并重发。",
+                  "The agent may only be keeping a heartbeat alive without polling/claiming inbox tasks (e.g. Muse runtime hook / `ah inbox --pop`, or MCP Events / scheduled poll). Check its setup, then cancel and retry."
+                )
+          }</div>
+        </div>`
+      : "";
     return `
-      <section class="hm-onboarding" id="home-onboarding" data-onboarding="waiting" data-onboarding-phase="waiting_result">
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="waiting" data-onboarding-phase="waiting_result" data-waiting-state="${escapeHtml(taskState)}">
         <div class="hm-onboarding-head">
-          <h2 class="hm-onboarding-title">${tr("正在等待第一条有效回执", "Waiting for your first receipt")}</h2>
+          <h2 class="hm-onboarding-title">${
+            isClaimed
+              ? tr("助手已领取，等待第一条有效回执", "Claimed by agent — waiting for final receipt")
+              : tr("测试任务已排队，等待助手领取", "Test task queued — waiting for agent to claim")
+          }</h2>
           ${skipBtn}
         </div>
-        <p class="hm-onboarding-desc">${tr("任务已经发出，收到有效结果后引导会自动结束。", "The test task has been sent. This guide will dismiss automatically once a receipt arrives.")}</p>
-        <div class="hm-onboarding-actions">
+        <div class="add-step-strip" data-onboarding-stage-strip style="margin-bottom:8px">
+          <span class="add-step-item is-done" data-stage="connected">1. ${onboarding.waitingAgentOnline ? tr("已连接", "Connected") : tr("已登记", "Registered")}</span>
+          <span class="add-step-sep">→</span>
+          <span class="add-step-item ${isClaimed ? "is-done" : "is-current"}" data-stage="claimed">2. ${isClaimed ? tr("已领取", "Claimed") : tr("待领取", "Awaiting claim")}</span>
+          <span class="add-step-sep">→</span>
+          <span class="add-step-item ${isClaimed ? "is-current" : ""}" data-stage="terminal">3. ${tr("终态回执", "Final receipt")}</span>
+        </div>
+        <p class="hm-onboarding-desc">${escapeHtml(waitDesc)}</p>
+        ${diagHtml}
+        <div class="hm-onboarding-actions" style="flex-wrap:wrap">
           ${onboarding.waitingContextId ? `<button type="button" class="btn btn-primary" data-view-thread="${escapeHtml(onboarding.waitingContextId)}">${tr("查看进展", "View progress")} ${uiIcon("arrow-right", 13)}</button>` : ""}
+          ${onboarding.waitingAgentId && onboarding.waitingTimedOut ? `<button type="button" class="btn btn-secondary btn-sm" data-focus-agent="${escapeHtml(onboarding.waitingAgentId)}">${tr("检查助手状态", "Inspect agent")}</button>` : ""}
+          ${onboarding.waitingTaskId && onboarding.waitingTimedOut ? `<button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-retry-waiting" data-cancel-and-retry="${escapeHtml(onboarding.waitingTaskId)}">${tr("取消并重试", "Cancel & retry")}</button>` : ""}
         </div>
       </section>
     `;
@@ -781,7 +964,11 @@ function renderOnboardingSection(onboarding, agentMap) {
       : "";
   const emptyPrevNote = onboarding.hadEmptyLastAttempt
     ? tr("上一条任务未返回有效结果，可以调整内容后再试一次，或跳过引导。", "The previous task returned no substantive output. Adjust the prompt and try again, or skip this guide.")
-    : "";
+    : onboarding.lastAttemptOutcome === "failed"
+      ? (isEn()
+          ? `The previous test failed${onboarding.lastAttemptError ? ` (${onboarding.lastAttemptError})` : ""}. Check the agent and retry.`
+          : `上一条测试失败${onboarding.lastAttemptError ? `（${onboarding.lastAttemptError}）` : ""}，检查助手后可重新发送。`)
+      : "";
   const promptValue = homeOnboardingDraft.touched ? homeOnboardingDraft.prompt : defaultTestPrompt();
 
   return `
@@ -790,7 +977,7 @@ function renderOnboardingSection(onboarding, agentMap) {
         <h2 class="hm-onboarding-title">${tr("下一步：发送一条测试任务验证连通", "Next step: Send a test task to verify connection")}</h2>
         ${skipBtn}
       </div>
-      <p class="hm-onboarding-desc">${tr("这是一条无外部副作用的简单文本请求，确认后才会发出。", "This is a harmless plain-text check and won't be sent until you confirm.")}${emptyPrevNote ? ` ${escapeHtml(emptyPrevNote)}` : ""}${offlineLeaderNote ? ` ${escapeHtml(offlineLeaderNote)}` : ""}</p>
+      <p class="hm-onboarding-desc">${tr("这是一条无外部副作用的简单文本请求，确认后才会发出；执行会使用你所连接助手自身的模型额度。", "This is a harmless plain-text check that only sends when you click Send; execution uses your connected agent's own model quota.")}${emptyPrevNote ? ` ${escapeHtml(emptyPrevNote)}` : ""}${offlineLeaderNote ? ` ${escapeHtml(offlineLeaderNote)}` : ""}</p>
       <form class="hm-onboarding-form" id="home-onboarding-form">
         <div class="hm-onboarding-field">
           <label for="home-onboarding-target">${tr("发送给", "Send to")}</label>
@@ -1359,12 +1546,17 @@ export function renderHomeView(container, refreshFn) {
     hasSyncedOnce: store.hasSyncedOnce !== false,
     lastSyncedAt: store.lastSyncedAt || 0,
     onboardingSkipped: readOnboardingSkipped(),
+    onboardingTestTaskId: readOnboardingTestTaskId(),
+    devicesEnabled: isHostedDevicesEnabled(),
     extraPendingActions,
     extraPendingConfirms,
     extraFailedTasks,
     agentMap,
     controllerMap,
   });
+  if ((vm.onboarding.phase === "suggestions" || vm.onboarding.phase === "done") && homeOnboardingDraft.lastTestTaskId) {
+    writeOnboardingTestTaskId("");
+  }
 
   homeRenderGen += 1;
   const renderGen = homeRenderGen;
@@ -1384,6 +1576,7 @@ export function renderHomeView(container, refreshFn) {
 
   restoreDraftsAndFocus(container, snap, { pollConnected: store.pollConnected });
   bindHomeEvents(container, refreshFn, vm);
+  scheduleOnboardingWaitTimer(container, refreshFn, vm.onboarding, renderGen);
   if (needsWorkflowActionsLoad) {
     ensureWorkflowActionsLoaded(container, refreshFn, renderGen);
   }
@@ -1503,12 +1696,49 @@ function bindHomeEvents(container, refreshFn, vm) {
   // 引导交互
   container.querySelector("#home-onboarding-skip")?.addEventListener("click", () => {
     writeOnboardingSkipped(true);
+    writeOnboardingTestTaskId("");
+    clearOnboardingWaitTimer();
     setState({});
   });
   container.querySelector("#home-onboarding-add")?.addEventListener("click", () => {
     saveHomeScrollPosition();
+    const defaultTab = isHostedMode() ? "muse" : "agent";
+    requestModalReset("add-modal", [defaultTab]);
+    setState({ showAddModal: defaultTab, showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-add-muse")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
+    requestModalReset("add-modal", ["muse"]);
+    setState({ showAddModal: "muse", showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-add-mcp")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
     requestModalReset("add-modal", ["agent"]);
     setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-add-device")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
+    requestModalReset("add-modal", ["device"]);
+    setState({ showAddModal: "device", showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-retry-waiting")?.addEventListener("click", async (e) => {
+    const taskId = e.currentTarget?.getAttribute?.("data-cancel-and-retry") || "";
+    if (!taskId || taskId !== readOnboardingTestTaskId() || taskId !== vm.onboarding.waitingTaskId || !vm.onboarding.waitingTimedOut) return;
+    void runHomeLockedTaskAction(container, `cancel:${taskId}`, async () => {
+      if (taskId !== readOnboardingTestTaskId()) return;
+      const latest = (await api.getTask(taskId))?.task;
+      if (taskId !== readOnboardingTestTaskId() || !latest || !["submitted", "working"].includes(latest.state)) {
+        await refreshFn?.();
+        return;
+      }
+      await api.cancelTask(taskId, tr("首页测试等待超时后重试", "Canceled timed-out onboarding test to retry"));
+      homeOnboardingDraft.idempotencyKey = "";
+      homeOnboardingDraft._sig = "";
+      writeOnboardingTestTaskId("");
+      clearOnboardingWaitTimer();
+      showToast(tr("已取消超时测试任务，请重新发送", "Timed-out test canceled — ready to retry"));
+      await refreshFn?.();
+    }, refreshFn);
   });
   container.querySelector("#home-onboarding-connect")?.addEventListener("click", () => {
     saveHomeScrollPosition();
@@ -1591,23 +1821,52 @@ function bindHomeEvents(container, refreshFn, vm) {
       sendBtn.disabled = true;
       sendBtn.textContent = tr("发送中...", "Sending...");
     }
+    let dispatched = false;
     try {
-      await api.dispatchTask({
+      const idempotencyKey = ensureOnboardingIdempotencyKey(targetId, prompt);
+      const res = await api.dispatchTask({
         to: targetId,
         title: tr("连接测试", "Connection test"),
         input_text: prompt,
+        idempotency_key: idempotencyKey,
       });
+      const dispatchedTask = res?.tasks?.[0] || res?.task || null;
+      const dispatchedId = String(dispatchedTask?.id || "").trim();
+      dispatched = true;
+      writeOnboardingTestTaskId(dispatchedId);
       homeOnboardingDraft.prompt = "";
       homeOnboardingDraft.touched = false;
-      showToast(tr("已发出测试任务，等待首条回执", "Test task sent — waiting for the first receipt"));
-      await refreshFn?.();
+      homeOnboardingDraft.idempotencyKey = "";
+      homeOnboardingDraft._sig = "";
+      if (dispatchedTask?.id && store.state) {
+        const prevTasks = Array.isArray(store.state.tasks) ? store.state.tasks : [];
+        const prevActive = Array.isArray(store.state.active_tasks) ? store.state.active_tasks : [];
+        const nextTasks = prevTasks.some((t) => t?.id === dispatchedTask.id) ? prevTasks : [dispatchedTask, ...prevTasks];
+        const nextActive = prevActive.some((t) => t?.id === dispatchedTask.id) ? prevActive : [dispatchedTask, ...prevActive];
+        setState({
+          state: {
+            ...store.state,
+            tasks: nextTasks,
+            ...(Array.isArray(store.state.active_tasks) ? { active_tasks: nextActive } : {}),
+          },
+        });
+      }
+      showToast(tr("已发出测试任务，等待助手领取与回执", "Test task sent — waiting for claim and receipt"));
     } catch (err) {
       showToast(err?.message || tr("发送测试任务失败", "Failed to send test task"), true);
     } finally {
       onboardingSending = false;
-      if (sendBtn) {
-        sendBtn.disabled = !store.pollConnected;
-        sendBtn.textContent = tr("发送测试任务", "Send test task");
+      const liveSendBtn = container.querySelector?.("#home-onboarding-send");
+      if (liveSendBtn) {
+        liveSendBtn.disabled = !store.pollConnected;
+        liveSendBtn.textContent = tr("发送测试任务", "Send test task");
+      }
+    }
+    if (dispatched && typeof refreshFn === "function") {
+      try {
+        await refreshFn();
+      } catch {
+        showToast(tr("测试任务已发出，刷新状态稍有延迟", "Test task sent; state refresh was delayed"));
       }
     }
   });

@@ -220,9 +220,10 @@ function localizeWorkerPresets(presets, locale) {
 }
 
 export async function handleDeviceRoutes(ctx) {
-  const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId, getHubUrl } = ctx;
+  const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId, getHubUrl, hosted = false } = ctx;
   // 仅从 app.env 动态叠加白名单目录键（CODEX_HOME / T3CODE_HOME），显式进程/注入环境优先，绝不把其余 app.env 密钥传入探测或执行子进程。
-  const cliEnv = resolveEffectiveCliEnv(configDir, ctx.processEnv || ctx.env || process.env);
+  // 托管模式下严禁触碰宿主机环境变量或路径探测。
+  const cliEnv = hosted ? {} : resolveEffectiveCliEnv(configDir, ctx.processEnv || ctx.env || process.env);
   let m;
   if (method === "GET" && pathname === "/api/v1/devices") {
     if (!requireOwner(res, actor)) return true;
@@ -237,6 +238,9 @@ export async function handleDeviceRoutes(ctx) {
 
   if (method === "POST" && pathname === "/api/v1/devices") {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式下不支持直接签发设备长期令牌，请通过配对流程接入", "hosted_pairing_required");
+    }
     const body = await readJsonBody(req);
     const name = String(body.name || body.id || "").trim();
     if (!name) return sendError(res, 400, "请填写设备名称 name", "missing_name");
@@ -316,6 +320,9 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/rotate-token$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式下不支持轮换设备长期令牌，请撤销后重新配对", "hosted_token_rotation_disabled");
+    }
     const rotated = store.rotateDeviceToken(m[1]);
     if (!rotated) return sendError(res, 404, "设备不存在", "not_found");
     const join_commands = buildDeviceJoinCommands({
@@ -328,6 +335,9 @@ export async function handleDeviceRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/worker-presets") {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用宿主机工具预设扫描", "hosted_feature_disabled");
+    }
     const reqLocale = resolveRequestLocale(req, { url, env: ctx.env, configDir, processEnv: ctx.processEnv });
     const forceRefresh = url.searchParams.get("refresh") === "1";
     const cacheKey = `${configDir || ""}\0${cliEnv.PATH || process.env.PATH || ""}\0${cliEnv.HOME || os.homedir()}\0${cliEnv.CODEX_HOME || ""}\0${cliEnv.T3CODE_HOME || ""}`;
@@ -345,6 +355,9 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/scan$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用本机执行器扫描", "hosted_feature_disabled");
+    }
     const devId = m[1];
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
@@ -395,13 +408,16 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/refresh-capabilities$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用 CLI 能力刷新入口", "hosted_feature_disabled");
+    }
     const devId = m[1];
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
 
     const body = await readJsonBody(req);
     const workerKey = String(body.worker_key || body.workerKey || "").trim();
-    if (hubDeviceId && devId === hubDeviceId) {
+    if (!hosted && hubDeviceId && devId === hubDeviceId) {
       const workers = loadWorkersJson(configDir);
       if (workerKey && !workers.some((w) => w && w.key === workerKey)) {
         return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
@@ -451,6 +467,9 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/workspace-root$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用远程工作区根目录设置", "hosted_feature_disabled");
+    }
     const [, devId, workerKey] = m;
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
@@ -492,10 +511,13 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/probe-models$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用本机模型探测入口", "hosted_feature_disabled");
+    }
     const [, devId, workerKey] = m;
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
-    if (!hubDeviceId || devId !== hubDeviceId) {
+    if (hosted || !hubDeviceId || devId !== hubDeviceId) {
       // 远端设备通过长轮询信令队列下发刷新，零新连接唤醒远端节点
       broker.requestDeviceRefresh(devId, { workerKey });
       const seq = store.nextSeq();
@@ -562,6 +584,9 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用通过中台直接添加本机或命令行执行器", "hosted_feature_disabled");
+    }
     const devId = m[1];
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
@@ -796,7 +821,7 @@ export async function handleDeviceRoutes(ctx) {
     }
     const body = await readJsonBody(req);
     // 安全边界：本机 Hub 设备始终只信磁盘 workers.json（即使文件尚不存在也同步为空，绝不回退信任请求体）
-    const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId);
+    const isLocalHubDevice = Boolean(!hosted && hubDeviceId && devId === hubDeviceId);
     const workers = resolveDeviceSyncWorkers({
       isLocalHubDevice,
       incomingWorkers: body.workers,
@@ -828,6 +853,9 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/settings$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用远程设备设置", "hosted_feature_disabled");
+    }
     const devId = m[1];
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
@@ -953,6 +981,9 @@ export async function handleDeviceRoutes(ctx) {
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/imessage-test$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用 iMessage 提醒通道", "hosted_feature_disabled");
+    }
     const devId = m[1];
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
@@ -1071,6 +1102,7 @@ export async function handleDeviceRoutes(ctx) {
           : undefined;
 
     const ac = new AbortController();
+    const unregPoll = typeof ctx.registerLongPoll === "function" ? ctx.registerLongPoll(ac) : () => {};
     const onAbort = () => ac.abort();
     req.once("close", onAbort);
     let pollRes;
@@ -1088,10 +1120,23 @@ export async function handleDeviceRoutes(ctx) {
         signal: ac.signal,
       });
     } finally {
+      unregPoll();
       req.off("close", onAbort);
     }
     if (pollRes.status === "not_found") return sendError(res, 404, "设备不存在", "not_found");
-    if (pollRes.status === "aborted" || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
+    if (pollRes.status === "aborted" || ac.signal.aborted) {
+      if (!res.destroyed && !res.writableEnded) {
+        if (req.destroyed || req.aborted) return true;
+        return sendJson(
+          res,
+          503,
+          { ok: false, error: "runtime_draining", message: "租户运行时正在排空，请稍后重试" },
+          { "Retry-After": "1" }
+        );
+      }
+      return true;
+    }
+    if (res.destroyed || res.writableEnded) return true;
     return sendJson(res, 200, pollRes.payload);
   }
   return false;

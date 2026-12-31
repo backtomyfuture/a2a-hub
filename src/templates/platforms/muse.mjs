@@ -17,9 +17,16 @@ export const meta = {
 
 // Muse 模板：临时云 VM（家目录持久，/etc、/tmp 换机清空，无可用 systemd，出站走环境代理）。
 // 高保活靠 ah service --ensure 幂等收敛 + Muse 原生 runtime hook 每 5 秒自愈触发。
-export function buildPrompt({ baseUrl, agent, token, intro, transport }) {
+// 托管模式下采用无长期口令配对（ah join <url> --pair --agent --node <id> --agent-role <role>）。
+export function buildPrompt({ baseUrl, agent, token, intro, transport, pair = false }) {
   if (transport !== "longpoll") return null;
-  const { home, step2Lines, ensureLines, leaderLines } = buildAhCliSetupParts({ baseUrl, agent, token });
+  const isPairMode = Boolean(pair || agent?.hosted === true || agent?.metadata?.hosted === true || token === "__PAIR__");
+  const { home, step2Lines, ensureLines, leaderLines } = buildAhCliSetupParts({
+    baseUrl,
+    agent,
+    token: isPairMode ? "" : token,
+    pair: isPairMode,
+  });
 
   return [
     intro,
@@ -37,4 +44,18 @@ export function buildPrompt({ baseUrl, agent, token, intro, transport }) {
     "- 需要机主批准的动作一律走 auth 后停下，绝不代批。",
     `- 附件收发：ah task create / task reply / inbox done 均支持 --attach <文件路径> 自动上传并授权；收到附件可用 ah file download --config ${home} <file_id> --out <路径> 读取。`,
   ].join("\n");
+}
+
+export function buildPairPrompt({ baseUrl, agent }) {
+  const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+  const ag = {
+    id: agent?.id || "muse",
+    name: agent?.name || "Muse",
+    role: agent?.role === "worker" ? "worker" : "leader",
+    platform: "muse",
+    transport: "longpoll",
+    hosted: true,
+  };
+  const intro = meta.intro.replace(/\{\{\s*node\s*\}\}/g, ag.id);
+  return buildPrompt({ baseUrl: cleanBase, agent: ag, token: "", intro, transport: "longpoll", pair: true });
 }

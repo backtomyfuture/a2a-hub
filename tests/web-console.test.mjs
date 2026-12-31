@@ -1777,7 +1777,18 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
   assert.ok(homeEl.innerHTML.includes("MacBook Air · Grok CLI"));
 });
 
-test("Web Console: 首次接入只给下一步，完成有效交付后结束引导", async () => {
+test("Web Console: 首次接入只给下一步，完成有效交付后结束引导", async (t) => {
+  const oldSessionStorage = globalThis.sessionStorage;
+  let trackedTaskId = "";
+  globalThis.sessionStorage = {
+    getItem: (key) => key === "ah_onboarding_test_task_id" ? trackedTaskId : null,
+    setItem: (key, value) => { if (key === "ah_onboarding_test_task_id") trackedTaskId = String(value); },
+    removeItem: (key) => { if (key === "ah_onboarding_test_task_id") trackedTaskId = ""; },
+  };
+  t.after(() => {
+    if (oldSessionStorage === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = oldSessionStorage;
+  });
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const el = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
@@ -1842,6 +1853,7 @@ test("Web Console: 首次接入只给下一步，完成有效交付后结束引�
       playbooks: [],
     },
   });
+  trackedTaskId = "tsk_first";
   renderHomeView(el, async () => {});
   assert.ok(el.innerHTML.includes('data-onboarding="suggestions"'), "首次测试刚成功后在原引导区展示建议");
   assert.ok(el.innerHTML.includes("先调研再总结"), "只有 1 位可用助手时展示单助手示例");
@@ -1898,7 +1910,13 @@ test("Web Console: 首次接入只给下一步，完成有效交付后结束引�
 });
 
 
-test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证钩子与分层", async () => {
+test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证钩子与分层", async (t) => {
+  const oldSessionStorage = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem: (key) => key === "ah_onboarding_test_task_id" ? "tsk_attach" : null };
+  t.after(() => {
+    if (oldSessionStorage === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = oldSessionStorage;
+  });
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const { renderAgentsView } = await import("../src/web/views/agents.js");
@@ -5721,6 +5739,7 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
         ],
       },
     });
+    globalThis.sessionStorage = { getItem: (key) => key === "ah_onboarding_test_task_id" ? "t1" : null };
     renderHomeView(hEl, async () => {});
     assert.ok(hEl.innerHTML.includes("分别调研后汇总"));
     assert.ok(hEl.innerHTML.includes("写完后请另一位助手校对"));

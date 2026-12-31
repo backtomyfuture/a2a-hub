@@ -6,12 +6,21 @@ __pycache__/
 
 # 运行时与凭据（只存本机，绝不进仓库）
 .a2a-hub/
+.a2a-hub-hosted/
+.a2a-hub-*/
 .hub-node/
+.cloud-data/
+.tombstones/
+.exports/
 app.env
+*.env
+.env
+.env.*
 config.json
 workers.json
 sessions/
 daemon.lock
+cloud.lock
 hub.db
 hub.db-wal
 hub.db-shm
@@ -19,6 +28,7 @@ hub_runtime.json
 *.db
 *.db-wal
 *.db-shm
+*_state.json
 approval_state.json
 present_state.json
 present_queue.jsonl
@@ -27,9 +37,36 @@ stale_state.json
 schedule_state.json
 schedule_local_state.json
 schedules.json
+agent_tokens.json
+agent_webhooks.json
 agent_templates.json
+agent_inbox.jsonl
 retry_state.json
 approval_key.pem
+*.pem
+*.key
 t3-mcp-auth.json
+server.secret
+platform.secret
+hosted-local.secret
+hosted-policy.json
+*.secret
+agent.token
+*.token
+tombstones.jsonl
+backup-manifest.json
+*.enc
+files/blobs/
+**/files/blobs/
 runs/
 references/
+
+# 托管云运行时、凭据与本地临时数据（仅保留 *.example 脱敏模板）
+cloud/node_modules/
+cloud/.env
+cloud/.env.*
+cloud/data/
+cloud/backups/
+cloud/deploy/*.env
+!cloud/deploy/*.env.example
+*.bak-*

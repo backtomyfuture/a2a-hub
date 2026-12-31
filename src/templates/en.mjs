@@ -185,7 +185,7 @@ const EN_MCP_LEADER_LINES = [
   '- **Files**: Upload files <= 512 KB via `a2a_upload_file` and read via `a2a_read_file`. For larger files (up to 50 MB), split/compress or upload via `POST /api/v1/files` or the Web Console.',
 ];
 
-export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template }) {
+export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template, outboundEnabled = true }) {
   const tpl = localizeTemplateMeta(template || {}, "en");
   const platformId = tpl.id || agent?.platform || "generic";
   const isLeader = agent?.role === "leader";
@@ -249,13 +249,17 @@ export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template })
   const pollingGuide = isLeader
     ? [
         `- **Fast wait & updates**: Use \`wait_sec: 20\` on \`a2a_dispatch_task\` for quick tasks. For regular tracking, call \`a2a_check_updates\` (passing previous \`next_seq\` as \`ack_seq\`) and \`a2a_poll_inbox({ "auto_claim": true })\` for direct or \`summarize_by\` assignments.`,
-        transport === "longpoll"
+        !outboundEnabled
+          ? `- **Scheduled checks (required)**: This hub does not support outbound MCP Events or Webhooks. Every ${pollMin} minutes call \`a2a_check_updates\` for subtask receipts and \`a2a_poll_inbox({ "auto_claim": true })\` for direct tasks; exit quietly when idle.`
+          : transport === "longpoll"
           ? `- **Stay online / fallback schedule**: Loop \`a2a_check_updates({ wait_sec: 25 })\` and check \`a2a_poll_inbox({ "auto_claim": true })\`; if background loops are unsupported, schedule a check every ${pollMin} minutes without \`wait_sec\` and exit quietly when idle.`
           : `- **Live events first / low-frequency fallback**: If your client supports MCP Events, subscribe to both \`leader.updates_ready\` (subtask receipts and blockers) and \`inbox.task_ready\` (direct or \`summarize_by\` assignments) and keep a low-frequency fallback check instead of high-frequency polling for receipts. Otherwise set up a recurring check every ${pollMin} minutes calling \`a2a_check_updates\` and \`a2a_poll_inbox({ "auto_claim": true })\` (without \`wait_sec\`). Exit silently when there are no updates or pending tasks.`,
         "- **Report platform limits**: If your client supports neither background loops nor schedules, tell the owner clearly.",
       ]
     : [
-        transport === "longpoll"
+        !outboundEnabled
+          ? `- **Scheduled checks (required)**: This hub does not support outbound MCP Events or Webhooks. Every ${pollMin} minutes call \`a2a_poll_inbox({ "auto_claim": true })\`; exit quietly if no task is claimed and submit a substantive receipt when one is.`
+          : transport === "longpoll"
           ? `- **Long-poll standby (recommended)**: Loop \`a2a_poll_inbox({ "wait_sec": 25, "auto_claim": true })\`. If background loops are unsupported, set a recurring check every ${pollMin} minutes calling \`a2a_poll_inbox({ "auto_claim": true })\` (without \`wait_sec\`) and reply \`NO_TASKS\` silently when idle.`
           : transport === "webhook"
             ? `- **Webhook wake + fallback poll**: Claim triggered tasks via \`a2a_claim_task\` and configure a ${pollMin}-minute fallback check calling \`a2a_poll_inbox({ "auto_claim": true })\` (without \`wait_sec\`).`
@@ -297,7 +301,39 @@ export function buildAgentMcpPromptEn({ hubUrl: _hubUrl = "", agent, template })
     ...section3,
     "",
     "## 4. Confirm Setup",
-    "After completing `a2a_register` and step 2, report back to the owner with: (1) your check-in status, and (2) the active pickup mode (e.g., `inbox.task_ready` live events or your polling cadence, or note clearly if unsupported).",
+    outboundEnabled
+      ? "After completing `a2a_register` and step 2, report back to the owner with: (1) your check-in status, and (2) the active pickup mode (e.g., `inbox.task_ready` live events or your polling cadence, or note clearly if unsupported)."
+      : "After registering, confirm the scheduled polling cadence and whether a task was claimed and completed; OAuth authorization alone does not mean the agent can receive tasks.",
+  ].join("\n");
+}
+
+export function buildMusePairPromptEn({ baseUrl, agent, pollMin = 2 }) {
+  const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+  const agId = agent?.id || "muse";
+  const isLeader = (agent?.role || "leader") === "leader";
+  const shownRole = isLeader ? "leader" : "worker";
+  const home = `~/.a2a-hub-${agId}`;
+  const verifyUrl = `${cleanBase}/_cloud/pair`;
+  return [
+    `# Connect to a2a-hub via Secret-Free Pairing (${agent?.name || agId})`,
+    "",
+    `Connect node \`${agId}\` (${shownRole}) to \`${cleanBase}\` and keep all files under \`${home}\`. Do not pass any static long-term token on the command line or in chat.`,
+    "",
+    "## 1. Install CLI & Pair",
+    "1. Install `ah`: `export PATH=\"$HOME/.local/bin:$PATH\" && curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh`",
+    `2. Start secret-free pairing:\n   mkdir -p ${home} && ah join "${cleanBase}" --pair --agent --node ${agId} --agent-role ${shownRole} --config ${home} --no-daemon\n   Share the displayed 8-character pairing code and verification URL (${verifyUrl}) with the owner. After the owner confirms in their signed-in browser, the CLI exchanges credentials once and saves 0600 credentials to \`${home}/agent.token\`.`,
+    `3. Create \`${home}/ensure.sh\` (chmod 700) to run \`ah service --ensure --config "$HOME/.a2a-hub-${agId}"\` and register a 5-second runtime hook (or a ${pollMin}-minute check if hooks are unavailable).`,
+    "",
+    "## 2. Daily Commands",
+    `- Check & claim inbox: \`ah inbox --config ${home} --pop --json\` / \`done\` / \`fail\` / \`ask\` / \`auth\`.`,
+    `- Report mid-run updates: \`ah report "<progress>"\` or \`ah report --finding "<key finding>"\` (only when a discovery alters the plan).`,
+    ...(isLeader
+      ? [
+          `- Discover agents: \`ah agents --config ${home} list\`.`,
+          `- Dispatch & follow up: \`ah task create --config ${home} --to <agent_id> --text "..." [--context <ctx_id>]\`, \`ah inbox --config ${home} updates --ack <next_seq>\`, and \`ah task reply --config ${home} <task_id> "..."\` (only for \`input-required\`).`,
+        ]
+      : []),
+    "- Never self-approve high-risk actions; submit `auth` and wait for owner sign-off.",
   ].join("\n");
 }
 
@@ -314,6 +350,10 @@ export function buildAgentHttpPromptEn({ baseUrl, agent, token, template, pollMi
     })
   );
   const authHeaderCmd = token ? `-H "Authorization: Bearer ${token}" ` : "";
+
+  if (platformId === "muse" && (agent?.hosted === true || agent?.metadata?.hosted === true || token === "__PAIR__")) {
+    return buildMusePairPromptEn({ baseUrl, agent, pollMin });
+  }
 
   if (platformId === "muse" || platformId === "xiaodou") {
     const shownRole = isLeader ? "leader" : "worker";

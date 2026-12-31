@@ -45,24 +45,30 @@ function invalidDoubaoWake(body, url) {
     (wake && wake.enabled !== false && wake.type !== "webhook");
 }
 
-function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale = "zh-CN" }) {
+function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale = "zh-CN", outboundEnabled = true }) {
+  const promptTemplate = !outboundEnabled && (template.id === "chatgpt-dot" || template.transport === "webhook")
+    ? findTemplate("", "generic", { locale })
+    : template;
+  const promptAgent = outboundEnabled ? agent : { ...agent, transport: "poll" };
   const connect_mode = resolveTemplateConnectMode(template);
   const onboarding_prompt = buildAgentOnboardingPrompt({
     hubUrl,
-    agent,
+    agent: promptAgent,
     token,
-    template,
+    template: promptTemplate,
     mode: connect_mode,
     locale,
+    outboundEnabled,
   });
   const mcp_onboarding =
     connect_mode === "mcp"
       ? buildAgentMcpOnboarding({
           hubUrl,
-          agent,
+          agent: promptAgent,
           token,
-          template,
+          template: promptTemplate,
           locale,
+          outboundEnabled,
         })
       : null;
   return { connect_mode, onboarding_prompt, mcp_onboarding };
@@ -72,13 +78,19 @@ export async function handleAgentRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
     store, taskService, broker, webhooks, wakeChannels, mcpEvents, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
-    env, processEnv,
+    env, processEnv, hosted = false, hostedOutboundEnabled = true,
   } = ctx;
   const reqLocale = resolveRequestLocale(req, { url, env, configDir, processEnv });
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
     if (!requireOwner(res, actor)) return true;
-    return sendJson(res, 200, { ok: true, templates: loadAgentTemplates(configDir, { locale: reqLocale }) });
+    const templates = loadAgentTemplates(configDir, { locale: reqLocale });
+    return sendJson(res, 200, {
+      ok: true,
+      templates: hosted && !hostedOutboundEnabled
+        ? templates.filter((t) => t.id !== "chatgpt-dot" && t.transport !== "webhook")
+        : templates,
+    });
   }
 
 
@@ -101,6 +113,15 @@ export async function handleAgentRoutes(ctx) {
     }
     const platform = String(body.platform || "generic").trim();
     const tpl = findTemplate(configDir, platform);
+    const connectMode = resolveTemplateConnectMode(tpl);
+    if (hosted && connectMode !== "mcp") {
+      return sendError(
+        res,
+        403,
+        "托管模式下不支持直接签发 HTTP Agent 长期令牌，请通过配对流程接入",
+        "hosted_pairing_required"
+      );
+    }
     if (body.id != null && typeof body.id !== "string") {
       return sendError(res, 400, "Agent ID 必须是字符串", "invalid_agent_id");
     }
@@ -119,6 +140,9 @@ export async function handleAgentRoutes(ctx) {
       for (let n = 2; store.getAgent(id) || store.getDevice(id); n++) id = `${base}-${n}`;
     }
     const webhookUrl = String(body.webhook_url || "").trim();
+    if (hosted && !hostedOutboundEnabled && (webhookUrl || ["webhook", "mcp_events"].includes(body.transport))) {
+      return sendError(res, 403, "托管服务未开放外发门铃或 MCP Events，请使用轮询", "hosted_outbound_disabled");
+    }
     if (tpl.id === "doubao" && invalidDoubaoWake(body, webhookUrl)) {
       return sendError(res, 400, "豆包仅支持飞书群即时唤醒，请填写多维表格自动化接收网址", "doubao_webhook_required");
     }
@@ -134,6 +158,9 @@ export async function handleAgentRoutes(ctx) {
         webhookUrl,
       });
       if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
+      if (hosted && wakeChk.value?.type === "imessage") {
+        return sendError(res, 403, "托管模式已禁用 iMessage 提醒通道", "hosted_feature_disabled");
+      }
       if (wakeChk.value) initialMetadata.wake = wakeChk.value;
       else delete initialMetadata.wake;
     }
@@ -146,7 +173,6 @@ export async function handleAgentRoutes(ctx) {
     const defaultThinking = normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
     const thinkingLevels = body.thinking_levels !== undefined ? normalizeThinkingLevelsList(body.thinking_levels) : [];
 
-    const connectMode = resolveTemplateConnectMode(tpl);
     const { agent, token } = store.createAgent({
       id,
       kind: body.kind === "independent" ? "independent" : "cloud",
@@ -182,6 +208,7 @@ export async function handleAgentRoutes(ctx) {
       token: token ?? "",
       template: tpl,
       locale: reqLocale,
+      outboundEnabled: !hosted || hostedOutboundEnabled,
     });
 
     return sendJson(res, 201, {
@@ -385,6 +412,9 @@ export async function handleAgentRoutes(ctx) {
           webhookUrl: effectiveWebhookUrl,
         });
         if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
+        if (hosted && wakeChk.value?.type === "imessage") {
+          return sendError(res, 403, "托管模式已禁用 iMessage 提醒通道", "hosted_feature_disabled");
+        }
         const incomingMeta = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};
         const nextMeta = { ...(existing.metadata || {}), ...incomingMeta };
         if (wakeChk.value) nextMeta.wake = wakeChk.value;
@@ -431,7 +461,7 @@ export async function handleAgentRoutes(ctx) {
         }
         for (const field of DEVICE_SYNCED_FIELDS) delete patch[field];
       }
-      const localWorkerPatch = Boolean(hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId);
+      const localWorkerPatch = Boolean(!hosted && hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId);
       const updated = store.updateAgent(agentId, patch);
       // SSOT 边界：default_model / default_thinking 仅写中台 agents 表，不再回写本机 workers.json，消除本机与远端分裂。
       if (localWorkerPatch) {
@@ -480,7 +510,7 @@ export async function handleAgentRoutes(ctx) {
       broker.deleteAgentState?.(agentId);
       ctx.oauthService?.clearGraceCacheForActor?.(agentId);
       wakeChannels?.cleanupAgent?.(agentId);
-      if (hubDeviceId && existing?.kind === "device-worker" && existing.device_id === hubDeviceId) {
+      if (!hosted && hubDeviceId && existing?.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir).filter((w) => w && w.key !== existing.worker_key);
         saveWorkersJson(configDir, workers);
       }
@@ -507,6 +537,14 @@ export async function handleAgentRoutes(ctx) {
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/rotate-token$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted) {
+      return sendError(
+        res,
+        403,
+        "托管模式下不支持轮换 Agent 长期令牌，请撤销后重新配对或使用 OAuth 2.1",
+        "hosted_token_rotation_disabled"
+      );
+    }
     const existing = store.getAgent(m[1]);
     if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
     if (existing.kind === "controller") {
@@ -530,6 +568,7 @@ export async function handleAgentRoutes(ctx) {
       token: rotated.token,
       template: tpl,
       locale: reqLocale,
+      outboundEnabled: !hosted || hostedOutboundEnabled,
     });
     return sendJson(res, 200, { ok: true, ...rotated, ...onboardingFields });
   }
@@ -541,6 +580,14 @@ export async function handleAgentRoutes(ctx) {
     if (!ag || ag.kind === "controller") return sendError(res, 404, "Agent 不存在", "not_found");
     const tpl = findTemplate(configDir, ag.platform, { locale: reqLocale });
     const connectMode = resolveTemplateConnectMode(tpl);
+    if (hosted && connectMode !== "mcp") {
+      return sendError(
+        res,
+        403,
+        "托管模式已禁用包含长期令牌的旧接入提示词，请使用配对流程",
+        "hosted_legacy_onboarding_disabled"
+      );
+    }
     const placeholderTok =
       connectMode === "mcp"
         ? ""
@@ -553,6 +600,7 @@ export async function handleAgentRoutes(ctx) {
       token: placeholderTok,
       template: tpl,
       locale: reqLocale,
+      outboundEnabled: !hosted || hostedOutboundEnabled,
     });
     return sendJson(res, 200, { ok: true, agent: ag, ...onboardingFields });
   }
@@ -560,6 +608,9 @@ export async function handleAgentRoutes(ctx) {
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/webhook-test$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted && !hostedOutboundEnabled) {
+      return sendError(res, 403, "托管模式默认关闭未隔离出站 Webhook 测试", "hosted_outbound_disabled");
+    }
     const resTest = await webhooks.testAgentWebhook(m[1]);
     return sendJson(res, resTest.ok ? 200 : 400, { ok: resTest.ok, result: resTest });
   }
@@ -567,6 +618,9 @@ export async function handleAgentRoutes(ctx) {
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/wake-test$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    if (hosted && !hostedOutboundEnabled) {
+      return sendError(res, 403, "托管模式默认关闭未隔离出站提醒测试", "hosted_outbound_disabled");
+    }
     const resTest =
       wakeChannels && typeof wakeChannels.testAgentWake === "function"
         ? await wakeChannels.testAgentWake(m[1])
@@ -642,6 +696,7 @@ export async function handleAgentRoutes(ctx) {
     const waitTimeoutSec = !ag.enabled ? Math.min(timeout, 15) : timeout;
 
     const ac = new AbortController();
+    const unregPoll = typeof ctx.registerLongPoll === "function" ? ctx.registerLongPoll(ac) : () => {};
     const onAbort = () => ac.abort();
     req.once("close", onAbort);
     let waitRes;
@@ -654,9 +709,22 @@ export async function handleAgentRoutes(ctx) {
         signal: ac.signal,
       });
     } finally {
+      unregPoll();
       req.off("close", onAbort);
     }
-    if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
+    if (waitRes.aborted || ac.signal.aborted) {
+      if (!res.destroyed && !res.writableEnded) {
+        if (req.destroyed || req.aborted) return true;
+        return sendJson(
+          res,
+          503,
+          { ok: false, error: "runtime_draining", message: "租户运行时正在排空，请稍后重试" },
+          { "Retry-After": "1" }
+        );
+      }
+      return true;
+    }
+    if (res.destroyed || res.writableEnded) return true;
     if (waitRes.deleted) return sendError(res, 404, "Agent 不存在", "not_found");
     const refreshed = store.getAgent(agentId);
     if (!refreshed) return sendError(res, 404, "Agent 不存在", "not_found");

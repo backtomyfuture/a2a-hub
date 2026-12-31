@@ -1,0 +1,81 @@
+# a2a-hub 托管云 systemd 服务模板（最小权限 + 直接 flock 单写锁防双开 + SIGTERM 优雅排空）
+#
+# 安装路径：/etc/systemd/system/a2a-hub-cloud.service
+# 环境文件：/etc/a2a-hub-cloud/cloud.env（0600，属主 a2a-cloud:a2a-cloud）
+# 发布目录：/opt/a2a-hub/current -> /opt/a2a-hub/releases/<release-id>（只读）
+# 数据目录：/var/lib/a2a-hub-cloud（0700，属主 a2a-cloud:a2a-cloud，对应 CLOUD_DATA_DIR）
+
+[Unit]
+Description=a2a-hub Hosted Multi-Tenant Cloud Control Plane
+Documentation=https://github.com/backtomyfuture/a2a-hub
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=a2a-cloud
+Group=a2a-cloud
+WorkingDirectory=/opt/a2a-hub/current
+EnvironmentFile=/etc/a2a-hub-cloud/cloud.env
+
+# 直接调用 util-linux flock -n -F 持锁并 exec node，避免 bash -c 壳展开：
+# 1) -n 非阻塞抢锁，防止升级误操作或人工双开同时写入 platform.db 与租户 SQLite 库；
+# 2) -F（--no-fork）直接 exec node 成为 MainPID，直接接收 SIGTERM，待优雅排空关库退出后才由内核释放锁；
+# 3) 如自定义 CLOUD_DATA_DIR，须同步修改此处锁文件路径与下方 ReadWritePaths。
+ExecStart=/usr/bin/flock -n -F /var/lib/a2a-hub-cloud/cloud.lock /usr/bin/node /opt/a2a-hub/current/cloud/server.mjs
+
+# 优雅停机：先摘流量、停接新工作、逐户排空并刷盘关库；超 45s 未结束再强制终止（残留 dirty 供重启对账）
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=45s
+
+Restart=on-failure
+RestartSec=5s
+
+# 文件描述符与内存软/硬护栏（按 e2-micro 1 GiB RAM 试点起步值设置，高配机可按需调大）
+LimitNOFILE=65536
+MemoryHigh=768M
+MemoryMax=900M
+
+# 默认新建文件/目录为 0600 / 0700，保护 SQLite 库、platform.secret、server.secret 与临时导出文件
+UMask=0077
+
+# 最小权限沙箱：仅允许写入数据目录，应用代码只读，零 Linux Capabilities
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# V8 JIT 需要可写可执行内存页，不可开启 MemoryDenyWriteExecute=true
+MemoryDenyWriteExecute=false
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @obsolete @debug
+
+# 严格收口可写路径：如自定义 CLOUD_DATA_DIR，须同步修改 ExecStart 锁文件路径与此处 ReadWritePaths
+ReadOnlyPaths=/opt/a2a-hub
+ReadWritePaths=/var/lib/a2a-hub-cloud
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=a2a-hub-cloud
+
+[Install]
+WantedBy=multi-user.target

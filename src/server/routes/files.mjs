@@ -73,25 +73,58 @@ export async function handleFileRoutes(ctx) {
     }
     const explicitMime = mime ? (mime.split(";")[0].trim() || undefined) : undefined;
     const finalMime = explicitMime || ct.split(";")[0].trim() || "application/octet-stream";
+    const storeMaxBytes = Number(fileStore.maxFileBytes);
+    const effectiveMaxBytes =
+      Number.isFinite(storeMaxBytes) && storeMaxBytes > 0
+        ? Math.min(MAX_UPLOAD_BYTES, Math.trunc(storeMaxBytes))
+        : MAX_UPLOAD_BYTES;
+    const rawContentLength = req.headers["content-length"];
+    const declaredLength =
+      rawContentLength !== undefined && rawContentLength !== null && String(rawContentLength).trim() !== ""
+        ? Number(rawContentLength)
+        : null;
+    if (declaredLength !== null && Number.isFinite(declaredLength) && declaredLength > effectiveMaxBytes) {
+      try {
+        req.pause();
+      } catch {}
+      return sendError(res, 413, `文件超出大小限制 (${effectiveMaxBytes} bytes)`, "payload_too_large");
+    }
+
     let meta;
-    if (typeof fileStore.putFromStream === "function") {
-      // 优先流式落盘 + 增量 SHA-256，避免 50 MiB 二进制上传整块驻留内存
-      meta = await fileStore.putFromStream(req, {
-        name: name || "file.bin",
-        mime: finalMime,
-        ownerNode: actor.id,
-        taskId,
-        maxBytes: MAX_UPLOAD_BYTES,
-      });
-    } else {
-      buf = await readRawBody(req, MAX_UPLOAD_BYTES);
-      meta = fileStore.put({
-        buffer: buf,
-        name: name || "file.bin",
-        mime: finalMime,
-        ownerNode: actor.id,
-        taskId,
-      });
+    try {
+      if (typeof fileStore.putFromStream === "function") {
+        // 优先流式落盘 + 增量 SHA-256，并在托管模式下由 FileStore 统一执行硬限、预留与磁盘底线
+        meta = await fileStore.putFromStream(req, {
+          name: name || "file.bin",
+          mime: finalMime,
+          ownerNode: actor.id,
+          taskId,
+          maxBytes: effectiveMaxBytes,
+          ...(declaredLength !== null && Number.isFinite(declaredLength) && declaredLength >= 0
+            ? { expectedBytes: Math.trunc(declaredLength) }
+            : {}),
+        });
+      } else {
+        buf = await readRawBody(req, effectiveMaxBytes);
+        meta = fileStore.put({
+          buffer: buf,
+          name: name || "file.bin",
+          mime: finalMime,
+          ownerNode: actor.id,
+          taskId,
+        });
+      }
+    } catch (err) {
+      const status = Number(err?.statusCode) || 500;
+      if ((status === 413 || status === 507 || status === 503) && !req.readableEnded) {
+        try {
+          req.pause();
+        } catch {}
+        if (status !== 413 && !res.headersSent) {
+          res.setHeader("Connection", "close");
+        }
+      }
+      throw err;
     }
     const downloadPath = `/api/v1/files/${meta.id}`;
     return sendJson(res, 201, {

@@ -2,6 +2,11 @@
 
 import crypto from "node:crypto";
 import { loadAppEnv, writeLockedAppEnvVars } from "../../core/config.mjs";
+import {
+  maskSensitiveUrl,
+  parseSensitiveSettingAction,
+  readHostedTenantEnv,
+} from "../../core/hosted-policy.mjs";
 import { resolveApprovalSettings } from "../../core/approval-links.mjs";
 import { buildHubBrief } from "../../core/hub-health.mjs";
 import { isEnLocale, normalizeLocale, resolveHubLocale } from "../../core/i18n.mjs";
@@ -30,10 +35,14 @@ export async function handleAuthAdminRoutes(ctx) {
     configDir, getHubUrl, curOwnerToken,
     enrichStateSnapshot,
     issueLoopbackLoginCode, getListeningPort,
+    hosted = false, hostedOutboundEnabled = true,
   } = ctx;
 
   // 本机回环 + 机主专用：供同机 ah ui 换取一次性登录码直达 /#local-node，禁止经代理或非回环调用。
   if (method === "POST" && pathname === "/api/v1/auth/loopback-login-code") {
+    if (hosted) {
+      return sendError(res, 403, "托管模式已禁用本机回环登录码", "hosted_feature_disabled");
+    }
     if (!requireOwner(res, actor, "仅机主可签发本机一次性登录码")) return true;
     const port = typeof getListeningPort === "function" ? getListeningPort() : null;
     const check = checkStrictLocalControlRequest(req, port);
@@ -84,7 +93,7 @@ export async function handleAuthAdminRoutes(ctx) {
       );
     }
     const snap = enrichStateSnapshot();
-    const payload = { ok: true, ...snap };
+    const payload = hosted ? { ok: true, hosted: true, ...snap } : { ok: true, ...snap };
     // 基于真实响应内容摘要生成弱 ETag（排除逐毫秒递增的 now/server_time/overdue_ms/duration_ms），
     // 既能命中 304 省流，又能即时感知仅依赖时间或内存 presence 的在线状态/定时健康变化。
     const canonical = JSON.stringify(payload, (k, v) =>
@@ -174,9 +183,11 @@ export async function handleAuthAdminRoutes(ctx) {
         })
       : () => {};
 
+    let unregSse = () => {};
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      unregSse();
       if (batchTimer) {
         clearTimeout(batchTimer);
         batchTimer = null;
@@ -191,6 +202,15 @@ export async function handleAuthAdminRoutes(ctx) {
       res.off("close", cleanup);
       res.off("error", cleanup);
     };
+
+    unregSse = typeof ctx.registerSse === "function"
+      ? ctx.registerSse(() => {
+          cleanup();
+          try {
+            if (!res.writableEnded && !res.destroyed) res.end();
+          } catch {}
+        })
+      : () => {};
 
     req.on("close", cleanup);
     res.on("close", cleanup);
@@ -210,6 +230,7 @@ export async function handleAuthAdminRoutes(ctx) {
     const since = Number(url.searchParams.get("since") || 0);
     const timeout = Number(url.searchParams.get("timeout") || 30);
     const ac = new AbortController();
+    const unregPoll = typeof ctx.registerLongPoll === "function" ? ctx.registerLongPoll(ac) : () => {};
     const onAbort = () => ac.abort();
     req.once("close", onAbort);
     let resWait;
@@ -221,29 +242,56 @@ export async function handleAuthAdminRoutes(ctx) {
         signal: ac.signal,
       });
     } finally {
+      unregPoll();
       req.off("close", onAbort);
     }
-    if (resWait.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
+    if (resWait.aborted || ac.signal.aborted) {
+      if (!res.destroyed && !res.writableEnded) {
+        if (req.destroyed || req.aborted) return true;
+        return sendJson(
+          res,
+          503,
+          { ok: false, error: "runtime_draining", message: "租户运行时正在排空，请稍后重试" },
+          { "Retry-After": "1" }
+        );
+      }
+      return true;
+    }
+    if (res.destroyed || res.writableEnded) return true;
     return sendJson(res, 200, { ok: true, ...resWait });
   }
 
   if (method === "GET" && pathname === "/api/v1/admin/settings") {
     if (!requireOwner(res, actor)) return true;
-    const appEnv = loadAppEnv(configDir);
+    // 托管模式下严格只读本租户白名单配置，绝不合并宿主机 process.env。
+    const appEnv = hosted ? readHostedTenantEnv(configDir, ctx.processEnv) : loadAppEnv(configDir);
     const notifyStatus = notifier && typeof notifier.getNotifyStatus === "function"
       ? notifier.getNotifyStatus()
       : resolveNotifyOnState({ env: appEnv, configDir, processEnv: ctx.processEnv });
+    const feishuWebhookRaw = appEnv.AH_FEISHU_WEBHOOK || "";
+    const barkUrlRaw = appEnv.AH_BARK_URL || "";
+    const notifyWebhookRaw = appEnv.AH_NOTIFY_WEBHOOK || "";
     return sendJson(res, 200, {
       ok: true,
       hub_url: getHubUrl(),
-      auth_required: Boolean(curOwnerToken),
+      auth_required: hosted ? true : Boolean(curOwnerToken),
+      ...(hosted
+        ? {
+            hosted: true,
+            public_url_locked: true,
+            outbound_enabled: Boolean(hostedOutboundEnabled),
+          }
+        : {}),
       locale: normalizeLocale(appEnv.AH_LOCALE),
       notifier: {
-        feishu_webhook: appEnv.AH_FEISHU_WEBHOOK || "",
-        bark_url: appEnv.AH_BARK_URL || "",
+        feishu_webhook: hosted ? maskSensitiveUrl(feishuWebhookRaw) : feishuWebhookRaw,
+        feishu_webhook_set: Boolean(feishuWebhookRaw),
+        bark_url: hosted ? maskSensitiveUrl(barkUrlRaw) : barkUrlRaw,
+        bark_url_set: Boolean(barkUrlRaw),
         telegram_bot_token_set: Boolean(appEnv.AH_TELEGRAM_BOT_TOKEN),
         telegram_chat_id: appEnv.AH_TELEGRAM_CHAT_ID || "",
-        notify_webhook: appEnv.AH_NOTIFY_WEBHOOK || "",
+        notify_webhook: hosted ? maskSensitiveUrl(notifyWebhookRaw) : notifyWebhookRaw,
+        notify_webhook_set: Boolean(notifyWebhookRaw),
         notify_on: notifyStatus.notify_on,
         notify_muted: notifyStatus.notify_muted,
         notify_on_source: notifyStatus.notify_on_source,
@@ -258,13 +306,21 @@ export async function handleAuthAdminRoutes(ctx) {
           timeout_min: a.timeoutMin,
         };
       })(),
-      feishu_app: {
-        app_id: appEnv.AH_FEISHU_APP_ID || "",
-        app_secret_set: Boolean(appEnv.AH_FEISHU_APP_SECRET),
-        approvers: appEnv.AH_FEISHU_APPROVERS || "",
-        chat_id: appEnv.AH_FEISHU_CHAT_ID || "",
-        status: feishuApproval ? feishuApproval.status() : { configured: false, state: "disabled" },
-      },
+      feishu_app: hosted
+        ? {
+            app_id: "",
+            app_secret_set: false,
+            approvers: "",
+            chat_id: "",
+            status: { configured: false, state: "disabled", hosted_disabled: true },
+          }
+        : {
+            app_id: appEnv.AH_FEISHU_APP_ID || "",
+            app_secret_set: Boolean(appEnv.AH_FEISHU_APP_SECRET),
+            approvers: appEnv.AH_FEISHU_APPROVERS || "",
+            chat_id: appEnv.AH_FEISHU_CHAT_ID || "",
+            status: feishuApproval ? feishuApproval.status() : { configured: false, state: "disabled" },
+          },
     });
   }
 
@@ -272,13 +328,76 @@ export async function handleAuthAdminRoutes(ctx) {
     if (!requireOwner(res, actor)) return true;
     const body = await readJsonBody(req);
     const updates = {};
-    if (body.feishu_webhook !== undefined) updates.AH_FEISHU_WEBHOOK = String(body.feishu_webhook || "").trim();
-    if (body.bark_url !== undefined) updates.AH_BARK_URL = String(body.bark_url || "").trim();
-    if (body.telegram_bot_token !== undefined && body.telegram_bot_token !== "") {
-      updates.AH_TELEGRAM_BOT_TOKEN = String(body.telegram_bot_token).trim();
+    const notifierUpdates = {};
+
+    if (hosted) {
+      if (body.public_url !== undefined) {
+        const reqPublicUrl = String(body.public_url || "").trim().replace(/\/+$/, "");
+        if (reqPublicUrl !== getHubUrl()) {
+          return sendError(res, 403, "托管模式下公网地址由平台固定，不可修改", "hosted_public_url_locked");
+        }
+      }
+      if (
+        (body.feishu_app_id !== undefined && String(body.feishu_app_id || "").trim() !== "") ||
+        (body.feishu_app_secret !== undefined && String(body.feishu_app_secret || "").trim() !== "") ||
+        (body.feishu_approvers !== undefined && String(body.feishu_approvers || "").trim() !== "") ||
+        (body.feishu_chat_id !== undefined && String(body.feishu_chat_id || "").trim() !== "")
+      ) {
+        return sendError(res, 403, "托管模式已禁用飞书应用审批长连接配置", "hosted_feature_disabled");
+      }
+
+      const sensitiveSpecs = [
+        ["feishu_webhook", "AH_FEISHU_WEBHOOK", true],
+        ["bark_url", "AH_BARK_URL", true],
+        ["telegram_bot_token", "AH_TELEGRAM_BOT_TOKEN", false],
+        ["notify_webhook", "AH_NOTIFY_WEBHOOK", true],
+      ];
+      for (const [field, envKey, isUrl] of sensitiveSpecs) {
+        const parsed = parseSensitiveSettingAction(body[field], body[`clear_${field}`] === true);
+        if (!parsed.ok) {
+          return sendError(res, 400, `${field}: ${parsed.error}`, parsed.code || "invalid_setting");
+        }
+        if (parsed.action === "delete") {
+          updates[envKey] = null;
+          notifierUpdates[envKey] = "";
+        } else if (parsed.action === "update") {
+          if (isUrl) {
+            const chk = validateWebhookUrl(parsed.value);
+            if (!chk.ok) return sendError(res, 400, `${envKey}: ${chk.error}`, "invalid_url");
+          }
+          updates[envKey] = parsed.value;
+          notifierUpdates[envKey] = parsed.value;
+        }
+      }
+      if (body.telegram_chat_id !== undefined) {
+        const chatId = String(body.telegram_chat_id || "").trim();
+        updates.AH_TELEGRAM_CHAT_ID = chatId || null;
+        notifierUpdates.AH_TELEGRAM_CHAT_ID = chatId;
+      }
+    } else {
+      if (body.feishu_webhook !== undefined) {
+        updates.AH_FEISHU_WEBHOOK = String(body.feishu_webhook || "").trim();
+        notifierUpdates.AH_FEISHU_WEBHOOK = updates.AH_FEISHU_WEBHOOK;
+      }
+      if (body.bark_url !== undefined) {
+        updates.AH_BARK_URL = String(body.bark_url || "").trim();
+        notifierUpdates.AH_BARK_URL = updates.AH_BARK_URL;
+      }
+      if (body.telegram_bot_token !== undefined && body.telegram_bot_token !== "") {
+        updates.AH_TELEGRAM_BOT_TOKEN = String(body.telegram_bot_token).trim();
+        notifierUpdates.AH_TELEGRAM_BOT_TOKEN = updates.AH_TELEGRAM_BOT_TOKEN;
+      }
+      if (body.telegram_chat_id !== undefined) {
+        updates.AH_TELEGRAM_CHAT_ID = String(body.telegram_chat_id || "").trim();
+        notifierUpdates.AH_TELEGRAM_CHAT_ID = updates.AH_TELEGRAM_CHAT_ID;
+      }
+      if (body.notify_webhook !== undefined) {
+        updates.AH_NOTIFY_WEBHOOK = String(body.notify_webhook || "").trim();
+        notifierUpdates.AH_NOTIFY_WEBHOOK = updates.AH_NOTIFY_WEBHOOK;
+      }
+      if (body.public_url !== undefined) updates.AH_PUBLIC_URL = String(body.public_url || "").trim().replace(/\/+$/, "");
     }
-    if (body.telegram_chat_id !== undefined) updates.AH_TELEGRAM_CHAT_ID = String(body.telegram_chat_id || "").trim();
-    if (body.notify_webhook !== undefined) updates.AH_NOTIFY_WEBHOOK = String(body.notify_webhook || "").trim();
+
     if (body.notify_on !== undefined) {
       const mode = String(body.notify_on ?? "").trim().toLowerCase();
       if (!mode) {
@@ -295,8 +414,8 @@ export async function handleAuthAdminRoutes(ctx) {
           "invalid_notify_on"
         );
       }
+      notifierUpdates.AH_NOTIFY_ON = updates.AH_NOTIFY_ON;
     }
-    if (body.public_url !== undefined) updates.AH_PUBLIC_URL = String(body.public_url || "").trim().replace(/\/+$/, "");
     if (body.locale !== undefined) {
       const rawLoc = String(body.locale ?? "").trim();
       if (!rawLoc || rawLoc.toLowerCase() === "auto") {
@@ -322,29 +441,36 @@ export async function handleAuthAdminRoutes(ctx) {
       updates.AH_APPROVAL_TIMEOUT_MIN = String(resolveApprovalSettings({ AH_APPROVAL_TIMEOUT_MIN: body.approval_timeout_min }).timeoutMin);
     }
     const feishuKeys = [];
-    if (body.feishu_app_id !== undefined) feishuKeys.push(["AH_FEISHU_APP_ID", String(body.feishu_app_id || "").trim()]);
-    if (body.feishu_app_secret !== undefined && body.feishu_app_secret !== "") {
-      feishuKeys.push(["AH_FEISHU_APP_SECRET", String(body.feishu_app_secret).trim()]);
-    }
-    if (body.feishu_approvers !== undefined) feishuKeys.push(["AH_FEISHU_APPROVERS", String(body.feishu_approvers || "").trim()]);
-    if (body.feishu_chat_id !== undefined) feishuKeys.push(["AH_FEISHU_CHAT_ID", String(body.feishu_chat_id || "").trim()]);
-    for (const [k, v] of feishuKeys) updates[k] = v;
+    if (!hosted) {
+      if (body.feishu_app_id !== undefined) feishuKeys.push(["AH_FEISHU_APP_ID", String(body.feishu_app_id || "").trim()]);
+      if (body.feishu_app_secret !== undefined && body.feishu_app_secret !== "") {
+        feishuKeys.push(["AH_FEISHU_APP_SECRET", String(body.feishu_app_secret).trim()]);
+      }
+      if (body.feishu_approvers !== undefined) feishuKeys.push(["AH_FEISHU_APPROVERS", String(body.feishu_approvers || "").trim()]);
+      if (body.feishu_chat_id !== undefined) feishuKeys.push(["AH_FEISHU_CHAT_ID", String(body.feishu_chat_id || "").trim()]);
+      for (const [k, v] of feishuKeys) updates[k] = v;
 
-    for (const k of ["AH_FEISHU_WEBHOOK", "AH_BARK_URL", "AH_NOTIFY_WEBHOOK", "AH_PUBLIC_URL"]) {
-      if (updates[k]) {
-        const chk = validateWebhookUrl(updates[k]);
-        if (!chk.ok) return sendError(res, 400, `${k}: ${chk.error}`, "invalid_url");
+      for (const k of ["AH_FEISHU_WEBHOOK", "AH_BARK_URL", "AH_NOTIFY_WEBHOOK", "AH_PUBLIC_URL"]) {
+        if (updates[k]) {
+          const chk = validateWebhookUrl(updates[k]);
+          if (!chk.ok) return sendError(res, 400, `${k}: ${chk.error}`, "invalid_url");
+        }
       }
     }
 
-    writeLockedAppEnvVars(configDir, updates);
-    if (notifier) notifier.updateEnv(updates);
-    if (feishuApproval && feishuKeys.length) await feishuApproval.reload();
+    if (Object.keys(updates).length > 0) {
+      writeLockedAppEnvVars(configDir, updates);
+    }
+    if (notifier && Object.keys(notifierUpdates).length > 0) notifier.updateEnv(notifierUpdates);
+    if (!hosted && feishuApproval && feishuKeys.length) await feishuApproval.reload();
     return sendJson(res, 200, { ok: true, notifier: notifier ? notifier.configuredChannels() : {} });
   }
 
   if (method === "POST" && pathname === "/api/v1/admin/notifier-test") {
     if (!requireOwner(res, actor)) return true;
+    if (hosted && !hostedOutboundEnabled) {
+      return sendError(res, 403, "托管模式默认关闭未隔离出站通知", "hosted_outbound_disabled");
+    }
     if (!notifier) return sendError(res, 400, "Notifier 未初始化", "no_notifier");
     const body = await readJsonBody(req);
     if (!body || typeof body !== "object" || Array.isArray(body)) {

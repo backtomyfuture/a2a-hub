@@ -9,7 +9,9 @@ import {
   normalizeLocale,
   resolveRequestLocale,
 } from "../core/i18n.mjs";
+import { timingSafeEqualStr } from "../core/access.mjs";
 import { extractLastAuthRequest } from "../core/server-secret.mjs";
+import { resolveRequestActorAsync } from "./auth.mjs";
 
 const MAX_FORM_BYTES = 16 * 1024;
 
@@ -178,8 +180,20 @@ export async function handleApprovalLinkRequest(
   req,
   res,
   token,
-  { approvalLinks, taskService, store, url = null, configDir = null, env = null, processEnv = null } = {}
+  {
+    approvalLinks,
+    taskService,
+    store,
+    url = null,
+    configDir = null,
+    env = null,
+    processEnv = null,
+    hosted = false,
+    hostedPolicy = null,
+    hostedOrigin = "",
+  } = {}
 ) {
+  const isHosted = hosted === true;
   const method = req.method || "GET";
   const parsedUrl = url || (() => {
     try {
@@ -207,6 +221,34 @@ export async function handleApprovalLinkRequest(
     );
   }
 
+  let hostedOwner = null;
+  if (isHosted) {
+    // 托管模式下审批短链仅定位待办，必须校验本户已登录机主会话，未登录时不暴露任务详情、不核销令牌。
+    const actor = await resolveRequestActorAsync(req, {
+      store,
+      hosted: true,
+      hostedPolicy,
+    });
+    const isOwner = Boolean(actor.authenticated && actor.kind === "owner");
+    if (!isOwner) {
+      if (method === "GET" && hostedPolicy && typeof hostedPolicy.beginLogin === "function") {
+        await hostedPolicy.beginLogin(req, res, { returnTo: req.url || `/approve/${token}`, locale });
+        if (res.writableEnded || res.destroyed) return;
+      }
+      const en = isEnLocale(locale);
+      return sendMessagePage(
+        res,
+        401,
+        en ? "Sign in required" : "请先登录本户账号",
+        en
+          ? "Please sign in as this workspace's owner to review and decide this approval request."
+          : "请先登录当前托管账号的机主会话后再查看并决定此审批请求。",
+        { locale, extraHeaders }
+      );
+    }
+    hostedOwner = actor;
+  }
+
   if (method === "GET") {
     const pending = loadPending(res, token, { approvalLinks, store, locale, extraHeaders });
     if (!pending) return;
@@ -218,6 +260,9 @@ export async function handleApprovalLinkRequest(
     const rawReason = String(d.reason || authReq?.body || "-");
     const displayReason = localizeHubSystemText(rawReason, locale);
     const expires = new Date(link.expiresAt).toLocaleString(en ? "en-US" : "zh-CN", { hour12: false });
+    const csrfHidden = isHosted
+      ? `\n  <input type="hidden" name="csrf_token" value="${escapeHtml(hostedOwner?.csrfToken || "")}" />`
+      : "";
     return sendPage(
       res,
       200,
@@ -233,7 +278,7 @@ export async function handleApprovalLinkRequest(
 </dl>
 ${preview ? `<pre>${escapeHtml(preview)}</pre>` : ""}
 <form method="post">
-  <input type="hidden" name="lang" value="${escapeHtml(locale)}" />
+  <input type="hidden" name="lang" value="${escapeHtml(locale)}" />${csrfHidden}
   <textarea name="note" maxlength="500" placeholder="${en ? "Note (optional)" : "备注（可选）"}"></textarea>
   <div class="row">
     <button class="no" type="submit" name="decision" value="deny">${en ? "Deny" : "拒绝"}</button>
@@ -272,6 +317,47 @@ ${preview ? `<pre>${escapeHtml(preview)}</pre>` : ""}
     const formLang = normalizeLocale(form.get("lang"));
     if (formLang) locale = formLang;
     const en = isEnLocale(locale);
+    if (isHosted) {
+      const secFetchSite = req?.headers?.["sec-fetch-site"];
+      if (secFetchSite !== undefined && String(secFetchSite).trim() !== "" && String(secFetchSite).trim().toLowerCase() !== "same-origin") {
+        return sendMessagePage(
+          res,
+          403,
+          en ? "Cross-site request blocked" : "拒绝跨站提交",
+          en ? "Approval decisions must be submitted from the same hosted origin." : "审批提交必须来自当前托管同源页面。",
+          { locale, extraHeaders }
+        );
+      }
+      const rawOrigin = String(req?.headers?.origin || "").trim();
+      if (rawOrigin) {
+        let originMatch = false;
+        try {
+          originMatch = new URL(rawOrigin).origin.toLowerCase() === String(hostedOrigin || "").trim().replace(/\/+$/, "").toLowerCase();
+        } catch {
+          originMatch = false;
+        }
+        if (!originMatch) {
+          return sendMessagePage(
+            res,
+            403,
+            en ? "Origin mismatch" : "来源校验失败",
+            en ? "Request origin does not match this hosted workspace." : "请求来源与当前托管中台不匹配。",
+            { locale, extraHeaders }
+          );
+        }
+      }
+      const submittedCsrf = String(form.get("csrf_token") || req?.headers?.["x-ah-csrf"] || "").trim();
+      const expectedCsrf = String(hostedOwner?.csrfToken || "").trim();
+      if (!expectedCsrf || !submittedCsrf || !timingSafeEqualStr(submittedCsrf, expectedCsrf)) {
+        return sendMessagePage(
+          res,
+          403,
+          en ? "Invalid CSRF token" : "CSRF 校验失败",
+          en ? "Please reload the approval page and try again." : "安全令牌校验未通过，请刷新审批页面后重试。",
+          { locale, extraHeaders }
+        );
+      }
+    }
     const decision = String(form.get("decision") || "");
     if (decision !== "approve" && decision !== "deny") {
       return sendMessagePage(
