@@ -745,9 +745,14 @@ test("Phase 4.5: 执行面卫生回归（签名单次 stat、探测指数退避�
     });
     reconnDaemon._backoffWithJitterMs = () => 10;
     const loop = reconnDaemon.start();
-    await sleepAbortable(220);
+    // 第六次轮询才表明两次恢复都已处理，慢速 CI 上固定等待可能提前停止。
+    const reconnectDeadline = Date.now() + 5000;
+    while (pollStep < 6 && Date.now() < reconnectDeadline) {
+      await sleepAbortable(10);
+    }
     await reconnDaemon.stop({ graceMs: 100 });
     await loop;
+    assert.equal(pollStep, 6, "应完成两次断线恢复并进入下一次轮询");
     // 启动 1 次 + 单次瞬断恢复 0 次 + 连续 2 次断线恢复 1 次 = 2 次
     assert.equal(syncCount, 2, `单次瞬断恢复不应触发全量 syncNow，连续断线应触发；实际 syncCount=${syncCount}`);
 
