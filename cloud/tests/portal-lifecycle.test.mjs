@@ -732,6 +732,29 @@ test("会话退出：主站登出废库内会话并作废未用 SSO 票据，租
   assert.equal(sse2.closed, false, "sse2 stays open when b1 logs out");
   assert.equal((await b2.request(tenantHost, "/api/v1/tasks")).status, 200, "b2 session stays valid");
 
+  // 已登出页不自动发 SSO 票据；门户会话保持有效，重新进入由用户主动点击。
+  const signedOut = await b1.request(tenantHost, "/_cloud/signed-out", { headers: { accept: "text/html" } });
+  assert.equal(signedOut.status, 200);
+  assert.match(signedOut.headers["content-type"], /text\/html/);
+  assert.match(signedOut.text, /已退出当前中台/);
+  assert.match(signedOut.text, /href="\/_cloud\/login"/);
+  assert.match(signedOut.text, /href="https:\/\/hub\.test\/"/);
+  assert.doesNotMatch(signedOut.text, /<script|http-equiv="refresh"|\/api\/cloud\/sso/i);
+  assert.equal(signedOut.headers.location, undefined);
+  assert.equal((await b1.request(PORTAL, "/api/cloud/me")).status, 200, "portal session remains signed in");
+  assert.notEqual((await b1.request(tenantHost, "/api/v1/auth/session")).json.authenticated, true);
+
+  // 控制台的同域退出接口也应撤销该会话，由前端导航至已登出页。
+  const consoleLogout = await b2.request(tenantHost, "/api/v1/auth/logout", {
+    method: "POST",
+    headers: { origin: tenantOrigin, "x-ah-csrf": b2.jar(tenantHost).get("X-AH-CSRF") || "" },
+    json: {},
+  });
+  assert.equal(consoleLogout.status, 200);
+  assert.notEqual((await b2.request(tenantHost, "/api/v1/auth/session")).json.authenticated, true);
+  assert.equal((await b2.request(tenantHost, "/_cloud/signed-out")).status, 200);
+  assert.equal((await b2.request(PORTAL, "/api/cloud/me")).status, 401, "第二浏览器无门户会话");
+
   // 签一张未消费的 SSO 票据，然后主站登出：主站旧 Cookie 失效且未消费票据被作废
   const pendingStart = await b1.request(tenantHost, "/_cloud/login");
   const pendingUrl = new URL(pendingStart.headers.location);
@@ -868,6 +891,14 @@ test("启动与周期维护清理过期导出、过期票据/续办与过期会�
   // 关闭时停止维护定时器且不报错
   await env.cloud.close();
   assert.equal(env.serverErrors.length, 0);
+});
+
+test("租户控制台成功退出只导航到已登出页，不直接触发自动 SSO", () => {
+  const app = fs.readFileSync(new URL("../../src/web/app.js", import.meta.url), "utf8");
+  const logoutHandler = app.slice(app.indexOf('logoutBtn?.addEventListener("click"'), app.indexOf('window.addEventListener("keydown"'));
+  assert.match(logoutHandler, /await api\.logout\(\)/);
+  assert.match(logoutHandler, /window\.location\.replace\("\/_cloud\/signed-out"\)/);
+  assert.doesNotMatch(logoutHandler, /redirectToHostedLogin/);
 });
 
 test("门户前端契约：pickApiError 兼容 export/server 双格式、删除用 confirm_slug、退出失败不假装成功、文案诚实无过度承诺", () => {

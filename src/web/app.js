@@ -916,13 +916,21 @@ loginForm?.addEventListener("submit", async (e) => {
 
 logoutBtn?.addEventListener("click", async () => {
   const wasHosted = isHostedMode();
-  await api.logout().catch(() => {});
+  logoutBtn.disabled = true;
+  try {
+    await api.logout();
+  } catch (err) {
+    showToast(err.message || tr("退出失败，请重试", "Sign-out failed; please try again"));
+    logoutBtn.disabled = false;
+    return;
+  }
   setApiCsrfToken("");
   resetSessionUiState();
   if (wasHosted) {
-    redirectToHostedLogin();
+    window.location.replace("/_cloud/signed-out");
     return;
   }
+  logoutBtn.disabled = false;
   await bootApp();
 });
 

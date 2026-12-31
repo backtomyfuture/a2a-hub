@@ -104,6 +104,25 @@ function sendSsoError(req, res, status, code, messageZh, messageEn) {
   return sendCloudError(res, status, code, messageZh, messageEn);
 }
 
+function sendTenantSignedOutPage(req, res, portalOrigin) {
+  const isEn = resolveRequestLocale(req) === "en";
+  const title = isEn ? "Signed out of this hub" : "已退出当前中台";
+  const description = isEn
+    ? "Your portal account may still be signed in. Return to the portal to sign out there too."
+    : "门户账号可能仍保持登录。如需彻底退出，请前往门户再退出账号。";
+  applySensitiveHeaders(res);
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+  res.end(`<!doctype html>
+<html lang="${isEn ? "en" : "zh-CN"}"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeHtml(title)} · a2a-hub</title>
+<style>body{margin:0;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;background:#f7f7f9;color:#09090b}main{max-width:460px;margin:48px auto;padding:0 16px}.card{background:#fff;border-radius:12px;padding:24px;border:1px solid rgba(15,23,42,.09)}h1{margin:0 0 10px;font-size:18px}p{margin:0 0 16px;color:#52525b}a{display:inline-block;margin:0 8px 8px 0;padding:8px 14px;border-radius:8px;background:#4f46e5;color:#fff;text-decoration:none;font-weight:600}a.secondary{background:#f4f4f5;color:#27272a}</style>
+</head><body><main><div class="card"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p><a href="/_cloud/login">${isEn ? "Re-enter this hub" : "重新进入当前中台"}</a><a class="secondary" href="${escapeHtml(portalOrigin)}/">${isEn ? "Go to portal" : "前往门户退出账号"}</a></div></main></body></html>`);
+  return true;
+}
+
 async function tryImportOptionalModule(relPath) {
   try {
     return await import(new URL(relPath, import.meta.url).href);
@@ -1161,6 +1180,10 @@ export async function createCloudServer(options = {}) {
     }
 
     const tenantOrigin = tenantRegistry.tenantOriginFor(tenant);
+
+    if (method === "GET" && pathname === "/_cloud/signed-out") {
+      return sendTenantSignedOutPage(req, res, portalOrigin);
+    }
 
     // ---- 1. 租户域统一登录入口：签浏览器随机 nonce 并跳转主站 ----
     if (method === "GET" && pathname === "/_cloud/login") {
