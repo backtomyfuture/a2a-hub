@@ -676,6 +676,9 @@ test("Web Console Icons: 站点图标、平台品牌图标映射与文件完整�
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "generic", name: "Today AI 助手" }).brand, "todayai");
   assert.equal(resolveAgentBrand({ kind: "cloud", id: "cue", platform: "generic", name: "Cue" }).brand, "cue");
   assert.ok(agentAvatar({ kind: "cloud", id: "cue", platform: "generic", name: "Cue" }).includes("/icons/brands/cue.svg"));
+  assert.equal(resolveAgentBrand({ kind: "cloud", id: "pickle", platform: "pickle", name: "Pickle" }).brand, "pickle");
+  assert.ok(agentAvatar({ kind: "cloud", id: "pickle", platform: "pickle", name: "Pickle" }).includes("/icons/brands/pickle.png"));
+  assert.ok(agentAvatar({ kind: "cloud", id: "pickle", platform: "pickle", name: "Pickle" }).includes("is-mono"));
   assert.ok(resolveAgentBrand({ kind: "device-worker", platform: "crush" }).mono, "无官方图标的平台应退回字母徽标");
   assert.deepEqual(resolveAgentBrand({ kind: "device-worker", platform: "t3", worker_key: "t3" }), {
     mono: { text: "T3", bg: "#18181B" },
