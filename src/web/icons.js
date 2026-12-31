@@ -6,8 +6,8 @@ import { escapeHtml } from "./utils.js";
 // 自带底板的应用图标需铺满头像，否则会在白底里缩成一个小方块
 const FULL_BLEED_BRANDS = new Set(["codex", "doubao", "autoclaw", "todayai", "instinct", "factory", "aider", "cue"]);
 // 无矢量源的品牌用 128px 位图，其余默认 .svg
-const PNG_BRANDS = new Set(["autoclaw", "doubao", "awsquick", "todayai", "instinct", "factory", "aider"]);
-const MONO_BRANDS = new Set(["opencode", "goose", "grok", "cursor", "githubcopilot", "cline", "kilocode", "apple", "linux"]);
+const PNG_BRANDS = new Set(["autoclaw", "doubao", "awsquick", "todayai", "instinct", "factory", "aider", "pickle"]);
+const MONO_BRANDS = new Set(["opencode", "goose", "grok", "cursor", "githubcopilot", "cline", "kilocode", "apple", "linux", "pickle"]);
 
 // 本机 CLI Worker：按 platform 与 worker_key 识别（同名 key 指向 CLI 版本的图标）
 const CLI_BRANDS = {
@@ -61,6 +61,7 @@ const CLOUD_BRANDS = {
   instinct: "instinct",
   "chatgpt-dot": "codex",
   cue: "cue",
+  pickle: "pickle",
 };
 
 // 暂无官方矢量图标的平台，用品牌色字母徽标兜底，保证视觉节奏一致
@@ -91,6 +92,7 @@ const NAME_HINTS = [
   [/today[\s-]*ai/i, "todayai"],
   [/instinct/i, "instinct"],
   [/\bcue\b/i, "cue"],
+  [/\bpickle\b/i, "pickle"],
 ];
 
 const UI_ICONS = {
