@@ -458,6 +458,16 @@ test("Issue #75 等待、超时取消重试、完成转建议、空回执、仅�
       const t1 = t1Res.body.tasks[0];
       const stQueued = (await call(TOKEN, "GET", "/api/v1/state")).body;
 
+      // 未发连接测试或测试 ID 已失效时，普通待办不能被当成可取消的测试任务。
+      for (const testId of ["", "tsk_missing", "tsk_finished"]) {
+        const untracked = buildHomeViewModel(stQueued, {
+          now: t1.created_at + ONBOARDING_QUEUED_TIMEOUT_MS + 1000,
+          onboardingTestTaskId: testId,
+        });
+        assert.notEqual(untracked.onboarding.phase, "waiting_result");
+        assert.equal(untracked.onboarding.waitingTaskId, "");
+      }
+
       // 45s 后判定等待领取超时，总览与引导一致标明超时，不矛盾地说「暂无需要处理」
       const vmTimedOut = buildHomeViewModel(stQueued, {
         now: t1.created_at + ONBOARDING_QUEUED_TIMEOUT_MS + 1000,
@@ -594,6 +604,8 @@ test("Issue #75 等待、超时取消重试、完成转建议、空回执、仅�
       assert.equal(vmDone.onboarding.phase, "suggestions");
       assert.equal(vmDone.headline.tone, "ok");
       assert.match(vmDone.headline.text, /连接测试已通过/);
+      const noTrackedSuccess = buildHomeViewModel(stDone, { now: Date.now() });
+      assert.notEqual(noTrackedSuccess.onboarding.phase, "suggestions", "普通任务完成不得显示测试已通过");
 
       setState({ state: stDone });
       renderHomeView(box, async () => {});

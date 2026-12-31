@@ -67,7 +67,7 @@ shasum -a 256 -c SHA256SUMS
 AH_HOME="$HOME/a2a-hub-migrated" \
 AH_NOTIFY_ON=off \
 AH_NO_DEVICE=1 \
-ah up --host 127.0.0.1 --port 18888
+ah up --listen 127.0.0.1:18888
 ```
 
 - 首次启动会自动生成全新的 `server.secret` 与本机机主登录口令；所有旧云端 Cookie、OAuth Token、Agent/Device Token、审批短链和 `ah_hk_` 事件令牌均天然失效。

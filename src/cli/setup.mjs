@@ -323,7 +323,7 @@ export async function runDeviceJoin({
             : "none"
         }`
       );
-      io.log("  Next step: run `ah ui` on this computer to explicitly authorize isolated directories and sandboxed tools.");
+      io.log(`  Next step: run ah ui --config "${targetConfigDir}" on this computer to authorize isolated directories and sandboxed tools.`);
       if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
     } else {
       io.log(`✓ 已配置托管受限模式电脑接入: ${parsed.baseUrl}`);
@@ -337,7 +337,7 @@ export async function runDeviceJoin({
             : "无"
         }`
       );
-      io.log("  下一步：请在本机运行 `ah ui` 显式授权隔离目录与受限工具。");
+      io.log(`  下一步：请在本机运行 ah ui --config "${targetConfigDir}" 显式授权隔离目录与受限工具。`);
       if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
     }
 

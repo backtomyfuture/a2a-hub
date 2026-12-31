@@ -16,19 +16,32 @@ export function resolveHostedHubUrl(state = null) {
   return "https://hub.example.com";
 }
 
+function hostedSlug(value, fallback) {
+  const slug = String(value || "").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return slug && slug !== "." && slug !== ".." ? slug : fallback;
+}
+
+export function hostedMuseConfigDir({ hubUrl, nodeId = "muse" } = {}) {
+  let host = "hosted";
+  try { host = hostedSlug(new URL(String(hubUrl)).host.replace(/:/g, "-"), "hosted"); } catch {}
+  return `.a2a-hub-hosted/${host}--agent-${hostedSlug(nodeId, "muse")}`;
+}
+
 export function buildHostedMuseJoinCommand({ hubUrl, nodeId = "muse", role = "leader" } = {}) {
   const cleanUrl = String(hubUrl || "https://hub.example.com").trim().replace(/\/+$/, "");
-  const safeNode = String(nodeId || "muse").trim() || "muse";
+  const safeNode = hostedSlug(nodeId, "muse");
   const safeRole = role === "worker" ? "worker" : "leader";
   return `ah join "${cleanUrl}" --pair --agent --node ${safeNode} --agent-role ${safeRole}`;
 }
 
 export function buildHostedMusePrompt({ hubUrl, nodeId = "muse", role = "leader" } = {}) {
   const cleanUrl = String(hubUrl || "https://hub.example.com").trim().replace(/\/+$/, "");
-  const safeNode = String(nodeId || "muse").trim() || "muse";
+  const safeNode = hostedSlug(nodeId, "muse");
   const safeRole = role === "worker" ? "worker" : "leader";
   const isLeader = safeRole === "leader";
-  const home = `~/.a2a-hub-${safeNode}`;
+  const relativeHome = hostedMuseConfigDir({ hubUrl: cleanUrl, nodeId: safeNode });
+  const home = `~/${relativeHome}`;
+  const shellHome = `$HOME/${relativeHome}`;
   const verifyUrl = `${cleanUrl}/_cloud/pair`;
 
   if (isEn()) {
@@ -40,7 +53,7 @@ export function buildHostedMusePrompt({ hubUrl, nodeId = "muse", role = "leader"
       "## 1. Install CLI & Pair",
       '1. `export PATH="$HOME/.local/bin:$PATH" && curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh`',
       `2. Run secret-free pairing:\n   mkdir -p ${home} && ah join "${cleanUrl}" --pair --agent --node ${safeNode} --agent-role ${safeRole} --config ${home} --no-daemon\n   Show me the 8-character pairing code and verification URL (${verifyUrl}). After I confirm in my signed-in browser, the CLI exchanges credentials once and writes 0600 credentials to \`${home}/agent.token\`.`,
-      `3. Create \`${home}/ensure.sh\` (chmod 700) to run \`ah service --ensure --config "$HOME/.a2a-hub-${safeNode}"\` and register a 5-second runtime hook.`,
+      `3. Create \`${home}/ensure.sh\` (chmod 700) to run \`ah service --ensure --config "${shellHome}"\` and register a 5-second runtime hook.`,
       "",
       "## 2. Daily Commands",
       `- Inbox: \`ah inbox --config ${home} --pop --json\` / \`done\` / \`fail\` / \`ask\` / \`auth\`.`,
@@ -67,10 +80,10 @@ export function buildHostedMusePrompt({ hubUrl, nodeId = "muse", role = "leader"
     "   #!/bin/sh",
     '   export PATH="$HOME/.local/bin:$PATH"',
     "   export NODE_USE_ENV_PROXY=1",
-    `   LOCK_FILE="$HOME/.a2a-hub-${safeNode}/daemon.lock"`,
+    `   LOCK_FILE="${shellHome}/daemon.lock"`,
     '   if [ -f "$LOCK_FILE" ] && [ -z "$(find "$LOCK_FILE" -mmin +3 2>/dev/null)" ]; then PID=$(head -n 1 "$LOCK_FILE" 2>/dev/null | tr -dc \'0-9\'); [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && exit 0; fi',
     `   if command -v flock >/dev/null 2>&1; then exec 9>/tmp/.a2a-hub-${safeNode}.lock; flock -n 9 || exit 0; fi`,
-    `   ah service --ensure --config "$HOME/.a2a-hub-${safeNode}" >/dev/null 2>&1`,
+    `   ah service --ensure --config "${shellHome}" >/dev/null 2>&1`,
     "4. 用你的 runtime hook 机制注册它：每 5 秒执行一次，输出保持静默，然后手动跑一次 ensure.sh 确认退出码为 0。",
     "【日常】",
     `- 取单与回执：ah inbox --config ${home} --pop --json / done / ask / fail / auth；过程动态用 ah report。`,

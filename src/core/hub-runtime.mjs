@@ -742,7 +742,7 @@ export async function startHubRuntime({
       try { webhooks.stop?.(); } catch {}
     });
     const rawWebhookSendToAgent = webhooks.sendToAgent.bind(webhooks);
-    webhooks.sendToAgent = (agentId, payload) => {
+    if (isHosted && hostedOutboundEnabled) webhooks.sendToAgent = (agentId, payload) => {
       if (lifecycle.isStopped()) return Promise.resolve({ ok: false, skipped: true, reason: "stopped" });
       if (isHosted && !hostedOutboundEnabled) {
         return rawWebhookSendToAgent(agentId, payload);

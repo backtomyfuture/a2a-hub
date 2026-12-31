@@ -53,6 +53,10 @@ export async function handlePublicAuthRoutes(ctx) {
         ? {
             hosted: true,
             csrf_token: isOwner ? (actor.csrfToken || "") : null,
+            capabilities: isOwner ? {
+              outbound: hostedPolicy?.allowOutbound === true,
+              mcp_events: hostedPolicy?.allowOutbound === true,
+            } : null,
           }
         : {}),
       actor_kind: actor.kind,

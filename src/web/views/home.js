@@ -1723,8 +1723,14 @@ function bindHomeEvents(container, refreshFn, vm) {
   });
   container.querySelector("#home-onboarding-retry-waiting")?.addEventListener("click", async (e) => {
     const taskId = e.currentTarget?.getAttribute?.("data-cancel-and-retry") || "";
-    if (!taskId) return;
+    if (!taskId || taskId !== readOnboardingTestTaskId() || taskId !== vm.onboarding.waitingTaskId || !vm.onboarding.waitingTimedOut) return;
     void runHomeLockedTaskAction(container, `cancel:${taskId}`, async () => {
+      if (taskId !== readOnboardingTestTaskId()) return;
+      const latest = (await api.getTask(taskId))?.task;
+      if (taskId !== readOnboardingTestTaskId() || !latest || !["submitted", "working"].includes(latest.state)) {
+        await refreshFn?.();
+        return;
+      }
       await api.cancelTask(taskId, tr("首页测试等待超时后重试", "Canceled timed-out onboarding test to retry"));
       homeOnboardingDraft.idempotencyKey = "";
       homeOnboardingDraft._sig = "";

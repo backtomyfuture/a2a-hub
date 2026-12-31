@@ -851,6 +851,25 @@ test("allowOutbound=true: 通知/Webhook/MCP Events 两事件/定时 HTTP 检查
   assert.equal(rogueFetchCalls, 0, "托管模式全链路绝不回退 fetchFn");
 });
 
+test("自托管运行时无 Webhook 时不解析公网地址或写入投递去重", async (t) => {
+  const dir = makeTempDir("ah-self-no-wh-");
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true }));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "tok_self_no_wh", AH_NOTIFY_ON: "off" },
+    withDeviceDaemon: false,
+  });
+  defer(t, () => rt.stop());
+  rt.store.createAgent({ id: "no-wh", name: "No Webhook", role: "worker", transport: "poll" });
+  let urlLookups = 0;
+  rt.webhooks._hubBaseUrl = () => { urlLookups += 1; return "http://localhost"; };
+  rt.webhooks.handleEvent({ type: "task.created", state: "submitted", taskId: "test-task", agentId: "no-wh", seq: 1 });
+  rt.webhooks.handleEvent({ type: "workflow.completed", runId: "test-run", fromNode: "no-wh", seq: 2 });
+  assert.equal(urlLookups, 0);
+  assert.equal(rt.webhooks._dedupe.size, 0);
+});
+
 test("保留自托管契约: 非托管模式沿用 fetchFn / 本地 http / 非 443 / loopback 兼容", { timeout: 30_000 }, async (t) => {
   const dir = makeTempDir("ah-self-hosted-contract-");
   defer(t, () => fs.rmSync(dir, { recursive: true, force: true }));

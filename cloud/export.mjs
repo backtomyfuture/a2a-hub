@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { DAEMON_VERSION } from "../src/core/config.mjs";
 import { extractSecretParamKeys } from "../src/core/http-check.mjs";
 import { FILE_ID_RE } from "../src/store/files.mjs";
@@ -736,6 +737,53 @@ export function sanitizeExportDatabase(rawSnapshotPath, cleanOutputPath, { cutof
   return stats;
 }
 
+async function sanitizeExportInWorker(rawSnapshotPath, cleanDbPath, { cutoffAt, validBlobIds, signal }) {
+  if (signal?.aborted) {
+    const err = new Error("导出作业已取消");
+    err.code = "ABORT_ERR";
+    throw err;
+  }
+  const worker = new Worker(new URL(import.meta.url), {
+    execArgv: [],
+    workerData: { action: "sanitize", rawSnapshotPath, cleanDbPath, cutoffAt, validBlobIds: [...validBlobIds] },
+  });
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let aborted = false;
+    const finish = (err, stats) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(stats);
+    };
+    const onAbort = () => {
+      aborted = true;
+      void worker.terminate().catch(() => {});
+    };
+    worker.on("message", (reply) => {
+      if (aborted) return;
+      if (reply?.error) {
+        const err = new Error(reply.error.message);
+        err.code = reply.error.code;
+        finish(err);
+      } else {
+        finish(null, reply.stats);
+      }
+    });
+    worker.on("error", (err) => { if (!aborted) finish(err); });
+    worker.on("exit", (code) => {
+      if (aborted) {
+        const err = new Error("导出作业已取消");
+        err.code = "ABORT_ERR";
+        finish(err);
+      } else if (code !== 0) finish(new Error(`导出副本处理线程异常退出 (${code})`));
+    });
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function buildEmbeddedRestoreReadme({ tenant, cutoffIso, exportedIso, blobCount }) {
   return [
     "# a2a-hub 数据迁出与独立离线恢复说明 / Export & Offline Restore Guide",
@@ -763,7 +811,7 @@ function buildEmbeddedRestoreReadme({ tenant, cutoffIso, exportedIso, blobCount 
     "## 2. 在隔离目录用自托管版只读查验",
     "",
     "```sh",
-    "AH_HOME=\"$(pwd)\" AH_NOTIFY_ON=off AH_NO_DEVICE=1 ah up --host 127.0.0.1 --port 18888",
+    "AH_HOME=\"$(pwd)\" AH_NOTIFY_ON=off AH_NO_DEVICE=1 ah up --listen 127.0.0.1:18888",
     "```",
     "",
     "- 首次启动会自动生成全新的本机 `server.secret` 与机主登录口令（旧云端凭据全部无效）。",
@@ -853,11 +901,7 @@ export async function createTenantExportSnapshot({
           activeRuntime.store?.flushPresence?.();
         } catch {}
         cutoffAt = Math.trunc(Number(now()) || Date.now());
-        try {
-          sourceDb.exec(`VACUUM INTO ${sqlQuoteLiteral(rawSnapshotPath)}`);
-        } catch {
-          await sqliteBackup(sourceDb, rawSnapshotPath);
-        }
+        await sqliteBackup(sourceDb, rawSnapshotPath);
       } else {
         // 无 pool/runtime 时直接从冷库文件建立一致性在线快照
         const sourceDbPath = path.join(resolvedConfigDir, "hub.db");
@@ -868,11 +912,7 @@ export async function createTenantExportSnapshot({
         }
         cutoffAt = Math.trunc(Number(now()) || Date.now());
         directDb = new DatabaseSync(sourceDbPath);
-        try {
-          directDb.exec(`VACUUM INTO ${sqlQuoteLiteral(rawSnapshotPath)}`);
-        } catch {
-          await sqliteBackup(directDb, rawSnapshotPath);
-        }
+        await sqliteBackup(directDb, rawSnapshotPath);
       }
 
       // 读取快照中的有效附件清单并立刻在屏障内固定 inode，放开写入后即使源端过期清理也不影响本快照
@@ -940,9 +980,10 @@ export async function createTenantExportSnapshot({
     // --- 写入屏障已释放，以下全程离线处理副本，不阻塞源端服务 ---
 
     checkAbort();
-    const sanitizationStats = sanitizeExportDatabase(rawSnapshotPath, cleanDbPath, {
+    const sanitizationStats = await sanitizeExportInWorker(rawSnapshotPath, cleanDbPath, {
       cutoffAt,
       validBlobIds,
+      signal,
     });
     // 立即删除含原始秘密字节的未脱敏快照
     removePathSafe(rawSnapshotPath);
@@ -2501,4 +2542,16 @@ export async function handleData({
   }
 
   return false;
+}
+
+if (!isMainThread && workerData?.action === "sanitize") {
+  try {
+    const stats = sanitizeExportDatabase(workerData.rawSnapshotPath, workerData.cleanDbPath, {
+      cutoffAt: workerData.cutoffAt,
+      validBlobIds: new Set(workerData.validBlobIds),
+    });
+    parentPort.postMessage({ stats });
+  } catch (err) {
+    parentPort.postMessage({ error: { message: err?.message || String(err), code: err?.code || "export_sanitization_failed" } });
+  }
 }

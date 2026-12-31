@@ -19,6 +19,7 @@ import { loadConfigJson } from "../../src/core/config.mjs";
 import { startHubRuntime } from "../../src/core/hub-runtime.mjs";
 import { buildAgentOnboardingPrompt, buildDeviceJoinCommands } from "../../src/templates/index.mjs";
 import { buildMusePairPromptEn } from "../../src/templates/en.mjs";
+import { buildHostedMuseJoinCommand, buildHostedMusePrompt, hostedMuseConfigDir } from "../../src/web/hosted-pair.js";
 import { buildPairPrompt as buildMusePairPromptZh } from "../../src/templates/platforms/muse.mjs";
 
 const AH_BIN = fileURLToPath(new URL("../../bin/ah.mjs", import.meta.url));
@@ -681,6 +682,14 @@ test("CLI Pairing Guard & Templates: 互斥参数、自托管目录保护与无�
     const museEn = buildMusePairPromptEn({ baseUrl: "https://alice.hub.example", agent: { id: "muse", role: "leader" } });
     assert.ok(museEn.includes('ah join "https://alice.hub.example" --pair --agent --node muse --agent-role leader'));
     assert.ok(museEn.includes("https://alice.hub.example/_cloud/pair"));
+    const uiPath = hostedMuseConfigDir({ hubUrl: "https://alice.hub.example", nodeId: "muse" });
+    assert.equal(path.join(tmp, uiPath), hostedDir);
+    const webCmd = buildHostedMuseJoinCommand({ hubUrl: "https://alice.hub.example", nodeId: "muse" });
+    const webPrompt = buildHostedMusePrompt({ hubUrl: "https://alice.hub.example", nodeId: "muse" });
+    assert.ok(!webCmd.includes("--config"), "短命令使用 CLI 的隔离目录默认值");
+    assert.ok(webPrompt.includes(`--config ~/${uiPath}`), "完整指令必须使用同一隔离目录");
+    assert.ok(webPrompt.includes(`$HOME/${uiPath}/daemon.lock`));
+    assert.ok(webPrompt.includes(`ah service --ensure --config "$HOME/${uiPath}"`));
     assert.equal(/[\u4e00-\u9fff]/.test(museEn), false);
 
     // buildAgentOnboardingPrompt 在 agent.hosted=true 时同样输出无长期口令指令，且不破坏自托管模式

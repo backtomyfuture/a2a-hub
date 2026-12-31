@@ -315,10 +315,10 @@ export function loadCloudConfigFromEnv(env = process.env) {
     ? String(env.CLOUD_TRUSTED_PROXIES).split(",").map((s) => s.trim()).filter(Boolean)
     : DEFAULT_TRUSTED_PROXIES;
 
-  // 默认开放注册（CLOUD_SIGNUP_ENABLED=0 可立即暂停新注册与新开户，已有用户仍可登录）；
+  // 默认关闭注册；只有显式 CLOUD_SIGNUP_ENABLED=1 才允许新用户和新租户开户。
   // 默认关闭自动卸载（CLOUD_AUTO_UNLOAD=0，待 PR08 验收后显式置 1 开启）；
   // 托管外发通道默认关闭（CLOUD_ALLOW_OUTBOUND=0，未验收出口一律关闭）。
-  const signupEnabled = parseBoolEnv(env.CLOUD_SIGNUP_ENABLED, true);
+  const signupEnabled = parseBoolEnv(env.CLOUD_SIGNUP_ENABLED, false);
   const autoUnload = parseBoolEnv(env.CLOUD_AUTO_UNLOAD, false);
   const allowOutbound = parseBoolEnv(env.CLOUD_ALLOW_OUTBOUND, false);
   const platformSecret = String(env.CLOUD_PLATFORM_SECRET || env.BETTER_AUTH_SECRET || "").trim();

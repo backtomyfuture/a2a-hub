@@ -484,11 +484,7 @@ function buildOnboardingModel({
     ? knownTaskPool.find((t) => t && t.id === normalizedTestTaskId) || null
     : null;
 
-  const activeFirstTask =
-    (trackedTestTask && isActiveState(trackedTestTask.state) ? trackedTestTask : null) ||
-    tasks.find((t) => isActiveState(t.state)) ||
-    rawActiveTasks.find((t) => isActiveState(t.state)) ||
-    null;
+  const activeFirstTask = trackedTestTask && isActiveState(trackedTestTask.state) ? trackedTestTask : null;
   if (hasExistingUsage) {
     // 测试刚成功后，在原引导区提供自然语言建议（只复制或预填，不自动派单或创建自动化）；
     // 复用既有 ah_onboarding_skipped，不新增持久化设置或常驻首页卡片。
@@ -500,6 +496,7 @@ function buildOnboardingModel({
       completedThreadCount === 1;
     const showPostTestSuggestions =
       !activeFirstTask &&
+      trackedTestTask && isLegacyCompletedHistoryTask(trackedTestTask) &&
       hasEffectiveCompletion &&
       !hasWorkflowHistory &&
       !hasScheduleUsage &&
@@ -566,9 +563,7 @@ function buildOnboardingModel({
   // 首单失败/取消提示只认本次测试任务 ID（onboardingTestTaskId），绝不把无关普通任务失败混入首单提示。
   const hadEmptyLastAttempt =
     !activeFirstTask &&
-    (normalizedTestTaskId
-      ? Boolean(trackedTestTask && trackedTestTask.state === "completed" && !isLegacyCompletedHistoryTask(trackedTestTask))
-      : tasks.some((t) => t.state === "completed" && !isLegacyCompletedHistoryTask(t)));
+    Boolean(trackedTestTask && trackedTestTask.state === "completed" && !isLegacyCompletedHistoryTask(trackedTestTask));
   const lastAttemptOutcome = hadEmptyLastAttempt
     ? "empty"
     : trackedTestTask && (trackedTestTask.state === "failed" || trackedTestTask.state === "rejected")

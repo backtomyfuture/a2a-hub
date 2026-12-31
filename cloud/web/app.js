@@ -5,6 +5,7 @@
 import { getLocale, pickApiError, setLocale, t } from "./i18n.js";
 
 const CSRF_COOKIE_NAME = "X-AH-CLOUD-CSRF";
+const REAUTH_GOOGLE_USER_KEY = "ah_cloud_reauth_google_user";
 
 const state = {
   user: null,
@@ -52,6 +53,8 @@ const els = {
   reauthBadge: document.getElementById("reauth-badge"),
   reauthPanel: document.getElementById("reauth-panel"),
   btnReauthSend: document.getElementById("btn-reauth-send"),
+  reauthEmail: document.getElementById("reauth-email"),
+  btnReauthGoogle: document.getElementById("btn-reauth-google"),
   formReauthVerify: document.getElementById("form-reauth-verify"),
   inputReauthOtp: document.getElementById("input-reauth-otp"),
   btnExportCreate: document.getElementById("btn-export-create"),
@@ -182,6 +185,8 @@ function renderState() {
   const showGoogle = Boolean(state.providers.google);
   els.googleDivider.classList.toggle("hidden", !showGoogle);
   els.btnGoogle.classList.toggle("hidden", !showGoogle);
+  els.formOtpSend.classList.toggle("hidden", !state.providers.email_otp);
+  if (!state.providers.email_otp) els.formOtpVerify.classList.add("hidden");
 
   els.ssoBanner.classList.toggle("hidden", !state.ssoParams);
   els.btnSsoManual.classList.toggle("hidden", !(state.ssoParams && loggedIn && state.tenant?.state === "active"));
@@ -212,6 +217,9 @@ function renderState() {
     ? t("reauthOk", { sec: state.reauthRemainingSec })
     : t("reauthNeeded");
   els.reauthPanel.classList.toggle("hidden", state.reauthenticated);
+  els.reauthEmail.classList.toggle("hidden", !state.providers.email_otp);
+  if (!state.providers.email_otp) els.formReauthVerify.classList.add("hidden");
+  els.btnReauthGoogle.classList.toggle("hidden", !state.providers.google);
 }
 
 let cooldownTimer = null;
@@ -413,7 +421,19 @@ async function refreshSession() {
     renderState();
     return;
   }
+  let reauthExpectedUser = "";
+  try {
+    reauthExpectedUser = sessionStorage.getItem(REAUTH_GOOGLE_USER_KEY) || "";
+    sessionStorage.removeItem(REAUTH_GOOGLE_USER_KEY);
+  } catch {}
   state.user = meRes.data.user;
+  if (reauthExpectedUser && state.user?.id !== reauthExpectedUser) {
+    state.tenant = null;
+    state.reauthenticated = false;
+    renderState();
+    showAlert(t("reauthAccountMismatch"), "error");
+    return;
+  }
   state.tenant = meRes.data.tenant;
   state.hasDeletedTenant = Boolean(meRes.data.has_deleted_tenant);
   state.csrfToken = meRes.data.csrf_token || currentCsrf();
@@ -547,6 +567,23 @@ els.btnReprovision?.addEventListener("click", async () => {
 els.btnSsoManual.addEventListener("click", () => {
   state.ssoSubmitted = false;
   completePendingSso();
+});
+
+els.btnReauthGoogle.addEventListener("click", async () => {
+  if (!state.user?.id || !state.providers.google) return;
+  showAlert("");
+  els.btnReauthGoogle.disabled = true;
+  const res = await apiRequest("/api/auth/sign-in/social", {
+    method: "POST",
+    body: { provider: "google", callbackURL: "/" },
+  });
+  els.btnReauthGoogle.disabled = false;
+  if (!res.ok || !res.data?.url) {
+    showAlert(pickApiError(res.data), "error");
+    return;
+  }
+  try { sessionStorage.setItem(REAUTH_GOOGLE_USER_KEY, state.user.id); } catch {}
+  window.location.assign(res.data.url);
 });
 
 els.btnReauthSend.addEventListener("click", async () => {

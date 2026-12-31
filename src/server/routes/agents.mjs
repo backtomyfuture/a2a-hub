@@ -45,24 +45,30 @@ function invalidDoubaoWake(body, url) {
     (wake && wake.enabled !== false && wake.type !== "webhook");
 }
 
-function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale = "zh-CN" }) {
+function buildOnboardingResponseFields({ hubUrl, agent, token, template, locale = "zh-CN", outboundEnabled = true }) {
+  const promptTemplate = !outboundEnabled && (template.id === "chatgpt-dot" || template.transport === "webhook")
+    ? findTemplate("", "generic", { locale })
+    : template;
+  const promptAgent = outboundEnabled ? agent : { ...agent, transport: "poll" };
   const connect_mode = resolveTemplateConnectMode(template);
   const onboarding_prompt = buildAgentOnboardingPrompt({
     hubUrl,
-    agent,
+    agent: promptAgent,
     token,
-    template,
+    template: promptTemplate,
     mode: connect_mode,
     locale,
+    outboundEnabled,
   });
   const mcp_onboarding =
     connect_mode === "mcp"
       ? buildAgentMcpOnboarding({
           hubUrl,
-          agent,
+          agent: promptAgent,
           token,
-          template,
+          template: promptTemplate,
           locale,
+          outboundEnabled,
         })
       : null;
   return { connect_mode, onboarding_prompt, mcp_onboarding };
@@ -78,7 +84,13 @@ export async function handleAgentRoutes(ctx) {
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
     if (!requireOwner(res, actor)) return true;
-    return sendJson(res, 200, { ok: true, templates: loadAgentTemplates(configDir, { locale: reqLocale }) });
+    const templates = loadAgentTemplates(configDir, { locale: reqLocale });
+    return sendJson(res, 200, {
+      ok: true,
+      templates: hosted && !hostedOutboundEnabled
+        ? templates.filter((t) => t.id !== "chatgpt-dot" && t.transport !== "webhook")
+        : templates,
+    });
   }
 
 
@@ -128,6 +140,9 @@ export async function handleAgentRoutes(ctx) {
       for (let n = 2; store.getAgent(id) || store.getDevice(id); n++) id = `${base}-${n}`;
     }
     const webhookUrl = String(body.webhook_url || "").trim();
+    if (hosted && !hostedOutboundEnabled && (webhookUrl || ["webhook", "mcp_events"].includes(body.transport))) {
+      return sendError(res, 403, "托管服务未开放外发门铃或 MCP Events，请使用轮询", "hosted_outbound_disabled");
+    }
     if (tpl.id === "doubao" && invalidDoubaoWake(body, webhookUrl)) {
       return sendError(res, 400, "豆包仅支持飞书群即时唤醒，请填写多维表格自动化接收网址", "doubao_webhook_required");
     }
@@ -193,6 +208,7 @@ export async function handleAgentRoutes(ctx) {
       token: token ?? "",
       template: tpl,
       locale: reqLocale,
+      outboundEnabled: !hosted || hostedOutboundEnabled,
     });
 
     return sendJson(res, 201, {
@@ -552,6 +568,7 @@ export async function handleAgentRoutes(ctx) {
       token: rotated.token,
       template: tpl,
       locale: reqLocale,
+      outboundEnabled: !hosted || hostedOutboundEnabled,
     });
     return sendJson(res, 200, { ok: true, ...rotated, ...onboardingFields });
   }
@@ -583,6 +600,7 @@ export async function handleAgentRoutes(ctx) {
       token: placeholderTok,
       template: tpl,
       locale: reqLocale,
+      outboundEnabled: !hosted || hostedOutboundEnabled,
     });
     return sendJson(res, 200, { ok: true, agent: ag, ...onboardingFields });
   }

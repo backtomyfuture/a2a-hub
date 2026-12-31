@@ -112,6 +112,7 @@ async function startEnv(t) {
     await env.cloud?.close();
     env.cloud = await createCloudServer({
       env: {},
+      signupEnabled: true,
       dataDir,
       portalHost: PORTAL,
       tenantBaseDomain: BASE,

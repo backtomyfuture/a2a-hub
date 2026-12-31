@@ -146,6 +146,7 @@ async function createEnv(t, overrides = {}) {
     await env.cloud?.close();
     env.cloud = await createCloudServer({
       env: {},
+      signupEnabled: true,
       dataDir,
       portalHost: PORTAL,
       tenantBaseDomain: BASE,
@@ -204,6 +205,9 @@ test("默认本地域名同站配置：hub.localhost 与 *.hub.localhost", () =>
   const defaults = loadCloudConfigFromEnv({});
   assert.equal(defaults.portalHost, "hub.localhost");
   assert.equal(defaults.tenantBaseDomain, "hub.localhost");
+  assert.equal(defaults.signupEnabled, false);
+  assert.equal(loadCloudConfigFromEnv({ CLOUD_SIGNUP_ENABLED: "" }).signupEnabled, false);
+  assert.equal(loadCloudConfigFromEnv({ CLOUD_SIGNUP_ENABLED: "1" }).signupEnabled, true);
 
   const customPortal = loadCloudConfigFromEnv({ CLOUD_PORTAL_HOST: "hub.example.com" });
   assert.equal(customPortal.portalHost, "hub.example.com");
@@ -315,6 +319,23 @@ test("Google OAuth 回调：固定主站、防未验证/防同邮箱静默合并
   assert.equal(me1.json.reauthenticated, true);
   const tenant1 = await provisionViaApi(b1, me1.json.csrf_token);
   assert.equal(tenant1.state, "active");
+
+  // Google-only 用户过了近期验证窗口后，可用同一 Google 身份重新验证并继续敏感操作。
+  env.advance(6 * 60_000);
+  const beforeReauth = await b1.request(PORTAL, "/api/cloud/me");
+  assert.equal(beforeReauth.json.reauthenticated, false);
+  const blockedExport = await b1.request(PORTAL, "/api/cloud/exports", {
+    method: "POST",
+    headers: { origin: PORTAL_ORIGIN, "x-ah-cloud-csrf": beforeReauth.json.csrf_token },
+    json: {},
+  });
+  assert.equal(blockedExport.status, 403);
+  assert.equal(blockedExport.json.error, "reauth_required");
+  const reauthCb = await runGoogleCallback(b1, { sub: "g-1", email: "g1@example.test", email_verified: true, name: "G1" });
+  assert.equal(reauthCb.status, 302);
+  const afterReauth = await b1.request(PORTAL, "/api/cloud/me");
+  assert.equal(afterReauth.json.reauthenticated, true);
+  assert.equal(afterReauth.json.tenant.id, tenant1.id);
 
   // 2. 未验证邮箱的 Google 用户禁止建号
   const bUnverified = new Browser(env.port);

@@ -141,6 +141,7 @@ export const api = {
   testWake: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/wake-test`, { method: "POST", body: {} }),
 
   dispatchTask: (payload) => apiFetch("/api/v1/tasks", { method: "POST", body: payload }),
+  getTask: (id) => apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`),
   replyTask: (id, bodyText, attachments = [], requestId = "") =>
     apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/reply`, {
       method: "POST",

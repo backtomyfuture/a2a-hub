@@ -8,7 +8,7 @@ import {
   resolveHostedHubUrl,
 } from "../hosted-pair.js";
 import { isEn, tr } from "../i18n.js";
-import { isHostedDevicesEnabled, isHostedMode, registerUiModule, setState, store } from "../state.js";
+import { isHostedDevicesEnabled, isHostedMode, isHostedOutboundEnabled, registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
@@ -100,6 +100,7 @@ export function renderAddModal(root, refreshFn) {
 
   const hosted = isHostedMode();
   const devicesAllowed = isHostedDevicesEnabled();
+  const outboundEnabled = isHostedOutboundEnabled();
   if (hosted && modalTab === "device" && !devicesAllowed) {
     modalTab = "muse";
   }
@@ -110,7 +111,7 @@ export function renderAddModal(root, refreshFn) {
   const rawTemplates = store.templates?.length ? store.templates : getFallbackTemplates();
   // 托管模式下「连接其他助手」仅开放 OAuth MCP 模板，关闭绕开配对取得长期静态令牌的旧 HTTP 路径。
   const templates = hosted
-    ? rawTemplates.filter((t) => t && t.connect_mode === "mcp")
+    ? rawTemplates.filter((t) => t && t.connect_mode === "mcp" && (outboundEnabled || (t.id !== "chatgpt-dot" && t.transport !== "webhook")))
     : rawTemplates;
   const effectiveTemplates = templates.length ? templates : getFallbackTemplates().filter((t) => t.connect_mode === "mcp");
   const activeTpl = effectiveTemplates.find((t) => t.id === selectedTemplateId) || effectiveTemplates[0];
@@ -156,7 +157,7 @@ export function renderAddModal(root, refreshFn) {
       : hosted && modalTab === "device"
         ? renderHostedDevicePairPanel()
         : modalTab === "agent"
-          ? renderAgentForm(effectiveTemplates, activeTpl, { hosted })
+          ? renderAgentForm(effectiveTemplates, activeTpl, { hosted, outboundEnabled })
           : renderDeviceForm();
 
   root.innerHTML = `
@@ -171,6 +172,7 @@ export function renderAddModal(root, refreshFn) {
           ${tabsHtml}
         </div>
 
+        ${hosted && !outboundEnabled && modalTab === "agent" ? `<div class="notice notice-warn" style="margin-bottom:10px">${tr("当前托管服务未开放外发实时提醒。请为助手配置定时检查或持续在线；完成 OAuth 授权不等于已唤醒、领取或完成任务，请以首条任务回执核验。", "Outbound real-time alerts are unavailable on this hosted hub. Set up scheduled polling or a persistent connection; OAuth authorization alone does not mean the agent was woken, claimed a task, or completed one. Verify an actual receipt.")}</div>` : ""}
         ${bodyHtml}
       </div>
     </div>
@@ -644,7 +646,7 @@ function renderHostedDevicePairPanel() {
   `;
 }
 
-function renderAgentForm(templates, activeTpl, { hosted = false } = {}) {
+function renderAgentForm(templates, activeTpl, { hosted = false, outboundEnabled = true } = {}) {
   const roleTxt = activeTpl.role === "leader" ? tr("总管 Agent", "Leader Agent") : tr("执行 Agent", "Worker Agent");
   const isEvTpl = isMcpEventsPreferredTpl(activeTpl);
   const transTxt = isEvTpl
@@ -711,10 +713,10 @@ function renderAgentForm(templates, activeTpl, { hosted = false } = {}) {
           <label class="field ${activeTpl.id === "doubao" ? "hidden" : ""}">
             <span>${tr("有新任务时怎么通知它", "How to notify it of new tasks")}</span>
             <select name="transport">
-              <option value="mcp_events" ${isEvTpl ? "selected" : ""}>${tr("MCP Events 实时事件（客户端自动订阅 · 推荐）", "MCP Events (client auto-subscribes · Recommended)")}</option>
+              ${outboundEnabled ? `<option value="mcp_events" ${isEvTpl ? "selected" : ""}>${tr("MCP Events 实时事件（客户端自动订阅 · 推荐）", "MCP Events (client auto-subscribes · Recommended)")}</option>` : ""}
               <option value="poll" ${!isEvTpl && activeTpl.transport === "poll" ? "selected" : ""}>${tr("定时检查", "Scheduled polling")}</option>
               ${hosted ? "" : `<option value="wake_imessage">${tr("Mac 信息提醒（iMessage 唤醒）", "Mac iMessage wake alert")}</option>`}
-              <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>${tr("自定义 Webhook 网址提醒", "Custom Webhook URL alert")}</option>
+              ${outboundEnabled ? `<option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>${tr("自定义 Webhook 网址提醒", "Custom Webhook URL alert")}</option>` : ""}
               <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>${tr("实时保持在线", "Stay connected (long-poll)")}</option>
             </select>
           </label>

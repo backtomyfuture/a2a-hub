@@ -515,7 +515,19 @@ test("Web Console Hosted Mode: CSRF 写请求头、隐藏宿主机与旧长期 T
   assert.ok(agentBox.innerHTML.includes("drawer-rotate-token"), "自托管模式必须保留重设密码入口");
 });
 
-test("PR09 Home First-Task Onboarding: 仅保活未领取不误报完成、仅控制端提示、额度提示、超时诊断与中英文", async () => {
+test("PR09 Home First-Task Onboarding: 仅保活未领取不误报完成、仅控制端提示、额度提示、超时诊断与中英文", async (t) => {
+  const previousSessionStorage = globalThis.sessionStorage;
+  let trackedTaskId = "";
+  globalThis.sessionStorage = {
+    getItem: (key) => key === "ah_onboarding_test_task_id" ? trackedTaskId : null,
+    setItem: (key, value) => { if (key === "ah_onboarding_test_task_id") trackedTaskId = String(value); },
+    removeItem: (key) => { if (key === "ah_onboarding_test_task_id") trackedTaskId = ""; },
+  };
+  t.after(() => {
+    clearHomeTransientState();
+    if (previousSessionStorage === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = previousSessionStorage;
+  });
   const NOW = 1_750_000_000_000;
   setLocale("zh-CN", { persist: false, notify: false });
   clearHomeTransientState();
@@ -607,7 +619,8 @@ test("PR09 Home First-Task Onboarding: 仅保活未领取不误报完成、仅�
     schedules: [],
     state_completeness: { has_existing_usage: false, has_effective_completion: false, has_workflow_history: false, tasks_total: 1 },
   };
-  const queuedVm = buildHomeViewModel(queuedState, { now: NOW });
+  trackedTaskId = queuedState.tasks[0].id;
+  const queuedVm = buildHomeViewModel(queuedState, { now: NOW, onboardingTestTaskId: trackedTaskId });
   assert.equal(queuedVm.onboarding.phase, "waiting_result");
   assert.equal(queuedVm.onboarding.waitingTaskState, "submitted");
   assert.equal(queuedVm.onboarding.waitingTimedOut, true);
@@ -626,7 +639,7 @@ test("PR09 Home First-Task Onboarding: 仅保活未领取不误报完成、仅�
       ...queuedState,
       tasks: [{ ...queuedState.tasks[0], state: "working", created_at: NOW - 5_000, updated_at: NOW - 2_000 }],
     },
-    { now: NOW }
+    { now: NOW, onboardingTestTaskId: trackedTaskId }
   );
   assert.equal(workingVm.onboarding.phase, "waiting_result");
   assert.equal(workingVm.onboarding.waitingTaskState, "working");

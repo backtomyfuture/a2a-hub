@@ -125,13 +125,14 @@
         </div>
 
         <div id="reauth-panel" class="reauth-box hidden">
-          <div class="row">
+          <div id="reauth-email" class="row">
             <button id="btn-reauth-send" type="button" class="btn btn-secondary btn-sm" data-i18n="reauthSendBtn">发送复核验证码到当前邮箱</button>
           </div>
           <form id="form-reauth-verify" class="row hidden">
             <input id="input-reauth-otp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="000000" class="otp-inline" />
             <button id="btn-reauth-verify" type="submit" class="btn btn-primary btn-sm" data-i18n="reauthVerifyBtn">确认验证码</button>
           </form>
+          <button id="btn-reauth-google" type="button" class="btn btn-secondary btn-sm hidden" data-i18n="reauthGoogleBtn">使用 Google 账号重新验证</button>
         </div>
       </div>
 

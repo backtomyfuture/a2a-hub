@@ -375,6 +375,7 @@ test("#75 两户合成旅程", { timeout: 120_000 }, async (t) => {
   });
 
   cloud = await createCloudServer({
+    signupEnabled: true,
     env: {},
     dataDir,
     portalHost: PORTAL,

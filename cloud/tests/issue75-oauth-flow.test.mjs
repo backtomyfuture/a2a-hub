@@ -83,6 +83,7 @@ test("#75 C3: 托管租户 MCP 发现、注册、SSO 续办、同意、换码、
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-issue75-oauth-"));
   const otps = new Map();
   const cloud = await createCloudServer({
+    signupEnabled: true,
     env: {},
     protocol: "http",
     portalHost: PORTAL_HOST,

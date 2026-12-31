@@ -182,6 +182,7 @@ test("PR03: 托管机主认证、CSRF/Origin、禁止降级、宿主与旧发证
   assert.equal(sessOwner.json.hosted, true);
   assert.equal(sessOwner.json.authenticated, true);
   assert.equal(sessOwner.json.csrf_token, "csrf_tok_tenant_1");
+  assert.deepEqual(sessOwner.json.capabilities, { outbound: false, mcp_events: false });
 
   // 2. 托管 API 未登录返回 401；旧登录、静态口令、旧 Cookie、显式无效 Authorization 均被拒
   assert.equal((await reqJson(port, "GET", "/api/v1/state")).status, 401);
@@ -277,6 +278,21 @@ test("PR03: 托管机主认证、CSRF/Origin、禁止降级、宿主与旧发证
   assert.equal(mcpAgentRes.json.token, null);
   assert.equal(mcpAgentRes.json.connect_mode, "mcp");
   assert.equal(mcpAgentRes.json.mcp_onboarding.mcp_url, "https://tenant.hub.test/api/v1/mcp/agents/claude-mcp");
+  assert.doesNotMatch(mcpAgentRes.json.onboarding_prompt, /inbox\.task_ready|leader\.updates_ready/);
+  const hostedTemplates = await reqJson(port, "GET", "/api/v1/templates", { headers: ownerReadHeaders });
+  assert.equal(hostedTemplates.status, 200);
+  assert.equal(hostedTemplates.json.templates.some((t) => t.id === "chatgpt-dot" || t.transport === "webhook"), false);
+  assert.equal((await reqJson(port, "POST", "/api/v1/agents", {
+    headers: ownerWriteHeaders,
+    body: { id: "blocked-events", name: "Blocked Events", platform: "generic", transport: "mcp_events" },
+  })).status, 403);
+  const legacyTpl = await reqJson(port, "POST", "/api/v1/agents", {
+    headers: ownerWriteHeaders,
+    body: { id: "dot-poll", name: "Dot via polling", platform: "chatgpt-dot" },
+  });
+  assert.equal(legacyTpl.status, 201);
+  assert.doesNotMatch(legacyTpl.json.onboarding_prompt, /inbox\.task_ready|leader\.updates_ready/);
+
 
   // 5. 环境变量哨兵零泄露 + 敏感设置掩码与保留/更新/删除分离 + 固定 public_url 锁定
   const settingsGet0 = await reqJson(port, "GET", "/api/v1/admin/settings", { headers: ownerReadHeaders });

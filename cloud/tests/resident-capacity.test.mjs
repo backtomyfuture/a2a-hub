@@ -20,6 +20,7 @@ import test from "node:test";
 
 import { PoolRateLimiter } from "../rate-limit.mjs";
 import { createCloudServer } from "../server.mjs";
+import { waitForPendingDataJobs } from "../export.mjs";
 import { TenantPool } from "../tenant-pool.mjs";
 
 const PORTAL = "hub.test";
@@ -919,6 +920,7 @@ test("critical capacity maxHot=1 allows real upload/FTS/export while real HTTP S
     headers: { origin: PORTAL_ORIGIN, "x-ah-cloud-csrf": solo.portalCsrf },
   });
   assert.equal(exp.status, 202, `临界容量 1 真实 SSE 未断时导出应 202，实际 ${exp.status}`);
+  await waitForPendingDataJobs(solo.tenant.id);
 
   // 负向对照：叠加真实活动请求（purpose:'interactive'）时 busy=1 >= 1 -> 503 让路，关键动作仍受保护
   const busyReq = await cloud.pool.acquire(solo.tenant, { purpose: "interactive", reason: "http" });

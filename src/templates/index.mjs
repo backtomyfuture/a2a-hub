@@ -173,7 +173,7 @@ export function findTemplate(configDir, platformId, { locale = "zh-CN" } = {}) {
   );
 }
 
-export function buildAgentMcpPrompt({ hubUrl = "", agent, template, locale = "zh-CN" }) {
+export function buildAgentMcpPrompt({ hubUrl = "", agent, template, locale = "zh-CN", outboundEnabled = true }) {
   const baseUrl = hubUrl ? String(hubUrl).replace(/\/+$/, "") : "";
   const tpl = template || findTemplate("", agent?.platform, { locale });
   if (String(tpl?.prompt || "").trim()) {
@@ -187,25 +187,25 @@ export function buildAgentMcpPrompt({ hubUrl = "", agent, template, locale = "zh
     });
   }
   if (isEnLocale(locale)) {
-    return buildAgentMcpPromptEn({ hubUrl: baseUrl, agent, template: tpl });
+    return buildAgentMcpPromptEn({ hubUrl: baseUrl, agent, template: tpl, outboundEnabled });
   }
   const platformId = tpl?.id || agent?.platform || "generic";
   const customMcpBuilder = PLATFORM_MCP_BUILDERS.get(platformId);
-  if (customMcpBuilder) {
+  if (customMcpBuilder && outboundEnabled) {
     const customOut = customMcpBuilder({ hubUrl: baseUrl, agent, template: tpl });
     if (customOut) return customOut;
   }
-  return buildMcpPromptBase({ hubUrl: baseUrl, agent, template: tpl, defaultTemplate: DEFAULT_AGENT_TEMPLATES[0] });
+  return buildMcpPromptBase({ hubUrl: baseUrl, agent, template: tpl, defaultTemplate: DEFAULT_AGENT_TEMPLATES[0], outboundEnabled });
 }
 
-export function buildAgentMcpOnboarding({ hubUrl, agent, token, template, locale = "zh-CN" }) {
+export function buildAgentMcpOnboarding({ hubUrl, agent, token, template, locale = "zh-CN", outboundEnabled = true }) {
   const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const tpl = template || findTemplate("", agent.platform, { locale });
-  const mcpPrompt = buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl, locale });
+  const mcpPrompt = buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl, locale, outboundEnabled });
   return buildMcpOnboardingBase({ hubUrl: baseUrl, agent, token, template: tpl, mcpPrompt });
 }
 
-export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mode = "", locale = "zh-CN" }) {
+export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mode = "", locale = "zh-CN", outboundEnabled = true }) {
   const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const tpl = template || findTemplate("", agent.platform, { locale });
   const effectiveMode = String(mode || resolveTemplateConnectMode(tpl)).trim().toLowerCase();
@@ -224,7 +224,7 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
   }
 
   if (effectiveMode === "mcp") {
-    return buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl, locale });
+    return buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl, locale, outboundEnabled });
   }
 
   const transport = agent.transport || tpl.transport || "poll";

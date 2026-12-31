@@ -101,6 +101,10 @@ export function isHostedMode(session = store.session) {
   return Boolean(session?.hosted === true);
 }
 
+export function isHostedOutboundEnabled(session = store.session) {
+  return !isHostedMode(session) || session?.capabilities?.outbound === true;
+}
+
 export function isHostedDevicesEnabled(session = store.session, state = store.state) {
   if (!isHostedMode(session)) return true;
   return Boolean(
