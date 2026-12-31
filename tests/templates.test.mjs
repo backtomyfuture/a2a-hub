@@ -41,7 +41,9 @@ test("Pickle: 两段式条件轮询、凭证隔离与机主审批边界", () => 
     assert.match(run, /paused=true.*work!=true.*pending_count/);
     assert.match(run, /最多处理 5 条|up to 5 per run/);
     assert.match(run, /\/agents\/pickle-test\/check[\s\S]*\/poll\?timeout=0[\s\S]*\/claim[\s\S]*\/complete/);
-    assert.match(run, /auth-required/);
+    for (const term of ["auth-required", "auth_request", "auth_decision", "request_id", "decision=approved"]) {
+      assert.ok(run.includes(term));
+    }
     assert.match(run, /不要调用 \/api\/v1\/approvals|Never call \/api\/v1\/approvals/);
     assert.doesNotMatch(buildAgentOnboardingPrompt(options), /a2a_token\.txt|Bearer/);
   }
