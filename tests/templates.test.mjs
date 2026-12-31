@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { buildPrompt as buildPicklePrompt } from "../src/templates/platforms/pickle.mjs";
 import {
   DEFAULT_AGENT_TEMPLATES,
   buildAgentMcpOnboarding,
@@ -13,13 +14,44 @@ import {
 } from "../src/templates/index.mjs";
 
 const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"];
-const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
+const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "pickle", "generic-http"];
 
-test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
+test("Pickle: 两段式条件轮询、凭证隔离与机主审批边界", () => {
+  const tpl = findTemplate("", "pickle");
+  assert.equal(tpl.poll_interval_min, 5);
+  assert.equal(tpl.role, "worker");
+  assert.equal(tpl.transport, "poll");
+  for (const transport of ["webhook", "longpoll"]) {
+    assert.equal(buildPicklePrompt({ transport }), null);
+  }
+  for (const locale of ["zh-CN", "en"]) {
+    const options = {
+      hubUrl: "https://hub.example.test",
+      agent: { id: "pickle-test", name: "Pickle", role: "worker", platform: "pickle" },
+      locale,
+    };
+    const token = "test-pickle-secret";
+    const prompt = buildAgentOnboardingPrompt({ ...options, token });
+    const [setup, run] = prompt.split(/【每次运行】（|\[Every Run\]/);
+    assert.match(setup, /每 5 分钟|every 5 minutes/);
+    assert.match(setup, /\/api\/v1\/agents\/register/);
+    assert.equal(setup.split(token).length, 2);
+    assert.ok(!run.includes(token));
+    assert.match(run, /a2a_token\.txt/);
+    assert.match(run, /paused=true.*work!=true.*pending_count/);
+    assert.match(run, /最多处理 5 条|up to 5 per run/);
+    assert.match(run, /\/agents\/pickle-test\/check[\s\S]*\/poll\?timeout=0[\s\S]*\/claim[\s\S]*\/complete/);
+    assert.match(run, /auth-required/);
+    assert.match(run, /不要调用 \/api\/v1\/approvals|Never call \/api\/v1\/approvals/);
+    assert.doesNotMatch(buildAgentOnboardingPrompt(options), /a2a_token\.txt|Bearer/);
+  }
+});
+
+test("Template Library: 17 套单轨模板契约、9 套纯 MCP 与 8 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
-    assert.equal(loaded.length, 16);
+    assert.equal(loaded.length, 17);
     assert.equal(loaded.length, DEFAULT_AGENT_TEMPLATES.length);
     assert.equal(loaded[0].id, "generic");
     assert.equal(loaded[loaded.length - 1].id, "generic-http");
@@ -37,7 +69,7 @@ test("Template Library: 16 套单轨模板契约、9 套纯 MCP 与 7 套 HTTP/C
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),
       HTTP_TEMPLATE_IDS,
-      "7 套 HTTP/CLI 模板应准确声明 connect_mode=http"
+      "8 套 HTTP/CLI 模板应准确声明 connect_mode=http"
     );
 
     for (const tpl of DEFAULT_AGENT_TEMPLATES) {
@@ -468,7 +500,7 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
   }
 });
 
-test("Template Library: 全部 14 套内置模板（含 leader/worker 双角色）绝不引用已下线 MCP 工具名", () => {
+test("Template Library: 全部内置模板（含 leader/worker 双角色）绝不引用已下线 MCP 工具名", () => {
   const DEPRECATED_MCP_TOOLS = [
     "a2a_hub_status",
     "a2a_get_task",
@@ -504,7 +536,7 @@ test("Template Library: 全部 14 套内置模板（含 leader/worker 双角色�
   }
 });
 
-test("Issue #117 Template 回归: 全部 14 套内置模板（含 HTTP 三模式与 workbuddy）签到 JSON 不含 skills 与 [\"general\"]", () => {
+test("Issue #117 Template 回归: 全部内置模板（含 HTTP 三模式与 workbuddy）签到 JSON 不含 skills 与 [\"general\"]", () => {
   for (const tpl of DEFAULT_AGENT_TEMPLATES) {
     const transports = tpl.id === "generic-http" ? ["poll", "longpoll", "webhook"] : [tpl.transport || "poll"];
     for (const transport of transports) {

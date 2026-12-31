@@ -554,8 +554,8 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
   }
 });
 
-test("Templates Single-Track Connect: 9 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 16);
+test("Templates Single-Track Connect: 9 套纯 MCP 模板 + 8 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 17);
   for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
@@ -580,6 +580,7 @@ test("Templates Single-Track Connect: 9 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
     "xiaodou",
     "lingguang",
     "qwen",
+    "pickle",
     "generic-http",
   ]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === httpId);

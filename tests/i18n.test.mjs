@@ -390,9 +390,9 @@ test("web/i18n: locale switching, error translation, deprecated error codes, and
   }
 });
 
-test("templates: all 16 built-in templates produce clean English metadata & onboarding prompts with zero Chinese leaks", () => {
+test("templates: all 17 built-in templates produce clean English metadata & onboarding prompts with zero Chinese leaks", () => {
   const enTemplates = loadAgentTemplates("", { locale: "en" });
-  assert.equal(enTemplates.length, 16);
+  assert.equal(enTemplates.length, 17);
   assert.equal(enTemplates.length, DEFAULT_AGENT_TEMPLATES.length);
 
   for (const tpl of enTemplates) {

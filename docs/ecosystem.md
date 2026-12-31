@@ -1,6 +1,6 @@
 # a2a-hub 兼容生态
 
-这份清单是 README 里「28 种本机 CLI + 16 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
+这份清单是 README 里「28 种本机 CLI + 17 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
 
 Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把它登记为可调度的 Worker，或在控制台为云端 / 桌面 Agent 生成接入提示词。
 
@@ -68,9 +68,9 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `t3` | `--option effort=<level>` / `--option reasoningEffort=<level>` | `low` / `medium` / `high` / `max` | 仅首次 `thread start` 且显式传入 `<provider>/<model>` 时生效；Codex provider 用 `reasoningEffort`（`max`→`xhigh`），其余用 `effort`（`off`→`low`） |
 | 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
 
-## 16 套云端 / 桌面端接入模板（单轨制）
+## 17 套云端 / 桌面端接入模板（单轨制）
 
-每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 9 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨，并默认下发该助手专属 MCP 地址 `/api/v1/mcp/agents/:id`；其余 7 套采用 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。外部控制端仍使用通用 `/api/v1/mcp`。
+每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 9 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨，并默认下发该助手专属 MCP 地址 `/api/v1/mcp/agents/:id`；其余 8 套采用 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。外部控制端仍使用通用 `/api/v1/mcp`。
 
 | 模板 ID | 预设名称 | 角色 | 单轨协议 | 接入方式与默认节奏 | 典型定位 |
 | --- | --- | --- | --- | --- | --- |
@@ -89,6 +89,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `xiaodou` | 小豆（豆包工作沙箱） | `worker` | `http` | `ah` CLI + `ensure.sh` + 60 分钟定时 | 豆包工作 Linux 沙箱小时级定时接单 |
 | `lingguang` | 灵光（蚂蚁 Agent） | `worker` | `http` | HTTP 定时 60 分钟 | 中文资料整理与结构化总结 |
 | `qwen` | 千问 Go（小时级定时） | `worker` | `http` | HTTP 定时 60 分钟 | 结构化数据分析、文档翻译与代码辅助 |
+| `pickle` | Pickle（云端 HTTP · 定时轮询） | `worker` | `http` | 每 5 分钟轻量前置检查，有待办才执行 | 公开资料核查、资料整理与文档总结 |
 | `generic-http` | 通用 HTTP / Webhook（不支持 MCP 时用） | `worker` | `http` | HTTP poll / longpoll / webhook（5 分钟） | 不支持 MCP 的旧版客户端或自定义 Webhook 服务兜底 |
 
 老版本 Hub 的配置目录里若已有 `agent_templates.json`，升级时会保留你自定义的模板，并自动刷新未锁定的内置元数据。

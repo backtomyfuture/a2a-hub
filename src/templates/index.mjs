@@ -19,6 +19,7 @@ import * as grokBuild from "./platforms/grok-build.mjs";
 import * as instinct from "./platforms/instinct.mjs";
 import * as lingguang from "./platforms/lingguang.mjs";
 import * as muse from "./platforms/muse.mjs";
+import * as pickle from "./platforms/pickle.mjs";
 import * as qwen from "./platforms/qwen.mjs";
 import * as today from "./platforms/today.mjs";
 import * as workbuddy from "./platforms/workbuddy.mjs";
@@ -48,6 +49,7 @@ const PLATFORM_MODULES = [
   xiaodou,
   lingguang,
   qwen,
+  pickle,
   genericHttp,
 ];
 

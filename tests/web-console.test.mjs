@@ -238,7 +238,7 @@ test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", (
   }
 });
 
-test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专属接入提示词", () => {
+test("Web Console UI & Templates: 17 套单轨平台模板、增量合并与专属接入提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES[0].id, "generic");
   assert.equal(DEFAULT_AGENT_TEMPLATES[DEFAULT_AGENT_TEMPLATES.length - 1].id, "generic-http");
   assert.equal(
@@ -258,10 +258,10 @@ test("Web Console UI & Templates: 16 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "chatgpt-dot" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 60 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "doubao" && t.transport === "webhook" && !t.poll_interval_min && t.connect_mode === "http" && !t.mcp_auth_style));
-  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
+  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "grok-build", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "pickle", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 16, "应包含 16 套单轨模板");
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 17, "应包含 17 套单轨模板");
   for (const removedId of [
     "coze",
     "dify",

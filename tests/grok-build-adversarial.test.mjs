@@ -85,8 +85,8 @@ test("1. MCP Agent 默认专属 MCP URL 与 grok-build 多实例隔离（含 OAu
     // 1) 模板注册与双语元数据
     const tplZhRes = await owner.get("/api/v1/templates");
     const tplEnRes = await owner.get("/api/v1/templates?lang=en");
-    assert.equal(tplZhRes.templates.length, 16, "应包含 16 套单轨内置模板（9 MCP + 7 HTTP/CLI）");
-    assert.equal(tplEnRes.templates.length, 16);
+    assert.equal(tplZhRes.templates.length, 17, "应包含 17 套单轨内置模板（9 MCP + 8 HTTP/CLI）");
+    assert.equal(tplEnRes.templates.length, 17);
 
     const gbZh = tplZhRes.templates.find((t) => t.id === "grok-build");
     const gbEn = tplEnRes.templates.find((t) => t.id === "grok-build");
