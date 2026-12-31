@@ -837,13 +837,28 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
 
   const rawCoord = existing ? tpl.coordinator : prefill?.coordinator;
   const rawDeadlineSec = rawCoord?.deadline_sec;
+  const rawWakePolicy = typeof rawCoord?.wake_policy === "string" ? rawCoord.wake_policy.trim().toLowerCase() : "";
+  const rawMaxProactiveWakes = rawCoord?.max_proactive_wakes;
+  const parsedMaxProactiveWakes =
+    rawMaxProactiveWakes !== undefined &&
+    rawMaxProactiveWakes !== null &&
+    rawMaxProactiveWakes !== "" &&
+    Number.isInteger(Number(rawMaxProactiveWakes)) &&
+    Number(rawMaxProactiveWakes) >= 0 &&
+    Number(rawMaxProactiveWakes) <= 20
+      ? Number(rawMaxProactiveWakes)
+      : null;
   const coordinator = {
     enabled: Boolean(rawCoord?.enabled),
     maxRounds: Number(rawCoord?.max_rounds || 8),
     maxSubtasks: Number(rawCoord?.max_subtasks || 12),
     allowedAgents: Array.isArray(rawCoord?.allowed_agents) ? rawCoord.allowed_agents.map(String).filter(Boolean) : [],
-    // 保留通过 API/MCP 配置的自定义链级总时限，避免在控制台编辑改名/改周期时静默丢失
+    // 保留通过 API/MCP 配置的自定义链级总时限与高级唤醒策略，避免在控制台编辑改名/改周期时静默丢失
     deadlineSec: Number.isInteger(Number(rawDeadlineSec)) && Number(rawDeadlineSec) > 0 ? Number(rawDeadlineSec) : null,
+    wakePolicy: ["all", "on_blocker", "any_first"].includes(rawWakePolicy) ? rawWakePolicy : "",
+    wakeOnFailure: typeof rawCoord?.wake_on_failure === "boolean" ? rawCoord.wake_on_failure : null,
+    maxProactiveWakes: parsedMaxProactiveWakes,
+    wakeOnProgress: Boolean(rawCoord?.wake_on_progress),
   };
 
   const eventTrigger = {
@@ -1201,7 +1216,11 @@ export function renderHubCoordinatorSection(draft, agents = []) {
   const allowedSet = new Set((c.allowedAgents || []).filter((id) => id !== leader.id));
   const en = isEn();
   const isDefaultGuardrails =
-    !checkEnabled && Number(c.maxRounds ?? 8) === 8 && Number(c.maxSubtasks ?? 12) === 12 && allowedSet.size === 0;
+    !checkEnabled &&
+    !c.wakeOnProgress &&
+    Number(c.maxRounds ?? 8) === 8 &&
+    Number(c.maxSubtasks ?? 12) === 12 &&
+    allowedSet.size === 0;
   return `
     <div class="summarize-box" data-sch-coordinator-box>
       <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
@@ -1214,11 +1233,11 @@ export function renderHubCoordinatorSection(draft, agents = []) {
           isDefaultGuardrails
             ? tr("已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起", "Default guardrails active: up to 8 rounds · 12 subtasks")
             : en
-              ? `Guardrails active: up to ${escapeHtml(c.maxRounds ?? 8)} rounds · ${escapeHtml(c.maxSubtasks ?? 12)} subtasks${allowedSet.size ? ` · limited to ${allowedSet.size} agent(s)` : checkEnabled ? " · select allowed agents below" : ""}`
-              : `已启用安全护栏：最多 ${escapeHtml(c.maxRounds ?? 8)} 轮 · ${escapeHtml(c.maxSubtasks ?? 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : checkEnabled ? " · 请在下方勾选允许调用的 Agent" : ""}`
+              ? `Guardrails active: up to ${escapeHtml(c.maxRounds ?? 8)} rounds · ${escapeHtml(c.maxSubtasks ?? 12)} subtasks${c.wakeOnProgress ? " · progress wake" : ""}${allowedSet.size ? ` · limited to ${allowedSet.size} agent(s)` : checkEnabled ? " · select allowed agents below" : ""}`
+              : `已启用安全护栏：最多 ${escapeHtml(c.maxRounds ?? 8)} 轮 · ${escapeHtml(c.maxSubtasks ?? 12)} 个子任务${c.wakeOnProgress ? " · 进展提前唤醒" : ""}${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : checkEnabled ? " · 请在下方勾选允许调用的 Agent" : ""}`
         }</div>
         <div data-sch-coord-adv-wrap>
-          <details class="adv-details" ${checkEnabled || Number(c.maxRounds ?? 8) !== 8 || Number(c.maxSubtasks ?? 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
+          <details class="adv-details" ${checkEnabled || c.wakeOnProgress || Number(c.maxRounds ?? 8) !== 8 || Number(c.maxSubtasks ?? 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
           <summary>${
             checkEnabled
               ? tr("高级护栏与必填白名单（轮次上限 / 子任务上限 / 允许调用的 Agent）", "Advanced guardrails & required allowlist (rounds / subtasks / allowed agents)")
@@ -1235,6 +1254,10 @@ export function renderHubCoordinatorSection(draft, agents = []) {
                 <input type="number" data-sch-coord-max-subtasks min="1" max="50" value="${escapeHtml(c.maxSubtasks ?? 12)}" />
               </label>
             </div>
+            <label class="row" style="gap:8px;cursor:pointer;font-size:12px;align-items:flex-start">
+              <input type="checkbox" data-sch-coord-wake-on-progress ${c.wakeOnProgress ? "checked" : ""} style="margin-top:2px" />
+              <span>${tr("子任务上报实质进展时提前唤醒总管（同子任务最多 2 次，间隔 ≥ 5 分钟）", "Wake leader early on substantive subtask progress (max 2 wakes/subtask, ≥5 min interval)")}</span>
+            </label>
             ${
               subAgents.length
                 ? `<div class="field">
@@ -2690,6 +2713,10 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
     root.querySelector("[data-sch-coord-max-subtasks]")?.addEventListener("invalid", () => {
       revealHubFormValidationError(root, draft, tr("累计子任务上限必须是 1 到 50 之间的整数", "Max total subtasks must be an integer between 1 and 50"));
     });
+    root.querySelector("[data-sch-coord-wake-on-progress]")?.addEventListener("change", (e) => {
+      if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+      draft.coordinator.wakeOnProgress = Boolean(e.target.checked);
+    });
     root.querySelectorAll("[data-sch-coord-allowed]").forEach((chk) => {
       chk.addEventListener("change", () => {
         if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
@@ -3437,12 +3464,33 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       Number.isInteger(Number(draft.coordinator.deadlineSec)) && Number(draft.coordinator.deadlineSec) >= 60
         ? Number(draft.coordinator.deadlineSec)
         : null;
+    const preservedWakePolicy =
+      typeof draft.coordinator.wakePolicy === "string" &&
+      ["all", "on_blocker", "any_first"].includes(draft.coordinator.wakePolicy)
+        ? draft.coordinator.wakePolicy
+        : "";
+    const preservedWakeOnFailure =
+      typeof draft.coordinator.wakeOnFailure === "boolean" ? draft.coordinator.wakeOnFailure : null;
+    const rawPreservedProactive = draft.coordinator.maxProactiveWakes;
+    const preservedMaxProactiveWakes =
+      rawPreservedProactive !== undefined &&
+      rawPreservedProactive !== null &&
+      rawPreservedProactive !== "" &&
+      Number.isInteger(Number(rawPreservedProactive)) &&
+      Number(rawPreservedProactive) >= 0 &&
+      Number(rawPreservedProactive) <= 20
+        ? Number(rawPreservedProactive)
+        : null;
     taskTemplate.coordinator = {
       enabled: true,
       max_rounds: maxRounds,
       max_subtasks: maxSubtasks,
       ...(allowedAgents.length ? { allowed_agents: allowedAgents } : {}),
       ...(preservedDeadlineSec ? { deadline_sec: preservedDeadlineSec } : {}),
+      ...(preservedWakePolicy ? { wake_policy: preservedWakePolicy } : {}),
+      ...(preservedWakeOnFailure !== null ? { wake_on_failure: preservedWakeOnFailure } : {}),
+      ...(preservedMaxProactiveWakes !== null ? { max_proactive_wakes: preservedMaxProactiveWakes } : {}),
+      ...(draft.coordinator.wakeOnProgress ? { wake_on_progress: true } : {}),
     };
   } else {
     delete taskTemplate.coordinator;

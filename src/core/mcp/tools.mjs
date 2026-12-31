@@ -19,6 +19,7 @@ const COORDINATOR_SCHEMA_PROP = {
         max_proactive_wakes: { type: "integer", minimum: 0, maximum: 20 },
         wake_policy: { type: "string", enum: ["all", "on_blocker", "any_first"] },
         wake_on_failure: { type: "boolean" },
+        wake_on_progress: { type: "boolean" },
         allowed_agents: { type: "array", items: { type: "string" } },
         deadline_sec: { type: "integer", minimum: 60, maximum: 604800 },
       },

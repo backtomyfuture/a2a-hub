@@ -1812,6 +1812,7 @@ export function isZeroActionProactiveTurn(task, { directSubtaskCount = 0, sentIn
   if (!isCoordinatorTaskVM(task)) return false;
   const c = task.params?.coordinator || {};
   if (c.wake_kind !== "proactive" && c.wake_reason !== "proactive") return false;
+  if (c.wake_reason === "progress" || c.wake_reason === "mixed_progress") return false;
   if (task.state !== "completed") return false;
   if (directSubtaskCount > 0) return false;
   if (sentInstructionCount > 0) return false;
@@ -2904,7 +2905,11 @@ export function buildNodeProcessDisplayModel(timeline = [], { isActive = false, 
       continue;
     }
 
-    if (info.category === "system" && String(rawAct.dedupe_key || "").startsWith("sys:steer_result:")) {
+    if (
+      info.category === "system" &&
+      (String(rawAct.dedupe_key || "").startsWith("sys:steer_result:") ||
+        String(rawAct.dedupe_key || "").startsWith("sys:coord_progress_wake:"))
+    ) {
       criticalEvents.push({ rowKind: "system", text: localizeHubSystemText(bodyRaw), timeMs: tsVal, order: ord, raw: ev });
       continue;
     }
@@ -3031,9 +3036,57 @@ export function buildNodeProcessDisplayModel(timeline = [], { isActive = false, 
 }
 
 function buildProcessNode(task, { agentMap = null, controllerMap = null, activitiesByTask = null, followUps = [], triggerActivity = null, roleLabel = "", reading = null, now = Date.now() } = {}) {
-  const taskActs = activitiesByTask instanceof Map
+  const rawTaskActs = activitiesByTask instanceof Map
     ? (activitiesByTask.get(task.id) || [])
     : (activitiesByTask?.[task.id] || []);
+  let taskActs = Array.isArray(rawTaskActs) ? rawTaskActs : [];
+  if (isCoordinatorTaskVM(task)) {
+    const wakeEntries = Array.isArray(task.params?.coordinator?.progress_wake_entries)
+      ? task.params.coordinator.progress_wake_entries
+      : [];
+    if (wakeEntries.length > 0) {
+      const syntheticActs = [];
+      for (const entry of wakeEntries) {
+        if (!entry || typeof entry !== "object") continue;
+        const subId = String(entry.task_id || "").trim();
+        const expectedDedupeKey = `sys:coord_progress_wake:${task.id}:${subId}`;
+        const existsInSelf = taskActs.some((a) => a && a.dedupe_key === expectedDedupeKey);
+        const subActs = subId
+          ? (activitiesByTask instanceof Map
+              ? (activitiesByTask.get(subId) || [])
+              : (activitiesByTask?.[subId] || []))
+          : [];
+        const existsInSub = Array.isArray(subActs) && subActs.some((a) => a && a.dedupe_key === expectedDedupeKey);
+        if (existsInSelf || existsInSub) continue;
+        const wakeCount = Math.max(1, Number(entry.wake_count ?? entry.nextCount ?? 1));
+        const wakeMax = Math.max(wakeCount, Number(entry.max_wakes || 2));
+        const rawPreview = String(entry.summary_preview || entry.summary_text || "").trim();
+        const safePreview = redactSensitiveDisplayText(rawPreview)
+          .replace(/[\r\n\t]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 240);
+        syntheticActs.push({
+          id: `synth_prog_wake_${task.id}_${subId || syntheticActs.length}`,
+          task_id: task.id,
+          actor_id: "hub",
+          kind: "system",
+          dedupe_key: expectedDedupeKey,
+          body: `实质进展触发提前唤醒负责人（第 ${wakeCount}/${wakeMax} 次 · 轮次 ${task.id}）· 执行方自报摘要：${safePreview || "（无摘要）"}`,
+          evidence: [
+            { type: "ref", label: "wake_reason", ref: "progress" },
+            { type: "ref", label: "wakeup_task_id", ref: task.id },
+            ...(subId ? [{ type: "ref", label: "subtask_id", ref: subId }] : []),
+          ],
+          created_at: entry.at ?? task.created_at ?? null,
+          synthetic: true,
+        });
+      }
+      if (syntheticActs.length > 0) {
+        taskActs = [...taskActs, ...syntheticActs];
+      }
+    }
+  }
   const timeline = buildNodeTimeline(task, taskActs);
   const sortedActivityEvents = timeline.filter((ev) => ev.source === "activity");
   const isActive = task.state === "working" || task.state === "submitted";
@@ -4159,7 +4212,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         let count = 0;
         for (const sub of allSubtasks) {
           for (const m of Array.isArray(sub.messages) ? sub.messages : []) {
-            if (!m || m.kind !== "instruction") continue;
+            if (!m || (m.kind !== "instruction" && m.kind !== "steer")) continue;
             const srcTid = m.data?.source_task_id || m.data?.coordinator_task_id || m.data?.from_task_id || "";
             if (srcTid && srcTid === rt.id) {
               count += 1;
@@ -4190,10 +4243,16 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         const stageKind = (directSubs.length > 0 || rawDirectSubtaskCount > 0)
           ? "dispatch"
           : (isFinalRound ? "summary" : "coord_step");
-        const stageLabel =
-          stageKind === "dispatch"
-            ? (stageOrder === 1 ? tr("分配任务", "Dispatch") : tr("补充跟进", "Follow-up"))
-            : (stageKind === "summary" ? tr("汇总与结论", "Summary & Conclusion") : tr("协调评估", "Coordination Review"));
+        const isProgressWake =
+          rt.params?.coordinator?.wake_reason === "progress" ||
+          rt.params?.coordinator?.wake_reason === "mixed_progress";
+        const stageLabel = isProgressWake
+          ? (stageKind === "dispatch"
+              ? tr("进展唤醒跟进", "Progress Follow-up")
+              : (stageKind === "summary" ? tr("汇总与结论", "Summary & Conclusion") : tr("进展唤醒评估", "Progress Wake Review")))
+          : (stageKind === "dispatch"
+              ? (stageOrder === 1 ? tr("分配任务", "Dispatch") : tr("补充跟进", "Follow-up"))
+              : (stageKind === "summary" ? tr("汇总与结论", "Summary & Conclusion") : tr("协调评估", "Coordination Review")));
 
         const leaderNode = buildProcessNode(rt, {
           agentMap,

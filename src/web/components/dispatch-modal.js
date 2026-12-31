@@ -50,6 +50,7 @@ let draftCoordinatorEnabled = false;
 let draftCoordinatorMaxRounds = 8;
 let draftCoordinatorMaxSubtasks = 12;
 let draftCoordinatorAllowedAgents = [];
+let draftCoordinatorWakeOnProgress = false;
 let customStepSeq = 1;
 let customSteps = null;
 
@@ -86,6 +87,7 @@ export function resetDispatchModalState() {
   draftCoordinatorMaxRounds = 8;
   draftCoordinatorMaxSubtasks = 12;
   draftCoordinatorAllowedAgents = [];
+  draftCoordinatorWakeOnProgress = false;
   customStepSeq = 1;
   customSteps = null;
 }
@@ -311,13 +313,13 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
       </label>
       <div id="dispatch-coordinator-opts" class="stack-sm ${draftCoordinatorEnabled ? "" : "hidden"}" style="padding-top:4px">
         <div class="muted" style="font-size:12px">${
-          Number(draftCoordinatorMaxRounds || 8) === 8 && Number(draftCoordinatorMaxSubtasks || 12) === 12 && allowedSet.size === 0
+          Number(draftCoordinatorMaxRounds || 8) === 8 && Number(draftCoordinatorMaxSubtasks || 12) === 12 && allowedSet.size === 0 && !draftCoordinatorWakeOnProgress
             ? tr("已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起", "Default guardrails active: up to 8 rounds · 12 subtasks")
             : isEn()
-              ? `Guardrails active: up to ${escapeHtml(draftCoordinatorMaxRounds || 8)} rounds · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} subtasks${allowedSet.size ? ` · limited to ${allowedSet.size} agent${allowedSet.size === 1 ? "" : "s"}` : ""}`
-              : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位助手` : ""}`
+              ? `Guardrails active: up to ${escapeHtml(draftCoordinatorMaxRounds || 8)} rounds · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} subtasks${draftCoordinatorWakeOnProgress ? " · progress wake" : ""}${allowedSet.size ? ` · limited to ${allowedSet.size} agent${allowedSet.size === 1 ? "" : "s"}` : ""}`
+              : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${draftCoordinatorWakeOnProgress ? " · 进展提前唤醒" : ""}${allowedSet.size ? ` · 限定 ${allowedSet.size} 位助手` : ""}`
         }</div>
-        <details class="adv-details" ${Number(draftCoordinatorMaxRounds || 8) !== 8 || Number(draftCoordinatorMaxSubtasks || 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
+        <details class="adv-details" ${draftCoordinatorWakeOnProgress || Number(draftCoordinatorMaxRounds || 8) !== 8 || Number(draftCoordinatorMaxSubtasks || 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
           <summary>${tr("高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用助手）", "Guardrails & allowlist (max rounds / max subtasks / allowed agents)")}</summary>
           <div class="stack-sm" style="margin-top:8px">
             <div class="dispatch-grid-2">
@@ -330,6 +332,10 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
                 <input type="number" name="coordinator_max_subtasks" id="dispatch-coord-max-subtasks" min="1" max="50" value="${escapeHtml(draftCoordinatorMaxSubtasks)}" />
               </label>
             </div>
+            <label class="row" style="gap:8px;cursor:pointer;font-size:12px;align-items:flex-start">
+              <input type="checkbox" name="coordinator_wake_on_progress" id="dispatch-coord-wake-on-progress" value="1" ${draftCoordinatorWakeOnProgress ? "checked" : ""} style="margin-top:2px" />
+              <span>${tr("子任务上报实质进展时提前唤醒总管（同子任务最多 2 次，间隔 ≥ 5 分钟）", "Wake leader early on substantive subtask progress (max 2 wakes/subtask, ≥5 min interval)")}</span>
+            </label>
             ${
               subAgents.length
                 ? `<div class="field">
@@ -852,6 +858,9 @@ export function renderDispatchModal(root, refreshFn) {
     root.querySelector("#dispatch-coord-max-subtasks")?.addEventListener("input", (e) => {
       draftCoordinatorMaxSubtasks = e.target.value;
     });
+    root.querySelector("#dispatch-coord-wake-on-progress")?.addEventListener("change", (e) => {
+      draftCoordinatorWakeOnProgress = Boolean(e.target.checked);
+    });
     root.querySelectorAll("[data-coord-allowed]").forEach((el) => {
       el.addEventListener("change", () => {
         draftCoordinatorAllowedAgents = Array.from(root.querySelectorAll("[data-coord-allowed]:checked")).map((c) => c.value);
@@ -1059,11 +1068,13 @@ export function renderDispatchModal(root, refreshFn) {
             showToast(err.message, true);
             return;
           }
+          const wakeOnProgress = fd.get("coordinator_wake_on_progress") === "1";
           coordinatorPayload = {
             enabled: true,
             max_rounds: guardrails.maxRounds,
             max_subtasks: guardrails.maxSubtasks,
             ...(guardrails.allowedAgents.length ? { allowed_agents: guardrails.allowedAgents } : {}),
+            ...(wakeOnProgress ? { wake_on_progress: true } : {}),
           };
         }
         if (submitBtn) submitBtn.disabled = true;

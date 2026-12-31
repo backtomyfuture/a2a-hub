@@ -162,13 +162,17 @@ export function serializeController(row, extra = {}) {
 }
 
 export const REPLAY_GUARD_PROGRESS_KEY = "_replay_guard";
+export const PROGRESS_WAKE_HB_KEY = "_progress_wake_hb";
 
 // 剥离仅限服务端内部持久化使用的 progress_json 私有字段，防止任何读接口或心跳响应泄露。
 export function stripPrivateProgressKeys(progress) {
   if (!progress || typeof progress !== "object" || Array.isArray(progress)) return progress;
-  if (!Object.prototype.hasOwnProperty.call(progress, REPLAY_GUARD_PROGRESS_KEY)) return progress;
+  const hasReplay = Object.prototype.hasOwnProperty.call(progress, REPLAY_GUARD_PROGRESS_KEY);
+  const hasHb = Object.prototype.hasOwnProperty.call(progress, PROGRESS_WAKE_HB_KEY);
+  if (!hasReplay && !hasHb) return progress;
   const copy = { ...progress };
-  delete copy[REPLAY_GUARD_PROGRESS_KEY];
+  if (hasReplay) delete copy[REPLAY_GUARD_PROGRESS_KEY];
+  if (hasHb) delete copy[PROGRESS_WAKE_HB_KEY];
   return copy;
 }
 

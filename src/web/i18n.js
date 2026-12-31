@@ -548,6 +548,9 @@ export function localizeHubSystemText(raw) {
   m = /^计划进度[：:]\s*已完成\s*(\d+\/\d+)\s*项$/.exec(trimmed);
   if (m) return `Plan progress: ${m[1]} completed`;
 
+  m = /^实质进展触发提前唤醒负责人（第 (\d+)\/(\d+) 次 · 轮次 ([A-Za-z0-9._-]+)）· 执行方自报摘要：([\s\S]+)$/.exec(trimmed);
+  if (m) return `Substantive progress woke leader early (${m[1]}/${m[2]} · turn ${m[3]}) · Worker-reported summary: ${m[4]}`;
+
   m = /^快捷命令「([^」]+)」配置为执行前需机主审批（无额外参数）$/.exec(trimmed);
   if (m) return `Quick command "${m[1]}" requires owner approval before execution (no extra parameters)`;
 

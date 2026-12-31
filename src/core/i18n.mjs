@@ -257,6 +257,11 @@ export function localizeHubSystemText(raw, locale = DEFAULT_LOCALE) {
       : "Interrupted the previous round and continuing with your updated instructions (does not mean the assistant has adopted them yet).";
   }
 
+  m = /^实质进展触发提前唤醒负责人（第 (\d+)\/(\d+) 次 · 轮次 ([A-Za-z0-9._-]+)）· 执行方自报摘要：([\s\S]+)$/.exec(trimmed);
+  if (m) {
+    return `Substantive progress woke leader early (${m[1]}/${m[2]} · turn ${m[3]}) · Worker-reported summary: ${m[4]}`;
+  }
+
   // PR 1 严格 Claude/Codex 失败安全双语文案（零自由文本外泄）
   const EXACT_CLI_FAIL_EN = {
     "CLI 输出不是合法的 JSONL 事件流，未交付任何内容。": "CLI output is not a valid JSONL event stream; no content was delivered.",

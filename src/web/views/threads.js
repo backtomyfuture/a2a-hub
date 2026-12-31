@@ -2965,7 +2965,7 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null, opts = {
         <span class="muted activity-time" title="${escapeHtml(timeTitle)}">${escapeHtml(timeText)}</span>
       </div>
       ${
-        isMilestone
+        isMilestone || isSystem
           ? `<div class="activity-item-body">${escapeHtml(localizeHubSystemText(item?.body || ""))}</div>`
           : `<div class="activity-item-body">${escapeHtml(item?.body || "")}</div>`
       }

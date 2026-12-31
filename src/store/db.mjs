@@ -4,6 +4,7 @@
 // schema、序列化与 HubStore 已拆到同目录模块，本文件保持全部既有导出兼容。
 
 export {
+  PROGRESS_WAKE_HB_KEY,
   REPLAY_GUARD_PROGRESS_KEY,
   generateToken,
   hashToken,
