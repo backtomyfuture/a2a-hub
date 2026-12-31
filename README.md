@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0-10b981.svg" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-16%20Presets-0ea5e9.svg" alt="16 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-17%20Presets-0ea5e9.svg" alt="17 Cloud Templates" />
 </p>
 
 <p>
@@ -52,7 +52,7 @@ No orchestration code, no server tinkering, and no inbound ports to open on your
 
 ## Zero-Code Setup: Connect Any Assistant or Computer in 30 Seconds
 
-Whether you're adding a cloud assistant (**16 built-in presets** including Muse, ChatGPT Dots, Grok, Gemini, AutoClaw, Doubao, and more) or attaching a Mac, Windows, or Linux computer, setup is a point-and-click copy-paste flow:
+Whether you're adding a cloud assistant (**17 built-in presets** including Muse, ChatGPT Dots, Grok, Gemini, AutoClaw, Doubao, and more) or attaching a Mac, Windows, or Linux computer, setup is a point-and-click copy-paste flow:
 
 <div align="center">
   <img src="docs/images/demo-connect-en.gif" alt="a2a-hub zero-code onboarding: pick a cloud preset for instant MCP prompt, or generate a 1-line join command for any computer" width="100%" />
@@ -87,8 +87,8 @@ The built-in zero-build Web Console adapts to **Light & Dark themes** and includ
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/images/view-connect-en.png" alt="16 built-in platform presets onboarding modal" width="100%" />
-      <p align="center"><strong>16 Built-In Platform Presets</strong><br /><sub>Choose a platform, give it a name, describe what it's good at in plain English, and get an instant onboarding guide — zero config files to hand-edit.</sub></p>
+      <img src="docs/images/view-connect-en.png" alt="17 built-in platform presets onboarding modal" width="100%" />
+      <p align="center"><strong>17 Built-In Platform Presets</strong><br /><sub>Choose a platform, give it a name, describe what it's good at in plain English, and get an instant onboarding guide — zero config files to hand-edit.</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/view-automations-en.png" alt="Automations and scheduled check-ins view" width="100%" />
@@ -181,7 +181,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | --- | --- | --- |
 | **Setup & Accessibility** | One-line install + zero-build Web Console — **zero orchestration code** | Write Python/TS graphs, tool wrappers, and state reducers |
 | **Runtime Dependencies** | **0 npm dependencies** (Node.js >= 24 + built-in `node:sqlite`) | Heavy SDK & dependency trees |
-| **Reuse Your Existing AIs** | Connects **16 cloud/desktop presets** + **28+ local CLIs** you already pay for | Usually requires separate API keys and custom adapters |
+| **Reuse Your Existing AIs** | Connects **17 cloud/desktop presets** + **28+ local CLIs** you already pay for | Usually requires separate API keys and custom adapters |
 | **Cross-Machine Networking** | Pure outbound 40s HTTP long-poll — **zero inbound ports** | Requires VPN, SSH tunnels, or custom message brokers |
 | **Human-in-the-Loop Safety** | Command/data isolation + owner-only `auth-required` gate (Console, one-time link, Feishu) | DIY approval endpoints and verification |
 | **Native MCP Integration** | Built-in Streamable HTTP MCP (20 tools) + **OAuth 2.1 PKCE** + MCP Events wakeup | External adapters or static bearer tokens |
@@ -198,7 +198,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 - **Single-File Deterministic Core**: Node.js >= 24 ESM with **0 external npm runtime dependencies**, single SQLite WAL database (15 tables + FTS5 full-text search), and `BEGIN IMMEDIATE` state transitions across the A2A 8-state lifecycle (`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`).
 - **28+ Auto-Discovered Local CLIs & Concurrency Pool**: Claude Code, Codex, Gemini, Cursor, T3 Code, OpenCode, Copilot, Amp, Droid, Grok, Qwen, Kimi, and more with a real concurrency pool (`maxConcurrent = 4` default), per-`(context_id, worker_key)` `--resume` serialization, live mid-run steering, and optional Git Worktree isolation. See [`docs/ecosystem.md`](docs/ecosystem.md).
-- **16 Cloud & Desktop Single-Track Presets**: 9 pure-MCP presets (including real-time MCP Events for ChatGPT Dots) and 7 HTTP/CLI presets (including self-healing cloud VM for Muse and group-bell wakeup for Doubao).
+- **17 Cloud & Desktop Single-Track Presets**: 9 pure-MCP presets (including real-time MCP Events for ChatGPT Dots) and 8 HTTP/CLI presets (including self-healing cloud VM for Muse and group-bell wakeup for Doubao).
 - **20 Native MCP Tools + End-to-End Attachments**: Streamable HTTP + OAuth 2.1 PKCE, strict role-based filtering and `outputSchema` validation, per-`actor_id` multi-leader watermark isolation, `hub://files/<id>` file relay, and automatic `.md` handoff packaging for outputs over 6,000 chars. See [`docs/mcp.md`](docs/mcp.md).
 - **Multi-Step DAG Workflows & Dual-Mode Automations**: Parallel fan-out with `summarize_by` synthesis, `depends_on` DAG orchestration, scheduled workflows, webhook event triggers, self-managed agent check-ins, and tiered alerts via Feishu / Bark / Telegram / Webhooks.
 - **Strict Security Boundaries**: Command/data separation rejects `command`/`cwd`/`env` injection (`HTTP 400`); workspace sandboxing enforces `realpath` containment; script shortcuts run with `shell: false` and binary approval gating; `auth-required` tasks require verified owner approval before execution. See [`SECURITY.md`](SECURITY.md).
@@ -209,7 +209,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 | Document | Description |
 | --- | --- |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | All 28+ local CLIs and 16 cloud/desktop single-track presets |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | All 28+ local CLIs and 17 cloud/desktop single-track presets |
 | [`docs/architecture.md`](docs/architecture.md) | System layering, SQLite tables, 40s long-poll, multi-leader isolation |
 | [`docs/boundaries.md`](docs/boundaries.md) | Architectural boundaries, complexity rules & 6 admission questions |
 | [`docs/mcp.md`](docs/mcp.md) | MCP tools reference, OAuth 2.1 + PKCE boundaries, `hub://files/<id>` attachments |

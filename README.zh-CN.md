@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0-10b981.svg" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-16%20Presets-0ea5e9.svg" alt="16 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-17%20Presets-0ea5e9.svg" alt="17 Cloud Templates" />
 </p>
 
 <p>
@@ -52,7 +52,7 @@
 
 ## 零代码接入：30 秒接上你的 AI 助手和电脑
 
-不管你想接入云端助手（**Muse、豆包、ChatGPT Dots、Grok、Gemini、千问、AutoClaw** 等 16 套主流预设），还是把家里的 Mac、公司的 Windows 电脑挂到中台，都只需要在网页里点几下、复制粘贴即可：
+不管你想接入云端助手（**Muse、豆包、ChatGPT Dots、Grok、Gemini、千问、AutoClaw** 等 17 套主流预设），还是把家里的 Mac、公司的 Windows 电脑挂到中台，都只需要在网页里点几下、复制粘贴即可：
 
 <div align="center">
   <img src="docs/images/demo-connect-zh.gif" alt="a2a-hub 零代码接入演示：选择云端预设生成接入说明，一行命令连接电脑" width="100%" />
@@ -87,8 +87,8 @@ Web 控制台开箱即用，**原生支持浅色 / 深色主题与中英文一�
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/images/view-connect-zh.png" alt="16 套主流 AI 平台预设接入弹窗" width="100%" />
-      <p align="center"><strong>16 套主流平台开箱预设</strong><br /><sub>只需选平台、起名字、用大白话写清擅长什么，自动套用推荐连接模式并生成专属接入引导，告别手改配置文件。</sub></p>
+      <img src="docs/images/view-connect-zh.png" alt="17 套主流 AI 平台预设接入弹窗" width="100%" />
+      <p align="center"><strong>17 套主流平台开箱预设</strong><br /><sub>只需选平台、起名字、用大白话写清擅长什么，自动套用推荐连接模式并生成专属接入引导，告别手改配置文件。</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/view-automations-zh.png" alt="自动化定时任务与巡检打卡" width="100%" />
@@ -181,7 +181,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | --- | --- | --- |
 | **面向人群与上手成本** | 一行安装 + 零构建 Web 控制台，**零编排代码**，非技术用户也能用 | 需要编写 Python/TS 图代码、封装工具与状态归约 |
 | **运行时依赖** | **0 npm 外部依赖**（Node.js >= 24 + 内置 `node:sqlite`） | 庞大的 SDK 依赖树与频繁版本冲突 |
-| **复用你现有的 AI** | 直接串联你已订阅的 **16 套云端助手** + **28+ 本机 CLI** | 通常需要另配 API Key，难以复用订阅制桌面/网页助手 |
+| **复用你现有的 AI** | 直接串联你已订阅的 **17 套云端助手** + **28+ 本机 CLI** | 通常需要另配 API Key，难以复用订阅制桌面/网页助手 |
 | **跨电脑组网** | 纯出站 40s HTTP 长轮询，**零入站端口**，家庭宽带即连即用 | 往往需要自建 VPN、内网穿透或外部消息队列 |
 | **安全与机主主权** | 指令数据严格隔离 + 机主专属 `auth-required` 审批（网页 / 短链 / 飞书卡片） | 需自行搭建鉴权、沙箱与人工审批回调 |
 | **原生 MCP 互联** | 内置 Streamable HTTP MCP（20 工具）+ **OAuth 2.1 PKCE** + 实时事件唤醒 | 需额外适配层或静态 Token |
@@ -198,7 +198,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 - **单文件确定性底座**：Node.js >= 24 ESM，**0 外部 npm 运行时依赖**，单文件 SQLite WAL（15 张核心表 + FTS5 全文检索），`BEGIN IMMEDIATE` 事务驱动标准 A2A 八态机（`submitted` / `working` / `input-required` / `auth-required` / `completed` / `failed` / `canceled` / `rejected`）。
 - **28+ 本机 CLI 自动发现与真并发池**：自动识别 Claude Code、Codex、Gemini、Cursor、T3 Code、OpenCode、Copilot、Amp、Droid、Grok、Qwen、Kimi 等，默认 `maxConcurrent = 4` 真并发池 + 同 `(context_id, worker_key)` 串行 `--resume` 续接，支持运行中纠偏与可选 Git Worktree 隔离。详见 [`docs/ecosystem.md`](docs/ecosystem.md)。
-- **16 套云端 / 桌面端单轨预设**：9 套纯 MCP 预设（含 ChatGPT Dots 实时 MCP Events 唤醒）+ 7 套 HTTP/CLI 预设（含 Muse 云 VM 自愈保活、豆包飞书群门铃唤醒），创建即直出唯一接法与激活提示词。
+- **17 套云端 / 桌面端单轨预设**：9 套纯 MCP 预设（含 ChatGPT Dots 实时 MCP Events 唤醒）+ 8 套 HTTP/CLI 预设（含 Muse 云 VM 自愈保活、豆包飞书群门铃唤醒），创建即直出唯一接法与激活提示词。
 - **20 个原生 MCP 工具 + 附件全链路**：Streamable HTTP + OAuth 2.1 PKCE、角色分级过滤、严格 `outputSchema` 出门校验、多 Leader 按 `actor_id` 水位隔离、`hub://files/<id>` 附件中转与超 6000 字长文自动打包交接。详见 [`docs/mcp.md`](docs/mcp.md)。
 - **多步 DAG 协作与双模式自动化**：支持并行扇出 + `summarize_by` 汇总、`depends_on` DAG 依赖编排、定时任务与 Webhook 事件触发、外部助手巡检打卡，以及飞书 / Bark / Telegram / 通用 Webhook 分级推送。
 - **严格安全边界**：指令与数据彻底分离（请求夹带 `command`/`cwd`/`env` 直接返回 `HTTP 400`）；工作区白名单 `realpath` 防逃逸；固定脚本快捷命令采用 `shell: false` 与二元审批开关；高危 `auth-required` 仅机主本人可放行。详见 [`SECURITY.md`](SECURITY.md)。
@@ -209,7 +209,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | 28+ 本机 CLI 与 16 套云端 / 桌面单轨预设完整清单 |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | 28+ 本机 CLI 与 17 套云端 / 桌面单轨预设完整清单 |
 | [`docs/architecture.md`](docs/architecture.md) | 系统分层、SQLite 表结构、40s 长轮询与多 Leader 隔离边界 |
 | [`docs/boundaries.md`](docs/boundaries.md) | 架构边界与演进宪章、四类复杂度治理与准入六问 |
 | [`docs/mcp.md`](docs/mcp.md) | MCP 工具速查、OAuth 2.1 + PKCE 边界与 `hub://files/<id>` 附件规范 |
