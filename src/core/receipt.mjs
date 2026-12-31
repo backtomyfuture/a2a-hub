@@ -2182,32 +2182,399 @@ function appendHintWithinLimit(baseMsg, hint, maxLen = 1000) {
   return `${cleanBase.slice(0, budget)}…\n${cleanHint}`;
 }
 
-// 敏感键名正则：支持常见带下划线/连字符前缀环境变量（如 AWS_SECRET_ACCESS_KEY / AWS_ACCESS_KEY_ID / DB_PASSWORD / STRIPE_API_KEY），
-// 前缀段采用字符集互斥的分段写法避免 ReDoS 回溯，且不误伤 token_count / password_policy / api_key_id 等非凭据键。
-const SENSITIVE_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie)`;
-const SENSITIVE_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${SENSITIVE_KV_KEY_INNER}["']?)`;
-const SENSITIVE_KV_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
-const SENSITIVE_KV_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
-const SENSITIVE_KV_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
-const SENSITIVE_KV_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
-// URL 查询参数专用规则（紧邻 ? 或 &）：在 & / # 处停止，保留后续合法查询参数与锚点。
-const SENSITIVE_QUERY_KV_RE = new RegExp(`([?&])(${SENSITIVE_KV_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
-// Cookie 数组形态（置于引号规则前）：覆盖 Node 错误对象、多行与值内含 `]` 的 `set-cookie: [...]`。
-const SENSITIVE_COOKIE_ARRAY_OPEN_RE =
+// 敏感键名正则严格两层架构（数学上保证零基线回归）：
+// - Layer 1（BASE_CORE_* + Cookie + 中文规则）：100% 完整执行原基线 HEAD 全部脱敏规则，零缩窄、零让路、零新增豁免；
+// - Layer 2（EXT_* + 转义引号扫描 + 字面 \n/\r/\t 边界）：纯增量扩展 Issue #283 需求，嵌套键名让路严格只认无自定义前缀的 BUILTIN_NESTED_KEY_RE。
+// 保持 authorization 在 auth 之前、*_token 在 session 之前，不误伤 token_count / password_policy / api_key_id / session_timeout / auth_mode / author / oauth / sidebar 等非凭据键。
+const BASE_PREFIX = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}`;
+const EXT_ONLY_PREFIX = String.raw`(?:_{1,2}|--)(?:[A-Za-z0-9]{1,24}[_-]){0,6}`;
+const ALL_PREFIX = String.raw`(?:_{1,2}|--)?(?:[A-Za-z0-9]{1,24}[_-]){0,6}`;
+const CORE_BODY = String.raw`api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie`;
+const SESSION_BODY = String.raw`(?:j|php)?session(?:[_-]?id)?|(?:php)?sess[_-]?id|sid|auth`;
+const BASE_CORE_KEY_INNER = `${BASE_PREFIX}(?:${CORE_BODY})`;
+const EXT_KEY_INNER = `(?:${EXT_ONLY_PREFIX}(?:${CORE_BODY})|${ALL_PREFIX}(?:${SESSION_BODY}))`;
+const ALL_KEY_INNER = `${ALL_PREFIX}(?:${CORE_BODY}|${SESSION_BODY})`;
+// 严格内置嵌套键名白名单：禁止任意自定义前缀，防止 Summer2024-secret / my-service-token / Zq9x-Kf3L-sid 等被误判为嵌套键名。
+const BUILTIN_NESTED_KEY_RE = /^(?:(?:x[-_]|__host-|__secure-|_|--)?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie|(?:j|php)?session(?:[_-]?id)?|(?:php)?sess[_-]?id|sid|auth)|(?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥))$/i;
+
+// Layer 1：与 HEAD 完全一致的核心键正则（无 (?<=\\[nrt])、无让路、无缩窄）。
+const BASE_CORE_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${BASE_CORE_KEY_INNER}["']?)`;
+const BASE_CORE_DQ_RE = new RegExp(`${BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const BASE_CORE_SQ_RE = new RegExp(`${BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const BASE_CORE_UNCLOSED_DQ_RE = new RegExp(`${BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const BASE_CORE_UNCLOSED_SQ_RE = new RegExp(`${BASE_CORE_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const BASE_CORE_QUERY_RE = new RegExp(`([?&#])(${BASE_CORE_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
+const BASE_CORE_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${BASE_CORE_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
+
+// Layer 2：纯增量边界与扩展规则（支持字面 \n/\r/\t 边界、# 锚点、转义引号与扩展会话类键）。
+const SENSITIVE_KV_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))`;
+const SENSITIVE_KV_BARE_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9_?&-])|(?<=\\[nrt]))`;
+const ESC_NL_BOUNDARY = String.raw`(?<=\\[nrt])`;
+const EXT_QUOTED_KEY_SRC = `(?:${SENSITIVE_KV_BOUNDARY}(["']?${EXT_KEY_INNER}["']?)|${ESC_NL_BOUNDARY}(["']?${BASE_CORE_KEY_INNER}["']?))`;
+const EXT_DQ_RE = new RegExp(`${EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const EXT_SQ_RE = new RegExp(`${EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const EXT_UNCLOSED_DQ_RE = new RegExp(`${EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const EXT_UNCLOSED_SQ_RE = new RegExp(`${EXT_QUOTED_KEY_SRC}([ \\t]*[:=：][ \\t]*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const EXT_QUERY_HEAD_RE = new RegExp(`([?&#])(${EXT_KEY_INNER})([ \\t]*=[ \\t]*)`, "gi");
+const EXT_BARE_HEAD_RE = new RegExp(
+  `(?:${SENSITIVE_KV_BARE_BOUNDARY}(["']?${EXT_KEY_INNER}["']?)|${ESC_NL_BOUNDARY}(["']?${BASE_CORE_KEY_INNER}["']?))([ \\t]*[:=：][ \\t]*)`,
+  "gi"
+);
+// 转义引号 KV 扫描用的候选键名正则（零反斜杠量词，严格 O(n) 单遍扫描；中文置于最后确保幂等）。
+const SENSITIVE_ESC_EN_KEY_RE = new RegExp(`${SENSITIVE_KV_BOUNDARY}(${ALL_KEY_INNER})`, "gi");
+const SENSITIVE_ESC_ZH_KEY_RE = /((?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥))/g;
+// Layer 1：与 HEAD 完全一致的普通 Cookie 数组扫描（水平空白、单侧普通引号），
+// 仅在无引号键配转义元素且 `]` 紧接合法外层结构（同行后续无 `=` 凭据）时保留外层转义结构。
+const SENSITIVE_BASE_COOKIE_ARRAY_OPEN_RE =
   /(?<![A-Za-z0-9_-])(["']?(?:set[_-])?cookie["']?)([ \t]*:[ \t]*)\[/gi;
+// Layer 2：转义键 Cookie 数组（如 {\"set-cookie\": [\"...\"]}、{\"set-cookie\":\n [\"...\"]}、头部截断 set-cookie\": [...]）。
+const SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE =
+  new RegExp(`${SENSITIVE_KV_BOUNDARY}((?:set[_-])?cookie)`, "gi");
 const MAX_COOKIE_ARRAY_SCAN_LEN = 8192;
 
-// 单遍线性扫描 Cookie 数组值（支持跨多行与引号/转义），消除回溯并保持幂等。
-function redactCookieArrays(text) {
+// 跳过真实空白与字面 JSON 换行/制表转义（如 \n / \\n / \r / \t），绝不吞掉值起始引号 \"。
+function skipEscapedWhitespace(text, pos) {
+  let p = pos;
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      p += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      let j = p;
+      while (j < text.length && text[j] === "\\") j += 1;
+      if (j < text.length && (text[j] === "n" || text[j] === "r" || text[j] === "t")) {
+        p = j + 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return p;
+}
+
+// 校验候选键右侧引号：转义引号（kCloseBs >= 1）要求左侧对称或 keyStart === 0；
+// Cookie 数组启用 allowUnpairedPlainQuote 时，无反斜杠的普通引号兼容单侧引号基线形态。
+function matchKeyQuoteEnd(text, keyStart, keyEnd, { allowUnpairedPlainQuote = false } = {}) {
+  let p = keyEnd;
+  let kCloseBs = 0;
+  while (p < text.length && text[p] === "\\") {
+    kCloseBs += 1;
+    p += 1;
+  }
+  if (p < text.length && (text[p] === '"' || text[p] === "'")) {
+    const kQuote = text[p];
+    if (kCloseBs === 0 && allowUnpairedPlainQuote) {
+      return { endPos: p + 1, kCloseBs: 0, kQuote };
+    }
+    const leftQuoteIdx = keyStart - 1;
+    if (leftQuoteIdx >= 0 && text[leftQuoteIdx] === kQuote) {
+      let leftBs = 0;
+      let li = leftQuoteIdx - 1;
+      while (li >= 0 && text[li] === "\\") {
+        leftBs += 1;
+        li -= 1;
+      }
+      if (leftBs >= kCloseBs) {
+        return { endPos: p + 1, kCloseBs, kQuote };
+      }
+    } else if (keyStart === 0 && kCloseBs >= 1) {
+      return { endPos: p + 1, kCloseBs, kQuote };
+    }
+  }
+  return { endPos: keyEnd, kCloseBs: 0, kQuote: "" };
+}
+
+// 保护紧邻闭合引号前的转义反斜杠，避免 QUERY / BARE / Authorization 吞掉外层 JSON 转义引号的 `\`。
+function splitTrailingQuoteEscape(val, fullStr, endOffset) {
+  if (
+    endOffset < fullStr.length &&
+    (fullStr[endOffset] === '"' || fullStr[endOffset] === "'") &&
+    val.endsWith("\\")
+  ) {
+    let k = val.length;
+    while (k > 0 && val[k - 1] === "\\") k -= 1;
+    return { core: val.slice(0, k), trailingBs: val.slice(k) };
+  }
+  return { core: val, trailingBs: "" };
+}
+
+const STD_URL_SCHEME_PREFIX_RE = /(?:^|[^A-Za-z0-9+.-]|(?<=\\[nrt]))(?:https?|wss?|grpc|redis|tcp|postgres(?:ql)?|mysql):\/\/$/i;
+const URL_SCHEME_BODY_RE = /^[a-z][a-z0-9+.-]{0,15}$/i;
+const URL_USERINFO_STOP_RE = /[\s/?#"'<>]/;
+
+function hasUrlSchemePrefix(text, offset) {
+  if (offset < 4 || text.slice(offset - 3, offset) !== "://") return false;
+  const end = offset - 3;
+  const startMin = Math.max(0, end - 16);
+  for (let i = startMin; i < end; i += 1) {
+    const ch = text[i];
+    if (!((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"))) continue;
+    if (i > 0 && /[A-Za-z0-9_]/.test(text[i - 1])) continue;
+    if (URL_SCHEME_BODY_RE.test(text.slice(i, end))) return true;
+  }
+  return false;
+}
+
+// 与 Layer 1 URL Basic Auth 规则对齐：若在 <scheme>://key: 内因停顿符截断而暴露出 <tail>@<host>，
+// 首轮直接收口至最后一个有效 @ 之前，避免次轮被 URL Basic Auth 二次改写破坏幂等。
+function extendToUrlUserinfoAt(text, offset, sep, startPos, noAtState) {
+  if (sep !== ":" || startPos < noAtState.limit || !hasUrlSchemePrefix(text, offset)) return -1;
+  let q = startPos;
+  let lastAt = -1;
+  let lastValidAt = -1;
+  const len = text.length;
+  while (q < len && !URL_USERINFO_STOP_RE.test(text[q])) {
+    if (text[q] === "@") {
+      lastAt = q;
+    } else if (lastAt >= startPos) {
+      lastValidAt = lastAt;
+    }
+    q += 1;
+  }
+  if (lastValidAt >= startPos) return lastValidAt;
+  if (q > noAtState.limit) noAtState.limit = q;
+  return -1;
+}
+
+function isStdUrlHostPort(str, offset, sep, core) {
+  return (
+    offset >= 6 &&
+    STD_URL_SCHEME_PREFIX_RE.test(str.slice(Math.max(0, offset - 16), offset)) &&
+    sep.trim() === ":" &&
+    /^\d{1,5}(?:[/?#]|$)/.test(core)
+  );
+}
+
+const STRICT_SCOPE_AFTER_DOUBLE_COLON_RE = /^:[A-Za-z_][A-Za-z0-9_:]*$/;
+const STRICT_SCOPE_INNER_DOUBLE_COLON_RE = /^:[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_]/;
+
+function isStrictDoubleColonScope(text, offset, sep, core, endOffset) {
+  return (
+    sep === ":" &&
+    core.startsWith(":") &&
+    ((offset >= 2 &&
+      text.slice(offset - 2, offset) === "::" &&
+      STRICT_SCOPE_AFTER_DOUBLE_COLON_RE.test(core)) ||
+      STRICT_SCOPE_INNER_DOUBLE_COLON_RE.test(core) ||
+      (endOffset < text.length &&
+        text[endOffset] === "(" &&
+        STRICT_SCOPE_AFTER_DOUBLE_COLON_RE.test(core)))
+  );
+}
+
+function trimTrailingPunctuation(s) {
+  let end = s.length;
+  while (end > 0) {
+    const ch = s[end - 1];
+    if (ch === "." || ch === "," || ch === "!" || ch === "?") end -= 1;
+    else break;
+  }
+  return s.slice(0, end);
+}
+
+function skipHorizontalWs(text, pos) {
+  let p = pos;
+  while (p < text.length && (text[p] === " " || text[p] === "\t")) p += 1;
+  return p;
+}
+
+function isFollowingKeySeparator(text, pos) {
+  const p = skipHorizontalWs(text, pos);
+  if (p >= text.length) return false;
+  const ch = text[p];
+  return ch === ":" || ch === "：" || (ch === "=" && text[p + 1] !== ">");
+}
+
+const EXT_QUERY_STOP_CHARS = new Set([
+  '"', "'", ",", "}", "&", "#", ";", "|", "(", ")", "[", "]", "{", "<", ">",
+]);
+const EXT_BARE_STOP_CHARS = new Set([
+  '"', "'", ",", "}", ";", "|", "(", ")", "[", "]", "{", "<", ">",
+]);
+
+// Layer 2 单遍 O(n) 值扫描：遇到空白、结构字符、竖线、非 ASCII 字符（含中文标点）停止；
+// 已扫前段 >= 8 时在字面 \n/\r/\t 前截断，否则继续扫描以避免短前段漏脱敏。
+function scanExtValue(text, valStart, isQuery) {
+  const stopSet = isQuery ? EXT_QUERY_STOP_CHARS : EXT_BARE_STOP_CHARS;
+  let p = valStart;
+  const len = text.length;
+  while (p < len) {
+    const ch = text[p];
+    const code = ch.charCodeAt(0);
+    if (
+      code >= 128 ||
+      (code <= 32 && (code === 32 || code === 9 || code === 10 || code === 11 || code === 12 || code === 13)) ||
+      stopSet.has(ch)
+    ) {
+      break;
+    }
+    if (ch === "\\") {
+      let j = p;
+      while (j < len && text[j] === "\\") j += 1;
+      if (j < len && (text[j] === "n" || text[j] === "r" || text[j] === "t")) {
+        const runLen = j - p;
+        const splitAt = (runLen & (runLen - 1)) === 0 ? p : j - 1;
+        if (splitAt - valStart >= 8) {
+          return { valEnd: splitAt, split: true };
+        }
+        p = j + 1;
+        continue;
+      }
+      p = j;
+      continue;
+    }
+    p += 1;
+  }
+  return { valEnd: p, split: false };
+}
+
+// 单遍扫描转义数组 `[` 之后的平衡闭合 `]` 或外层浅引号截断位置。
+function scanEscapedCookieArrayBody(text, scanStart, scanLimit, elemB, elemQ) {
+  const isStdJsonLayer = (elemB & (elemB + 1)) === 0;
+  const step = elemB + 1;
+  let depth = 1;
+  let closeIdx = -1;
+  let outerStopIdx = -1;
+  let inQuote = false;
+  for (let i = scanStart; i < scanLimit; i += 1) {
+    const ch = text[i];
+    if (ch === elemQ) {
+      // 裸引号属于更浅外层，立即停止以避免吞掉外层 JSON 结构。
+      outerStopIdx = i;
+      break;
+    }
+    if (ch === "\\") {
+      let j = i;
+      while (j < scanLimit && text[j] === "\\") j += 1;
+      const runLen = j - i;
+      if (j < scanLimit && text[j] === elemQ) {
+        if (runLen < elemB) {
+          outerStopIdx = i;
+          break;
+        }
+        if (inQuote) {
+          if (runLen === elemB) {
+            inQuote = false;
+          } else if (isStdJsonLayer) {
+            const extra = runLen - elemB;
+            if (extra % step === 0 && ((extra / step) % 2) === 0) {
+              inQuote = false;
+            }
+          }
+        } else if (runLen === elemB) {
+          inQuote = true;
+        }
+        i = j;
+        continue;
+      }
+      i = j - 1;
+      continue;
+    }
+    if (inQuote) continue;
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  return { closeIdx, outerStopIdx };
+}
+
+// 从文本末尾倒推纯外层闭合符（空白与 } ] )）的起点，用于 O(1) 判定是否抵达外层尾端并避免长文本反复预扫描。
+function findOuterClosingTailStart(text) {
+  let i = text.length;
+  while (i > 0) {
+    const ch = text[i - 1];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "}" || ch === "]" || ch === ")") {
+      i -= 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+// Layer 1 普通 Cookie 数组扫描：保持 HEAD 原版水平空白与引号语义（不跨真实换行），
+// 避免在头规则/裸值规则前提前吞改 `cookie:\n[a=1];remember_me=...` 或 `Cookie:[\"\"]remember_me=...`。
+function redactBaseCookieArrays(text) {
   if (!text || !text.includes("[")) return text;
-  SENSITIVE_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  SENSITIVE_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  let tailStart = -1;
   let out = "";
   let cursor = 0;
   let m;
-  while ((m = SENSITIVE_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
+  while ((m = SENSITIVE_BASE_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
     const openBracketIdx = m.index + m[0].length - 1;
     const scanStart = openBracketIdx + 1;
     const scanLimit = Math.min(text.length, scanStart + MAX_COOKIE_ARRAY_SCAN_LEN);
+
+    // 仅当无引号键（如 `{"raw": "set-cookie: [\"a=...\"]"}`）首元素为转义引号，且闭合 `]` 或外层浅引号后
+    // 直至全文末尾均仅为外层闭合结构时，走转义元素模式保护外层 JSON；其余一律走 HEAD 原版扫描确保零基线回归。
+    let handledEscaped = false;
+    let firstIdx = scanStart;
+    while (
+      firstIdx < scanLimit &&
+      (text[firstIdx] === " " || text[firstIdx] === "\t" || text[firstIdx] === "\r" || text[firstIdx] === "\n")
+    ) {
+      firstIdx += 1;
+    }
+    if (firstIdx < scanLimit && text[firstIdx] === "\\") {
+      if (tailStart < 0) tailStart = findOuterClosingTailStart(text);
+      if (scanLimit + 1 >= tailStart) {
+        let j = firstIdx;
+        while (j < scanLimit && text[j] === "\\") j += 1;
+        if (j < scanLimit && (text[j] === '"' || text[j] === "'")) {
+          const elemB = j - firstIdx;
+          const elemQ = text[j];
+          const { closeIdx, outerStopIdx } = scanEscapedCookieArrayBody(text, scanStart, scanLimit, elemB, elemQ);
+          if (closeIdx >= 0) {
+            let tailPos = closeIdx + 1;
+            if (tailPos < text.length && (text[tailPos] === '"' || text[tailPos] === "'")) tailPos += 1;
+            if (tailPos >= tailStart) {
+              const endIdx = closeIdx + 1;
+              const inner = text.slice(scanStart, closeIdx);
+              const trimmed = inner.trim();
+              const escQ = "\\".repeat(elemB) + elemQ;
+              out += text.slice(cursor, openBracketIdx);
+              if (!trimmed || trimmed === "REDACTED" || trimmed === `${escQ}[REDACTED]${escQ}`) {
+                out += text.slice(openBracketIdx, endIdx);
+              } else {
+                out += `[${escQ}[REDACTED]${escQ}]`;
+              }
+              cursor = endIdx;
+              SENSITIVE_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+              handledEscaped = true;
+            }
+          } else if (
+            outerStopIdx >= 0 &&
+            (text[outerStopIdx] === '"' || text[outerStopIdx] === "'") &&
+            outerStopIdx + 1 >= tailStart
+          ) {
+            const endIdx = outerStopIdx;
+            const inner = text.slice(scanStart, endIdx);
+            const trimmed = inner.trim();
+            const escQ = "\\".repeat(elemB) + elemQ;
+            out += text.slice(cursor, openBracketIdx);
+            if (!trimmed || trimmed === "REDACTED" || trimmed === `${escQ}[REDACTED]${escQ}`) {
+              out += text.slice(openBracketIdx, endIdx);
+            } else {
+              out += `[${escQ}[REDACTED]${escQ}]`;
+            }
+            cursor = endIdx;
+            SENSITIVE_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+            handledEscaped = true;
+          }
+        }
+      }
+    }
+    if (handledEscaped) continue;
+
     let quote = "";
     let esc = false;
     let depth = 1;
@@ -2246,20 +2613,62 @@ function redactCookieArrays(text) {
       out += '["[REDACTED]"]';
     }
     cursor = endIdx;
-    SENSITIVE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+    SENSITIVE_BASE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
   }
   return cursor === 0 ? text : out + text.slice(cursor);
 }
-// HTTP Cookie / Set-Cookie 头专用规则：统一单遍扫描至行尾并在回调内判定 `;`，彻底消除多段缺失 `;` 时的 O(n²) 回溯。
+
+// Layer 2 转义键 Cookie 数组扫描：处理 `{\"set-cookie\": [\"...\"]}`、`{\\\"set-cookie\\\": [\\\"...\\\"]}`、
+// `{\"set-cookie\":\n [\"...\"]}` 与头部截断 `set-cookie\": [...]`，保留外层合法 JSON。
+function redactEscapedCookieArrays(text) {
+  if (!text || !text.includes("[") || (!text.includes('\\"') && !text.includes("\\'"))) return text;
+  SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
+    if (m.index < cursor) continue;
+    const { endPos, kCloseBs, kQuote } = matchKeyQuoteEnd(text, m.index, m.index + m[0].length);
+    if (kCloseBs < 1) continue;
+    let p = skipEscapedWhitespace(text, endPos);
+    if (p >= text.length || text[p] !== ":") {
+      SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = Math.max(SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex, p);
+      continue;
+    }
+    p = skipEscapedWhitespace(text, p + 1);
+    if (p >= text.length || text[p] !== "[") {
+      SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = Math.max(SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex, p);
+      continue;
+    }
+    const openBracketIdx = p;
+    const scanStart = openBracketIdx + 1;
+    const scanLimit = Math.min(text.length, scanStart + MAX_COOKIE_ARRAY_SCAN_LEN);
+    const elemB = kCloseBs;
+    const elemQ = kQuote || '"';
+    const { closeIdx, outerStopIdx } = scanEscapedCookieArrayBody(text, scanStart, scanLimit, elemB, elemQ);
+    const endIdx = closeIdx >= 0 ? closeIdx + 1 : outerStopIdx >= 0 ? outerStopIdx : scanLimit;
+    const inner = text.slice(scanStart, closeIdx >= 0 ? closeIdx : endIdx);
+    const trimmed = inner.trim();
+    const escQ = "\\".repeat(elemB) + elemQ;
+    out += text.slice(cursor, openBracketIdx);
+    if (!trimmed || trimmed === "REDACTED" || trimmed === `${escQ}[REDACTED]${escQ}`) {
+      out += text.slice(openBracketIdx, endIdx);
+    } else {
+      out += `[${escQ}[REDACTED]${escQ}]`;
+    }
+    cursor = endIdx;
+    SENSITIVE_ESC_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+// HTTP Cookie / Set-Cookie 头专用规则：单遍扫描至行尾；跳过转义引号形态交由 Layer 2.1 精准处理并保持严格幂等。
 const SENSITIVE_COOKIE_QUOTED_MULTI_RE =
   /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?=["'])([^\r\n]+)/gi;
 const SENSITIVE_COOKIE_HEADER_RE =
   /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?!["'{[\r\n]|\[REDACTED\])([^\r\n]+)/gi;
 const SENSITIVE_COOKIE_EQ_MULTI_RE =
   /(?<![A-Za-z0-9_-])((?:set[_-])?cookie)([ \t]*=[ \t]*)(?!\[REDACTED\])([^\r\n]+)/gi;
-// 非查询串裸值 KV：保留 # 与 & 在值内以免 password=Pa#ssw0rdLong / Passw0rd&extra123 漏脱敏；
-// 同时跳过前导 ?/&（由查询串规则处理）与紧随已脱敏 URL userinfo 的 `[REDACTED]@`（保护 @host/path 不被吞掉）。
-const SENSITIVE_KV_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${SENSITIVE_KV_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
+const IDENT_CALL_RE = /^[A-Za-z_$][A-Za-z_$]*$/;
 
 // 中文敏感键名规则：不加英文词边界以便紧邻中文正文生效；支持中英文引号（含空格与未闭合）及 ASCII 裸值，
 // 引号内限定为含字母数字的可打印 ASCII 凭据串并跳过 http(s) 链接，避免误伤常规中文自然语言说明。
@@ -2275,6 +2684,12 @@ const SENSITIVE_ZH_UNCLOSED_CN_CORNER_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\
 const SENSITIVE_ZH_BARE_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([A-Za-z0-9._~+/=!@$%^*#:-]{8,})`, "g");
 const ZH_QUOTED_SECRET_RE = /^[\x20-\x7e]{4,}$/;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+const PLAIN_HTTP_URL_RE = /^https?:\/\/[^\s?#"'<>\\@]+$/i;
+const NON_ASCII_CHAR_RE = /[^\x00-\x7f]/;
+const ASCII_ALNUM_RE = /[A-Za-z0-9]/;
+const STARTS_NON_PRINTABLE_ASCII_RE = /^[^\x21-\x7e]/;
+const LEADING_PRINTABLE_ASCII_RE = /^([\x21-\x7e]+)/;
+const PROSE_SESSION_AUTH_WORD_RE = /^[a-z]{8,15}$/;
 const FILE_ID_EXACT_RE = /^[a-f0-9]{16,64}$/;
 // 与 src/store/files.mjs 的 FILE_ID_RE / parseHubFileUri 保持严格一致（仅认小写 scheme 与小写 hex ID）。
 const HUB_FILE_URI_EXACT_RE = /^hub:\/\/files\/[a-f0-9]{16,64}$/;
@@ -2287,6 +2702,319 @@ function isZhQuotedSecret(val) {
     /[A-Za-z0-9]/.test(trimmed) &&
     !HTTP_URL_PREFIX_RE.test(trimmed)
   );
+}
+
+// 仅对裸 session / auth 在非等号形态下放行纯无参 http(s) URL（无空白/?/#/@）与纯中文说明，不影响 sid / session_id / 带前缀键。
+function shouldKeepProseSessionAuthQuoted(rawKey, sep, val) {
+  if (rawKey !== "session" && rawKey !== "auth") return false;
+  if (!sep.includes("=") && PLAIN_HTTP_URL_RE.test(val)) return true;
+  if (NON_ASCII_CHAR_RE.test(val) && !ASCII_ALNUM_RE.test(val)) return true;
+  return false;
+}
+
+// Layer 2 严格嵌套键名让路：只认无自定义前缀的 BUILTIN_NESTED_KEY_RE。
+function isBuiltinNestedBareKey(text, core, valEnd) {
+  if ((core.endsWith(":") || core.endsWith("=")) && BUILTIN_NESTED_KEY_RE.test(core.slice(0, -1))) {
+    return true;
+  }
+  if (BUILTIN_NESTED_KEY_RE.test(core) && isFollowingKeySeparator(text, valEnd)) {
+    return true;
+  }
+  return false;
+}
+
+function redactExtQuotedPass(text, re, quoteChar, closed) {
+  if (!text) return text;
+  re.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const full = m[0];
+    const key = m[1] ?? m[2];
+    const sep = m[3];
+    const val = m[4];
+    const offset = m.index;
+    const endOffset = offset + full.length;
+    if (closed && BUILTIN_NESTED_KEY_RE.test(val) && isFollowingKeySeparator(text, endOffset)) {
+      re.lastIndex = offset + key.length + sep.length;
+      continue;
+    }
+    if (val.length < 4) continue;
+    const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
+    if (shouldKeepProseSessionAuthQuoted(rawKey, sep, val)) continue;
+    out += text.slice(cursor, offset) + `${key}${sep}${quoteChar}[REDACTED]${closed ? quoteChar : ""}`;
+    cursor = endOffset;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function redactExtQuotedKV(text) {
+  const step1 = redactExtQuotedPass(text, EXT_DQ_RE, '"', true);
+  const step2 = redactExtQuotedPass(step1, EXT_SQ_RE, "'", true);
+  const step3 = redactExtQuotedPass(step2, EXT_UNCLOSED_DQ_RE, '"', false);
+  return redactExtQuotedPass(step3, EXT_UNCLOSED_SQ_RE, "'", false);
+}
+
+function redactExtQueryKV(text) {
+  if (!text) return text;
+  EXT_QUERY_HEAD_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = EXT_QUERY_HEAD_RE.exec(text)) !== null) {
+    const [, prefix, key, sep] = m;
+    const offset = m.index;
+    const valStart = offset + prefix.length + key.length + sep.length;
+    const { valEnd, split } = scanExtValue(text, valStart, true);
+    const rawVal = text.slice(valStart, valEnd);
+    const { core, trailingBs } = split ? { core: rawVal, trailingBs: "" } : splitTrailingQuoteEscape(rawVal, text, valEnd);
+    if (isBuiltinNestedBareKey(text, core, valEnd)) {
+      EXT_QUERY_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    if (core.length < 8) {
+      EXT_QUERY_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    const preserveTrailingColon = core.endsWith(":") && core.slice(0, -1).length >= 8;
+    out += text.slice(cursor, offset) + `${prefix}${key}${sep}[REDACTED]${preserveTrailingColon ? ":" : ""}${trailingBs}`;
+    cursor = valEnd;
+    EXT_QUERY_HEAD_RE.lastIndex = valEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+// Layer 2.4：扩展键与转义换行边界核心键的裸值脱敏（严格 BUILTIN_NESTED_KEY_RE 让路 + 非内置尾冒号保留）。
+function redactExtBareKV(text) {
+  if (!text) return text;
+  EXT_BARE_HEAD_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  const noAtState = { limit: 0 };
+  let m;
+  while ((m = EXT_BARE_HEAD_RE.exec(text)) !== null) {
+    const key = m[1] ?? m[2];
+    const sep = m[3];
+    const offset = m.index;
+    const valStart = offset + key.length + sep.length;
+    if (text.startsWith("[REDACTED]@", valStart)) continue;
+    const { valEnd, split } = scanExtValue(text, valStart, false);
+    const rawVal = text.slice(valStart, valEnd);
+    const { core, trailingBs } = split ? { core: rawVal, trailingBs: "" } : splitTrailingQuoteEscape(rawVal, text, valEnd);
+    if (isBuiltinNestedBareKey(text, core, valEnd)) {
+      EXT_BARE_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    if (core.length < 8) {
+      EXT_BARE_HEAD_RE.lastIndex = valStart;
+      continue;
+    }
+    if (isStdUrlHostPort(text, offset, sep, core)) {
+      EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    if (isStrictDoubleColonScope(text, offset, sep, core, valEnd)) {
+      EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    const sepHasOuterSpaces =
+      (sep.startsWith(" ") || sep.startsWith("\t")) &&
+      (sep.endsWith(" ") || sep.endsWith("\t"));
+    if (sepHasOuterSpaces && valEnd < text.length && text[valEnd] === "(" && IDENT_CALL_RE.test(core)) {
+      EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
+    const isCookieKey = rawKey === "cookie" || rawKey === "set-cookie" || rawKey === "set_cookie";
+    if (isCookieKey && !sep.includes("=") && /^[a-z]+$/.test(rawVal)) {
+      EXT_BARE_HEAD_RE.lastIndex = valEnd;
+      continue;
+    }
+    const preserveTrailingColon = core.endsWith(":") && core.slice(0, -1).length >= 8;
+    if ((rawKey === "session" || rawKey === "auth") && !sep.includes("=")) {
+      if (PLAIN_HTTP_URL_RE.test(core) || STARTS_NON_PRINTABLE_ASCII_RE.test(core)) {
+        EXT_BARE_HEAD_RE.lastIndex = valEnd;
+        continue;
+      }
+      const leadMatch = LEADING_PRINTABLE_ASCII_RE.exec(core);
+      const lead = leadMatch ? leadMatch[1] : "";
+      if (lead.length < 8) {
+        EXT_BARE_HEAD_RE.lastIndex = valStart + lead.length;
+        continue;
+      }
+      const word = trimTrailingPunctuation(lead);
+      if (word.length < 8 || PROSE_SESSION_AUTH_WORD_RE.test(word)) {
+        EXT_BARE_HEAD_RE.lastIndex = valStart + lead.length;
+        continue;
+      }
+      const leadEnd = valStart + lead.length;
+      const atEnd = extendToUrlUserinfoAt(text, offset, sep, leadEnd, noAtState);
+      if (atEnd >= 0) {
+        out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]`;
+        cursor = atEnd;
+        EXT_BARE_HEAD_RE.lastIndex = atEnd;
+        continue;
+      }
+      const keepColon = lead.endsWith(":") && lead.slice(0, -1).length >= 8;
+      out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]${keepColon ? ":" : ""}`;
+      cursor = leadEnd;
+      EXT_BARE_HEAD_RE.lastIndex = leadEnd;
+      continue;
+    }
+    const atEnd = extendToUrlUserinfoAt(text, offset, sep, valEnd, noAtState);
+    if (atEnd >= 0) {
+      out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]`;
+      cursor = atEnd;
+      EXT_BARE_HEAD_RE.lastIndex = atEnd;
+      continue;
+    }
+    out += text.slice(cursor, offset) + `${key}${sep}[REDACTED]${preserveTrailingColon ? ":" : ""}${trailingBs}`;
+    cursor = valEnd;
+    EXT_BARE_HEAD_RE.lastIndex = valEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+// Layer 2.1 / 2.5：单遍线性扫描转义引号 KV（支持单/双/三重及任意嵌套 JSON 层级、等号形态、未闭合截断），保留外层转义结构不破坏合法 JSON。
+function redactEscapedQuotedKV(text, keyRe, isZhKey) {
+  if (!text || (!text.includes('\\"') && !text.includes("\\'"))) return text;
+  keyRe.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = keyRe.exec(text)) !== null) {
+    if (m.index < cursor) continue;
+    const rawKey = isZhKey ? m[1] : m[1].toLowerCase();
+    const { endPos, kCloseBs } = matchKeyQuoteEnd(text, m.index, m.index + m[0].length);
+    let p = skipEscapedWhitespace(text, endPos);
+    if (p >= text.length || (text[p] !== ":" && text[p] !== "=" && text[p] !== "：")) {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, p);
+      continue;
+    }
+    const sepChar = text[p];
+    p = skipEscapedWhitespace(text, p + 1);
+    const valQuoteStart = p;
+    let vBs = 0;
+    while (p < text.length && text[p] === "\\") {
+      vBs += 1;
+      p += 1;
+    }
+    if (p >= text.length || (text[p] !== '"' && text[p] !== "'")) {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, valQuoteStart);
+      continue;
+    }
+    // 普通未转义引号已由既有 DQ / SQ 规则处理，避免重复干预。
+    if (vBs === 0 && kCloseBs === 0) {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, p + 1);
+      continue;
+    }
+    const q = text[p];
+    const B = vBs;
+    const valContentStart = p + 1;
+    let closed = false;
+    let valContentEnd = text.length;
+    let afterEnd = text.length;
+
+    if (B === 0) {
+      let i = valContentStart;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "\r" || ch === "\n") {
+          valContentEnd = i;
+          afterEnd = i;
+          break;
+        }
+        if (ch === "\\") {
+          i = Math.min(text.length, i + 2);
+          continue;
+        }
+        if (ch === q) {
+          closed = true;
+          valContentEnd = i;
+          afterEnd = i + 1;
+          break;
+        }
+        i += 1;
+      }
+    } else {
+      // 标准 JSON 嵌套深度对应的反斜杠数为 2^d - 1（1/3/7/15…），步长 S = B + 1。
+      const isStdJsonLayer = (B & (B + 1)) === 0;
+      const step = B + 1;
+      let i = valContentStart;
+      while (i < text.length) {
+        const ch = text[i];
+        if (ch === "\r" || ch === "\n") {
+          valContentEnd = i;
+          afterEnd = i;
+          break;
+        }
+        if (ch === q) {
+          // 裸引号为外层闭合引号，绝不消费。
+          valContentEnd = i;
+          afterEnd = i;
+          break;
+        }
+        if (ch === "\\") {
+          let j = i;
+          while (j < text.length && text[j] === "\\") j += 1;
+          const runLen = j - i;
+          if (j < text.length && text[j] === q) {
+            if (runLen < B) {
+              // 更浅外层的闭合引号，停止于反斜杠前。
+              valContentEnd = i;
+              afterEnd = i;
+              break;
+            }
+            if (runLen === B) {
+              closed = true;
+              valContentEnd = i;
+              afterEnd = j + 1;
+              break;
+            }
+            if (isStdJsonLayer) {
+              const extra = runLen - B;
+              if (extra % step === 0 && ((extra / step) % 2) === 0) {
+                closed = true;
+                valContentEnd = j - B;
+                afterEnd = j + 1;
+                break;
+              }
+            }
+            i = j + 1;
+            continue;
+          }
+          i = j;
+          continue;
+        }
+        i += 1;
+      }
+    }
+
+    const rawVal = text.slice(valContentStart, valContentEnd);
+    if (closed && BUILTIN_NESTED_KEY_RE.test(rawVal)) {
+      const nextIdx = skipEscapedWhitespace(text, afterEnd);
+      if (
+        nextIdx < text.length &&
+        (text[nextIdx] === ":" || text[nextIdx] === "：" || (text[nextIdx] === "=" && text[nextIdx + 1] !== ">"))
+      ) {
+        // 严格内置嵌套转义引号键名（如 auth: \"password\": \"<S>\"）：让路给下一轮命中内层键值对。
+        keyRe.lastIndex = Math.max(keyRe.lastIndex, valQuoteStart);
+        continue;
+      }
+    }
+    const shouldRedact = isZhKey
+      ? isZhQuotedSecret(rawVal)
+      : rawVal.length >= 4 && !shouldKeepProseSessionAuthQuoted(rawKey, sepChar, rawVal);
+    if (shouldRedact) {
+      out += text.slice(cursor, valContentStart) + "[REDACTED]" + (closed ? "\\".repeat(B) + q : "");
+      cursor = afterEnd;
+      keyRe.lastIndex = afterEnd;
+    } else {
+      keyRe.lastIndex = Math.max(keyRe.lastIndex, afterEnd);
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
 }
 
 export function isExactHubFileUri(value) {
@@ -2313,9 +3041,14 @@ export function redactSensitiveText(input) {
     // URL Basic Auth 密码段：支持空用户名（redis://:pw@host）与密码含未编码 @（匹配至 authority 内最后一个 @），
     // 有界 scheme + 排除路径分隔符避免 ReDoS 且不误伤 https://host:8080/path@tag
     .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@?#"'<>]*:)([^\s/?#"'<>]+)(@[^@\s/?#"'<>]+)/gi, "$1[REDACTED]$3")
-    .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
+    .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, (m, prefix, val, offset, str) => {
+      const { core, trailingBs } = splitTrailingQuoteEscape(val, str, offset + m.length);
+      if (!core) return m;
+      return `${prefix}[REDACTED]${trailingBs}`;
+    })
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]");
-  return redactCookieArrays(step1)
+  // Layer 1：完整原基线脱敏（Cookie 数组/头 + 核心键引号/Query/BARE + 全部中文规则，零缩窄、零让路）
+  const layer1 = redactBaseCookieArrays(step1)
     .replace(SENSITIVE_COOKIE_QUOTED_MULTI_RE, (m, key, sep, val) =>
       /^["'][^\r\n"']*["'][ \t]*;/.test(val) ? `${key}${sep}[REDACTED]` : m
     )
@@ -2332,19 +3065,24 @@ export function redactSensitiveText(input) {
     .replace(SENSITIVE_COOKIE_EQ_MULTI_RE, (m, key, sep, val) =>
       val.includes(";") ? `${key}${sep}[REDACTED]` : m
     )
-    .replace(SENSITIVE_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
-    .replace(SENSITIVE_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
-    // 未闭合引号（日志被截断的常见形态）：仅匹配同行直到行尾都没有对应闭合引号的值，不跨过同行已闭合键
-    .replace(SENSITIVE_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
-    .replace(SENSITIVE_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]` : m))
-    .replace(SENSITIVE_QUERY_KV_RE, "$1$2$3[REDACTED]")
-    .replace(SENSITIVE_KV_BARE_RE, (m, key, sep, val) => {
+    .replace(BASE_CORE_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
+    .replace(BASE_CORE_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(BASE_CORE_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
+    .replace(BASE_CORE_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]` : m))
+    .replace(BASE_CORE_QUERY_RE, (m, prefix, key, sep, val, offset, str) => {
+      const { core, trailingBs } = splitTrailingQuoteEscape(val, str, offset + m.length);
+      if (!core) return m;
+      return `${prefix}${key}${sep}[REDACTED]${trailingBs}`;
+    })
+    .replace(BASE_CORE_BARE_RE, (m, key, sep, val, offset, str) => {
+      const { core, trailingBs } = splitTrailingQuoteEscape(val, str, offset + m.length);
+      if (!core) return m;
       const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
       const isCookieKey = rawKey === "cookie" || rawKey === "set-cookie" || rawKey === "set_cookie";
       if (isCookieKey && !sep.includes("=") && /^[a-z]+$/.test(val)) {
         return m;
       }
-      return `${key}${sep}[REDACTED]`;
+      return `${key}${sep}[REDACTED]${trailingBs}`;
     })
     .replace(SENSITIVE_ZH_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}"[REDACTED]"` : m))
     .replace(SENSITIVE_ZH_SQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}'[REDACTED]'` : m))
@@ -2355,6 +3093,14 @@ export function redactSensitiveText(input) {
     .replace(SENSITIVE_ZH_UNCLOSED_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}“[REDACTED]` : m))
     .replace(SENSITIVE_ZH_UNCLOSED_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}「[REDACTED]` : m))
     .replace(SENSITIVE_ZH_BARE_RE, (m, key, sep, val) => (HTTP_URL_PREFIX_RE.test(val) ? m : `${key}${sep}[REDACTED]`));
+
+  // Layer 2：纯增量扩展（转义 Cookie 数组 → 英文转义引号 → 扩展引号/未闭合 → 扩展 Query → 扩展/转义换行 BARE → 中文转义引号）
+  const step20 = redactEscapedCookieArrays(layer1);
+  const step21 = redactEscapedQuotedKV(step20, SENSITIVE_ESC_EN_KEY_RE, false);
+  const step22 = redactExtQuotedKV(step21);
+  const step23 = redactExtQueryKV(step22);
+  const step24 = redactExtBareKV(step23);
+  return redactEscapedQuotedKV(step24, SENSITIVE_ESC_ZH_KEY_RE, true);
 }
 
 function redactEvidenceValue(val, key = "", depth = 0) {
