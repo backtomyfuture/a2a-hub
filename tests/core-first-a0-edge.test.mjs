@@ -256,7 +256,7 @@ test("Hub 断线重启：同一设备进程恢复后只执行一次待办，并�
   await ctx.drain(daemon);
 
   assert.equal(ctx.calls.length, 2);
-  assert.match(ctx.calls[1].command, /--resume\s+'?sess_a0/);
+  assert.match(ctx.calls[1].command, /--resume\s+(?:'sess_a0'|"sess_a0"|sess_a0)(?=\s|$)/);
   assert.equal((await ctx.task(pending.id)).state, "completed");
 });
 
@@ -338,7 +338,7 @@ test("旧配置：启动、同步、执行后文件逐字节不变，risk 策略
   const normal = await ctx.dispatch("claude", { context_id: contextId });
   await ctx.drain(daemon);
   assert.equal((await ctx.task(normal.id)).state, "completed");
-  assert.match(ctx.calls[0].command, /--resume\s+'?legacy_sess/);
+  assert.match(ctx.calls[0].command, /--resume\s+(?:'legacy_sess'|"legacy_sess"|legacy_sess)(?=\s|$)/);
 
   const risky = await ctx.dispatch("claude", { input_text: "rm -rf /tmp/a0-never-run" });
   await ctx.drain(daemon);
