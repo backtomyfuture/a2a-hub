@@ -1973,12 +1973,20 @@ export class TaskService {
       actor = null,
       requireClaimTokenOnRetry = false,
       replayGuardArm = undefined,
+      verifyOnly = false,
     } = {}
   ) {
     if (replayGuardArm !== undefined && replayGuardArm !== null && typeof replayGuardArm !== "boolean") {
       throw makeHttpError("replay_guard_arm 必须是布尔值", 400, "invalid_replay_guard_arm");
     }
+    if (verifyOnly !== undefined && verifyOnly !== null && typeof verifyOnly !== "boolean") {
+      throw makeHttpError("verify_only 必须是布尔值", 400, "invalid_verify_only");
+    }
     const armReplayGuard = replayGuardArm === true;
+    const isVerifyOnly = verifyOnly === true;
+    if (isVerifyOnly && armReplayGuard) {
+      throw makeHttpError("verify_only 不能与 replay_guard_arm 同时使用", 400, "invalid_verify_only");
+    }
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
@@ -1991,9 +1999,44 @@ export class TaskService {
       this._assertClaimOwnership(task, {
         actorId,
         claimToken,
-        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor || hasNonEmptySteerResults || armReplayGuard),
-        requireTokenOnReclaim: hasNonEmptySteerResults || armReplayGuard,
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor || hasNonEmptySteerResults || armReplayGuard || isVerifyOnly),
+        requireTokenOnReclaim: hasNonEmptySteerResults || armReplayGuard || isVerifyOnly,
       });
+      if (isVerifyOnly) {
+        if (storedToken) {
+          const expectedActor = String(task.claimed_by || task.to_agent_id || "");
+          const callerId = actorId ? String(actorId) : "";
+          if (!callerId || (expectedActor && callerId !== expectedActor)) {
+            throw makeHttpError(
+              `任务当前由 ${expectedActor || "unknown"} 认领执行中，无权以 ${callerId || "unknown"} 身份核验`,
+              409,
+              "claim_ownership_mismatch"
+            );
+          }
+          if (
+            typeof claimToken !== "string" ||
+            !claimToken.trim() ||
+            typeof storedToken !== "string" ||
+            !storedToken.trim() ||
+            !timingSafeEqualStr(storedToken, claimToken)
+          ) {
+            throw makeHttpError("认领令牌已失效，任务可能已被回收并重新认领", 409, "stale_claim");
+          }
+        }
+        const now = Date.now();
+        const isLeaseExpired =
+          rawGuardRow?.lease_until !== null && rawGuardRow?.lease_until !== undefined
+            ? Number(rawGuardRow.lease_until) <= now
+            : Number(rawGuardRow?.updated_at || 0) < now - STALE_MIN * 60_000;
+        if (isLeaseExpired) {
+          throw makeHttpError("任务租约已过期，禁止继续执行", 409, "lease_expired");
+        }
+        const pendingSteers = Array.isArray(task.progress?.pending_steers) ? task.progress.pending_steers : [];
+        const out = this.getTaskDetail(task.id, { includeContextHistory: false });
+        out.pending_steers = pendingSteers;
+        out.verify_only = true;
+        return out;
+      }
       if (armReplayGuard) {
         const expectedActor = String(task.claimed_by || task.to_agent_id || "");
         const callerId = actorId ? String(actorId) : "";
@@ -3782,6 +3825,7 @@ export class TaskService {
         ...(safeData.thread_link ? { thread_link: String(safeData.thread_link) } : {}),
         ...(safeData.session_id ? { session_id: String(safeData.session_id) } : {}),
         ...(safeData.thread_status ? { thread_status: String(safeData.thread_status) } : {}),
+        ...(safeData.grant_error ? { grant_error: String(safeData.grant_error) } : {}),
       };
       const nextReceipt = {
         ...prevReceipt,

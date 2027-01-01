@@ -243,6 +243,8 @@ export function createInProcessDeviceClient({
         steer_results,
         replayGuardArm,
         replay_guard_arm,
+        verifyOnly,
+        verify_only,
       } = {}
     ) {
       const existing = assertTaskOperable(taskId);
@@ -258,6 +260,7 @@ export function createInProcessDeviceClient({
           ackSteerIds: ackSteerIds ?? ack_steer_ids ?? [],
           steerResults: steerResults ?? steer_results ?? [],
           replayGuardArm: effReplayGuardArm,
+          verifyOnly: verify_only !== undefined ? verify_only : verifyOnly,
         })
       );
       const slimTask = {
@@ -272,6 +275,7 @@ export function createInProcessDeviceClient({
         task: slimTask,
         pending_steers: task.pending_steers || [],
         ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
+        ...(task.verify_only ? { verify_only: true } : {}),
       };
     },
 

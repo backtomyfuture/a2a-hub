@@ -196,7 +196,6 @@ test("已批准但尚未执行时取消：设备重启后仍不执行", async (t
 
 test(
   "认领后、进程拉起前取消：替身 Worker 不应启动",
-  { todo: "现状仍会启动一次：普通 Worker 拉起前不向 Hub 复核任务状态，终态不会被覆盖" },
   async (t) => {
     const ctx = await setup(t);
     const daemon = await ctx.newDaemon();

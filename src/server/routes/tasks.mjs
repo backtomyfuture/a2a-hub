@@ -404,6 +404,8 @@ export async function handleTaskRoutes(ctx) {
       if (action === "heartbeat") {
         const replayGuardArm =
           body.replay_guard_arm !== undefined ? body.replay_guard_arm : body.replayGuardArm;
+        const verifyOnly =
+          body.verify_only !== undefined ? body.verify_only : body.verifyOnly;
         const task = taskService.heartbeat(taskId, {
           actorId,
           claimToken,
@@ -414,6 +416,7 @@ export async function handleTaskRoutes(ctx) {
           actor,
           requireClaimTokenOnRetry: true,
           replayGuardArm,
+          verifyOnly,
         });
         const slimTask = {
           id: task.id,
@@ -427,6 +430,7 @@ export async function handleTaskRoutes(ctx) {
           task: slimTask,
           pending_steers: task.pending_steers || [],
           ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
+          ...(task.verify_only ? { verify_only: true } : {}),
         });
       }
       if (action === "complete") {
