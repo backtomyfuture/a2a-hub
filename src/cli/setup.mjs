@@ -210,7 +210,9 @@ export async function runDeviceJoin({
   configDir,
   joinUrl,
   deviceId = "",
+  deviceName = "",
   token = "",
+  paired = false,
   force = false,
   skipSkill = false,
   maxConcurrent = undefined,
@@ -219,10 +221,75 @@ export async function runDeviceJoin({
   fetchFn = globalThis.fetch,
   io = console,
 } = {}) {
-  fs.mkdirSync(configDir, { recursive: true });
   const normExplicitLocale = normalizeLocale(locale);
+  const parsed = parseJoinHubUrl(joinUrl, { locale: normExplicitLocale || resolveCliLocale({ env, configDir }) });
+
+  if (paired) {
+    const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
+    const en = isEnLocale(effectiveLocale);
+    if (parsed.token) {
+      const err = new Error(
+        en
+          ? "Paired device mode forbids embedding long-lived tokens in the Hub URL"
+          : "短码配对模式禁止在 Hub 地址中嵌入长期凭据"
+      );
+      err.code = "paired_url_token_forbidden";
+      throw err;
+    }
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const finalToken = String(token || "").trim();
+    const prevCfg = loadConfigJson(configDir);
+    const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
+    const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
+    const resolvedDeviceName = String(deviceName || prevCfg.deviceName || resolvedDeviceId).trim().slice(0, 80) || resolvedDeviceId;
+
+    const nextCfg = {
+      ...prevCfg,
+      mode: "device",
+      paired: true,
+      pairedAt: Date.now(),
+      autoEnableWorkers: false,
+      version: DAEMON_VERSION,
+      deviceId: resolvedDeviceId,
+      deviceName: resolvedDeviceName,
+      hubUrl: parsed.baseUrl,
+      maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
+    };
+    delete nextCfg.hubPublicKey;
+    delete nextCfg.deviceToken;
+    delete nextCfg.token;
+    saveConfigJson(configDir, nextCfg);
+
+    const envPatch = {
+      // A2 本机授权落地前，新配对电脑禁止远程设置自动修改或启用工具。
+      AH_REMOTE_DEVICE_SETTINGS: "0",
+    };
+    if (finalToken) envPatch.AH_API_TOKEN = finalToken;
+    if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
+    writeLockedAppEnvVars(configDir, envPatch);
+
+    // 新配对电脑始终以零工具落盘，不自动扫描或自动启用本机 CLI（A2 显式本机授权后再启用）。
+    const workers = [];
+    saveWorkersJson(configDir, workers);
+
+    const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
+    if (en) {
+      io.log(`✓ Configured paired device connection to Hub: ${parsed.baseUrl}`);
+      io.log(`  Isolated config dir: ${configDir}`);
+      io.log(`  Local device ID: ${resolvedDeviceId} (0 tools enabled by default; local CLIs are not auto-enabled)`);
+      if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
+    } else {
+      io.log(`✓ 已配置短码配对接入 Hub: ${parsed.baseUrl}`);
+      io.log(`  独立配置目录: ${configDir}`);
+      io.log(`  本机设备 ID: ${resolvedDeviceId}（默认零工具，未自动启用任何本机 CLI）`);
+      if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
+    }
+
+    return { configDir, config: nextCfg, token: finalToken, workers, paired: true };
+  }
+
+  fs.mkdirSync(configDir, { recursive: true });
   const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
-  const parsed = parseJoinHubUrl(joinUrl, { locale: effectiveLocale });
   const finalToken = String(token || parsed.token || "").trim();
   const prevCfg = loadConfigJson(configDir);
   const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
@@ -233,7 +300,7 @@ export async function runDeviceJoin({
     mode: "device",
     version: DAEMON_VERSION,
     deviceId: resolvedDeviceId,
-    deviceName: prevCfg.deviceName || os.hostname(),
+    deviceName: String(deviceName || prevCfg.deviceName || os.hostname()).trim(),
     hubUrl: parsed.baseUrl,
     // 仅在显式传入 --max-concurrent 时覆写；未传则延续既有配置或默认 4
     maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),

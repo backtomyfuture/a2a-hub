@@ -64,6 +64,8 @@ import { handleFileRoutes } from "./routes/files.mjs";
 import { createHookRouteHandler } from "./routes/hooks.mjs";
 import { handleOAuthRoutes } from "./routes/oauth.mjs";
 import { handleLocalNodeRoutes } from "./routes/local-node.mjs";
+import { handleOwnerPairRoutes, handlePairPageRequest, handlePublicPairRoutes } from "./routes/pair.mjs";
+import { PairService } from "../core/pair.mjs";
 import {
   LOOPBACK_LOGIN_QUERY,
   checkStrictLocalControlRequest,
@@ -120,6 +122,7 @@ export function startHubHttpServer({
   hubUrlResolver = null,
   controllerPresence = null,
   oauthService = null,
+  pairService = null,
   telemetry = null,
   env = process.env,
   processEnv = process.env,
@@ -134,6 +137,12 @@ export function startHubHttpServer({
     store,
     controllerPresence: presence,
     serverSecret,
+  });
+  const activePairService = pairService || new PairService({
+    store,
+    broker,
+    env: env || processEnv,
+    envResolver,
   });
   const loopbackLogin = createLoopbackLoginIssuer();
   const handleHookRoutes = createHookRouteHandler();
@@ -285,6 +294,7 @@ export function startHubHttpServer({
       formatAgentsPublicList,
       controllerPresence: presence,
       oauthService: oaService,
+      pairService: activePairService,
       env,
       processEnv,
       envResolver,
@@ -312,6 +322,10 @@ export function startHubHttpServer({
     }
 
     if (await handlePublicAuthRoutes(ctxBase)) return;
+    if (await handlePublicPairRoutes(ctxBase)) {
+      if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") invalidateStateCache();
+      return;
+    }
     if (await handleHookRoutes(ctxBase)) return;
 
     // ---- 2. 全局鉴权与防冒充校验 ----
@@ -673,6 +687,7 @@ export function startHubHttpServer({
     if (await handleControllerRoutes(ctx)) { finalize(); return; }
     if (await handleWorkflowRoutes(ctx)) { finalize(); return; }
     if (await handleScheduleRoutes(ctx)) { finalize(); return; }
+    if (await handleOwnerPairRoutes(ctx)) { finalize(); return; }
     if (await handleDeviceRoutes(ctx)) { finalize(); return; }
     if (await handleAgentRoutes(ctx)) { finalize(); return; }
     if (await handleTaskRoutes(ctx)) { finalize(); return; }
@@ -720,6 +735,28 @@ export function startHubHttpServer({
           return;
         }
         return serveStaticFile(res, WEB_ROOT, "index.html", req);
+      }
+
+      // 电脑短码配对机主核对页（GET /pair）
+      if ((req.method || "GET") === "GET" && (pathname === "/pair" || pathname === "/pair/")) {
+        const curOwnerToken = getOwnerToken();
+        if (await handlePairPageRequest({
+          req,
+          res,
+          url,
+          method: req.method || "GET",
+          pathname,
+          store,
+          pairService: activePairService,
+          serverSecret,
+          curOwnerToken,
+          getHubUrl,
+          configDir,
+          env,
+          processEnv,
+        })) {
+          return;
+        }
       }
 
       // 一次性审批链接：令牌本身就是凭据，不走机主鉴权
@@ -790,5 +827,5 @@ export function startHubHttpServer({
     stateCacheEntry = null;
   });
 
-  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService };
+  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService, pairService: activePairService };
 }
