@@ -150,7 +150,7 @@ async function setupEnv(t, { workers = null, deviceId = "a3-dev" } = {}) {
     logger: SILENT_LOGGER,
   });
 
-  const ctx = { root, hubDir, devDir, wsDir, deviceId, ownerToken, rt, calls: [], daemons: [] };
+  const ctx = { root, hubDir, devDir, wsDir, deviceId, ownerToken, rt, calls: [], daemons: [], pools: [] };
   ctx.owner = new GatewayClient(rt.url, { token: ownerToken });
 
   await runDevicePairJoin({
@@ -256,6 +256,7 @@ async function setupEnv(t, { workers = null, deviceId = "a3-dev" } = {}) {
   ctx.task = async (id) => (await ctx.owner.getTask(id)).task;
 
   t.after(async () => {
+    for (const pool of ctx.pools) await pool.stopAll();
     for (const d of ctx.daemons) await d.stop({ graceMs: 0 }).catch(() => {});
     await rt.stop().catch(() => {});
     rmTmp(root);
@@ -419,7 +420,7 @@ test("A3-2: CLI 能力矩阵 — Codex / Claude / T3 三档验证与越界拒绝
   });
   await ctx.drain(daemon);
   assert.equal((await ctx.task(claudeTrusted2.id)).state, "completed");
-  assert.match(ctx.calls.at(-1).command, /--resume\s+'?sess_claude_1/);
+  assert.match(ctx.calls.at(-1).command, /--resume\s+(?:'sess_claude_1'|"sess_claude_1"|sess_claude_1)(?=\s|$)/);
 
   // 3) T3 Code: 无法验证受限沙箱 -> 明确拒绝 restricted；支持 strict（每轮本机确认 + 写入机主审批）与 trusted（沿用 T3 原有模式含 T3 MCP）
   assert.throws(
@@ -735,18 +736,21 @@ rl.on("line", (line) => {
 `
   );
   const pool = new WarmWorkerPool({ enabled: true, maxEntries: 4 });
-  t.after(async () => {
-    await pool.stopAll();
-  });
-  const workerA = { key: "w-a", command: shellQuote(warmBinA), warm_protocol: "ndjson-stdio" };
-  const workerB = { key: "w-b", command: shellQuote(warmBinB), warm_protocol: "ndjson-stdio" };
+  ctx.pools.push(pool);
+  // 直接运行 Node 实现，避免 Windows 的 cmd 包装进程先退出而留下占用工作目录的子进程。
+  const warmCommand = (wrapper) => `${shellQuote(process.execPath)} ${shellQuote(wrapper.replace(/(?:\.cmd)?$/, ".impl.mjs"))}`;
+  const workerA = { key: "w-a", command: warmCommand(warmBinA), warm_protocol: "ndjson-stdio" };
+  const workerB = { key: "w-b", command: warmCommand(warmBinB), warm_protocol: "ndjson-stdio" };
   const rA1 = await pool.execute({ worker: workerA, prompt: "p1", task: { id: "t1", context_id: "c1" }, cwd: ctx.wsDir });
   const rB1 = await pool.execute({ worker: workerB, prompt: "p1", task: { id: "t2", context_id: "c2" }, cwd: ctx.wsDir });
   const pidA1 = JSON.parse(rA1.stdout).result;
   const pidB1 = JSON.parse(rB1.stdout).result;
 
+  const evictedChild = [...pool._entries.values()].find((entry) => entry.workerKey === "w-a").child;
+  const evictedExit = new Promise((resolve) => evictedChild.once("close", resolve));
   const evicted = pool.evictByWorker("w-a", "grant_changed");
   assert.equal(evicted, 1, "应仅驱逐 w-a 的热进程");
+  await evictedExit;
 
   const rA2 = await pool.execute({ worker: workerA, prompt: "p2", task: { id: "t3", context_id: "c1" }, cwd: ctx.wsDir });
   const rB2 = await pool.execute({ worker: workerB, prompt: "p2", task: { id: "t4", context_id: "c2" }, cwd: ctx.wsDir });

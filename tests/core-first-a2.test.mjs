@@ -78,7 +78,7 @@ function getFlag(flag) {
   const idx = argv.indexOf(flag);
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : "";
 }
-const prompt = getFlag("--prompt");
+const prompt = fs.readFileSync(getFlag("--prompt-file"), "utf8");
 const tag = getFlag("--tag");
 const logPath = ${JSON.stringify(logFile)};
 const cwd = fs.realpathSync(process.cwd());
@@ -376,7 +376,7 @@ test("A2-2: 完整闭环 — 配对零工具拒绝 -> 本机授权执行 -> 重�
     const workerDef = {
       key: "stub",
       name: "Stub CLI",
-      command: `${shellQuote(stubBin)} --tag exec --prompt {prompt}`,
+      command: `${shellQuote(stubBin)} --tag exec --prompt-file {prompt_file}`,
       enabled: true,
     };
     saveWorkersJson(devDir, [workerDef]);
@@ -605,7 +605,7 @@ test("A2-3: 离线暂停可恢复、永久撤权中止在途子进程并清凭�
     const workerDef = {
       key: "stub",
       name: "Stub CLI",
-      command: `${shellQuote(stubBin)} --tag rev --prompt {prompt}`,
+      command: `${shellQuote(stubBin)} --tag rev --prompt-file {prompt_file}`,
       enabled: false,
     };
     saveWorkersJson(devDir, [workerDef]);
@@ -662,7 +662,7 @@ test("A2-3: 离线暂停可恢复、永久撤权中止在途子进程并清凭�
       workspace: "main",
       input: "[SLEEP_LONG] abort me on revoke",
     });
-    await waitUntil(() => readJsonl(logFile).some((e) => e.task_id === sleepTask.id && e.event === "started"), {
+    const started = await waitUntil(() => readJsonl(logFile).find((e) => e.task_id === sleepTask.id && e.event === "started"), {
       label: "sleep subprocess started",
     });
 
@@ -673,9 +673,17 @@ test("A2-3: 离线暂停可恢复、永久撤权中止在途子进程并清凭�
     assert.equal(revOut.credentials_wiped, true);
     assert.equal(revOut.sessions_cleared, true);
 
-    await waitUntil(() => readJsonl(logFile).some((e) => e.task_id === sleepTask.id && e.event === "aborted"), {
-      label: "sleep subprocess aborted by revoke",
-    });
+    if (process.platform === "win32") {
+      // taskkill 强制终止 Windows 进程，进程不能记录 POSIX 信号；直接验证 PID 已退出。
+      await waitUntil(() => {
+        try { process.kill(started.pid, 0); return false; }
+        catch (err) { if (err.code === "ESRCH") return true; throw err; }
+      }, { label: "sleep subprocess exited after revoke" });
+    } else {
+      await waitUntil(() => readJsonl(logFile).some((e) => e.task_id === sleepTask.id && e.event === "aborted"), {
+        label: "sleep subprocess aborted by revoke",
+      });
+    }
     await loop;
     daemon = null;
 
@@ -768,8 +776,8 @@ test("A2-4: 服务端撤权止损、多电脑隔离、跨中台防串用与旧�
     await pairDeviceAgainstHub({ hubUrl: rt.url, ownerToken, configDir: devADir, deviceId: "mac-a" });
     await pairDeviceAgainstHub({ hubUrl: rt.url, ownerToken, configDir: devBDir, deviceId: "mac-b" });
 
-    saveWorkersJson(devADir, [{ key: "stub", name: "Stub A", command: `${shellQuote(stubBin)} --tag devA --prompt {prompt}`, enabled: false }]);
-    saveWorkersJson(devBDir, [{ key: "stub", name: "Stub B", command: `${shellQuote(stubBin)} --tag devB --prompt {prompt}`, enabled: false }]);
+    saveWorkersJson(devADir, [{ key: "stub", name: "Stub A", command: `${shellQuote(stubBin)} --tag devA --prompt-file {prompt_file}`, enabled: false }]);
+    saveWorkersJson(devBDir, [{ key: "stub", name: "Stub B", command: `${shellQuote(stubBin)} --tag devB --prompt-file {prompt_file}`, enabled: false }]);
     grantDeviceWorker(devADir, { workerKey: "stub", workspaceName: "repoA", path: wsA });
     grantDeviceWorker(devBDir, { workerKey: "stub", workspaceName: "repoB", path: wsB });
 
@@ -788,7 +796,7 @@ test("A2-4: 服务端撤权止损、多电脑隔离、跨中台防串用与旧�
       {
         key: "stub",
         name: "Legacy Stub",
-        command: `${shellQuote(stubBin)} --tag legacy --prompt {prompt}`,
+        command: `${shellQuote(stubBin)} --tag legacy --prompt-file {prompt_file}`,
         workspace_root: legacyRoot,
         enabled: true,
       },
@@ -861,7 +869,7 @@ test("A2-4: 服务端撤权止损、多电脑隔离、跨中台防串用与旧�
     // 2. 跨中台/跨设备配置防串用：把 devB 的 device-grants.json 拷到绑定另一 Hub 的目录必须被拒
     fs.mkdirSync(wrongHubDir, { recursive: true });
     saveConfigJson(wrongHubDir, { mode: "device", paired: true, deviceId: "mac-b", hubUrl: "https://other-hub.example.test" });
-    saveWorkersJson(wrongHubDir, [{ key: "stub", command: `${shellQuote(stubBin)} --tag wrong --prompt {prompt}`, enabled: false }]);
+    saveWorkersJson(wrongHubDir, [{ key: "stub", command: `${shellQuote(stubBin)} --tag wrong --prompt-file {prompt_file}`, enabled: false }]);
     fs.copyFileSync(deviceGrantsPath(devBDir), deviceGrantsPath(wrongHubDir));
     const wrongFails = [];
     const wrongDaemon = new DeviceDaemon({
