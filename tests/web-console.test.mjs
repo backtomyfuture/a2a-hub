@@ -1779,7 +1779,12 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
 
 test("Web Console: 首次接入只给下一步，完成有效交付后结束引导", async () => {
   const prevStorage = globalThis.sessionStorage;
-  globalThis.sessionStorage = { getItem: () => "tsk_first", setItem: () => {}, removeItem: () => {} };
+  const onboardingSession = new Map([["ah_onboarding_test_task_id", "tsk_first"]]);
+  globalThis.sessionStorage = {
+    getItem: (key) => onboardingSession.get(key) || null,
+    setItem: (key, value) => onboardingSession.set(key, value),
+    removeItem: (key) => onboardingSession.delete(key),
+  };
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const el = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
@@ -1848,6 +1853,9 @@ test("Web Console: 首次接入只给下一步，完成有效交付后结束引�
   assert.ok(el.innerHTML.includes('data-onboarding="suggestions"'), "首次测试刚成功后在原引导区展示建议");
   assert.ok(el.innerHTML.includes("先调研再总结"), "只有 1 位可用助手时展示单助手示例");
   assert.ok(el.innerHTML.includes("data-suggestion-copy=") && el.innerHTML.includes("data-suggestion-prefill="));
+  renderHomeView(el, async () => {});
+  assert.ok(el.innerHTML.includes('data-onboarding="suggestions"'), "状态刷新不应让建议卡自动消失");
+  assert.equal(onboardingSession.get("ah_onboarding_test_task_id"), "tsk_first");
 
   setState({
     state: {

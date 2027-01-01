@@ -1496,7 +1496,7 @@ export function renderHomeView(container, refreshFn) {
     agentMap,
     controllerMap,
   });
-  if ((vm.onboarding.phase === "suggestions" || vm.onboarding.phase === "done") && homeOnboardingDraft.lastTestTaskId) {
+  if (vm.onboarding.phase === "done" && homeOnboardingDraft.lastTestTaskId) {
     writeOnboardingTestTaskId("");
   }
 
