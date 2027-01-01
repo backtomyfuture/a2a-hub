@@ -284,17 +284,63 @@ export function mountLocalNodePanel(container, {
     if (isPairedMode()) {
       const gv = state.grants || {};
       const grantsMap = gv.grants || {};
+      const pendingConfirmations = Array.isArray(gv.pending_confirmations) ? gv.pending_confirmations : [];
+      const recentConfirmations = Array.isArray(gv.recent_confirmations) ? gv.recent_confirmations : [];
       const grantDisabled = Boolean(effectiveReadOnly || gv.revoked || gv.corrupted) ? "disabled" : "";
       const grantedKeys = Object.keys(grantsMap).sort();
+      const modeLabel = (m) => {
+        if (m === "strict") return tr("严格（每轮本机确认）", "Strict (confirm every round)");
+        if (m === "trusted") return tr("信任（本机模板）", "Trusted (local template)");
+        return tr("受限（推荐）", "Restricted (recommended)");
+      };
+      const accessLabel = (lvl) =>
+        lvl === "workspace-write" ? tr("目录写入", "workspace-write") : tr("只读", "read-only");
+      const trustedNotice = isEn()
+        ? (gv.trusted_mode_notice?.en || "Trusted mode keeps the local worker's original command template and approval policy without extra CLI sandbox or per-round local confirmation. Only choose it explicitly on this machine if you trust the connected Hub.")
+        : (gv.trusted_mode_notice?.zh || "信任模式会沿用本机 Worker 原始模板与既有审批规则（不附加 CLI 沙箱约束，也不强制每轮本机确认），仅在完全信任当前连接的中台时由本机显式选择，绝不由远程设置启用。");
       return `
+        <div class="ln-card" data-pending-confirmations="1">
+          <div class="ln-head-row">
+            <h4>${tr("严格模式待本机确认", "Pending Local Confirmations (Strict Mode)")}${pendingConfirmations.length ? ` <span class="ln-badge">${pendingConfirmations.length}</span>` : ""}</h4>
+            <button type="button" id="ln-refresh-confirmations" class="btn" ${dis}>${tr("刷新待确认", "Refresh")}</button>
+          </div>
+          ${pendingConfirmations.length ? `
+            <div class="ln-worker-list">
+              ${pendingConfirmations.map((pc) => `
+                <div class="ln-worker-item" style="flex-direction:column;align-items:stretch" data-confirmation-key="${esc(pc.confirmation_key)}">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                    <div>
+                      <strong>${esc(pc.worker_key)}</strong>
+                      <span class="ln-badge">${esc(accessLabel(pc.access_level))}</span>
+                      <span class="ln-badge">${esc(pc.workspace)}</span>
+                      <span class="ln-muted"> · ${esc(pc.task_id)}</span>
+                    </div>
+                    <div class="ln-actions">
+                      <button type="button" class="btn primary ln-confirm-approve" data-key="${esc(pc.confirmation_key)}" ${grantDisabled}>${tr("确认本次执行", "Approve Once")}</button>
+                      <button type="button" class="btn danger ln-confirm-reject" data-key="${esc(pc.confirmation_key)}" ${grantDisabled}>${tr("拒绝执行", "Reject")}</button>
+                    </div>
+                  </div>
+                  ${pc.title ? `<div style="margin-top:4px"><strong>${esc(pc.title)}</strong></div>` : ""}
+                  ${pc.input_preview ? `<div class="ln-code">${esc(pc.input_preview)}</div>` : ""}
+                </div>
+              `).join("")}
+            </div>
+          ` : `<p class="ln-muted">${tr("当前无等待本机确认的任务轮次。", "No task rounds awaiting local confirmation.")}</p>`}
+          ${recentConfirmations.length ? `
+            <div class="ln-muted" style="margin-top:8px">
+              ${tr("最近本机确认记录：", "Recent decisions: ")}
+              ${recentConfirmations.slice(0, 5).map((r) => `${esc(r.worker_key)}/${esc(r.task_id)}=${esc(r.decision)}${r.used_at ? tr("(已消费)", "(used)") : ""}`).join(" · ")}
+            </div>
+          ` : ""}
+        </div>
         <div class="ln-card" data-paired-grants-workers="1">
           <div class="ln-head-row">
             <h4>${tr("本机工具与隔离目录授权", "Local Tool & Isolated Directory Grants")}</h4>
             <button type="button" id="ln-scan-workers" class="btn" ${grantDisabled}>${tr("扫描本机 CLI（默认禁用）", "Scan Local CLIs (Disabled by Default)")}</button>
           </div>
           <p class="ln-muted">${tr(
-            "只有本机显式授权的工具与隔离目录才会上报给中台并允许执行；目录被删除、改为符号链接或真实路径变动时，执行端会在启动前直接拒绝。",
-            "Only locally granted tools and isolated directories are advertised and executable. Execution is refused before launch if a directory is deleted, replaced with a symlink, or its real path changes."
+            "只有本机显式授权的工具与隔离目录才会上报给中台并允许执行；授权模式或目录变更后旧热进程与会话会立即失效；目录被删除、改为符号链接或真实路径变动时，执行端会在启动前直接拒绝。",
+            "Only locally granted tools and isolated directories are advertised and executable. Changing mode, access level, or revoking immediately invalidates warm processes and sessions; execution is refused before launch if a directory is deleted, replaced with a symlink, or its real path changes."
           )}</p>
           ${grantedKeys.length ? `
             <div class="ln-worker-list">
@@ -302,11 +348,13 @@ export function mountLocalNodePanel(container, {
                 const entry = grantsMap[wk] || {};
                 const wsEntries = Object.values(entry.workspaces || {});
                 return `
-                  <div class="ln-worker-item" style="flex-direction:column;align-items:stretch" data-grant-worker="${esc(wk)}">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+                  <div class="ln-worker-item" style="flex-direction:column;align-items:stretch" data-grant-worker="${esc(wk)}" data-grant-mode="${esc(entry.mode || "restricted")}" data-grant-access="${esc(entry.access_level || "read-only")}">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
                       <div>
                         <strong>${esc(wk)}</strong>
-                        <span class="ln-badge">${tr("已授权", "Authorized")}</span>
+                        <span class="ln-badge">${esc(modeLabel(entry.mode || "restricted"))}</span>
+                        <span class="ln-badge">${esc(accessLabel(entry.access_level || "read-only"))}</span>
+                        ${entry.sandbox_enforced ? `<span class="ln-badge">${tr("沙箱已生效", "Sandbox enforced")}</span>` : ""}
                       </div>
                       <button type="button" class="btn danger ln-revoke-grant-worker" data-key="${esc(wk)}" ${dis}>${tr("撤销全部目录", "Revoke All")}</button>
                     </div>
@@ -329,32 +377,54 @@ export function mountLocalNodePanel(container, {
         </div>
         ${state.workers.length ? `
           <div class="ln-card">
-            <h4>${tr("已发现本机工具（受限模板，默认禁用）", "Discovered Local Tools (Restricted Templates, Disabled by Default)")}</h4>
+            <h4>${tr("已发现本机工具（按能力选择授权档位，默认禁用）", "Discovered Local Tools (Capability-Aware Presets, Disabled by Default)")}</h4>
             <div class="ln-worker-list">
-              ${state.workers.map((w) => `
+              ${state.workers.map((w) => {
+                const caps = w.grant_capabilities || {};
+                const capSummary = isEn() ? (caps.summary_en || "") : (caps.summary_zh || "");
+                return `
                 <div class="ln-worker-item" style="flex-direction:column;align-items:stretch">
                   <div>
                     <strong>${esc(w.key)}</strong>
-                    ${w.grant_authorized ? `<span class="ln-badge">${tr("已授权", "Authorized")}</span>` : `<span class="ln-badge">${tr("未授权", "Not authorized")}</span>`}
+                    ${w.grant_authorized ? `<span class="ln-badge">${tr("已授权", "Authorized")} · ${esc(w.grant_mode || "restricted")}/${esc(w.grant_access_level || "read-only")}</span>` : `<span class="ln-badge">${tr("未授权", "Not authorized")}</span>`}
+                    ${caps.sandbox_supported ? `<span class="ln-badge">${tr("支持受限沙箱", "Sandbox supported")}</span>` : `<span class="ln-badge">${tr("无受限沙箱（仅严格/信任）", "No CLI sandbox (Strict/Trusted)")}</span>`}
                     ${w.grant_command_blocked_reason ? `<span class="ln-badge">${esc(w.grant_command_blocked_reason)}</span>` : ""}
+                    ${capSummary ? `<div class="ln-muted" style="margin-top:3px">${esc(capSummary)}</div>` : ""}
                     <div class="ln-code">${esc(w.command || tr("（未开放受限命令）", "(no restricted command)"))}</div>
                   </div>
                 </div>
-              `).join("")}
+              `;
+              }).join("")}
             </div>
           </div>
         ` : ""}
         <div class="ln-card">
-          <h4>${tr("新增本机工具与目录授权", "Grant Tool Access to an Isolated Directory")}</h4>
+          <h4>${tr("新增 / 更新本机工具授权与模式", "Grant / Update Tool Mode & Isolated Directory")}</h4>
           <form id="ln-grant-form" class="ln-form">
             <div class="ln-row">
               <label>${tr("工具 Key", "Tool Key")}
-                <input name="worker_key" type="text" required placeholder="${tr("例如 codex 或 claude", "e.g. codex or claude")}" ${grantDisabled}>
+                <input name="worker_key" type="text" required placeholder="${tr("例如 codex / claude / t3", "e.g. codex / claude / t3")}" ${grantDisabled}>
               </label>
               <label>${tr("工作区别名", "Workspace Name")}
                 <input name="workspace_name" type="text" required placeholder="${tr("例如 my-repo", "e.g. my-repo")}" ${grantDisabled}>
               </label>
             </div>
+            <div class="ln-row">
+              <label>${tr("授权模式（每工具独立）", "Grant Mode (Per Tool)")}
+                <select name="mode" ${grantDisabled}>
+                  <option value="restricted">${tr("受限（restricted，推荐：普通只读自动、写入/高危机主审批）", "Restricted (recommended: auto read-only, owner approval for write/risk)")}</option>
+                  <option value="strict">${tr("严格（strict：每轮本机确认，写入/高危另加机主审批）", "Strict (local confirmation every round + owner approval when needed)")}</option>
+                  <option value="trusted">${tr("信任（trusted：沿用本机模板与原审批/脚本规则）", "Trusted (keep local template & original approval/script rules)")}</option>
+                </select>
+              </label>
+              <label>${tr("权限级别", "Access Level")}
+                <select name="access_level" ${grantDisabled}>
+                  <option value="read-only">${tr("只读（read-only）", "read-only")}</option>
+                  <option value="workspace-write">${tr("目录写入（workspace-write，受限/严格须机主审批）", "workspace-write (requires owner approval in restricted/strict)")}</option>
+                </select>
+              </label>
+            </div>
+            <p class="ln-muted" data-trusted-notice="1">${esc(trustedNotice)}</p>
             <label>${tr("隔离目录绝对路径（禁止符号链接、根目录、主目录与敏感目录）", "Isolated Directory Path (no symlinks, root, home, or sensitive dirs)")}
               <input name="path" type="text" required placeholder="${tr("例如 ~/Projects/my-repo 或 /path/to/repo", "e.g. ~/Projects/my-repo or /path/to/repo")}" ${grantDisabled}>
             </label>
@@ -762,6 +832,47 @@ export function mountLocalNodePanel(container, {
       });
     }
 
+    const refreshConfirmBtn = container.querySelector("#ln-refresh-confirmations");
+    if (refreshConfirmBtn) {
+      refreshConfirmBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/grants");
+          state.grants = res.grants || state.grants;
+          render();
+        } catch (err) {
+          setFlash("err", err.message || tr("刷新待确认失败", "Failed to refresh confirmations"));
+        }
+      });
+    }
+
+    const bindConfirmDecision = (selector, decision) => {
+      container.querySelectorAll(selector).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (effectiveReadOnly) return;
+          const key = btn.dataset.key;
+          try {
+            const res = await reqJson(`/grants/confirmations/${encodeURIComponent(key)}/decide`, {
+              method: "POST",
+              body: { decision },
+            });
+            state.grants = res.grants || state.grants;
+            setFlash(
+              "ok",
+              decision === "approved"
+                ? tr("已在本机确认该轮执行（单次有效）。", "Confirmed this execution round locally (single-use).")
+                : tr("已在本机拒绝该轮执行。", "Rejected this execution round locally.")
+            );
+            if (typeof onChanged === "function") onChanged("grants");
+          } catch (err) {
+            setFlash("err", err.message || tr("处理本机确认失败", "Failed to decide local confirmation"));
+          }
+        });
+      });
+    };
+    bindConfirmDecision(".ln-confirm-approve", "approved");
+    bindConfirmDecision(".ln-confirm-reject", "rejected");
+
     const grantForm = container.querySelector("#ln-grant-form");
     if (grantForm) {
       grantForm.addEventListener("submit", async (e) => {
@@ -771,6 +882,8 @@ export function mountLocalNodePanel(container, {
         const workerKey = String(fd.get("worker_key") || "").trim();
         const workspaceName = String(fd.get("workspace_name") || "").trim();
         const rawPath = String(fd.get("path") || "").trim();
+        const mode = String(fd.get("mode") || "").trim();
+        const accessLevel = String(fd.get("access_level") || "").trim();
         try {
           const res = await reqJson("/grants/worker", {
             method: "POST",
@@ -778,13 +891,15 @@ export function mountLocalNodePanel(container, {
               workerKey,
               workspaceName,
               path: rawPath,
+              ...(mode ? { mode } : {}),
+              ...(accessLevel ? { accessLevel } : {}),
             },
           });
           state.grants = res.grants || state.grants;
           state.workers = res.workers || state.workers;
           setFlash("ok", isEn()
-            ? `Granted "${workerKey}" access to isolated directory "${workspaceName}"`
-            : `已本机授权「${workerKey}」访问隔离目录「${workspaceName}」`);
+            ? `Granted "${workerKey}" (${mode || "restricted"}/${accessLevel || "read-only"}) access to "${workspaceName}"`
+            : `已本机授权「${workerKey}」（${mode || "restricted"}/${accessLevel || "read-only"}）访问隔离目录「${workspaceName}」`);
           if (typeof onChanged === "function") onChanged("grants");
         } catch (err) {
           setFlash("err", err.message || tr("本机授权失败", "Failed to grant tool"));

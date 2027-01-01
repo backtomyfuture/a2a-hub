@@ -383,6 +383,20 @@ export class WarmWorkerPool {
     return evicted;
   }
 
+  // 按 workerKey 精准驱逐该 Worker 的全部热进程（供单工具授权变更或撤权时失效旧进程，不影响其他工具）。
+  evictByWorker(workerKey, reason = "grant_changed") {
+    const cleanWorkerKey = String(workerKey || "").trim();
+    if (!cleanWorkerKey) return 0;
+    let evicted = 0;
+    for (const [key, entry] of [...this._entries.entries()]) {
+      if (entry.workerKey === cleanWorkerKey) {
+        this._evictEntry(key, reason);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
   _spawnEntry({ poolKey, protocol, workerKey = "", contextId = "", command, cwd, extraEnv }) {
     // 持久化热进程会在多轮任务间复用，严禁把首单的任务级临时环境变量（AH_TASK_ID/AH_CONTEXT_ID/AH_RUN_DIR）固化进子进程 env。
     const persistentExtraEnv = extraEnv && typeof extraEnv === "object" ? { ...extraEnv } : {};

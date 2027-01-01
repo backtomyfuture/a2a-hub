@@ -346,8 +346,8 @@ export class GatewayClient {
     return this.get(`/api/v1/tasks${q ? `?${q}` : ""}`);
   }
 
-  getTask(taskId) {
-    return this.get(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+  getTask(taskId, opts = {}) {
+    return this.get(`/api/v1/tasks/${encodeURIComponent(taskId)}`, opts);
   }
 
   dispatchTask(payload, idempotencyKey = "") {
@@ -382,6 +382,8 @@ export class GatewayClient {
       steer_results,
       replayGuardArm,
       replay_guard_arm,
+      verifyOnly,
+      verify_only,
       timeoutMs,
       noRetry = false,
       retryDelaysMs,
@@ -403,6 +405,11 @@ export class GatewayClient {
       body.replay_guard_arm = replay_guard_arm;
     } else if (replayGuardArm !== undefined && replayGuardArm !== false) {
       body.replay_guard_arm = replayGuardArm;
+    }
+    if (verify_only !== undefined) {
+      body.verify_only = verify_only;
+    } else if (verifyOnly !== undefined && verifyOnly !== false) {
+      body.verify_only = verifyOnly;
     }
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
       body: withClaimToken(body, claimToken, claim_token),

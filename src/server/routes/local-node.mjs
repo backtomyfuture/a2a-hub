@@ -23,10 +23,14 @@ import {
 } from "../../core/config.mjs";
 import {
   buildControlledDiscoveredWorkers,
+  decideDevicePendingConfirmation,
   DEVICE_CANCELLATION_NOTICE,
   disableDeviceLocal,
   enableDeviceLocal,
+  evaluateToolGrantCapabilities,
   getDeviceGrants,
+  GRANT_ACCESS_LEVELS,
+  GRANT_MODES,
   grantDeviceWorker,
   isPairedGrantDevice,
   normalizeGrantHubUrl,
@@ -228,6 +232,9 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
             corrupted: Boolean(grantsView.corrupted),
             granted_worker_count: Object.keys(grantsView.grants || {}).length,
             granted_workspace_count: Object.keys(grantsView.workspaces || {}).length,
+            pending_confirmations_count: Array.isArray(grantsView.pending_confirmations)
+              ? grantsView.pending_confirmations.length
+              : 0,
           },
         }
       : {}),
@@ -269,9 +276,27 @@ function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.p
       };
       if (paired) {
         const grant = grantsView?.grants?.[key] || null;
+        const caps = evaluateToolGrantCapabilities(w);
         item.grant_authorized = Boolean(grant && grant.enabled !== false);
+        item.grant_mode = grant?.mode || "";
+        item.grant_access_level = grant?.access_level || "";
+        item.sandbox_enforced = Boolean(grant?.sandbox_enforced);
         item.granted_workspaces = Array.isArray(grant?.workspace_names) ? [...grant.workspace_names] : [];
         item.grant_command_blocked_reason = String(w.grant_command_blocked_reason || "");
+        item.grant_capabilities = {
+          spec_key: caps.specKey,
+          sandbox_supported: Boolean(caps.sandboxSupported),
+          supported_modes: [...caps.supportedModes],
+          supported_access_levels: [...caps.supportedAccessLevels],
+          default_access_level: caps.defaultAccessLevel || "",
+          summary_zh: caps.summaryZh || "",
+          summary_en: caps.summaryEn || "",
+        };
+        if (kind !== "script" && isT3) {
+          item.t3_status = sanitizeT3Status(
+            inspectT3McpStatus({ configDir, worker: w, command: w.command, homeDir, env })
+          );
+        }
         return item;
       }
       if (kind !== "script") {
@@ -1247,11 +1272,16 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       }
       const workspaceName = String(body.workspaceName ?? body.workspace_name ?? body.workspace ?? "").trim();
       const rawPath = String(body.path ?? "").trim();
+      const mode = body.mode !== undefined ? body.mode : undefined;
+      const accessLevel =
+        body.accessLevel !== undefined
+          ? body.accessLevel
+          : (body.access_level !== undefined ? body.access_level : undefined);
       let view;
       try {
         view = grantDeviceWorker(
           configDir,
-          { workerKey, workspaceName, path: rawPath },
+          { workerKey, workspaceName, path: rawPath, mode, accessLevel },
           { homeDir, platform }
         );
       } catch (err) {
@@ -1266,6 +1296,72 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         ok: true,
         grants: view,
         ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+      });
+    }
+
+    if (method === "GET" && subPath === "/grants/confirmations") {
+      const view = getDeviceGrants(configDir);
+      return sendJson(res, 200, {
+        ok: true,
+        pending_confirmations: view.pending_confirmations || [],
+        recent_confirmations: view.recent_confirmations || [],
+        grant_modes: [...GRANT_MODES],
+        grant_access_levels: [...GRANT_ACCESS_LEVELS],
+      });
+    }
+
+    const confirmDecideMatch = /^\/grants\/confirmations\/([^/]+)\/decide$/.exec(subPath);
+    if (method === "POST" && (subPath === "/grants/confirmations/decide" || confirmDecideMatch)) {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+      }
+      let confirmationKey = "";
+      if (confirmDecideMatch) {
+        try {
+          confirmationKey = decodeURIComponent(confirmDecideMatch[1]).trim();
+        } catch {
+          return sendError(res, 400, "confirmation_key 编码非法", "invalid_confirmation_key");
+        }
+      } else {
+        confirmationKey = String(body.confirmation_key ?? body.confirmationKey ?? "").trim();
+      }
+      if (!confirmationKey) {
+        return sendError(res, 400, "缺少 confirmation_key", "missing_confirmation_key");
+      }
+      const decision = String(body.decision ?? "").trim();
+      if (!decision) {
+        return sendError(res, 400, "缺少确认决定（approved / rejected）", "missing_decision");
+      }
+      let record;
+      try {
+        record = decideDevicePendingConfirmation(configDir, confirmationKey, { decision });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "处理本机确认失败"),
+          err?.code || "confirmation_decide_failed"
+        );
+      }
+      const sanitizedRecord = {
+        confirmation_id: record.confirmation_id,
+        confirmation_key: record.confirmation_key,
+        worker_key: record.worker_key,
+        task_id: record.task_id,
+        execution_round: record.execution_round,
+        workspace: record.workspace,
+        mode: record.mode,
+        access_level: record.access_level,
+        decision: record.decision,
+        issued_at: record.issued_at,
+        expires_at: record.expires_at,
+        used_at: record.used_at ?? null,
+      };
+      return sendJson(res, 200, {
+        ok: true,
+        confirmation: sanitizedRecord,
+        grants: getDeviceGrants(configDir),
       });
     }
 

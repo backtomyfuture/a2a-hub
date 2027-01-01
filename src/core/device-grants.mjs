@@ -1,12 +1,15 @@
-// 本机设备授权、离线暂停与永久撤权内核（Issue #75 A2）。
+// 本机设备授权、三档执行策略（strict / restricted / trusted）、单次本机确认、离线暂停与永久撤权内核（Issue #75 A2 / A3）。
 // 仅在短码配对受控目录（config.json 含 paired=true / hosted=true 或存在 device-grants.json）生效；
 // 传统自部署配置目录保持原有行为完全不变。
 // 核心安全边界：
 // 1. 零工具起步：新配对设备初始无任何授权工具或目录，执行端未授权前一律拒绝（零进程启动）。
 // 2. 隔离目录白名单：仅允许本机显式授权的非符号链接目录，执行前实时 lstat + realpath 复核，目录失效或真实路径漂移即拒绝。
-// 3. 按中台与设备隔离：绑定 hub_url 与 device_id，跨中台/跨设备禁止复用授权与会话，另一台电脑不受影响。
-// 4. 离线可用与永久撤权：离线可随时暂停/恢复；永久撤权立即清空授权、强制禁用 workers.json、清除凭据与会话目录，重连须重新配对并重新授权。
-// 5. 不放开不受控执行：拒绝脚本 Worker、shell 注入/包装器与全权限危险参数；磁盘 workers.json 保持受限与默认禁用，旧程序无法当作全权限加载。
+// 3. 三档执行预设：
+//    - strict（严格）：每轮必须经本机单次 HMAC 确认（0600 device-local.secret 绑定中台/设备/工具/任务/轮次/目录/参数/命令/审批），写入或高危另加机主审批。
+//    - restricted（受限）：仅对具备可验证受限沙箱能力的 CLI 开放（Codex read-only/workspace-write，Claude read-only 无工具），普通只读自动执行，写入或高危须机主审批，超范围或不可验证工具明确拒绝。
+//    - trusted（信任）：须本机显式选择，沿用本地 Worker 模板与原审批/脚本规则（仍受已授权隔离目录与暂停/撤权约束，不由远程设置开启）。
+// 4. 授权变更即时失效：每工具绑定 grant_id + grant_generation，变更档位或撤销重授后旧会话与热池立即失效，单工具撤权仅中止该工具在途执行不影响其他工具。
+// 5. 离线可用与永久撤权：离线可随时暂停/恢复；永久撤权立即清空授权、强制禁用 workers.json、清除凭据与会话目录、轮换本机确认密钥，重连须重新配对并重新授权。
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -24,21 +27,40 @@ import {
 } from "./config.mjs";
 import { mutateWorkersJson } from "./node-config.mjs";
 import { parseDirectPosixCommand } from "./proc.mjs";
+import { redactSensitiveText } from "./receipt.mjs";
 import { isScriptWorker } from "./script-worker.mjs";
-import { parseTrustedFolderPath, validateWorkspaceName } from "./workspace.mjs";
+import { isT3Worker, parseTrustedFolderPath, validateWorkspaceName } from "./workspace.mjs";
 
 export const DEVICE_GRANTS_VERSION = 1;
 export const DEVICE_GRANTS_FILE = "device-grants.json";
+export const DEVICE_LOCAL_SECRET_FILE = "device-local.secret";
+
+export const GRANT_MODES = Object.freeze(["strict", "restricted", "trusted"]);
+export const GRANT_ACCESS_LEVELS = Object.freeze(["read-only", "workspace-write"]);
+export const DEFAULT_GRANT_MODE = "restricted";
+export const DEFAULT_GRANT_ACCESS_LEVEL = "read-only";
+
+export const DEFAULT_CONFIRMATION_TTL_MS = 10 * 60 * 1000;
+export const MAX_CONFIRMATION_TTL_MS = 60 * 60 * 1000;
+export const MAX_CONSUMED_ROUNDS = 500;
+export const MAX_LOCAL_CONFIRMATIONS = 200;
+export const MAX_PENDING_CONFIRMATIONS = 100;
 
 export const WORKER_KEY_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 export const FORBIDDEN_GRANT_PARAM_KEYS = Object.freeze([
   "local_confirmation",
   "localConfirmation",
+  "local_confirmed",
+  "localConfirmed",
   "hosted_policy",
   "hostedPolicy",
   "device_grants",
   "deviceGrants",
+  "grant_mode",
+  "grantMode",
+  "access_level",
+  "accessLevel",
   "bypass_local_policy",
   "bypassLocalPolicy",
   "bypass_local_grants",
@@ -54,25 +76,70 @@ export const DEVICE_CANCELLATION_NOTICE = Object.freeze({
   en: "Disabling or revoking immediately blocks new tasks, closes polling, and signals active local subprocesses to stop; any local edits or external side effects already executed cannot be automatically rolled back.",
 });
 
-// 供受控模式扫描本机 CLI 时使用的保守受限命令模板（A3 再扩展完整档位与本机确认流）。
-export const CONTROLLED_CLI_TEMPLATES = Object.freeze({
+export const TRUSTED_MODE_NOTICE = Object.freeze({
+  zh: "信任模式会沿用本机 Worker 原始模板与既有审批规则（不附加 CLI 沙箱约束，也不强制每轮本机确认），仅在完全信任当前连接的中台时由本机显式开启，绝不由远程设置启用。",
+  en: "Trusted mode keeps the local worker's original command template and approval policy (no extra CLI sandbox or per-round local confirmation). Only enable it explicitly on this machine when you fully trust the connected Hub; it can never be enabled remotely.",
+});
+
+// 按工具能力定义可验证的受限沙箱命令模板（提取自 #287 hosted-device-policy.mjs）。
+// 仅具备确定性沙箱参数的 CLI 才纳入此表；无法验证沙箱隔离的 CLI（如 T3、未知/自定义命令）不标注为受限可用，也不全局禁用。
+export const GRANT_SANDBOX_PROFILES = Object.freeze({
   codex: Object.freeze({
     specKey: "codex",
     label: "Codex CLI",
+    supportedAccessLevels: Object.freeze(["read-only", "workspace-write"]),
+    defaultAccessLevel: "read-only",
     outputMode: "jsonl",
     modelFlag: "-m",
-    command: "{bin} exec --sandbox read-only --json --skip-git-repo-check {model_args} {thinking_args} {schema_args} -",
-    summaryZh: "Codex CLI 受限只读模式（仅限本机已授权隔离目录，禁全权限标志）",
-    summaryEn: "Codex CLI restricted read-only mode (authorized isolated directory only, no full-permission flags)",
+    templates: Object.freeze({
+      "read-only": "{bin} exec --sandbox read-only --json --skip-git-repo-check {model_args} {thinking_args} {schema_args} -",
+      "workspace-write": "{bin} exec --sandbox workspace-write --json --skip-git-repo-check {model_args} {thinking_args} {schema_args} -",
+    }),
+    // Codex exec resume 在部分版本不接受独立 --sandbox 旗标；受限/严格模式禁用续聊命令以防绕过沙箱。
+    resumeTemplates: Object.freeze({
+      "read-only": "",
+      "workspace-write": "",
+    }),
+    summaryZh: "Codex CLI 受限沙箱（read-only / workspace-write），仅限已授权隔离目录，禁全权限标志",
+    summaryEn: "Codex CLI sandboxed mode (read-only / workspace-write), authorized directory only, no full-permission flags",
   }),
   claude: Object.freeze({
     specKey: "claude",
     label: "Claude Code",
+    supportedAccessLevels: Object.freeze(["read-only"]),
+    defaultAccessLevel: "read-only",
     outputMode: "jsonl",
     modelFlag: "--model",
-    command: '{bin} -p --output-format stream-json --verbose --permission-mode plan --tools "" {model_args} {thinking_args} {schema_args}',
-    summaryZh: 'Claude Code 严格只读无工具模式（--permission-mode plan --tools ""）',
-    summaryEn: 'Claude Code strict read-only no-tools mode (--permission-mode plan --tools "")',
+    templates: Object.freeze({
+      "read-only": '{bin} -p --output-format stream-json --verbose --permission-mode plan --tools "" {model_args} {thinking_args} {schema_args}',
+    }),
+    resumeTemplates: Object.freeze({
+      "read-only": '{bin} --resume {session} -p --output-format stream-json --verbose --permission-mode plan --tools "" {model_args} {thinking_args} {schema_args}',
+    }),
+    summaryZh: 'Claude Code 严格只读无工具模式（--permission-mode plan --tools ""），仅开放只读分析（不等同于代码审查工具）',
+    summaryEn: 'Claude Code strict read-only no-tools mode (--permission-mode plan --tools ""), read-only only',
+  }),
+});
+
+// 兼容 A2 既有导出：默认只读模板视图。
+export const CONTROLLED_CLI_TEMPLATES = Object.freeze({
+  codex: Object.freeze({
+    specKey: "codex",
+    label: GRANT_SANDBOX_PROFILES.codex.label,
+    outputMode: GRANT_SANDBOX_PROFILES.codex.outputMode,
+    modelFlag: GRANT_SANDBOX_PROFILES.codex.modelFlag,
+    command: GRANT_SANDBOX_PROFILES.codex.templates["read-only"],
+    summaryZh: GRANT_SANDBOX_PROFILES.codex.summaryZh,
+    summaryEn: GRANT_SANDBOX_PROFILES.codex.summaryEn,
+  }),
+  claude: Object.freeze({
+    specKey: "claude",
+    label: GRANT_SANDBOX_PROFILES.claude.label,
+    outputMode: GRANT_SANDBOX_PROFILES.claude.outputMode,
+    modelFlag: GRANT_SANDBOX_PROFILES.claude.modelFlag,
+    command: GRANT_SANDBOX_PROFILES.claude.templates["read-only"],
+    summaryZh: GRANT_SANDBOX_PROFILES.claude.summaryZh,
+    summaryEn: GRANT_SANDBOX_PROFILES.claude.summaryEn,
   }),
 });
 
@@ -125,7 +192,7 @@ const SENSITIVE_POSIX_PREFIXES = [
   "/sbin",
 ];
 
-// 进程内按规范化 configDir 隔离的变更监听器，让同进程 DeviceDaemon 瞬间感知暂停、恢复或撤权。
+// 进程内按规范化 configDir 隔离的变更监听器，让同进程 DeviceDaemon 瞬间感知暂停、恢复、撤权与确认决定。
 const grantChangeListeners = new Map();
 
 function normalizeConfigDirKey(configDir) {
@@ -187,15 +254,41 @@ export function grantHubFingerprint(hubUrl) {
   return crypto.createHash("sha256").update(norm || "empty-hub").digest("hex").slice(0, 16);
 }
 
-export function buildGrantSessionContextKey(hubUrl, deviceId, contextId) {
+export function buildGrantFingerprint(grant) {
+  if (!grant || typeof grant !== "object") return "";
+  const id = String(grant.grant_id || "");
+  const gen = Number(grant.grant_generation) || 1;
+  const mode = String(grant.mode || DEFAULT_GRANT_MODE);
+  const level = String(grant.access_level || DEFAULT_GRANT_ACCESS_LEVEL);
+  const wsEntries = Object.entries(grant.workspaces || {})
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([name, ws]) => `${name}=${String(ws?.real_path || "")}`);
+  return `${id}:g${gen}:${mode}:${level}:${wsEntries.join(",")}`;
+}
+
+export function buildGrantSessionContextKey(hubUrl, deviceId, contextId, grantOpts = null) {
   const ctx = String(contextId || "").trim();
   if (!ctx) return "";
   const devSlug = sanitizeSlug(deviceId || "device", "device");
-  return `grant:${grantHubFingerprint(hubUrl)}:${devSlug}:${ctx}`;
+  const base = `grant:${grantHubFingerprint(hubUrl)}:${devSlug}`;
+  if (grantOpts && typeof grantOpts === "object") {
+    const gid = String(grantOpts.grantId ?? grantOpts.grant_id ?? "").trim();
+    const ggen = Number(grantOpts.grantGeneration ?? grantOpts.grant_generation ?? 0);
+    const mode = String(grantOpts.mode || "").trim();
+    const level = String(grantOpts.accessLevel ?? grantOpts.access_level ?? "").trim();
+    if (gid || ggen > 0 || mode || level) {
+      return `${base}:${gid || "nogid"}:g${ggen || 1}:${mode || "def"}:${level || "def"}:${ctx}`;
+    }
+  }
+  return `${base}:${ctx}`;
 }
 
 export function deviceGrantsPath(configDir) {
   return path.join(String(configDir || ""), DEVICE_GRANTS_FILE);
+}
+
+export function deviceLocalSecretPath(configDir) {
+  return path.join(String(configDir || ""), DEVICE_LOCAL_SECRET_FILE);
 }
 
 // 仅当 config.json 显式标记 paired=true / hosted=true 或存在 device-grants.json 时进入本机授权受控模式；
@@ -210,7 +303,6 @@ export function isPairedGrantDevice(configDir, { cfg = null, fsImpl = fs } = {})
   try {
     const p = deviceGrantsPath(configDir);
     if (fsImpl.existsSync(p)) {
-      // 文件存在即视为受控目录（即便损坏或删除 paired 字段也 fail-closed，防降级回全权限）
       return true;
     }
   } catch {}
@@ -218,14 +310,148 @@ export function isPairedGrantDevice(configDir, { cfg = null, fsImpl = fs } = {})
 }
 
 export function findForbiddenGrantParamKeys(params) {
-  if (!params || typeof params !== "object" || Array.isArray(params)) return [];
+  if (!params || typeof params !== "object") return [];
   const found = [];
-  for (const key of Object.keys(params)) {
-    if (FORBIDDEN_GRANT_PARAM_KEYS.includes(key)) {
-      found.push(key);
+  const seen = new WeakSet();
+  const stack = [{ node: params, prefix: "" }];
+  while (stack.length > 0) {
+    const { node, prefix } = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) {
+        const item = node[i];
+        if (item && typeof item === "object") {
+          stack.push({ node: item, prefix: `${prefix}[${i}]` });
+        }
+      }
+      continue;
+    }
+    for (const [key, val] of Object.entries(node)) {
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      if (FORBIDDEN_GRANT_PARAM_KEYS.includes(key)) {
+        found.push(fullKey);
+      } else if (
+        key === "mode" &&
+        typeof val === "string" &&
+        GRANT_MODES.includes(val.trim().toLowerCase())
+      ) {
+        found.push(fullKey);
+      }
+      if (val && typeof val === "object") {
+        stack.push({ node: val, prefix: fullKey });
+      }
     }
   }
   return found;
+}
+
+function assertSafeLocalFileTarget(filePath, fsImpl = fs) {
+  const parent = path.dirname(filePath);
+  try {
+    if (fsImpl.lstatSync(parent).isSymbolicLink()) {
+      throw makeGrantError(`拒绝通过符号链接目录写入文件: ${parent}`, "symlink_target_forbidden", 400);
+    }
+  } catch (err) {
+    if (err?.code === "symlink_target_forbidden") throw err;
+    if (err?.code !== "ENOENT") throw err;
+  }
+  try {
+    const st = fsImpl.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw makeGrantError(`拒绝向符号链接目标写入文件: ${filePath}`, "symlink_target_forbidden", 400);
+    }
+    if (st.isDirectory()) {
+      throw makeGrantError(`目标路径是目录而非文件: ${filePath}`, "EISDIR", 400);
+    }
+  } catch (err) {
+    if (err?.code === "symlink_target_forbidden" || err?.code === "EISDIR") throw err;
+    if (err?.code !== "ENOENT") throw err;
+  }
+}
+
+function writeSecretAtomic(filePath, secretHex, { fsImpl = fs } = {}) {
+  const resolved = path.resolve(filePath);
+  assertSafeLocalFileTarget(resolved, fsImpl);
+  fsImpl.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+  assertSafeLocalFileTarget(resolved, fsImpl);
+  const tmp = `${resolved}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`;
+  let renamed = false;
+  try {
+    fsImpl.writeFileSync(tmp, `${secretHex}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (process.platform !== "win32") {
+      try { fsImpl.chmodSync(tmp, 0o600); } catch {}
+    }
+    assertSafeLocalFileTarget(resolved, fsImpl);
+    fsImpl.renameSync(tmp, resolved);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try { fsImpl.unlinkSync(tmp); } catch {}
+    }
+  }
+}
+
+// 仅保存在本机 0600 文件中的确认签名密钥，永不上报中台。
+export function loadOrCreateDeviceLocalSecret(configDir, { rotate = false, fsImpl = fs } = {}) {
+  const file = deviceLocalSecretPath(configDir);
+  if (!rotate && fsImpl.existsSync(file)) {
+    assertSafeLocalFileTarget(file, fsImpl);
+    const existing = String(fsImpl.readFileSync(file, "utf8") || "").trim();
+    if (/^[0-9a-f]{64}$/i.test(existing)) {
+      return existing;
+    }
+  }
+  const secret = crypto.randomBytes(32).toString("hex");
+  writeSecretAtomic(file, secret, { fsImpl });
+  return secret;
+}
+
+export function readDeviceLocalSecret(configDir, { fsImpl = fs } = {}) {
+  const file = deviceLocalSecretPath(configDir);
+  try {
+    if (!fsImpl.existsSync(file)) return "";
+    const st = fsImpl.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) return "";
+    const raw = String(fsImpl.readFileSync(file, "utf8") || "").trim();
+    return /^[0-9a-f]{64}$/i.test(raw) ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
+export function canonicalJson(value, seen = new WeakSet()) {
+  if (value === null || value === undefined) return "null";
+  const t = typeof value;
+  if (t === "boolean" || t === "number") {
+    return Number.isFinite(value) || t === "boolean" ? JSON.stringify(value) : "null";
+  }
+  if (t === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const body = value.map((item) => canonicalJson(item, seen)).join(",");
+    seen.delete(value);
+    return `[${body}]`;
+  }
+  if (t === "object") {
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    const keys = Object.keys(value).sort();
+    const entries = [];
+    for (const k of keys) {
+      const v = value[k];
+      if (v === undefined) continue;
+      entries.push(`${JSON.stringify(k)}:${canonicalJson(v, seen)}`);
+    }
+    seen.delete(value);
+    return `{${entries.join(",")}}`;
+  }
+  return "null";
+}
+
+function sha256Hex(str) {
+  return crypto.createHash("sha256").update(String(str ?? "")).digest("hex");
 }
 
 function stripBaseExeLower(tok) {
@@ -332,6 +558,55 @@ function isScriptLikeWorker(worker) {
   return String(worker.type || "").trim().toLowerCase() === "script";
 }
 
+function extractLeadingBinToken(rawCommand) {
+  const parsed = parseDirectPosixCommand(String(rawCommand || "").trim());
+  if (parsed?.file) {
+    const exeBase = stripBaseExeLower(parsed.file);
+    if (exeBase === "node" && parsed.args.length > 0 && !String(parsed.args[0]).startsWith("-")) {
+      const f = /\s/.test(parsed.file) ? `"${parsed.file.replace(/"/g, '\\"')}"` : parsed.file;
+      const s = /\s/.test(parsed.args[0]) ? `"${parsed.args[0].replace(/"/g, '\\"')}"` : parsed.args[0];
+      return `${f} ${s}`;
+    }
+    return parsed.file;
+  }
+  const first = String(rawCommand || "").trim().split(/\s+/)[0] || "";
+  return first.replace(/^['"]|['"]$/g, "");
+}
+
+function extractEffectiveBinaryBase(rawCommand) {
+  const trimmed = String(rawCommand || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{bin}") && (trimmed.length === 5 || /\s/.test(trimmed[5]))) {
+    return "{bin}";
+  }
+  const parsed = parseDirectPosixCommand(trimmed);
+  if (parsed?.file) {
+    const exeBase = stripBaseExeLower(parsed.file);
+    if (exeBase === "node") {
+      for (const a of parsed.args) {
+        if (!String(a).startsWith("-")) {
+          return stripBaseExeLower(a);
+        }
+      }
+      return "node";
+    }
+    return exeBase;
+  }
+  return stripBaseExeLower(extractLeadingBinToken(trimmed));
+}
+
+function formatBinToken(binToken) {
+  const s = String(binToken || "").trim();
+  if (!s) return "";
+  const parsed = parseDirectPosixCommand(s);
+  if (parsed && stripBaseExeLower(parsed.file) === "node" && parsed.args.length === 1) {
+    const f = /\s/.test(parsed.file) ? `"${parsed.file.replace(/"/g, '\\"')}"` : parsed.file;
+    const sc = /\s/.test(parsed.args[0]) ? `"${parsed.args[0].replace(/"/g, '\\"')}"` : parsed.args[0];
+    return `${f} ${sc}`;
+  }
+  return /\s/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+}
+
 function normalizeCliSpecKey(worker) {
   if (!worker || typeof worker !== "object") return "";
   if (isScriptLikeWorker(worker)) return "";
@@ -339,11 +614,135 @@ function normalizeCliSpecKey(worker) {
   const raw = String(spec?.key || worker.platform || worker.preset || worker.key || "").trim().toLowerCase();
   if (raw === "claude-code" || raw === "claude") return "claude";
   if (raw === "codex") return "codex";
+  if (raw === "t3") return "t3";
   return raw;
 }
 
-// 校验受控模式下的命令安全性：拒绝壳注入、壳包装器与全权限/跳过审批标志，避免放开不受控执行。
-export function validateGrantCommandString(command, { platform = process.platform, isRendered = false } = {}) {
+// 评估单个 Worker 在本机授权下的真实沙箱能力：
+// 必须核对实际可执行程序 basename 与内置 CLI 能力一致，避免把未知命令（如 mock-claude）误判为可沙箱化 CLI。
+export function evaluateToolGrantCapabilities(worker) {
+  if (!worker || typeof worker !== "object") {
+    return {
+      specKey: "",
+      isScript: false,
+      isT3: false,
+      sandboxSupported: false,
+      profile: null,
+      supportedAccessLevels: [],
+      supportedModes: [],
+      defaultAccessLevel: "",
+      reason: "invalid_worker",
+      summaryZh: "Worker 配置无效",
+      summaryEn: "Invalid worker configuration",
+    };
+  }
+  if (isScriptLikeWorker(worker)) {
+    return {
+      specKey: "script",
+      isScript: true,
+      isT3: false,
+      sandboxSupported: false,
+      profile: null,
+      supportedAccessLevels: [],
+      supportedModes: ["trusted"],
+      defaultAccessLevel: "workspace-write",
+      reason: "script_worker_trusted_only",
+      summaryZh: "快捷脚本无受限沙箱模板，仅可在显式选择「信任模式」时沿用原审批与脚本规则运行",
+      summaryEn: "Script workers have no sandbox template and only run under explicit Trusted mode with original approval rules",
+    };
+  }
+  const t3Flag = isT3Worker(worker);
+  if (t3Flag) {
+    return {
+      specKey: "t3",
+      isScript: false,
+      isT3: true,
+      sandboxSupported: false,
+      profile: null,
+      supportedAccessLevels: [],
+      supportedModes: ["strict", "trusted"],
+      defaultAccessLevel: "workspace-write",
+      reason: "sandbox_not_guaranteed",
+      summaryZh: "T3 Code 无法提供 CLI 级只读/写入沙箱约束，不支持受限模式；请选择「严格模式」或显式选择「信任模式」",
+      summaryEn: "T3 Code cannot enforce CLI-level sandbox isolation and does not support Restricted mode; choose Strict or explicit Trusted mode",
+    };
+  }
+
+  const specKey = normalizeCliSpecKey(worker);
+  const profile = GRANT_SANDBOX_PROFILES[specKey] || null;
+  const cmdToCheck = String(worker.command || worker.local_command || "").trim();
+  const binBase = extractEffectiveBinaryBase(cmdToCheck);
+  const binMatchesProfile = Boolean(
+    profile &&
+      (binBase === profile.specKey || (binBase === "{bin}" && specKey === profile.specKey))
+  );
+
+  if (profile && binMatchesProfile) {
+    return {
+      specKey: profile.specKey,
+      isScript: false,
+      isT3: false,
+      sandboxSupported: true,
+      profile,
+      supportedAccessLevels: [...profile.supportedAccessLevels],
+      supportedModes: ["strict", "restricted", "trusted"],
+      defaultAccessLevel: profile.defaultAccessLevel,
+      reason: "",
+      summaryZh: profile.summaryZh,
+      summaryEn: profile.summaryEn,
+    };
+  }
+
+  return {
+    specKey,
+    isScript: false,
+    isT3: false,
+    sandboxSupported: false,
+    profile: null,
+    supportedAccessLevels: [],
+    supportedModes: ["strict", "trusted"],
+    defaultAccessLevel: "workspace-write",
+    reason: "sandbox_not_guaranteed",
+    summaryZh: "该命令无法证实受限沙箱隔离，不支持受限模式；请选择「严格模式」（每轮本机确认）或显式选择「信任模式」",
+    summaryEn: "This command cannot verify sandbox isolation and does not support Restricted mode; choose Strict or explicit Trusted mode",
+  };
+}
+
+export function buildGrantRestrictedCommand(specKey, binToken, { accessLevel = "read-only" } = {}) {
+  const key = String(specKey || "").trim().toLowerCase() === "claude-code" ? "claude" : String(specKey || "").trim().toLowerCase();
+  const profile = GRANT_SANDBOX_PROFILES[key] || null;
+  if (!profile) return "";
+  const tpl = profile.templates[accessLevel];
+  if (!tpl) return "";
+  const safeBin = formatBinToken(binToken || profile.specKey);
+  return tpl.replace(/\{bin\}/g, safeBin);
+}
+
+export function buildGrantRestrictedResumeCommand(specKey, binToken, { accessLevel = "read-only" } = {}) {
+  const key = String(specKey || "").trim().toLowerCase() === "claude-code" ? "claude" : String(specKey || "").trim().toLowerCase();
+  const profile = GRANT_SANDBOX_PROFILES[key] || null;
+  if (!profile) return "";
+  const tpl = profile.resumeTemplates?.[accessLevel] || "";
+  if (!tpl) return "";
+  const safeBin = formatBinToken(binToken || profile.specKey);
+  return tpl.replace(/\{bin\}/g, safeBin);
+}
+
+// 校验命令的零壳直跑与安全性；根据 mode / accessLevel / specKey 施加对应约束：
+// - trusted（显式信任）：仅校验非空、无控制字符、零壳直跑且非壳包装器（允许本地原始全权限参数与续聊）。
+// - restricted / strict（有沙箱能力 CLI）：强制要求匹配沙箱标志（Codex --sandbox <level>，Claude --tools ""/--no-tools）并禁止全权限参数。
+// - strict（无沙箱能力 CLI）或 A2 默认校验：禁止壳包装器与全权限标志。
+export function validateGrantCommandForMode(
+  command,
+  {
+    mode = "restricted",
+    accessLevel = "read-only",
+    specKey = "",
+    sandboxRequired = false,
+    platform = process.platform,
+    isRendered = false,
+  } = {}
+) {
   const raw = String(command || "").trim();
   if (!raw || /[\r\n\0]/.test(raw)) {
     return { ok: false, code: "empty_or_invalid_command", message: "执行命令为空或包含非法控制字符" };
@@ -406,6 +805,32 @@ export function validateGrantCommandString(command, { platform = process.platfor
     }
     argsStartIdx = scriptIdx + 1;
   }
+
+  // 显式信任模式沿用本地 Worker 模板（通过零壳直跑与非壳包装器校验即放行）。
+  if (mode === "trusted") {
+    return { ok: true };
+  }
+
+  const normSpec = String(specKey || "").trim().toLowerCase() === "claude-code"
+    ? "claude"
+    : String(specKey || "").trim().toLowerCase();
+  const profile = GRANT_SANDBOX_PROFILES[normSpec] || null;
+  if (sandboxRequired) {
+    if (!profile) {
+      return { ok: false, code: "sandbox_not_guaranteed", message: "该工具无法验证受限沙箱能力，不支持受限执行" };
+    }
+    if (!profile.supportedAccessLevels.includes(accessLevel)) {
+      return {
+        ok: false,
+        code: "access_level_unsupported",
+        message: `${profile.label} 在受限模式下不支持权限级别: ${accessLevel}`,
+      };
+    }
+  }
+
+  const sandboxValues = [];
+  let claudeToolsDisabled = false;
+  let claudeHasNonEmptyTools = false;
 
   for (let i = argsStartIdx; i < args.length; i += 1) {
     const tok = String(args[i] ?? "");
@@ -492,33 +917,108 @@ export function validateGrantCommandString(command, { platform = process.platfor
         val = String(args[i + 1] ?? "");
         i += 1;
       }
-      if (val.trim().toLowerCase() === "danger-full-access") {
+      const normSandbox = val.trim().toLowerCase();
+      if (normSandbox === "danger-full-access") {
         return { ok: false, code: "full_permission_command_forbidden", message: "受控模式禁止 --sandbox danger-full-access" };
       }
+      sandboxValues.push(normSandbox);
       continue;
     }
     if (flagLower.startsWith("-s") && !flagLower.startsWith("--") && flagLower.length > 2) {
-      if (tok.slice(2).trim().toLowerCase() === "danger-full-access") {
+      const normSandbox = tok.slice(2).trim().toLowerCase();
+      if (normSandbox === "danger-full-access") {
         return { ok: false, code: "full_permission_command_forbidden", message: "受控模式禁止 -s danger-full-access" };
       }
+      sandboxValues.push(normSandbox);
+      continue;
+    }
+
+    if (flagLower === "--no-tools") {
+      claudeToolsDisabled = true;
+      continue;
+    }
+
+    if (flagLower === "--tools") {
+      let val;
+      if (hasInline) {
+        val = inlineVal;
+      } else {
+        if (i + 1 >= args.length) return { ok: false, code: "unsafe_command_forbidden", message: "缺少 --tools 参数值" };
+        const nextTok = String(args[i + 1] ?? "");
+        if (nextTok.startsWith("-")) {
+          return { ok: false, code: "unsafe_command_forbidden", message: "--tools 参数值非法" };
+        }
+        val = nextTok;
+        i += 1;
+      }
+      if (val.trim() === "") {
+        claudeToolsDisabled = true;
+      } else {
+        claudeHasNonEmptyTools = true;
+      }
+    }
+  }
+
+  if (sandboxRequired && profile) {
+    if (profile.specKey === "codex") {
+      if (sandboxValues.length === 0) {
+        return { ok: false, code: "sandbox_flag_missing", message: `Codex 受限模式必须显式声明 --sandbox ${accessLevel}` };
+      }
+      if (sandboxValues.some((v) => v !== accessLevel)) {
+        return { ok: false, code: "sandbox_mismatch", message: `Codex --sandbox 值与已授权级别 ${accessLevel} 不一致` };
+      }
+      return { ok: true, specKey: "codex", accessLevel };
+    }
+    if (profile.specKey === "claude") {
+      if (accessLevel !== "read-only") {
+        return { ok: false, code: "access_level_unsupported", message: "Claude Code 受限模式仅支持只读无工具模式" };
+      }
+      if (!claudeToolsDisabled || claudeHasNonEmptyTools) {
+        return { ok: false, code: "sandbox_flag_missing", message: 'Claude Code 受限模式必须声明 --tools "" 或 --no-tools' };
+      }
+      return { ok: true, specKey: "claude", accessLevel };
     }
   }
 
   return { ok: true };
 }
 
-export function validateGrantWorkerCommand(worker, { platform = process.platform } = {}) {
+// 兼容 A2 导出：校验单条受控命令字符串（禁止壳元字符/包装器与全权限标志）。
+export function validateGrantCommandString(command, { platform = process.platform, isRendered = false } = {}) {
+  return validateGrantCommandForMode(command, {
+    mode: "strict",
+    sandboxRequired: false,
+    platform,
+    isRendered,
+  });
+}
+
+// 兼容 A2 导出并扩展 A3 mode/accessLevel 校验。
+export function validateGrantWorkerCommand(
+  worker,
+  { mode = "", accessLevel = "read-only", sandboxRequired = false, platform = process.platform } = {}
+) {
   if (!worker || typeof worker !== "object") {
     return { ok: false, code: "invalid_worker", message: "Worker 配置无效" };
   }
-  if (isScriptLikeWorker(worker)) {
-    return { ok: false, code: "script_worker_forbidden", message: "配对受控模式当前不开放脚本 Worker" };
+  const normMode = String(mode || "").trim().toLowerCase();
+  if (isScriptLikeWorker(worker) && normMode !== "trusted") {
+    return { ok: false, code: "script_worker_forbidden", message: "受限/严格模式不开放脚本 Worker（如需运行请在信任模式下显式授权）" };
   }
-  const cmdCheck = validateGrantCommandString(worker.command, { platform, isRendered: false });
+  const caps = evaluateToolGrantCapabilities(worker);
+  const checkOpts = {
+    mode: normMode || "restricted",
+    accessLevel,
+    specKey: caps.specKey,
+    sandboxRequired: Boolean(sandboxRequired),
+    platform,
+    isRendered: false,
+  };
+  const cmdCheck = validateGrantCommandForMode(worker.command, checkOpts);
   if (!cmdCheck.ok) return cmdCheck;
 
   if (worker.resume_command && String(worker.resume_command).trim()) {
-    const resumeCheck = validateGrantCommandString(worker.resume_command, { platform, isRendered: false });
+    const resumeCheck = validateGrantCommandForMode(worker.resume_command, checkOpts);
     if (!resumeCheck.ok) {
       return {
         ok: false,
@@ -530,34 +1030,163 @@ export function validateGrantWorkerCommand(worker, { platform = process.platform
   return { ok: true };
 }
 
-function extractLeadingBinToken(rawCommand) {
-  const parsed = parseDirectPosixCommand(String(rawCommand || "").trim());
-  if (parsed?.file) {
-    const exeBase = stripBaseExeLower(parsed.file);
-    if (exeBase === "node" && parsed.args.length > 0 && !String(parsed.args[0]).startsWith("-")) {
-      const f = /\s/.test(parsed.file) ? `"${parsed.file.replace(/"/g, '\\"')}"` : parsed.file;
-      const s = /\s/.test(parsed.args[0]) ? `"${parsed.args[0].replace(/"/g, '\\"')}"` : parsed.args[0];
-      return `${f} ${s}`;
+// 统一解析受控设备下最终生效的 Worker 配置，确保冷启动、热复用、恢复、纠偏、格式修复与同步均走同一策略。
+export function resolveEffectiveGrantedWorker(worker, grant, { platform = process.platform } = {}) {
+  if (!worker || typeof worker !== "object") {
+    return { ok: false, code: "invalid_worker", message: "Worker 配置无效" };
+  }
+  if (!grant || typeof grant !== "object" || grant.enabled === false) {
+    return { ok: false, code: "worker_not_authorized", message: `Worker「${worker.key || ""}」尚未在本机显式授权` };
+  }
+  const mode = GRANT_MODES.includes(grant.mode) ? grant.mode : DEFAULT_GRANT_MODE;
+  const legacyA2Compat = Boolean(grant.legacy_a2_compat);
+  const caps = evaluateToolGrantCapabilities(worker);
+  const accessLevel = GRANT_ACCESS_LEVELS.includes(grant.access_level)
+    ? grant.access_level
+    : (mode === "trusted" ? "workspace-write" : (caps.defaultAccessLevel || DEFAULT_GRANT_ACCESS_LEVEL));
+
+  if (mode === "trusted") {
+    if (legacyA2Compat) {
+      const a2Check = validateGrantWorkerCommand(worker, { mode: "strict", sandboxRequired: false, platform });
+      if (!a2Check.ok) return a2Check;
+      return {
+        ok: true,
+        mode,
+        accessLevel,
+        sandboxEnforced: false,
+        legacyA2Compat: true,
+        caps,
+        worker: { ...worker, enabled: true },
+      };
     }
-    return parsed.file;
+    const localCmd = String(worker.local_command || worker.command || "").trim();
+    const localResume = worker.local_resume_command !== undefined
+      ? String(worker.local_resume_command || "")
+      : String(worker.resume_command || "");
+    const effective = {
+      ...worker,
+      command: localCmd,
+      resume_command: localResume,
+      enabled: true,
+    };
+    const check = validateGrantWorkerCommand(effective, { mode: "trusted", accessLevel, sandboxRequired: false, platform });
+    if (!check.ok) return check;
+    return {
+      ok: true,
+      mode,
+      accessLevel,
+      sandboxEnforced: false,
+      legacyA2Compat: false,
+      caps,
+      worker: effective,
+    };
   }
-  const first = String(rawCommand || "").trim().split(/\s+/)[0] || "";
-  return first.replace(/^['"]|['"]$/g, "");
+
+  // strict 或 restricted：先拦截脚本
+  if (caps.isScript) {
+    return { ok: false, code: "script_worker_forbidden", message: "受限/严格模式不开放脚本 Worker" };
+  }
+
+  if (mode === "restricted" && !caps.sandboxSupported) {
+    return {
+      ok: false,
+      code: "sandbox_not_guaranteed",
+      message: `工具「${worker.key}」无法验证受限沙箱能力，不支持受限模式`,
+    };
+  }
+
+  if (caps.sandboxSupported) {
+    if (!caps.supportedAccessLevels.includes(accessLevel)) {
+      return {
+        ok: false,
+        code: "access_level_unsupported",
+        message: `${caps.profile.label} 不支持权限级别: ${accessLevel}`,
+      };
+    }
+    // 校验当前磁盘命令是否符合该档位沙箱要求（防磁盘被篡改为全权限标志或错误沙箱档位）
+    const currentCheck = validateGrantCommandForMode(worker.command, {
+      mode,
+      accessLevel,
+      specKey: caps.specKey,
+      sandboxRequired: true,
+      platform,
+      isRendered: false,
+    });
+    if (!currentCheck.ok) {
+      return currentCheck;
+    }
+    const restrictedResume = worker.resume_command && String(worker.resume_command).trim()
+      ? String(worker.resume_command).trim()
+      : "";
+    if (restrictedResume) {
+      const resCheck = validateGrantCommandForMode(restrictedResume, {
+        mode,
+        accessLevel,
+        specKey: caps.specKey,
+        sandboxRequired: true,
+        platform,
+        isRendered: false,
+      });
+      if (!resCheck.ok) {
+        return {
+          ok: false,
+          code: resCheck.code,
+          message: `续聊命令未通过受限沙箱校验: ${resCheck.message}`,
+        };
+      }
+    }
+    const effective = {
+      ...worker,
+      command: String(worker.command).trim(),
+      resume_command: restrictedResume,
+      output_mode: caps.profile.outputMode,
+      enabled: true,
+      save_transcript_excerpts: false,
+      workspace_root: "",
+    };
+    return {
+      ok: true,
+      mode,
+      accessLevel,
+      sandboxEnforced: true,
+      legacyA2Compat: false,
+      caps,
+      worker: effective,
+    };
+  }
+
+  // strict + 非沙箱化工具（如 T3）：仅允许非只读声明或未强求只读隔离，且命令不得含全权限/壳包装器
+  if (accessLevel === "read-only") {
+    return {
+      ok: false,
+      code: "access_level_unsupported",
+      message: `工具「${worker.key}」无法保证只读沙箱隔离，严格模式不支持只读档位`,
+    };
+  }
+  const strictCheck = validateGrantWorkerCommand(worker, {
+    mode: "strict",
+    accessLevel,
+    sandboxRequired: false,
+    platform,
+  });
+  if (!strictCheck.ok) return strictCheck;
+  return {
+    ok: true,
+    mode,
+    accessLevel,
+    sandboxEnforced: false,
+    legacyA2Compat: false,
+    caps,
+    worker: {
+      ...worker,
+      enabled: true,
+      save_transcript_excerpts: false,
+      workspace_root: "",
+    },
+  };
 }
 
-function formatBinToken(binToken) {
-  const s = String(binToken || "").trim();
-  if (!s) return "";
-  const parsed = parseDirectPosixCommand(s);
-  if (parsed && stripBaseExeLower(parsed.file) === "node" && parsed.args.length === 1) {
-    const f = /\s/.test(parsed.file) ? `"${parsed.file.replace(/"/g, '\\"')}"` : parsed.file;
-    const sc = /\s/.test(parsed.args[0]) ? `"${parsed.args[0].replace(/"/g, '\\"')}"` : parsed.args[0];
-    return `${f} ${sc}`;
-  }
-  return /\s/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
-}
-
-// 扫描本机 CLI 时，为配对受控目录构造「全部禁用 + 安全受限命令」的本地条目，绝不写入全权限标志。
+// 扫描本机 CLI 时，为配对受控目录构造「全部禁用 + 保留本地原模板与安全受限模板」的本地条目，绝不自动启用。
 export function buildControlledDiscoveredWorkers(discovered = []) {
   const list = Array.isArray(discovered) ? discovered : [];
   const workers = [];
@@ -570,22 +1199,28 @@ export function buildControlledDiscoveredWorkers(discovered = []) {
     if (!key || !WORKER_KEY_RE.test(key) || seen.has(key)) continue;
     seen.add(key);
 
-    const specKey = normalizeCliSpecKey(item);
-    const tpl = CONTROLLED_CLI_TEMPLATES[specKey] || null;
+    const caps = evaluateToolGrantCapabilities(item);
     const binToken = extractLeadingBinToken(item.command) || key;
 
-    if (tpl) {
-      const restrictedCmd = tpl.command.replace(/\{bin\}/g, formatBinToken(binToken));
+    if (caps.sandboxSupported && caps.profile) {
+      const restrictedCmd = buildGrantRestrictedCommand(caps.specKey, binToken, {
+        accessLevel: caps.profile.defaultAccessLevel,
+      });
+      const restrictedResume = buildGrantRestrictedResumeCommand(caps.specKey, binToken, {
+        accessLevel: caps.profile.defaultAccessLevel,
+      });
       workers.push({
         key,
-        name: String(item.name || tpl.label || key),
-        platform: String(item.platform || tpl.specKey),
-        summary: String(item.summary || tpl.summaryZh),
+        name: String(item.name || caps.profile.label || key),
+        platform: String(item.platform || caps.specKey),
+        summary: String(item.summary || caps.profile.summaryZh),
         tools: Array.isArray(item.tools) ? [...item.tools] : [],
         command: restrictedCmd,
-        resume_command: "",
-        output_mode: tpl.outputMode,
-        model_flag: String(item.model_flag || tpl.modelFlag),
+        resume_command: restrictedResume,
+        local_command: String(item.command || restrictedCmd),
+        local_resume_command: String(item.resume_command || ""),
+        output_mode: caps.profile.outputMode,
+        model_flag: String(item.model_flag || caps.profile.modelFlag),
         timeout_sec: Number(item.timeout_sec) || 600,
         save_transcript_excerpts: false,
         workspace_root: "",
@@ -601,7 +1236,11 @@ export function buildControlledDiscoveredWorkers(discovered = []) {
         summary: String(item.summary || ""),
         tools: Array.isArray(item.tools) ? [...item.tools] : [],
         command: rawCheck.ok ? String(item.command) : "",
-        resume_command: "",
+        resume_command: rawCheck.ok && item.resume_command && validateGrantCommandString(item.resume_command).ok
+          ? String(item.resume_command)
+          : "",
+        local_command: String(item.command || ""),
+        local_resume_command: String(item.resume_command || ""),
         ...(item.output_mode ? { output_mode: String(item.output_mode) } : {}),
         ...(item.model_flag ? { model_flag: String(item.model_flag) } : {}),
         timeout_sec: Number(item.timeout_sec) || 600,
@@ -702,7 +1341,6 @@ export function validateGrantWorkspacePath(
   if (platform !== "win32") {
     for (const prefix of SENSITIVE_POSIX_PREFIXES) {
       if (realPath === prefix || realPath.startsWith(`${prefix}/`)) {
-        // macOS 临时目录位于 /private/var/folders/，放行以便隔离目录与测试使用
         if (realPath.startsWith("/var/folders/") || realPath.startsWith("/private/var/folders/")) {
           continue;
         }
@@ -712,6 +1350,13 @@ export function validateGrantWorkspacePath(
   }
 
   return { ok: true, configuredPath, realPath };
+}
+
+function pruneMapByTimestamp(mapObj, maxEntries, tsField) {
+  const entries = Object.entries(mapObj || {});
+  if (entries.length <= maxEntries) return mapObj || {};
+  entries.sort((a, b) => (Number(b[1]?.[tsField]) || 0) - (Number(a[1]?.[tsField]) || 0));
+  return Object.fromEntries(entries.slice(0, maxEntries));
 }
 
 export function createEmptyDeviceGrants({
@@ -731,6 +1376,9 @@ export function createEmptyDeviceGrants({
     revoked_by: "",
     revoked_reason: "",
     grants: {},
+    pending_confirmations: {},
+    local_confirmations: {},
+    consumed_rounds: {},
     updated_at: now,
   };
 }
@@ -776,9 +1424,32 @@ function normalizeLoadedGrantsMap(rawGrants) {
     }
     const workspaceNames = Object.keys(cleanWs).sort();
     if (workspaceNames.length === 0) continue;
+
+    // 兼容 A2 已落盘但无 mode/access_level/grant_id 的旧记录
+    let mode = DEFAULT_GRANT_MODE;
+    if (entry.mode !== undefined && entry.mode !== null && String(entry.mode).trim() !== "") {
+      const m = String(entry.mode).trim().toLowerCase();
+      if (!GRANT_MODES.includes(m)) return null;
+      mode = m;
+    }
+    let accessLevel = mode === "trusted" ? "workspace-write" : DEFAULT_GRANT_ACCESS_LEVEL;
+    if (entry.access_level !== undefined && entry.access_level !== null && String(entry.access_level).trim() !== "") {
+      const lvl = String(entry.access_level).trim().toLowerCase();
+      if (!GRANT_ACCESS_LEVELS.includes(lvl)) return null;
+      accessLevel = lvl;
+    }
+    const grantId = String(entry.grant_id || `grt_legacy_${wk}`).trim();
+    const grantGen = Math.max(1, Math.trunc(Number(entry.grant_generation) || 1));
+
     normalized[wk] = {
       worker_key: wk,
       enabled: entry.enabled !== false,
+      mode,
+      access_level: accessLevel,
+      grant_id: grantId,
+      grant_generation: grantGen,
+      legacy_a2_compat: Boolean(entry.legacy_a2_compat),
+      sandbox_enforced: Boolean(entry.sandbox_enforced),
       workspaces: cleanWs,
       workspace_names: workspaceNames,
       granted_at: Number(entry.granted_at) || 0,
@@ -786,6 +1457,11 @@ function normalizeLoadedGrantsMap(rawGrants) {
     };
   }
   return normalized;
+}
+
+function normalizePlainMap(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return { ...raw };
 }
 
 function resolveBindingFromConfig(configDir) {
@@ -846,6 +1522,9 @@ export function loadDeviceGrants(configDir, { fsImpl = fs } = {}) {
       revoked_by: String(raw.revoked_by || ""),
       revoked_reason: String(raw.revoked_reason || ""),
       grants,
+      pending_confirmations: normalizePlainMap(raw.pending_confirmations),
+      local_confirmations: normalizePlainMap(raw.local_confirmations),
+      consumed_rounds: normalizePlainMap(raw.consumed_rounds),
       updated_at: Number(raw.updated_at) || 0,
     };
   } catch {
@@ -853,7 +1532,11 @@ export function loadDeviceGrants(configDir, { fsImpl = fs } = {}) {
   }
 }
 
-export function saveDeviceGrants(configDir, state, { fsImpl = fs, eventType = "updated" } = {}) {
+export function saveDeviceGrants(
+  configDir,
+  state,
+  { fsImpl = fs, eventType = "updated", eventMeta = null, emitEvent = true } = {}
+) {
   fsImpl.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const grantsInput = state?.grants && typeof state.grants === "object" && !Array.isArray(state.grants)
     ? state.grants
@@ -872,10 +1555,19 @@ export function saveDeviceGrants(configDir, state, { fsImpl = fs, eventType = "u
     revoked_by: String(state?.revoked_by || ""),
     revoked_reason: String(state?.revoked_reason || ""),
     grants: cleanGrants,
+    pending_confirmations: pruneMapByTimestamp(state?.pending_confirmations, MAX_PENDING_CONFIRMATIONS, "created_at"),
+    local_confirmations: pruneMapByTimestamp(state?.local_confirmations, MAX_LOCAL_CONFIRMATIONS, "issued_at"),
+    consumed_rounds: pruneMapByTimestamp(state?.consumed_rounds, MAX_CONSUMED_ROUNDS, "consumed_at"),
     updated_at: now,
   };
   writeJsonAtomic(deviceGrantsPath(configDir), next, 0o600, { fsImpl });
-  emitDeviceGrantsChanged(configDir, { type: eventType, state: next });
+  if (emitEvent) {
+    emitDeviceGrantsChanged(configDir, {
+      type: eventType,
+      state: next,
+      ...(eventMeta && typeof eventMeta === "object" ? eventMeta : {}),
+    });
+  }
   return next;
 }
 
@@ -886,6 +1578,47 @@ export function clearDeviceSessionsDir(configDir, { fsImpl = fs } = {}) {
       fsImpl.rmSync(sessDir, { recursive: true, force: true });
     }
   } catch {}
+}
+
+// 精准清理单个 Worker（或单个 Worker 下某个工作区）的本地会话文件，不影响同设备其他工具会话。
+export function clearWorkerSessionsDir(configDir, workerKey, { workspaceName = "", fsImpl = fs } = {}) {
+  const cleanKey = String(workerKey || "").trim();
+  const cleanWs = String(workspaceName || "").trim();
+  if (!configDir || !cleanKey) return 0;
+  const sessDir = path.join(String(configDir), "sessions");
+  if (!fsImpl.existsSync(sessDir)) return 0;
+  const slug = sanitizeSlug(cleanKey, "worker");
+  let removed = 0;
+  let entries;
+  try {
+    entries = fsImpl.readdirSync(sessDir);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const fullPath = path.join(sessDir, name);
+    let shouldDelete = false;
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(fullPath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.worker_key === cleanKey) {
+        if (!cleanWs || parsed.workspace === cleanWs) {
+          shouldDelete = true;
+        }
+      }
+    } catch {
+      if (!cleanWs && (name.includes(`__${slug}__`) || name.endsWith(`__${slug}.json`))) {
+        shouldDelete = true;
+      }
+    }
+    if (shouldDelete) {
+      try {
+        fsImpl.rmSync(fullPath, { force: true });
+        removed += 1;
+      } catch {}
+    }
+  }
+  return removed;
 }
 
 function wipeDeviceCredentials(configDir, { fsImpl = fs } = {}) {
@@ -933,10 +1666,10 @@ function disableAllWorkersInDiskFile(configDir, { fsImpl = fs } = {}) {
 }
 
 // 初始化或重置配对设备授权状态（在配对落盘或重新配对时调用）：
-// 始终以零授权起步；若切换中台或曾撤权，自动清空旧会话目录。
+// 始终以零授权起步，生成本机 0600 确认密钥；若切换中台或曾撤权，自动清空旧会话并轮换密钥。
 export function initDeviceGrants(
   configDir,
-  { hubUrl = "", deviceId = "", reset = true, clearSessions = true, fsImpl = fs } = {}
+  { hubUrl = "", deviceId = "", reset = true, clearSessions = true, rotateSecret = false, fsImpl = fs } = {}
 ) {
   fsImpl.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const prev = fsImpl.existsSync(deviceGrantsPath(configDir))
@@ -947,6 +1680,10 @@ export function initDeviceGrants(
   const bindingChanged = Boolean(
     prev && !prev.corrupted && ((prev.hub_url && normHub && prev.hub_url !== normHub) || (prev.device_id && cleanDev && prev.device_id !== cleanDev))
   );
+  loadOrCreateDeviceLocalSecret(configDir, {
+    rotate: Boolean(rotateSecret || bindingChanged || prev?.revoked),
+    fsImpl,
+  });
   if (clearSessions || bindingChanged || prev?.revoked) {
     clearDeviceSessionsDir(configDir, { fsImpl });
   }
@@ -990,8 +1727,8 @@ function buildWorkspacesSummary(grantsMap) {
   return summary;
 }
 
-// 约定导出 1：读取本机授权脱敏视图（含 disabled / revoked / grants 按 workerKey 索引）。
-export function getDeviceGrants(configDir, { fsImpl = fs } = {}) {
+// 供 local-node API、UI 与测试读取的脱敏视图（严禁暴露密钥或 HMAC 签名）。
+export function getDeviceGrants(configDir, { now = Date.now(), fsImpl = fs } = {}) {
   const state = loadDeviceGrants(configDir, { fsImpl });
   const grantsView = {};
   for (const [wk, entry] of Object.entries(state.grants || {})) {
@@ -1007,12 +1744,56 @@ export function getDeviceGrants(configDir, { fsImpl = fs } = {}) {
     grantsView[wk] = {
       worker_key: wk,
       enabled: entry.enabled !== false,
+      mode: entry.mode || DEFAULT_GRANT_MODE,
+      access_level: entry.access_level || DEFAULT_GRANT_ACCESS_LEVEL,
+      grant_id: entry.grant_id || "",
+      grant_generation: Number(entry.grant_generation) || 1,
+      sandbox_enforced: Boolean(entry.sandbox_enforced),
       workspaces: wsCopy,
       workspace_names: Object.keys(wsCopy).sort(),
       granted_at: entry.granted_at,
       updated_at: entry.updated_at,
     };
   }
+  const pendingList = Object.values(state.pending_confirmations || {})
+    .filter((p) => p && Number(p.expires_at || 0) > now)
+    .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0))
+    .map((p) => ({
+      confirmation_key: p.confirmation_key,
+      hub_url: p.hub_url,
+      device_id: p.device_id,
+      worker_key: p.worker_key,
+      task_id: p.task_id,
+      execution_round: p.execution_round,
+      workspace: p.workspace,
+      workspace_real_path: p.workspace_real_path,
+      mode: p.mode || "strict",
+      access_level: p.access_level || DEFAULT_GRANT_ACCESS_LEVEL,
+      params_hash: p.params_hash,
+      auth_request_id: p.auth_request_id || "",
+      title: p.title || "",
+      input_preview: p.input_preview || "",
+      created_at: p.created_at,
+      expires_at: p.expires_at,
+    }));
+  const recentConfirmations = Object.values(state.local_confirmations || {})
+    .sort((a, b) => (Number(b.issued_at) || 0) - (Number(a.issued_at) || 0))
+    .slice(0, 20)
+    .map((r) => ({
+      confirmation_id: r.confirmation_id,
+      confirmation_key: r.confirmation_key,
+      worker_key: r.worker_key,
+      task_id: r.task_id,
+      execution_round: r.execution_round,
+      workspace: r.workspace,
+      mode: r.mode || "strict",
+      access_level: r.access_level || DEFAULT_GRANT_ACCESS_LEVEL,
+      decision: r.decision,
+      issued_at: r.issued_at,
+      expires_at: r.expires_at,
+      used_at: r.used_at ?? null,
+    }));
+
   return {
     version: DEVICE_GRANTS_VERSION,
     paired: Boolean(state.paired || state.exists),
@@ -1028,15 +1809,41 @@ export function getDeviceGrants(configDir, { fsImpl = fs } = {}) {
     revoked_reason: state.revoked_reason || "",
     grants: grantsView,
     workspaces: buildWorkspacesSummary(grantsView),
+    pending_confirmations: pendingList,
+    recent_confirmations: recentConfirmations,
     updated_at: state.updated_at || 0,
+    trusted_mode_notice: TRUSTED_MODE_NOTICE,
     cancellation_notice: DEVICE_CANCELLATION_NOTICE,
   };
 }
 
-// 约定导出 2：本机显式授权单个工具访问指定隔离目录。
+function purgeWorkerConfirmations(state, workerKey, { workspaceName = "" } = {}) {
+  const cleanKey = String(workerKey || "").trim();
+  const cleanWs = String(workspaceName || "").trim();
+  for (const [k, item] of Object.entries(state.pending_confirmations || {})) {
+    if (item?.worker_key === cleanKey && (!cleanWs || item.workspace === cleanWs)) {
+      delete state.pending_confirmations[k];
+    }
+  }
+  for (const [k, item] of Object.entries(state.local_confirmations || {})) {
+    if (item?.worker_key === cleanKey && (!cleanWs || item.workspace === cleanWs) && !item.used_at) {
+      delete state.local_confirmations[k];
+    }
+  }
+}
+
+// 本机显式授权单个工具访问指定隔离目录，并指定三档模式（strict / restricted / trusted）与权限级别（read-only / workspace-write）。
+// 缺省不传 mode / accessLevel 时保持 A2 向后兼容。
 export function grantDeviceWorker(
   configDir,
-  { workerKey, workspaceName, path: rawPath } = {},
+  {
+    workerKey,
+    workspaceName,
+    path: rawPath,
+    mode = undefined,
+    accessLevel = undefined,
+    access_level = undefined,
+  } = {},
   { homeDir = os.homedir(), platform = process.platform, fsImpl = fs } = {}
 ) {
   if (!configDir) {
@@ -1053,6 +1860,33 @@ export function grantDeviceWorker(
   const key = String(workerKey || "").trim();
   if (!key || !WORKER_KEY_RE.test(key)) {
     throw makeGrantError("workerKey 非法（仅允许 1~64 位字母、数字、. _ -）", "invalid_worker_key", 400);
+  }
+
+  const hasExplicitMode = mode !== undefined && mode !== null;
+  let explicitMode = "";
+  if (hasExplicitMode) {
+    if (typeof mode !== "string" || !GRANT_MODES.includes(mode.trim().toLowerCase())) {
+      throw makeGrantError(
+        `不支持的授权模式「${String(mode)}」（仅支持 strict / restricted / trusted）`,
+        "invalid_grant_mode",
+        400
+      );
+    }
+    explicitMode = mode.trim().toLowerCase();
+  }
+
+  const rawAccessInput = accessLevel !== undefined ? accessLevel : access_level;
+  const hasExplicitAccess = rawAccessInput !== undefined && rawAccessInput !== null;
+  let explicitAccess = "";
+  if (hasExplicitAccess) {
+    if (typeof rawAccessInput !== "string" || !GRANT_ACCESS_LEVELS.includes(rawAccessInput.trim().toLowerCase())) {
+      throw makeGrantError(
+        `不支持的权限级别「${String(rawAccessInput)}」（仅支持 read-only / workspace-write）`,
+        "invalid_access_level",
+        400
+      );
+    }
+    explicitAccess = rawAccessInput.trim().toLowerCase();
   }
 
   let safeWorkspaceName = "";
@@ -1080,32 +1914,209 @@ export function grantDeviceWorker(
   if (!existingWorker) {
     throw makeGrantError("请先在本机扫描并选择已安装的工具", "grant_worker_not_found", 404);
   }
-  const cmdCheck = validateGrantWorkerCommand(existingWorker, { platform });
-  if (!cmdCheck.ok) {
-    throw makeGrantError(cmdCheck.message, cmdCheck.code, cmdCheck.code === "script_worker_forbidden" ? 403 : 400);
+
+  const caps = evaluateToolGrantCapabilities(existingWorker);
+  const prevGrant = state.grants?.[key] || null;
+
+  let resolvedMode;
+  let legacyA2Compat = false;
+  if (hasExplicitMode) {
+    resolvedMode = explicitMode;
+    legacyA2Compat = false;
+  } else if (prevGrant) {
+    resolvedMode = prevGrant.mode || DEFAULT_GRANT_MODE;
+    legacyA2Compat = Boolean(prevGrant.legacy_a2_compat);
+  } else if (caps.sandboxSupported) {
+    resolvedMode = "restricted";
+    legacyA2Compat = false;
+  } else if (caps.isScript) {
+    throw makeGrantError("受限模式不开放脚本 Worker（如需运行请显式选择 trusted 模式）", "script_worker_forbidden", 403);
+  } else if (hasExplicitAccess) {
+    resolvedMode = "restricted";
+    legacyA2Compat = false;
+  } else {
+    // 缺省兼容 A2：未指定 mode 与 accessLevel 的非沙箱化自定义替身仍沿用 A2 校验与免本机确认行为。
+    resolvedMode = "trusted";
+    legacyA2Compat = true;
   }
+
+  let resolvedAccessLevel;
+  if (hasExplicitAccess) {
+    resolvedAccessLevel = explicitAccess;
+  } else if (prevGrant && prevGrant.mode === resolvedMode && prevGrant.access_level) {
+    resolvedAccessLevel = prevGrant.access_level;
+  } else if (resolvedMode === "trusted") {
+    resolvedAccessLevel = "workspace-write";
+  } else if (caps.sandboxSupported) {
+    resolvedAccessLevel = caps.defaultAccessLevel || DEFAULT_GRANT_ACCESS_LEVEL;
+  } else {
+    resolvedAccessLevel = "workspace-write";
+  }
+
+  // 按模式与工具能力强校验
+  let nextDiskCommand = String(existingWorker.command || "");
+  let nextDiskResume = String(existingWorker.resume_command || "");
+  let nextLocalCommand = existingWorker.local_command !== undefined
+    ? String(existingWorker.local_command || "")
+    : String(existingWorker.command || "");
+  let nextLocalResume = existingWorker.local_resume_command !== undefined
+    ? String(existingWorker.local_resume_command || "")
+    : String(existingWorker.resume_command || "");
+  let sandboxEnforced = false;
+
+  if (resolvedMode === "restricted") {
+    if (caps.isScript) {
+      throw makeGrantError("受限模式不开放脚本 Worker", "script_worker_forbidden", 403);
+    }
+    if (!caps.sandboxSupported || !caps.profile) {
+      throw makeGrantError(caps.summaryZh || `工具「${key}」无法验证受限沙箱能力，不支持受限模式`, "sandbox_not_guaranteed", 400);
+    }
+    if (!caps.supportedAccessLevels.includes(resolvedAccessLevel)) {
+      throw makeGrantError(
+        `${caps.profile.label} 在受限模式下不支持权限级别「${resolvedAccessLevel}」（仅支持: ${caps.supportedAccessLevels.join(", ")}）`,
+        "access_level_unsupported",
+        400
+      );
+    }
+    const binToken = extractLeadingBinToken(existingWorker.command || nextLocalCommand) || caps.specKey;
+    nextDiskCommand = buildGrantRestrictedCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel });
+    nextDiskResume = nextLocalResume
+      ? buildGrantRestrictedResumeCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel })
+      : "";
+    const cmdCheck = validateGrantCommandForMode(nextDiskCommand, {
+      mode: "restricted",
+      accessLevel: resolvedAccessLevel,
+      specKey: caps.specKey,
+      sandboxRequired: true,
+      platform,
+    });
+    if (!cmdCheck.ok) {
+      throw makeGrantError(cmdCheck.message, cmdCheck.code, 400);
+    }
+    sandboxEnforced = true;
+  } else if (resolvedMode === "strict") {
+    if (caps.isScript) {
+      throw makeGrantError("严格模式不开放脚本 Worker（脚本需显式选择 trusted 模式）", "script_worker_forbidden", 403);
+    }
+    if (caps.sandboxSupported && caps.profile) {
+      if (!caps.supportedAccessLevels.includes(resolvedAccessLevel)) {
+        throw makeGrantError(
+          `${caps.profile.label} 在严格模式下不支持权限级别「${resolvedAccessLevel}」（仅支持: ${caps.supportedAccessLevels.join(", ")}）`,
+          "access_level_unsupported",
+          400
+        );
+      }
+      const binToken = extractLeadingBinToken(existingWorker.command || nextLocalCommand) || caps.specKey;
+      nextDiskCommand = buildGrantRestrictedCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel });
+      nextDiskResume = nextLocalResume
+        ? buildGrantRestrictedResumeCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel })
+        : "";
+      const cmdCheck = validateGrantCommandForMode(nextDiskCommand, {
+        mode: "strict",
+        accessLevel: resolvedAccessLevel,
+        specKey: caps.specKey,
+        sandboxRequired: true,
+        platform,
+      });
+      if (!cmdCheck.ok) {
+        throw makeGrantError(cmdCheck.message, cmdCheck.code, 400);
+      }
+      sandboxEnforced = true;
+    } else {
+      if (hasExplicitAccess && resolvedAccessLevel === "read-only") {
+        throw makeGrantError(
+          `工具「${key}」无法保证只读沙箱隔离，严格模式不支持 read-only 档位`,
+          "access_level_unsupported",
+          400
+        );
+      }
+      const cmdCheck = validateGrantWorkerCommand(existingWorker, {
+        mode: "strict",
+        accessLevel: resolvedAccessLevel,
+        sandboxRequired: false,
+        platform,
+      });
+      if (!cmdCheck.ok) {
+        throw makeGrantError(cmdCheck.message, cmdCheck.code, cmdCheck.code === "script_worker_forbidden" ? 403 : 400);
+      }
+      sandboxEnforced = false;
+    }
+  } else {
+    // trusted 模式
+    if (legacyA2Compat) {
+      const cmdCheck = validateGrantWorkerCommand(existingWorker, {
+        mode: "strict",
+        sandboxRequired: false,
+        platform,
+      });
+      if (!cmdCheck.ok) {
+        throw makeGrantError(cmdCheck.message, cmdCheck.code, cmdCheck.code === "script_worker_forbidden" ? 403 : 400);
+      }
+    } else {
+      const restoreCmd = nextLocalCommand || String(existingWorker.command || "");
+      const restoreResume = nextLocalResume;
+      const cmdCheck = validateGrantWorkerCommand(
+        { ...existingWorker, command: restoreCmd, resume_command: restoreResume },
+        { mode: "trusted", accessLevel: resolvedAccessLevel, sandboxRequired: false, platform }
+      );
+      if (!cmdCheck.ok) {
+        throw makeGrantError(cmdCheck.message, cmdCheck.code, 400);
+      }
+      nextDiskCommand = restoreCmd;
+      nextDiskResume = restoreResume;
+    }
+    sandboxEnforced = false;
+  }
+
   // 确保持久化到磁盘的 workers.json 仍带有受限保护标记且不以全权限默认开启，防止旧版程序误当作全权限配置加载。
   mutateWorkersJson(
     configDir,
     (workers) =>
       workers.map((w) => {
         if (!w || w.key !== key) return w;
-        return {
+        const nextEntry = {
           ...w,
+          command: nextDiskCommand,
+          resume_command: nextDiskResume,
+          ...(nextLocalCommand ? { local_command: nextLocalCommand } : {}),
+          ...(nextLocalResume !== "" || w.local_resume_command !== undefined
+            ? { local_resume_command: nextLocalResume }
+            : {}),
+          ...(caps.sandboxSupported && caps.profile && (resolvedMode === "restricted" || resolvedMode === "strict")
+            ? { output_mode: caps.profile.outputMode }
+            : {}),
           enabled: false,
           workspace_root: "",
           save_transcript_excerpts: false,
           grant_managed: true,
+          grant_mode: resolvedMode,
+          grant_access_level: resolvedAccessLevel,
         };
+        return nextEntry;
       }),
     { fsImpl }
   );
+
+  // 确保本机签名密钥已初始化（strict 模式单次确认依赖）
+  loadOrCreateDeviceLocalSecret(configDir, { rotate: false, fsImpl });
 
   const now = Date.now();
   const binding = resolveBindingFromConfig(configDir);
   const nextHub = state.hub_url || binding.hubUrl;
   const nextDev = state.device_id || binding.deviceId;
-  const prevGrant = state.grants?.[key];
+  const prevWs = prevGrant?.workspaces?.[safeWorkspaceName] || null;
+  const policyChanged = Boolean(
+    prevGrant &&
+      (prevGrant.mode !== resolvedMode ||
+        prevGrant.access_level !== resolvedAccessLevel ||
+        Boolean(prevGrant.legacy_a2_compat) !== legacyA2Compat ||
+        (prevWs && prevWs.real_path !== pathCheck.realPath))
+  );
+  const grantId = prevGrant?.grant_id || `grt_${crypto.randomBytes(8).toString("hex")}`;
+  const grantGeneration = prevGrant
+    ? (policyChanged ? (Number(prevGrant.grant_generation) || 1) + 1 : (Number(prevGrant.grant_generation) || 1))
+    : 1;
+
   const nextWorkspaces = {
     ...(prevGrant?.workspaces || {}),
     [safeWorkspaceName]: {
@@ -1120,12 +2131,23 @@ export function grantDeviceWorker(
     [key]: {
       worker_key: key,
       enabled: true,
+      mode: resolvedMode,
+      access_level: resolvedAccessLevel,
+      grant_id: grantId,
+      grant_generation: grantGeneration,
+      legacy_a2_compat: legacyA2Compat,
+      sandbox_enforced: sandboxEnforced,
       workspaces: nextWorkspaces,
       workspace_names: Object.keys(nextWorkspaces).sort(),
       granted_at: prevGrant?.granted_at || now,
       updated_at: now,
     },
   };
+
+  if (policyChanged) {
+    clearWorkerSessionsDir(configDir, key, { fsImpl });
+    purgeWorkerConfirmations(state, key);
+  }
 
   saveDeviceGrants(
     configDir,
@@ -1135,12 +2157,23 @@ export function grantDeviceWorker(
       device_id: nextDev,
       grants: nextGrants,
     },
-    { fsImpl, eventType: "granted" }
+    {
+      fsImpl,
+      eventType: policyChanged ? "grant_policy_changed" : "granted",
+      eventMeta: {
+        workerKey: key,
+        workspaceName: safeWorkspaceName,
+        mode: resolvedMode,
+        accessLevel: resolvedAccessLevel,
+        policyChanged,
+      },
+    }
   );
   return getDeviceGrants(configDir, { fsImpl });
 }
 
 // 撤销单个 Worker 的全部授权，或撤销该 Worker 下的单个目录授权。
+// 同步清理该工具对应会话文件与未消费确认，并发送带 workerKey/workspaceName 的事件，仅中止受影响工具的在途执行。
 export function revokeDeviceWorkerGrant(
   configDir,
   workerKey,
@@ -1157,8 +2190,9 @@ export function revokeDeviceWorkerGrant(
 
   const nextGrants = structuredClone(state.grants);
   const targetWs = String(workspaceName || "").trim();
+  let safeWs = "";
   if (targetWs) {
-    const safeWs = validateWorkspaceName(targetWs);
+    safeWs = validateWorkspaceName(targetWs);
     if (!nextGrants[key].workspaces?.[safeWs]) {
       throw makeGrantError(`Worker「${key}」下未找到目录授权「${safeWs}」`, "workspace_grant_not_found", 404);
     }
@@ -1168,11 +2202,15 @@ export function revokeDeviceWorkerGrant(
       delete nextGrants[key];
     } else {
       nextGrants[key].workspace_names = remaining;
+      nextGrants[key].grant_generation = (Number(nextGrants[key].grant_generation) || 1) + 1;
       nextGrants[key].updated_at = Date.now();
     }
   } else {
     delete nextGrants[key];
   }
+
+  clearWorkerSessionsDir(configDir, key, { workspaceName: safeWs, fsImpl });
+  purgeWorkerConfirmations(state, key, { workspaceName: safeWs });
 
   saveDeviceGrants(
     configDir,
@@ -1180,12 +2218,400 @@ export function revokeDeviceWorkerGrant(
       ...state,
       grants: nextGrants,
     },
-    { fsImpl, eventType: "grant_removed" }
+    {
+      fsImpl,
+      eventType: "grant_removed",
+      eventMeta: {
+        workerKey: key,
+        workspaceName: safeWs,
+      },
+    }
   );
   return getDeviceGrants(configDir, { fsImpl });
 }
 
-// 约定导出 3：本机离线暂停（断网可用，保留授权、凭据与会话，可恢复）。
+// ---- 本机单次确认（HMAC-SHA256 + 0600 device-local.secret，不可由中台冒充或重试重放） ----
+
+export function computeGrantTaskParamsHash(task) {
+  const msgs = Array.isArray(task?.messages) ? task.messages : [];
+  const answers = msgs
+    .filter((m) => m && m.kind === "answer")
+    .map((m) => ({
+      id: String(m.id || ""),
+      from_node: String(m.from_node || ""),
+      body: String(m.body || ""),
+    }));
+  const payload = {
+    task_id: String(task?.id || ""),
+    to_agent_id: String(task?.to_agent_id || ""),
+    context_id: String(task?.context_id || ""),
+    workspace: String(task?.workspace || ""),
+    model: String(task?.model || ""),
+    thinking_level: String(task?.thinking_level || ""),
+    input_text: String(task?.input_text || ""),
+    answers,
+    params: task?.params && typeof task.params === "object" && !Array.isArray(task.params) ? task.params : {},
+  };
+  return sha256Hex(canonicalJson(payload));
+}
+
+export function computeGrantCommandHash(worker, { mode = "", accessLevel = "" } = {}) {
+  const payload = {
+    key: String(worker?.key || ""),
+    platform: String(worker?.platform || ""),
+    command: String(worker?.command || ""),
+    resume_command: String(worker?.resume_command || ""),
+    output_mode: String(worker?.output_mode || ""),
+    mode: String(mode || ""),
+    access_level: String(accessLevel || ""),
+  };
+  return sha256Hex(canonicalJson(payload));
+}
+
+export function grantRoundKey(taskId, executionRound) {
+  return `${String(taskId || "").trim()}::${String(executionRound || "").trim()}`;
+}
+
+export function signDeviceConfirmationRecord(secretHex, record) {
+  const binding = {
+    v: DEVICE_GRANTS_VERSION,
+    confirmation_id: String(record.confirmation_id || ""),
+    hub_url: normalizeGrantHubUrl(record.hub_url || ""),
+    device_id: String(record.device_id || ""),
+    worker_key: String(record.worker_key || ""),
+    task_id: String(record.task_id || ""),
+    execution_round: String(record.execution_round || ""),
+    workspace: String(record.workspace || ""),
+    workspace_real_path: String(record.workspace_real_path || ""),
+    mode: String(record.mode || "strict"),
+    access_level: String(record.access_level || ""),
+    params_hash: String(record.params_hash || ""),
+    command_hash: String(record.command_hash || ""),
+    auth_request_id: String(record.auth_request_id || ""),
+    decision: String(record.decision || ""),
+    issued_at: Number(record.issued_at) || 0,
+    expires_at: Number(record.expires_at) || 0,
+  };
+  return crypto.createHmac("sha256", String(secretHex)).update(canonicalJson(binding)).digest("hex");
+}
+
+function verifyHmacHexEqual(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  if (!/^[0-9a-f]{64}$/i.test(sa) || !/^[0-9a-f]{64}$/i.test(sb)) return false;
+  return crypto.timingSafeEqual(Buffer.from(sa, "hex"), Buffer.from(sb, "hex"));
+}
+
+export function upsertDevicePendingConfirmation(
+  configDir,
+  {
+    hubUrl,
+    deviceId,
+    workerKey,
+    taskId,
+    executionRound,
+    workspace,
+    workspaceRealPath,
+    mode = "strict",
+    accessLevel = "read-only",
+    paramsHash,
+    commandHash,
+    authRequestId = "",
+    title = "",
+    inputPreview = "",
+    ttlMs = DEFAULT_CONFIRMATION_TTL_MS,
+    fsImpl = fs,
+  } = {}
+) {
+  const state = loadDeviceGrants(configDir, { fsImpl });
+  if (!state || state.corrupted || state.disabled || state.revoked) return null;
+  const key = grantRoundKey(taskId, executionRound);
+  const now = Date.now();
+  const safeTtl = Math.min(Math.max(Number(ttlMs) || DEFAULT_CONFIRMATION_TTL_MS, 5_000), MAX_CONFIRMATION_TTL_MS);
+  const entry = {
+    confirmation_key: key,
+    hub_url: normalizeGrantHubUrl(hubUrl || state.hub_url),
+    device_id: String(deviceId || state.device_id || ""),
+    worker_key: String(workerKey || ""),
+    task_id: String(taskId || ""),
+    execution_round: String(executionRound || ""),
+    workspace: String(workspace || ""),
+    workspace_real_path: String(workspaceRealPath || ""),
+    mode: String(mode || "strict"),
+    access_level: String(accessLevel || "read-only"),
+    params_hash: String(paramsHash || ""),
+    command_hash: String(commandHash || ""),
+    auth_request_id: String(authRequestId || ""),
+    title: redactSensitiveText(String(title || "")).slice(0, 160),
+    input_preview: redactSensitiveText(String(inputPreview || "")).slice(0, 400),
+    created_at: now,
+    expires_at: now + safeTtl,
+  };
+  state.pending_confirmations[key] = entry;
+  saveDeviceGrants(configDir, state, { fsImpl, emitEvent: false });
+  return entry;
+}
+
+export function removeDevicePendingConfirmation(configDir, taskId, executionRound, { fsImpl = fs } = {}) {
+  const state = loadDeviceGrants(configDir, { fsImpl });
+  if (!state || state.corrupted) return false;
+  const key = grantRoundKey(taskId, executionRound);
+  if (!state.pending_confirmations?.[key]) return false;
+  delete state.pending_confirmations[key];
+  saveDeviceGrants(configDir, state, { fsImpl, emitEvent: false });
+  return true;
+}
+
+export function issueDeviceLocalConfirmation(
+  configDir,
+  {
+    hubUrl,
+    deviceId,
+    workerKey,
+    taskId,
+    executionRound,
+    workspace,
+    workspaceRealPath,
+    mode = "strict",
+    accessLevel = "read-only",
+    paramsHash,
+    commandHash,
+    authRequestId = "",
+    decision = "approved",
+    ttlMs = DEFAULT_CONFIRMATION_TTL_MS,
+    now = Date.now(),
+    fsImpl = fs,
+  } = {}
+) {
+  const state = loadDeviceGrants(configDir, { fsImpl });
+  if (!state || state.corrupted) {
+    throw makeGrantError("本机授权配置未初始化或已损坏", "device_grants_unavailable", 400);
+  }
+  if (state.revoked) {
+    throw makeGrantError("设备已被撤权，禁止签发本机确认", "device_revoked", 409);
+  }
+  if (state.disabled) {
+    throw makeGrantError("设备已在本机暂停，禁止签发本机确认", "device_disabled", 409);
+  }
+  const rawDecision = String(decision || "").trim().toLowerCase();
+  const normDecision = rawDecision === "rejected" || rawDecision === "reject" || rawDecision === "deny" || rawDecision === "denied"
+    ? "rejected"
+    : (rawDecision === "approved" || rawDecision === "approve" ? "approved" : "");
+  if (!normDecision) {
+    throw makeGrantError("本机确认决定仅支持 approved 或 rejected", "invalid_confirmation_decision", 400);
+  }
+  const secret = loadOrCreateDeviceLocalSecret(configDir, { rotate: false, fsImpl });
+  const safeTtl = Math.min(Math.max(Number(ttlMs) || DEFAULT_CONFIRMATION_TTL_MS, 1000), MAX_CONFIRMATION_TTL_MS);
+  const key = grantRoundKey(taskId, executionRound);
+  const record = {
+    confirmation_id: `lconf_${crypto.randomBytes(12).toString("hex")}`,
+    confirmation_key: key,
+    hub_url: normalizeGrantHubUrl(hubUrl || state.hub_url),
+    device_id: String(deviceId || state.device_id || ""),
+    worker_key: String(workerKey || ""),
+    task_id: String(taskId || ""),
+    execution_round: String(executionRound || ""),
+    workspace: String(workspace || ""),
+    workspace_real_path: String(workspaceRealPath || ""),
+    mode: String(mode || "strict"),
+    access_level: String(accessLevel || "read-only"),
+    params_hash: String(paramsHash || ""),
+    command_hash: String(commandHash || ""),
+    auth_request_id: String(authRequestId || ""),
+    decision: normDecision,
+    issued_at: now,
+    expires_at: now + safeTtl,
+    used_at: null,
+  };
+  record.signature = signDeviceConfirmationRecord(secret, record);
+  state.local_confirmations[key] = record;
+  delete state.pending_confirmations[key];
+  saveDeviceGrants(configDir, state, {
+    fsImpl,
+    eventType: "confirmation_decided",
+    eventMeta: {
+      confirmationKey: key,
+      taskId: record.task_id,
+      workerKey: record.worker_key,
+      decision: normDecision,
+    },
+  });
+  return record;
+}
+
+export function decideDevicePendingConfirmation(
+  configDir,
+  confirmationKey,
+  { decision = "approved", ttlMs = DEFAULT_CONFIRMATION_TTL_MS, now = Date.now(), fsImpl = fs } = {}
+) {
+  const state = loadDeviceGrants(configDir, { fsImpl });
+  if (!state || state.corrupted) {
+    throw makeGrantError("本机授权配置未初始化或已损坏", "device_grants_unavailable", 400);
+  }
+  const key = String(confirmationKey || "").trim();
+  const pending = state.pending_confirmations?.[key];
+  if (!pending) {
+    throw makeGrantError("未找到待确认的任务轮次（可能已过期、取消或已处理）", "pending_confirmation_not_found", 404);
+  }
+  if (now >= Number(pending.expires_at || 0)) {
+    delete state.pending_confirmations[key];
+    saveDeviceGrants(configDir, state, { fsImpl, emitEvent: false });
+    throw makeGrantError("该待确认请求已过期，请重新发起任务", "pending_confirmation_expired", 410);
+  }
+  return issueDeviceLocalConfirmation(configDir, {
+    hubUrl: pending.hub_url,
+    deviceId: pending.device_id,
+    workerKey: pending.worker_key,
+    taskId: pending.task_id,
+    executionRound: pending.execution_round,
+    workspace: pending.workspace,
+    workspaceRealPath: pending.workspace_real_path,
+    mode: pending.mode || "strict",
+    accessLevel: pending.access_level,
+    paramsHash: pending.params_hash,
+    commandHash: pending.command_hash,
+    authRequestId: pending.auth_request_id,
+    decision,
+    ttlMs,
+    now,
+    fsImpl,
+  });
+}
+
+// 校验并单次消费本机确认：任何字段不匹配、签名无效、过期、已消费或已拒绝均严格拦阻。
+export function verifyDeviceLocalConfirmation(
+  configDir,
+  {
+    hubUrl,
+    deviceId,
+    workerKey,
+    taskId,
+    executionRound,
+    workspace,
+    workspaceRealPath,
+    mode = "strict",
+    accessLevel = "read-only",
+    paramsHash,
+    commandHash,
+    authRequestId = "",
+    consume = false,
+    now = Date.now(),
+    fsImpl = fs,
+  } = {}
+) {
+  const state = loadDeviceGrants(configDir, { fsImpl });
+  if (!state || state.corrupted) {
+    return { status: "invalid", ok: false, code: "device_grants_unavailable", message: "本机授权配置未初始化或已损坏" };
+  }
+  if (state.revoked) {
+    return { status: "invalid", ok: false, code: "device_revoked", message: "设备已被撤权，禁止执行" };
+  }
+  if (state.disabled) {
+    return { status: "invalid", ok: false, code: "device_disabled", message: "设备已在本机暂停，禁止执行" };
+  }
+
+  const secret = readDeviceLocalSecret(configDir, { fsImpl });
+  if (!secret) {
+    return { status: "missing", ok: false, code: "local_confirmation_required", message: "等待本机显式确认该任务执行轮次" };
+  }
+
+  const key = grantRoundKey(taskId, executionRound);
+  if (state.consumed_rounds?.[key]) {
+    return {
+      status: "already_consumed",
+      ok: false,
+      code: "execution_round_already_consumed",
+      message: "该任务执行轮次已消费，禁止重试重复执行",
+    };
+  }
+
+  const record = state.local_confirmations?.[key];
+  if (!record) {
+    return { status: "missing", ok: false, code: "local_confirmation_required", message: "等待本机显式确认该任务执行轮次" };
+  }
+
+  const expectedSig = signDeviceConfirmationRecord(secret, record);
+  if (!verifyHmacHexEqual(record.signature, expectedSig)) {
+    return {
+      status: "invalid",
+      ok: false,
+      code: "local_confirmation_signature_invalid",
+      message: "本机确认签名校验失败（疑似被篡改或伪造），已拒绝执行",
+    };
+  }
+
+  if (record.decision === "rejected") {
+    if (consume) {
+      record.used_at = now;
+      state.local_confirmations[key] = record;
+      state.consumed_rounds[key] = {
+        task_id: String(taskId || ""),
+        execution_round: String(executionRound || ""),
+        worker_key: String(workerKey || ""),
+        decision: "rejected",
+        confirmation_id: record.confirmation_id,
+        consumed_at: now,
+      };
+      delete state.pending_confirmations[key];
+      saveDeviceGrants(configDir, state, { fsImpl, emitEvent: false });
+    }
+    return { status: "rejected", ok: false, code: "local_confirmation_rejected", message: "本机已拒绝执行该任务" };
+  }
+  if (record.decision !== "approved") {
+    return { status: "invalid", ok: false, code: "local_confirmation_invalid", message: "本机确认决定无效" };
+  }
+  if (record.used_at !== null && record.used_at !== undefined) {
+    return { status: "already_used", ok: false, code: "local_confirmation_already_used", message: "该本机确认已单次消费，禁止重复执行" };
+  }
+  if (now >= Number(record.expires_at || 0)) {
+    return { status: "expired", ok: false, code: "local_confirmation_expired", message: "本机确认已过期，拒绝执行" };
+  }
+
+  const normHub = normalizeGrantHubUrl(hubUrl);
+  const checks = [
+    [record.hub_url === normHub, "local_confirmation_hub_mismatch", "本机确认绑定的中台地址不匹配"],
+    [record.device_id === String(deviceId || ""), "local_confirmation_device_mismatch", "本机确认绑定的设备 ID 不匹配"],
+    [record.worker_key === String(workerKey || ""), "local_confirmation_worker_mismatch", "本机确认绑定的 Worker 不匹配"],
+    [record.task_id === String(taskId || ""), "local_confirmation_task_mismatch", "本机确认绑定的任务 ID 不匹配"],
+    [record.execution_round === String(executionRound || ""), "local_confirmation_round_mismatch", "本机确认绑定的执行轮次不匹配"],
+    [record.workspace === String(workspace || ""), "local_confirmation_workspace_mismatch", "本机确认绑定的工作区名称不匹配"],
+    [record.workspace_real_path === String(workspaceRealPath || ""), "local_confirmation_workspace_mismatch", "本机确认绑定的工作区真实路径不匹配"],
+    [record.mode === String(mode || "strict"), "local_confirmation_mode_mismatch", "本机确认绑定的授权模式不匹配"],
+    [record.access_level === String(accessLevel || ""), "local_confirmation_access_mismatch", "本机确认绑定的权限级别不匹配"],
+    [record.params_hash === String(paramsHash || ""), "local_confirmation_params_mismatch", "任务内容或参数已变更，原确认已失效"],
+    [record.command_hash === String(commandHash || ""), "local_confirmation_command_mismatch", "本地执行命令已变更，原确认已失效"],
+    [record.auth_request_id === String(authRequestId || ""), "local_confirmation_auth_request_mismatch", "机主审批请求 ID 不匹配，原确认已失效"],
+  ];
+  for (const [passed, code, message] of checks) {
+    if (!passed) {
+      return { status: "mismatch", ok: false, code, message };
+    }
+  }
+
+  if (consume) {
+    record.used_at = now;
+    state.local_confirmations[key] = record;
+    state.consumed_rounds[key] = {
+      task_id: String(taskId || ""),
+      execution_round: String(executionRound || ""),
+      worker_key: String(workerKey || ""),
+      params_hash: String(paramsHash || ""),
+      confirmation_id: record.confirmation_id,
+      consumed_at: now,
+    };
+    delete state.pending_confirmations[key];
+    saveDeviceGrants(configDir, state, { fsImpl, emitEvent: false });
+  }
+
+  return {
+    status: "approved",
+    ok: true,
+    code: "",
+    confirmation_id: record.confirmation_id,
+  };
+}
+
+// 本机离线暂停（断网可用，保留授权、凭据与会话，清未消费确认，可恢复）。
 export function disableDeviceLocal(
   configDir,
   { reason = "disabled_by_user", fsImpl = fs } = {}
@@ -1198,6 +2624,10 @@ export function disableDeviceLocal(
     throw makeGrantError("本机授权文件已损坏或不可信", state.disabled_reason || "grants_corrupted", 400);
   }
   const binding = resolveBindingFromConfig(configDir);
+  const nextConfirmations = {};
+  for (const [k, rec] of Object.entries(state.local_confirmations || {})) {
+    if (rec?.used_at) nextConfirmations[k] = rec;
+  }
   saveDeviceGrants(
     configDir,
     {
@@ -1207,13 +2637,15 @@ export function disableDeviceLocal(
       disabled: true,
       disabled_at: Date.now(),
       disabled_reason: String(reason || "disabled_by_user").slice(0, 120),
+      pending_confirmations: {},
+      local_confirmations: nextConfirmations,
     },
     { fsImpl, eventType: "disabled" }
   );
   return getDeviceGrants(configDir, { fsImpl });
 }
 
-// 约定导出 4：本机恢复启用（永久撤权后禁止直接恢复，必须重新配对）。
+// 本机恢复启用（永久撤权后禁止直接恢复，必须重新配对）。
 export function enableDeviceLocal(configDir, { fsImpl = fs } = {}) {
   if (!configDir) {
     throw makeGrantError("配置目录不能为空", "invalid_config_dir", 400);
@@ -1245,7 +2677,7 @@ export function enableDeviceLocal(configDir, { fsImpl = fs } = {}) {
   return getDeviceGrants(configDir, { fsImpl });
 }
 
-// 约定导出 5：本机离线永久撤权（清空所有授权、强制禁用 workers.json、清除凭据与会话目录，通知在途执行立即中止）。
+// 本机离线永久撤权（清空所有授权、强制禁用 workers.json、清除凭据与会话目录、轮换本机确认密钥，通知在途执行立即中止）。
 export function revokeDeviceLocal(
   configDir,
   { reason = "revoked_locally", wipeCredentials = true, clearSessions = true, fsImpl = fs } = {}
@@ -1258,7 +2690,6 @@ export function revokeDeviceLocal(
   const now = Date.now();
   const cleanReason = String(reason || "revoked_locally").slice(0, 120);
 
-  // 即使策略文件原本损坏，本机撤权也应强制覆写为已撤权空授权，确保离线可紧急止损。
   const base = state.corrupted
     ? createEmptyDeviceGrants({ hubUrl: binding.hubUrl, deviceId: binding.deviceId, now })
     : state;
@@ -1277,6 +2708,9 @@ export function revokeDeviceLocal(
       disabled_at: now,
       disabled_reason: cleanReason,
       grants: {},
+      pending_confirmations: {},
+      local_confirmations: {},
+      consumed_rounds: {},
     },
     { fsImpl, eventType: "revoked" }
   );
@@ -1289,6 +2723,9 @@ export function revokeDeviceLocal(
   if (clearSessions) {
     clearDeviceSessionsDir(configDir, { fsImpl });
   }
+  try {
+    loadOrCreateDeviceLocalSecret(configDir, { rotate: true, fsImpl });
+  } catch {}
 
   return {
     ...getDeviceGrants(configDir, { fsImpl }),
@@ -1298,7 +2735,7 @@ export function revokeDeviceLocal(
   };
 }
 
-// 服务端撤权（收到 Hub 401/403 或明确撤权错误码时落盘）：标记撤权、清空授权、清凭据与会话。
+// 服务端撤权（收到 Hub 401/403 或明确撤权错误码时落盘）：标记撤权、清空授权、清凭据与会话、轮换确认密钥。
 export function markDeviceRevokedByHub(
   configDir,
   { reason = "revoked_by_hub", wipeCredentials = true, clearSessions = true, fsImpl = fs } = {}
@@ -1326,6 +2763,9 @@ export function markDeviceRevokedByHub(
       disabled_at: base.disabled_at || now,
       disabled_reason: cleanReason,
       grants: {},
+      pending_confirmations: {},
+      local_confirmations: {},
+      consumed_rounds: {},
     },
     { fsImpl, eventType: "revoked" }
   );
@@ -1338,6 +2778,9 @@ export function markDeviceRevokedByHub(
   if (clearSessions) {
     clearDeviceSessionsDir(configDir, { fsImpl });
   }
+  try {
+    loadOrCreateDeviceLocalSecret(configDir, { rotate: true, fsImpl });
+  } catch {}
   return saved;
 }
 
