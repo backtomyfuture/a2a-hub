@@ -118,8 +118,9 @@ export function sendJson(res, status, data, extraHeaders = {}, opts = {}) {
     res.end();
     return true;
   }
-  // 请求体超限时关闭连接，避免暂停读取后的残留字节污染 keep-alive 下一请求。
-  if (status === 413 && !headers.Connection && !headers.connection) {
+  // 请求体未读完时先排空再关闭连接，避免残留字节污染后续请求或响应被 RST 丢弃。
+  const drainBeforeClose = (status === 413 || status === 507 || status === 503) && req && !req.readableEnded;
+  if (drainBeforeClose && !headers.Connection && !headers.connection) {
     headers.Connection = "close";
   }
   const pre = opts?.preSerializedJson;
@@ -135,7 +136,7 @@ export function sendJson(res, status, data, extraHeaders = {}, opts = {}) {
       if (err) {
         headers["Content-Length"] = buf.byteLength;
         res.writeHead(status, headers);
-        if (status === 413) deferSocketCloseUntilRequestDrained(res);
+        if (drainBeforeClose) deferSocketCloseUntilRequestDrained(res);
         res.end(buf);
         return;
       }
@@ -143,14 +144,14 @@ export function sendJson(res, status, data, extraHeaders = {}, opts = {}) {
       headers["Vary"] = "Accept-Encoding";
       headers["Content-Length"] = gz.byteLength;
       res.writeHead(status, headers);
-      if (status === 413) deferSocketCloseUntilRequestDrained(res);
+      if (drainBeforeClose) deferSocketCloseUntilRequestDrained(res);
       res.end(gz);
     });
     return true;
   }
   headers["Content-Length"] = buf.byteLength;
   res.writeHead(status, headers);
-  if (status === 413) deferSocketCloseUntilRequestDrained(res);
+  if (drainBeforeClose) deferSocketCloseUntilRequestDrained(res);
   res.end(buf);
   return true;
 }
