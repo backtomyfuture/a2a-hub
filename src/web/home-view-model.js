@@ -581,7 +581,7 @@ function buildOnboardingModel({
     const taskRefTs =
       waitingTaskState === "working"
         ? Number(activeFirstTask.claimed_at || activeFirstTask.created_at || activeFirstTask.updated_at || now)
-        : Number(activeFirstTask.created_at || activeFirstTask.updated_at || now);
+        : Number(Math.max(Number(activeFirstTask.created_at || 0), Number(activeFirstTask.updated_at || 0)) || now);
     const waitingTaskAgeMs = Math.max(0, Number(now) - taskRefTs);
     const waitingTimedOut =
       (waitingTaskState === "submitted" && waitingTaskAgeMs >= ONBOARDING_QUEUED_TIMEOUT_MS) ||
