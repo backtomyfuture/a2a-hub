@@ -6,7 +6,12 @@
 // - 连接中断、缺少完整性标记或窗口截断时绝不报全局平安
 
 import { isEn, localizeHubSystemText, tr } from "./i18n.js";
-import { buildThreadListItem, evaluateReceiptQualityVM } from "./thread-view-model.js";
+import {
+  buildThreadListItem,
+  evaluateReceiptQualityVM,
+  redactSensitiveDisplayText,
+  resolveTaskFailureInfo,
+} from "./thread-view-model.js";
 import { isScriptAgent } from "./utils.js";
 
 export const HOME_IN_PROGRESS_LIMIT = 3;
@@ -228,6 +233,21 @@ function isLegacyCompletedHistoryTask(task) {
   return evaluateReceiptQualityVM(task) !== "empty";
 }
 
+function isTrackedTestCompleted(task, { threads, totalTasksKnown, hasEffectiveCompletion }) {
+  if (isLegacyCompletedHistoryTask(task)) return true;
+  if (task?.state !== "completed" || task.receipt_quality === "empty" || !hasEffectiveCompletion) return false;
+  // 摘要列表不含结构化 data；仅在服务端统计能精确归因到本测试时信任有效交付标志。
+  if (totalTasksKnown === 1) return true;
+  const thread = threads.find((item) => item?.context_id && item.context_id === task.context_id);
+  return Boolean(
+    thread &&
+    Number(thread.states?.completed) === 1 &&
+    thread.empty_receipt_count !== undefined &&
+    thread.empty_receipt_count !== null &&
+    Number(thread.empty_receipt_count) === 0
+  );
+}
+
 // 仅凭真实运行/打卡记录判定自动化老用户，不把仅新建但从未运行过的空排期当成已使用。
 function hasScheduleRunHistory(schedules) {
   if (!Array.isArray(schedules) || schedules.length === 0) return false;
@@ -346,13 +366,62 @@ function buildOnboardingSuggestions({ eligibleAiAgents = [], onlineLeaderCount =
   ];
 }
 
-function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, schedules, completeness, onboardingSkipped }) {
+export const ONBOARDING_QUEUED_TIMEOUT_MS = 45_000;
+export const ONBOARDING_WORKING_TIMEOUT_MS = 120_000;
+
+const CLASSIFIED_ENV_ERROR_CLASSES = new Set([
+  "quota_exhausted",
+  "rate_limited",
+  "auth_expired",
+  "provider_error",
+]);
+
+function formatOnboardingAttemptError(task, agentMap) {
+  if (!task || typeof task !== "object") return "";
+  const ag = task.to_agent_id && agentMap instanceof Map ? agentMap.get(task.to_agent_id) || null : null;
+  const failure = resolveTaskFailureInfo(task, { agent: ag });
+  if (failure) {
+    const errClass = String(failure.error_class || "").trim().toLowerCase();
+    if (CLASSIFIED_ENV_ERROR_CLASSES.has(errClass) || failure.known) {
+      return String(failure.summary || "").trim();
+    }
+    const diagnostic = String(failure.rawEvidence || failure.error_text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (diagnostic) {
+      return diagnostic.length > 240 ? `${diagnostic.slice(0, 239).trimEnd()}…` : diagnostic;
+    }
+    return String(failure.summary || "").trim();
+  }
+  const raw = String(task.error_message || task.receipt?.error || "").trim();
+  if (!raw) return "";
+  const safe = redactSensitiveDisplayText(localizeHubSystemText(raw)).replace(/\s+/g, " ").trim();
+  return safe.length > 240 ? `${safe.slice(0, 239).trimEnd()}…` : safe;
+}
+
+function buildOnboardingModel({
+  state,
+  agents,
+  devices,
+  devMap,
+  agentMap,
+  tasks,
+  rawActiveTasks = [],
+  rawFailed = [],
+  threads,
+  schedules,
+  completeness,
+  onboardingSkipped,
+  onboardingTestTaskId = "",
+  now = Date.now(),
+}) {
   if (onboardingSkipped) {
     return {
       show: false,
       phase: "done",
       reason: "skipped",
       hasConnectedPeer: false,
+      controllerOnly: false,
       eligibleAiAgents: [],
       eligibleScriptAgents: [],
       hasLeader: false,
@@ -361,7 +430,14 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       scriptOnly: false,
       waitingTaskId: "",
       waitingContextId: "",
+      waitingTaskState: "",
+      waitingTaskAgeMs: 0,
+      waitingTimedOut: false,
+      waitingAgentId: "",
+      waitingAgentOnline: false,
       hadEmptyLastAttempt: false,
+      lastAttemptOutcome: "",
+      lastAttemptError: "",
       canSkip: false,
       suggestions: [],
     };
@@ -397,6 +473,11 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
 
   const peers = agents.filter((a) => a && a.kind !== "controller");
   const hasAnyPeer = peers.length > 0 || devices.length > 0;
+  const hasController =
+    agents.some((a) => a && a.kind === "controller") ||
+    (Array.isArray(state?.controllers) && state.controllers.length > 0) ||
+    (Array.isArray(state?.controller_sessions) && state.controller_sessions.length > 0);
+  const controllerOnly = !hasAnyPeer && hasController;
   const dispatchable = peers.filter((a) => isDispatchableConnectedAgent(a, devMap));
   const eligibleAiAgents = dispatchable.filter((a) => !isScriptAgent(a));
   const eligibleScriptAgents = dispatchable.filter((a) => isScriptAgent(a));
@@ -412,25 +493,40 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
         ? eligibleAiAgents[0].id
         : "";
 
-  const activeFirstTask = tasks.find((t) => isActiveState(t.state)) || null;
+  const normalizedTestTaskId = String(onboardingTestTaskId || "").trim();
+  const knownTaskPool = mergeById(mergeById(tasks, rawActiveTasks, (t) => t?.id), rawFailed, (t) => t?.id);
+  const trackedTestTask = normalizedTestTaskId
+    ? knownTaskPool.find((t) => t && t.id === normalizedTestTaskId) || null
+    : null;
+
+  const activeFirstTask = trackedTestTask && isActiveState(trackedTestTask.state) ? trackedTestTask : null;
+  const testCompleted = isTrackedTestCompleted(trackedTestTask, { threads, totalTasksKnown, hasEffectiveCompletion });
   if (hasExistingUsage) {
     // 测试刚成功后，在原引导区提供自然语言建议（只复制或预填，不自动派单或创建自动化）；
     // 复用既有 ah_onboarding_skipped，不新增持久化设置或常驻首页卡片。
+    // 若首次测试曾超时取消或失败重试后再成功，允许至多 2 条线程中恰有 1 条已完成线程。
+    const completedThreadCount = threads.filter((th) => Number(th?.states?.completed || 0) > 0).length;
+    const isSingleCompletedThreadAfterRetry =
+      totalThreadsKnown <= 2 &&
+      threads.length === totalThreadsKnown &&
+      completedThreadCount === 1;
     const showPostTestSuggestions =
       !activeFirstTask &&
+      testCompleted &&
       hasEffectiveCompletion &&
       !hasWorkflowHistory &&
       !hasScheduleUsage &&
       eligibleAiAgents.length >= 1 &&
       totalTasksKnown >= 1 &&
       totalTasksKnown <= 2 &&
-      totalThreadsKnown <= 1;
+      (totalThreadsKnown <= 1 || isSingleCompletedThreadAfterRetry);
     if (showPostTestSuggestions) {
       return {
         show: true,
         phase: "suggestions",
         reason: "post_first_test",
         hasConnectedPeer: true,
+        controllerOnly: false,
         eligibleAiAgents,
         eligibleScriptAgents,
         hasLeader: allLeaders.length > 0,
@@ -439,7 +535,14 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
         scriptOnly: false,
         waitingTaskId: "",
         waitingContextId: "",
+        waitingTaskState: "",
+        waitingTaskAgeMs: 0,
+        waitingTimedOut: false,
+        waitingAgentId: "",
+        waitingAgentOnline: false,
         hadEmptyLastAttempt: false,
+        lastAttemptOutcome: "",
+        lastAttemptError: "",
         canSkip: true,
         suggestions: buildOnboardingSuggestions({
           eligibleAiAgents,
@@ -452,6 +555,7 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       phase: "done",
       reason: "existing_usage",
       hasConnectedPeer: true,
+      controllerOnly: false,
       eligibleAiAgents: [],
       eligibleScriptAgents: [],
       hasLeader: false,
@@ -460,21 +564,51 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       scriptOnly: false,
       waitingTaskId: "",
       waitingContextId: "",
+      waitingTaskState: "",
+      waitingTaskAgeMs: 0,
+      waitingTimedOut: false,
+      waitingAgentId: "",
+      waitingAgentOnline: false,
       hadEmptyLastAttempt: false,
+      lastAttemptOutcome: "",
+      lastAttemptError: "",
       canSkip: false,
       suggestions: [],
     };
   }
+  // 首单失败/取消提示只认本次测试任务 ID（onboardingTestTaskId），绝不把无关普通任务失败混入首单提示。
   const hadEmptyLastAttempt =
     !activeFirstTask &&
-    tasks.some((t) => t.state === "completed" && !isLegacyCompletedHistoryTask(t));
+    Boolean(trackedTestTask && trackedTestTask.state === "completed" && !testCompleted);
+  const lastAttemptOutcome = hadEmptyLastAttempt
+    ? "empty"
+    : trackedTestTask && (trackedTestTask.state === "failed" || trackedTestTask.state === "rejected")
+      ? "failed"
+      : trackedTestTask && trackedTestTask.state === "canceled"
+        ? "canceled"
+        : "";
+  const lastAttemptError =
+    lastAttemptOutcome === "failed"
+      ? formatOnboardingAttemptError(trackedTestTask, agentMap)
+      : "";
 
   if (activeFirstTask) {
+    const waitingTaskState = String(activeFirstTask.state || "submitted");
+    const taskRefTs =
+      waitingTaskState === "working"
+        ? Number(activeFirstTask.claimed_at || activeFirstTask.created_at || activeFirstTask.updated_at || now)
+        : Number(Math.max(Number(activeFirstTask.created_at || 0), Number(activeFirstTask.updated_at || 0)) || now);
+    const waitingTaskAgeMs = Math.max(0, Number(now) - taskRefTs);
+    const waitingTimedOut =
+      (waitingTaskState === "submitted" && waitingTaskAgeMs >= ONBOARDING_QUEUED_TIMEOUT_MS) ||
+      (waitingTaskState === "working" && waitingTaskAgeMs >= ONBOARDING_WORKING_TIMEOUT_MS);
+    const waitingAg = peers.find((a) => a.id === activeFirstTask.to_agent_id) || null;
     return {
       show: true,
       phase: "waiting_result",
-      reason: "awaiting_first_receipt",
+      reason: waitingTaskState === "submitted" ? "awaiting_claim" : "awaiting_first_receipt",
       hasConnectedPeer: dispatchable.length > 0,
+      controllerOnly: false,
       eligibleAiAgents,
       eligibleScriptAgents,
       hasLeader: allLeaders.length > 0,
@@ -483,7 +617,14 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       scriptOnly: eligibleAiAgents.length === 0 && eligibleScriptAgents.length > 0,
       waitingTaskId: activeFirstTask.id,
       waitingContextId: activeFirstTask.context_id || "",
+      waitingTaskState,
+      waitingTaskAgeMs,
+      waitingTimedOut,
+      waitingAgentId: activeFirstTask.to_agent_id || "",
+      waitingAgentOnline: Boolean(waitingAg?.online || waitingAg?.reachable),
       hadEmptyLastAttempt: false,
+      lastAttemptOutcome: "",
+      lastAttemptError: "",
       canSkip: true,
     };
   }
@@ -492,8 +633,9 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
     return {
       show: true,
       phase: "connect_first",
-      reason: "no_peer",
+      reason: controllerOnly ? "controller_only" : "no_peer",
       hasConnectedPeer: false,
+      controllerOnly,
       eligibleAiAgents: [],
       eligibleScriptAgents: [],
       hasLeader: false,
@@ -502,7 +644,14 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       scriptOnly: false,
       waitingTaskId: "",
       waitingContextId: "",
+      waitingTaskState: "",
+      waitingTaskAgeMs: 0,
+      waitingTimedOut: false,
+      waitingAgentId: "",
+      waitingAgentOnline: false,
       hadEmptyLastAttempt: false,
+      lastAttemptOutcome: "",
+      lastAttemptError: "",
       canSkip: true,
     };
   }
@@ -529,6 +678,7 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       phase: "finish_connect",
       reason,
       hasConnectedPeer: false,
+      controllerOnly: false,
       eligibleAiAgents: [],
       eligibleScriptAgents: [],
       hasLeader: allLeaders.length > 0,
@@ -537,7 +687,14 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       scriptOnly: false,
       waitingTaskId: "",
       waitingContextId: "",
+      waitingTaskState: "",
+      waitingTaskAgeMs: 0,
+      waitingTimedOut: false,
+      waitingAgentId: "",
+      waitingAgentOnline: false,
       hadEmptyLastAttempt,
+      lastAttemptOutcome,
+      lastAttemptError,
       canSkip: true,
     };
   }
@@ -545,8 +702,9 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
   return {
     show: true,
     phase: "send_test",
-    reason: hadEmptyLastAttempt ? "previous_receipt_empty" : "ready",
+    reason: hadEmptyLastAttempt ? "previous_receipt_empty" : lastAttemptOutcome === "failed" ? "previous_failed" : "ready",
     hasConnectedPeer: true,
+    controllerOnly: false,
     eligibleAiAgents,
     eligibleScriptAgents,
     hasLeader: allLeaders.length > 0,
@@ -555,7 +713,14 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
     scriptOnly: eligibleAiAgents.length === 0 && eligibleScriptAgents.length > 0,
     waitingTaskId: "",
     waitingContextId: "",
+    waitingTaskState: "",
+    waitingTaskAgeMs: 0,
+    waitingTimedOut: false,
+    waitingAgentId: "",
+    waitingAgentOnline: false,
     hadEmptyLastAttempt,
+    lastAttemptOutcome,
+    lastAttemptError,
     canSkip: true,
   };
 }
@@ -737,6 +902,7 @@ export function buildHomeViewModel(
     hasSyncedOnce = true,
     lastSyncedAt = 0,
     onboardingSkipped = false,
+    onboardingTestTaskId = "",
     extraPendingActions = [],
     extraPendingConfirms = [],
     extraFailedTasks = [],
@@ -1161,11 +1327,16 @@ export function buildHomeViewModel(
     agents,
     devices,
     devMap,
+    agentMap,
     tasks,
+    rawActiveTasks,
+    rawFailed,
     threads,
     schedules,
     completeness,
     onboardingSkipped,
+    onboardingTestTaskId,
+    now,
   });
 
   const isDisconnected = !pollConnected;
@@ -1243,6 +1414,18 @@ export function buildHomeViewModel(
       : en
         ? "No pending items in loaded window; global status partially unconfirmed"
         : "当前已加载内容中暂无待办，部分全局状态暂时无法确认";
+  } else if (
+    onboarding.show &&
+    onboarding.phase === "waiting_result" &&
+    onboarding.waitingTimedOut &&
+    (inProgressItems.length === 0 ||
+      (inProgressItems.length === 1 && inProgressItems[0].context_id === onboarding.waitingContextId))
+  ) {
+    headlineTone = "warn";
+    headlineText =
+      onboarding.waitingTaskState === "submitted"
+        ? tr("测试任务等待领取超时，请检查助手后重试", "Test task timed out waiting to be claimed — inspect agent or retry")
+        : tr("测试任务等待回执时间较长，可查看进展或重试", "Test task is taking longer than expected — view progress or retry");
   } else if (inProgressItems.length > 0) {
     headlineTone = "running";
     headlineText = en
@@ -1253,14 +1436,36 @@ export function buildHomeViewModel(
         ? `${inProgressItems.length} 件事正在进行，暂无需要你处理的事项`
         : `至少 ${inProgressItems.length} 件事正在进行，暂无需要你处理的事项`;
   } else if (onboarding.show) {
-    headlineTone = "idle";
-    headlineText = onboarding.phase === "connect_first"
-      ? tr("还没有接入助手或电脑，先完成第一步", "No agents or devices connected yet — start with step 1")
-      : onboarding.phase === "finish_connect"
-        ? tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
-        : onboarding.phase === "waiting_result"
-          ? tr("首条测试任务已发出，等待有效回执", "Test task sent — waiting for a receipt")
+    if (onboarding.phase === "suggestions") {
+      headlineTone = "ok";
+      headlineText = tr("连接测试已通过，暂无需要你处理的事项", "Connection verified — nothing needs your attention");
+    } else if (onboarding.phase === "waiting_result") {
+      if (onboarding.waitingTimedOut) {
+        headlineTone = "warn";
+        headlineText =
+          onboarding.waitingTaskState === "submitted"
+            ? tr("测试任务等待领取超时，请检查助手后重试", "Test task timed out waiting to be claimed — inspect agent or retry")
+            : tr("测试任务等待回执时间较长，可查看进展或重试", "Test task is taking longer than expected — view progress or retry");
+      } else if (onboarding.waitingTaskState === "auth-required" || onboarding.waitingTaskState === "input-required") {
+        headlineTone = "attention";
+        headlineText = tr("测试任务正在等待你的处理", "Test task is waiting for your response");
+      } else if (onboarding.waitingTaskState === "submitted") {
+        headlineTone = "running";
+        headlineText = tr("首条测试任务已排队，等待助手领取", "Test task queued — waiting for agent to claim");
+      } else {
+        headlineTone = "running";
+        headlineText = tr("助手已领取测试任务，等待有效回执", "Test task claimed — waiting for a final receipt");
+      }
+    } else {
+      headlineTone = "idle";
+      headlineText = onboarding.phase === "connect_first"
+        ? onboarding.controllerOnly
+          ? tr("已接入外部控制端，还差一位可执行助手", "External controller connected — add an executable agent next")
+          : tr("还没有接入助手或电脑，先完成第一步", "No agents or devices connected yet — start with step 1")
+        : onboarding.phase === "finish_connect"
+          ? tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
           : tr("已就绪，可以发送一条测试任务验证连通", "Ready — send a quick test task to verify connection");
+    }
   } else {
     headlineTone = "ok";
     headlineText = tr("暂无需要你处理的事项", "All clear — nothing needs your attention");

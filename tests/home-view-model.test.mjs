@@ -418,8 +418,29 @@ test("PR 7 首次使用引导：区分未接入/未连通/多总管不预选/总
     devices: [],
     tasks: [{ id: "t1", context_id: "ctx_1", state: "working", to_agent_id: "solo" }],
     threads: [], schedules: [], state_completeness: freshComp,
-  });
+  }, { onboardingTestTaskId: "t1" });
   assert.equal(vmWaiting.onboarding.phase, "waiting_result");
+  const vmUntracked = buildHomeViewModel({
+    agents: [{ id: "solo", kind: "cloud", enabled: true, online: true }],
+    devices: [], tasks: [{ id: "t1", context_id: "ctx_1", state: "working", to_agent_id: "solo" }],
+    threads: [], schedules: [], state_completeness: freshComp,
+  });
+  assert.equal(vmUntracked.onboarding.phase, "send_test", "普通任务不能冒充首单测试");
+
+  const vmResumed = buildHomeViewModel({
+    agents: [{ id: "solo", kind: "cloud", enabled: true, online: true }],
+    devices: [], tasks: [{ id: "t1", context_id: "ctx_1", state: "submitted", to_agent_id: "solo", created_at: NOW - 90_000, updated_at: NOW - 1000 }],
+    threads: [], schedules: [], state_completeness: freshComp,
+  }, { now: NOW, onboardingTestTaskId: "t1" });
+  assert.equal(vmResumed.onboarding.waitingTimedOut, false, "审批/回复后重新排队按最新入队时间计时");
+
+  const dataOnly = { id: "t_data", context_id: "ctx_data", state: "completed", to_agent_id: "solo", receipt: { summary: "" } };
+  const vmDataOnly = buildHomeViewModel({
+    agents: [{ id: "solo", kind: "cloud", enabled: true, online: true }],
+    devices: [], tasks: [dataOnly], threads: [{ context_id: "ctx_data", states: { completed: 1 }, empty_receipt_count: 0 }], schedules: [],
+    state_completeness: baseCompleteness({ tasks_total: 1, threads_total: 1, has_effective_completion: true }),
+  }, { onboardingTestTaskId: "t_data" });
+  assert.equal(vmDataOnly.onboarding.phase, "suggestions", "服务端确认的结构化有效回执不应被摘要丢字段误判为空");
 
   // 10. 已有历史或主动跳过 -> 结束引导
   const vmExisting = buildHomeViewModel({

@@ -1778,6 +1778,13 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
 });
 
 test("Web Console: 首次接入只给下一步，完成有效交付后结束引导", async () => {
+  const prevStorage = globalThis.sessionStorage;
+  const onboardingSession = new Map([["ah_onboarding_test_task_id", "tsk_first"]]);
+  globalThis.sessionStorage = {
+    getItem: (key) => onboardingSession.get(key) || null,
+    setItem: (key, value) => onboardingSession.set(key, value),
+    removeItem: (key) => onboardingSession.delete(key),
+  };
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const el = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
@@ -1846,6 +1853,9 @@ test("Web Console: 首次接入只给下一步，完成有效交付后结束引�
   assert.ok(el.innerHTML.includes('data-onboarding="suggestions"'), "首次测试刚成功后在原引导区展示建议");
   assert.ok(el.innerHTML.includes("先调研再总结"), "只有 1 位可用助手时展示单助手示例");
   assert.ok(el.innerHTML.includes("data-suggestion-copy=") && el.innerHTML.includes("data-suggestion-prefill="));
+  renderHomeView(el, async () => {});
+  assert.ok(el.innerHTML.includes('data-onboarding="suggestions"'), "状态刷新不应让建议卡自动消失");
+  assert.equal(onboardingSession.get("ah_onboarding_test_task_id"), "tsk_first");
 
   setState({
     state: {
@@ -1895,6 +1905,7 @@ test("Web Console: 首次接入只给下一步，完成有效交付后结束引�
   renderHomeView(el, async () => {});
   assert.equal(el.innerHTML.includes("home-onboarding"), false, "进入日常使用后不再展示新手引导或建议卡片");
   assert.doesNotMatch(el.innerHTML, /kpi-strip/);
+  globalThis.sessionStorage = prevStorage;
 });
 
 
@@ -1947,7 +1958,7 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   const homeIds = collectHtmlIds(homeEl.innerHTML);
   assert.equal(homeIds.has("home-add-btn"), false, "概览页不得再包含重复的接入按钮");
   assert.equal(homeIds.has("home-dispatch-btn"), false, "概览页不得再包含重复的派发按钮");
-  assert.match(homeEl.innerHTML, /data-onboarding-phase="waiting_result"/);
+  assert.match(homeEl.innerHTML, /data-onboarding-phase="send_test"/, "普通执行中任务不能被当作引导测试");
   assert.equal(homeEl.innerHTML.includes("all-clear-bar"), false, "有任务时不得渲染占位大绿条");
   assert.equal(homeIds.has("home-throughput-details"), false, "近 24 小时折叠图已从概览页移除");
   assert.doesNotMatch(homeEl.innerHTML, /kpi-strip|home-anomaly-strip|home-goto-cloud|data-quick-playbook/);
@@ -5455,6 +5466,7 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
   const realConfirm = globalThis.confirm;
   const realDoc = globalThis.document;
   const realFormData = globalThis.FormData;
+  const prevSessionStorage = globalThis.sessionStorage;
   const prevStore = {
     state: store.state,
     pollConnected: store.pollConnected,
@@ -5694,6 +5706,7 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
 
     // 10) 首页首次测试完成后按可用助手数与总管在线态筛选三条自然语言建议，仅复制/预填不自动派单
     clearHomeTransientState();
+    globalThis.sessionStorage = { getItem: () => "t1", setItem: () => {}, removeItem: () => {} };
     const basePostTest = {
       devices: [],
       tasks: [{ id: "t1", context_id: "c1", state: "completed", to_agent_id: "w1", receipt: { summary: "ok" }, created_at: Date.now(), updated_at: Date.now() }],
@@ -5746,6 +5759,7 @@ test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并�
     globalThis.FormData = realFormData;
     clearWorkflowActionDrafts("wf_dag_ab");
     clearHomeTransientState();
+    globalThis.sessionStorage = prevSessionStorage;
     resetDispatchModalState();
     setState(prevStore);
   }
