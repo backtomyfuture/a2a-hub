@@ -71,7 +71,7 @@ function getFlag(name) {
 const device = getFlag("--device");
 const worker = getFlag("--worker");
 const resume = getFlag("--resume");
-const prompt = getFlag("--prompt");
+const prompt = fs.readFileSync(getFlag("--prompt-file"), "utf8");
 const logPath = ${JSON.stringify(logFile)};
 const taskId = process.env.AH_TASK_ID || "";
 const agentId = process.env.AH_AGENT_ID || "";
@@ -174,8 +174,8 @@ function buildStubWorkerSpec({ stubBin, deviceId, workerKey, name, workspaceRoot
     key: workerKey,
     name,
     summary: `${deviceId} 上的 ${workerKey} 替身`,
-    command: `${baseCmd} --prompt {prompt}`,
-    resume_command: `${baseCmd} --resume {session} --prompt {prompt}`,
+    command: `${baseCmd} --prompt-file {prompt_file}`,
+    resume_command: `${baseCmd} --resume {session} --prompt-file {prompt_file}`,
     workspace_root: workspaceRoot,
     approval_policy: approvalPolicy,
     timeout_sec: 30,
@@ -687,8 +687,8 @@ test("A0-2: 旧版自部署配置兼容基线 — 加载、同步、执行与重
             key: "codex",
             name: "Legacy Codex",
             summary: "旧版单机 CLI 配置",
-            command: `${shellQuote(stubBin)} --device legacy-box --worker codex --prompt {prompt}`,
-            resume_command: `${shellQuote(stubBin)} --device legacy-box --worker codex --resume {session} --prompt {prompt}`,
+            command: `${shellQuote(stubBin)} --device legacy-box --worker codex --prompt-file {prompt_file}`,
+            resume_command: `${shellQuote(stubBin)} --device legacy-box --worker codex --resume {session} --prompt-file {prompt_file}`,
             workspace_root: wsRoot,
             approval_policy: "risk",
           },
