@@ -92,8 +92,11 @@ const SAFE_WORKER_KEY_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const ALLOWED_REMOTE_SETTINGS_SOURCES = new Set([
   "AH_REMOTE_DEVICE_SETTINGS",
   "AH_REMOTE_WORKSPACE_EDIT",
+  "grant_locked",
   "default",
 ]);
+const SAFE_PAIRED_CONFIG_DIR_UNIX_RE = /^~\/\.a2a-hub-paired\/[A-Za-z0-9._-]{1,120}$/;
+const SAFE_PAIRED_CONFIG_DIR_WIN_RE = /^%USERPROFILE%\\\.a2a-hub-paired\\[A-Za-z0-9._-]{1,120}$/;
 const ALLOWED_DOCTOR_LEVELS = new Set(["OK", "WARN", "FAIL", "INFO"]);
 const SAFE_CATEGORY_RE = /^[a-z0-9._-]{1,32}$/i;
 
@@ -362,6 +365,15 @@ export function sanitizeDeviceCapabilities(raw, now = Date.now()) {
   if (!isPlainObject(raw)) return {};
   const out = {};
 
+  if (Object.prototype.hasOwnProperty.call(raw, "grant_controlled")) {
+    out.grant_controlled = Boolean(raw.grant_controlled);
+  }
+  if (typeof raw.paired_config_dir === "string") {
+    const dir = raw.paired_config_dir.trim();
+    if (SAFE_PAIRED_CONFIG_DIR_UNIX_RE.test(dir) || SAFE_PAIRED_CONFIG_DIR_WIN_RE.test(dir)) {
+      out.paired_config_dir = dir;
+    }
+  }
   if (Object.prototype.hasOwnProperty.call(raw, "imessage_wake_enabled")) {
     out.imessage_wake_enabled = Boolean(raw.imessage_wake_enabled);
   }

@@ -513,6 +513,13 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       const dev = a.device_id ? devMap.get(a.device_id) : null;
       return !dev || dev.enabled !== false;
     });
+    const onlineZeroToolDevices = devices.filter(
+      (d) =>
+        d &&
+        d.enabled !== false &&
+        (d.online || d.connected) &&
+        !peers.some((a) => a.device_id === d.id)
+    );
     let reason = "not_connected";
     if (peers.length > 0 && enabledPeers.length === 0) {
       reason = "all_paused";
@@ -523,12 +530,20 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       )
     ) {
       reason = "config_blocked";
+    } else if (onlineZeroToolDevices.length > 0) {
+      reason = "zero_tools";
     }
     return {
       show: true,
       phase: "finish_connect",
       reason,
       hasConnectedPeer: false,
+      zeroToolDevices: onlineZeroToolDevices.map((d) => ({
+        id: d.id,
+        name: d.name || d.id,
+        platform: d.platform || "",
+        capabilities: d.capabilities && typeof d.capabilities === "object" ? d.capabilities : null,
+      })),
       eligibleAiAgents: [],
       eligibleScriptAgents: [],
       hasLeader: allLeaders.length > 0,
@@ -1257,7 +1272,9 @@ export function buildHomeViewModel(
     headlineText = onboarding.phase === "connect_first"
       ? tr("还没有接入助手或电脑，先完成第一步", "No agents or devices connected yet — start with step 1")
       : onboarding.phase === "finish_connect"
-        ? tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
+        ? onboarding.reason === "zero_tools"
+          ? tr("电脑已连接，还差在本机授权工具", "Device connected — authorize a local tool next")
+          : tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
         : onboarding.phase === "waiting_result"
           ? tr("首条测试任务已发出，等待有效回执", "Test task sent — waiting for a receipt")
           : tr("已就绪，可以发送一条测试任务验证连通", "Ready — send a quick test task to verify connection");

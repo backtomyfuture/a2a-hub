@@ -3712,6 +3712,19 @@ export class DeviceDaemon {
       if (live) this._t3McpForcedInvalid = false;
     }
     const payload = this._buildSyncPayload();
+    const pairedConfigDir = (() => {
+      if (!this.isGrantControlled || !this.configDir) return "";
+      const home = this.homeDir || os.homedir();
+      if (!home) return "";
+      const rel = path.relative(path.resolve(home), path.resolve(this.configDir));
+      const parts = rel.split(/[\\/]+/).filter(Boolean);
+      if (parts.length === 2 && parts[0] === ".a2a-hub-paired" && /^[A-Za-z0-9._-]{1,120}$/.test(parts[1])) {
+        return this.platform === "win32"
+          ? `%USERPROFILE%\\.a2a-hub-paired\\${parts[1]}`
+          : `~/.a2a-hub-paired/${parts[1]}`;
+      }
+      return "";
+    })();
     const deviceMeta = {
       platform: os.platform(),
       os_info: `${os.type()} ${os.release()} (${os.arch()})`,
@@ -3720,6 +3733,7 @@ export class DeviceDaemon {
       capabilities: {
         // 上方刚执行过 _refreshAppEnvState()，直接读取最新结果避免重复读取 app.env。
         ...(this.isGrantControlled ? { grant_controlled: true } : {}),
+        ...(pairedConfigDir ? { paired_config_dir: pairedConfigDir } : {}),
         imessage_wake_enabled: this.isGrantControlled ? false : Boolean(this.imessageWakeReady),
         remote_settings_enabled: this.isGrantControlled ? false : Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.isGrantControlled ? "grant_locked" : (this.remoteSettingsSource || "default"),

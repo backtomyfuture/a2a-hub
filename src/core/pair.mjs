@@ -257,6 +257,20 @@ export class PairService {
     return resolveDevicePairingEnabled(this._activeEnv());
   }
 
+  getCapabilityStatus({ locale = "zh-CN" } = {}) {
+    const enabled = this.isEnabled();
+    return {
+      device_pairing: enabled,
+      device_pairing_reason: enabled
+        ? ""
+        : tMsg(
+            locale,
+            "当前中台已关闭设备短码配对（AH_DEVICE_PAIRING=0）。你仍可使用旧版令牌方式接入电脑，或移除关闭项并重启中台后启用短码配对。",
+            "Device pairing is disabled on this hub (AH_DEVICE_PAIRING=0). You can still connect a computer using the legacy token method, or re-enable pairing and restart the hub."
+          ),
+    };
+  }
+
   _ttlMs() {
     return resolveTtlMs(this._explicitTtlMs, this._activeEnv());
   }

@@ -1,6 +1,12 @@
 import { api } from "../api.js";
+import {
+  bindInlinePairVerifyBox,
+  buildDevicePairCommands,
+  renderInlinePairVerifyBox,
+  resolveHubUrlForOnboarding,
+} from "../device-pair.js";
 import { isEn, tr } from "../i18n.js";
-import { registerUiModule, setState, store } from "../state.js";
+import { getDevicePairingCapability, registerUiModule, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
@@ -10,12 +16,18 @@ const isMcpEventsPreferredTpl = (tpl) => MCP_EVENTS_TEMPLATE_IDS.has(String(tpl?
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
+let selectedPairPlatform = "unix";
+let pairDeviceId = "";
+let pairDeviceName = "";
 let createdResult = null;
 
 export function resetAddModalState(defaultTab = "agent") {
   modalTab = defaultTab;
   selectedTemplateId = "generic";
   selectedJoinPlatform = "unix";
+  selectedPairPlatform = "unix";
+  pairDeviceId = "";
+  pairDeviceName = "";
   createdResult = null;
 }
 
@@ -84,6 +96,7 @@ export function renderAddModal(root, refreshFn) {
 
   const templates = store.templates?.length ? store.templates : getFallbackTemplates();
   const activeTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
+  const pairingCap = getDevicePairingCapability(store.session);
 
   root.innerHTML = `
     <div class="modal-backdrop" data-modal-backdrop>
@@ -98,7 +111,11 @@ export function renderAddModal(root, refreshFn) {
             ${tr("接入独立 Agent（云端助手 / 机器人）", "Connect Standalone Agent (Cloud / Bot)")}
           </button>
           <button class="filter-chip ${modalTab === "device" ? "active" : ""}" data-add-tab="device">
-            ${tr("连接一台电脑（自动发现本机 AI 工具）", "Connect a Computer (Auto-discover Local AI Tools)")}
+            ${
+              pairingCap.enabled
+                ? tr("连接一台电脑（短码安全配对）", "Connect a Computer (Short-Code Pairing)")
+                : tr("连接一台电脑（自动发现本机 AI 工具）", "Connect a Computer (Auto-discover Local AI Tools)")
+            }
           </button>
         </div>
 
@@ -107,7 +124,7 @@ export function renderAddModal(root, refreshFn) {
             ? renderResultStep(createdResult)
             : modalTab === "agent"
               ? renderAgentForm(templates, activeTpl)
-              : renderDeviceForm()
+              : renderDeviceTab(pairingCap)
         }
       </div>
     </div>
@@ -388,6 +405,91 @@ export function renderAddModal(root, refreshFn) {
     });
   }
 
+  if (modalTab === "device" && pairingCap.enabled) {
+    const hubUrl = resolveHubUrlForOnboarding(store.state);
+    const existingDevices = Array.isArray(store.state?.devices) ? store.state.devices : [];
+    const syncPairPreviewDom = () => {
+      const cmds = buildDevicePairCommands({
+        hubUrl,
+        deviceId: pairDeviceId,
+        deviceName: pairDeviceName,
+        existingDevices,
+      });
+      const cmdBox = root.querySelector("#pair-device-cmd-box");
+      if (cmdBox) cmdBox.textContent = cmds[selectedPairPlatform] || cmds.unix;
+      const uiCmdEl = root.querySelector("#pair-device-ui-cmd");
+      if (uiCmdEl) {
+        uiCmdEl.textContent = selectedPairPlatform === "windows" ? cmds.winUiCommand : cmds.unixUiCommand;
+      }
+      const verCmdEl = root.querySelector("#pair-version-check-cmd");
+      if (verCmdEl) {
+        verCmdEl.textContent = selectedPairPlatform === "windows" ? cmds.winVersionCheck : cmds.unixVersionCheck;
+      }
+      return cmds;
+    };
+
+    root.querySelectorAll("[data-pair-plat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedPairPlatform = btn.getAttribute("data-pair-plat") || "unix";
+        renderAddModal(root, refreshFn);
+      });
+    });
+
+    root.querySelector("#pair-device-id")?.addEventListener("input", (e) => {
+      pairDeviceId = String(e.target?.value || "");
+      syncPairPreviewDom();
+    });
+    root.querySelector("#pair-device-name")?.addEventListener("input", (e) => {
+      pairDeviceName = String(e.target?.value || "");
+      syncPairPreviewDom();
+    });
+
+    root.querySelector("#btn-copy-pair-cmd")?.addEventListener("click", () => {
+      const cmds = buildDevicePairCommands({
+        hubUrl,
+        deviceId: pairDeviceId,
+        deviceName: pairDeviceName,
+        existingDevices,
+      });
+      void copyText(
+        cmds[selectedPairPlatform] || cmds.unix,
+        selectedPairPlatform === "assistant"
+          ? tr("已复制给本机助手的配对说明", "Copied pairing guide for local assistant")
+          : tr("已复制电脑配对命令", "Copied device pairing command")
+      );
+    });
+
+    root.querySelector("#btn-copy-pair-version-check")?.addEventListener("click", () => {
+      const cmds = buildDevicePairCommands({
+        hubUrl,
+        deviceId: pairDeviceId,
+        deviceName: pairDeviceName,
+        existingDevices,
+      });
+      const verCmd = selectedPairPlatform === "windows" ? cmds.winVersionCheck : cmds.unixVersionCheck;
+      void copyText(verCmd, tr("已复制版本检查命令", "Copied version check command"));
+    });
+
+    root.querySelector("#btn-copy-pair-ui-cmd")?.addEventListener("click", () => {
+      const cmds = buildDevicePairCommands({
+        hubUrl,
+        deviceId: pairDeviceId,
+        deviceName: pairDeviceName,
+        existingDevices,
+      });
+      const uiCmd = selectedPairPlatform === "windows" ? cmds.winUiCommand : cmds.unixUiCommand;
+      void copyText(uiCmd, tr("已复制本机授权命令", "Copied local authorization command"));
+    });
+
+    bindInlinePairVerifyBox(root, {
+      prefix: "add-device-pair",
+      hubUrl,
+      onConfirmed: async () => {
+        await refreshFn?.();
+      },
+    });
+  }
+
   root.querySelector("#form-create-device")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -581,15 +683,146 @@ function renderAgentForm(templates, activeTpl) {
   `;
 }
 
-function renderDeviceForm() {
+function renderDeviceTab(pairingCap) {
+  if (pairingCap.status === "enabled") {
+    return renderDevicePairPanel();
+  }
+  if (pairingCap.status === "disabled") {
+    const reason =
+      pairingCap.reason ||
+      tr(
+        "当前中台已关闭设备短码配对。你仍可使用下方旧版令牌方式接入电脑。",
+        "Device short-code pairing is currently disabled on this hub. You can still connect a computer with the legacy token method below."
+      );
+    return `
+      <div class="stack-md">
+        <div class="card stack-sm" style="background:var(--bg);padding:12px;border-color:var(--warn, #b26a00)" data-pairing-disabled-notice="1">
+          <div style="font-weight:600;font-size:13px">${tr("短码配对当前未开启", "Short-code pairing is currently disabled")}</div>
+          <div class="muted" style="font-size:12px" data-pairing-disabled-reason>${escapeHtml(reason)}</div>
+          <div class="muted" style="font-size:11px">${tr("已接入的电脑不受影响；你仍可通过下方旧版令牌方式连接新电脑。", "Existing connected devices are unaffected; you can still connect a new computer using the legacy token form below.")}</div>
+        </div>
+        ${renderDeviceForm()}
+      </div>
+    `;
+  }
+  return renderDeviceForm();
+}
+
+function renderDevicePairPanel() {
+  const hubUrl = resolveHubUrlForOnboarding(store.state);
+  const existingDevices = Array.isArray(store.state?.devices) ? store.state.devices : [];
+  const cmds = buildDevicePairCommands({
+    hubUrl,
+    deviceId: pairDeviceId,
+    deviceName: pairDeviceName,
+    existingDevices,
+  });
+  const plats = [
+    { id: "unix", label: "macOS / Linux" },
+    { id: "windows", label: "Windows PowerShell" },
+    { id: "assistant", label: tr("复制给本机助手", "Copy for Local Assistant") },
+  ];
+  const isWin = selectedPairPlatform === "windows";
+  const activeText = cmds[selectedPairPlatform] || cmds.unix;
+  const activeVersionCheck = isWin ? cmds.winVersionCheck : cmds.unixVersionCheck;
+  const activeUiCmd = isWin ? cmds.winUiCommand : cmds.unixUiCommand;
+
   return `
-    <form id="form-create-device" class="stack-md">
-      <div class="card" style="background:var(--bg);padding:12px">
-        <div style="font-weight:600;margin-bottom:4px">${tr("一行命令自动连接你的电脑", "Connect your computer with one command")}</div>
+    <div class="stack-md" data-device-pair-panel="1">
+      <div class="card stack-sm" style="background:var(--bg);padding:12px">
+        <div style="font-weight:600">${tr("短码安全配对（推荐 · 零长期令牌暴露）", "Short-Code Pairing (Recommended · Secret-Free)")}</div>
         <div class="muted" style="font-size:12px">
-          ${tr("生成的命令会自动安装所需运行环境、把电脑连回中台，并自动发现本机安装的常见 AI 工具（支持 Mac / Linux / Windows），无需开放任何公网端口。", "The generated command installs the runtime, connects your computer to the Hub, and auto-discovers installed AI CLIs (Mac / Linux / Windows)—no public ports required.")}
+          ${tr(
+            "目标电脑发起配对并在终端显示 8 位短码，你在此核对确认后单次兑换凭据。配对完成的电脑使用独立配置目录且默认零工具，需在该电脑本地授权工具与目录。",
+            "Start pairing on the target computer, verify the 8-character code here, and redeem credentials once. Paired computers use an isolated config directory with zero enabled tools until you authorize tools and folders locally."
+          )}
         </div>
       </div>
+
+      <div class="dispatch-grid-2">
+        <label class="field">
+          <span>${tr("电脑代号（--device）", "Device ID (--device)")}</span>
+          <input type="text" id="pair-device-id" value="${escapeHtml(pairDeviceId)}" placeholder="${escapeHtml(cmds.deviceId)}" />
+        </label>
+        <label class="field">
+          <span>${tr("显示名称（可选，方便区分多台电脑）", "Display name (optional, helps tell computers apart)")}</span>
+          <input type="text" id="pair-device-name" value="${escapeHtml(pairDeviceName)}" placeholder="${escapeHtml(tr("例如：家里的 Mac / 公司电脑", "e.g. Home Mac / Office Laptop"))}" />
+        </label>
+      </div>
+
+      <div class="filter-bar">
+        ${plats
+          .map(
+            (p) => `<button type="button" class="filter-chip ${selectedPairPlatform === p.id ? "active" : ""}" data-pair-plat="${p.id}">${escapeHtml(p.label)}</button>`
+          )
+          .join("")}
+      </div>
+
+      <div class="card stack-sm" style="background:var(--bg);padding:10px 12px" data-pair-version-check="1">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <span style="font-weight:600;font-size:12px">${tr("前置检查：确认目标电脑的 ah CLI 支持 --pair", "Prerequisite: Verify ah CLI supports --pair on the target computer")}</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-pair-version-check">${tr("复制检查命令", "Copy check")}</button>
+        </div>
+        <div class="code-box" id="pair-version-check-cmd" style="font-size:12px">${escapeHtml(activeVersionCheck)}</div>
+        <div class="muted" style="font-size:11px">
+          ${tr(
+            "请先确认以上检查能看到 --pair 选项；若无输出，请使用已包含配对能力的源码或发行版本安装/更新，或展开下方「旧版令牌接入」兼容旧版 CLI。",
+            "Confirm the check above prints the --pair option. If there is no match, install or update from a release or source build that includes pairing support, or use the legacy token option below."
+          )}
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <span>${
+            selectedPairPlatform === "assistant"
+              ? tr("步骤 1：把下面引导发给目标电脑上的 AI 助手", "Step 1: Send this guide to the AI assistant on the target computer")
+              : tr("步骤 1：在目标电脑终端运行配对命令", "Step 1: Run this pairing command in the target computer's terminal")
+          }</span>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-copy-pair-cmd">${tr("复制", "Copy")}</button>
+        </div>
+        <div class="code-box" id="pair-device-cmd-box">${escapeHtml(activeText)}</div>
+      </div>
+
+      ${renderInlinePairVerifyBox({ prefix: "add-device-pair", hubUrl })}
+
+      <div class="card stack-sm" style="background:var(--bg);padding:10px 12px" data-pair-ui-guide="1">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <span style="font-weight:600;font-size:12px">${tr("步骤 3：配对完成后，在该电脑打开本机授权（使用独立配置目录）", "Step 3: After pairing, authorize tools locally using the isolated config directory")}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-pair-ui-cmd">${tr("复制命令", "Copy command")}</button>
+        </div>
+        <div class="code-box" id="pair-device-ui-cmd" style="font-size:12px">${escapeHtml(activeUiCmd)}</div>
+        <div class="muted" style="font-size:11px">
+          ${tr(
+            "配对默认写入独立目录以免影响旧配置；直接运行不带 --config 的 ah ui 只会打开默认目录，不会看到刚配对的电脑。",
+            "Pairing writes to an isolated directory so existing configs stay untouched; running plain `ah ui` without `--config` opens the default directory instead of this paired computer."
+          )}
+        </div>
+      </div>
+
+      <details class="adv-details" data-legacy-device-fallback="1">
+        <summary>${tr("使用旧版令牌接入（兼容旧版 CLI 或自动化脚本）", "Or connect with a legacy token (older CLI / automation)")}</summary>
+        <div style="margin-top:10px">
+          ${renderDeviceForm({ compact: true })}
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+function renderDeviceForm({ compact = false } = {}) {
+  return `
+    <form id="form-create-device" class="stack-md">
+      ${
+        compact
+          ? `<div class="muted" style="font-size:12px">${tr("旧版令牌接入会在控制台签发一次性展示的设备令牌，适合尚未支持 --pair 的旧版 CLI。", "Legacy token join issues a one-time device token in the console, suitable for older CLIs that do not support --pair yet.")}</div>`
+          : `<div class="card" style="background:var(--bg);padding:12px">
+              <div style="font-weight:600;margin-bottom:4px">${tr("一行命令自动连接你的电脑", "Connect your computer with one command")}</div>
+              <div class="muted" style="font-size:12px">
+                ${tr("生成的命令会自动安装所需运行环境、把电脑连回中台，并自动发现本机安装的常见 AI 工具（支持 Mac / Linux / Windows），无需开放任何公网端口。", "The generated command installs the runtime, connects your computer to the Hub, and auto-discovers installed AI CLIs (Mac / Linux / Windows)—no public ports required.")}
+              </div>
+            </div>`
+      }
 
       <label class="field">
         <span>${tr("1. 给这台电脑起个名字 *", "1. Name this computer *")}</span>

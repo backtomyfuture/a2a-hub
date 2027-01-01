@@ -70,6 +70,9 @@ export const api = {
   templates: () => apiFetch("/api/v1/templates"),
 
   createDevice: (payload) => apiFetch("/api/v1/devices", { method: "POST", body: payload }),
+  lookupPair: (code) => apiFetch(`/api/v1/pair/lookup?code=${encodeURIComponent(String(code || "").trim())}`),
+  confirmPair: (payload) => apiFetch("/api/v1/pair/confirm", { method: "POST", body: payload }),
+  rejectPair: (payload) => apiFetch("/api/v1/pair/reject", { method: "POST", body: payload }),
   updateDevice: (id, patch) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteDevice: (id) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
   rotateDeviceToken: (id) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}/rotate-token`, { method: "POST", body: {} }),

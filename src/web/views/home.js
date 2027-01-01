@@ -4,6 +4,7 @@
 
 import { getReliableWorkflowStepTotal, redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import { api } from "../api.js";
+import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import {
@@ -653,12 +654,49 @@ function renderOnboardingSection(onboarding, agentMap) {
         <p class="hm-onboarding-desc">${tr("连接一个云端助手或挂载本机电脑后，就可以发出一条无副作用的测试任务确认链路畅通。", "Connect a cloud agent or link this computer, then send a safe test task to verify everything works.")}</p>
         <div class="hm-onboarding-actions">
           <button type="button" class="btn btn-primary" id="home-onboarding-add">${uiIcon("plus", 14)} ${tr("接入第一个助手或电脑", "Connect your first agent or device")}</button>
+          <button type="button" class="btn btn-secondary" id="home-onboarding-add-device">${uiIcon("plus", 14)} ${tr("连接一台电脑", "Connect a computer")}</button>
         </div>
       </section>
     `;
   }
 
   if (onboarding.phase === "finish_connect") {
+    if (onboarding.reason === "zero_tools") {
+      const zeroDevs = Array.isArray(onboarding.zeroToolDevices) ? onboarding.zeroToolDevices : [];
+      const primaryDev = zeroDevs[0] || null;
+      const hubUrl = resolveHubUrlForOnboarding(store.state);
+      const isGrant = primaryDev ? isGrantControlledDevice(primaryDev) : false;
+      const uiCmd = primaryDev ? buildDeviceUiCommand(primaryDev, { hubUrl }) : "ah ui";
+      const devLabel = primaryDev ? `${primaryDev.name || primaryDev.id} (${primaryDev.id})` : tr("已连接的电脑", "your connected computer");
+      const desc = isGrant
+        ? isEn()
+          ? `Computer "${devLabel}" is connected, and paired devices start with zero enabled tools. Run the command below on that computer to authorize tools and directories locally, then come back to send a test task.`
+          : `电脑「${devLabel}」已连上中台，新配对电脑默认零工具。请在该电脑终端运行下方命令，在本地浏览器授权要开放的工具与目录，完成后即可发送测试任务。`
+        : isEn()
+          ? `Computer "${devLabel}" is online with no local tools configured yet. Scan/add tools in Agents & Devices or open local management on that computer with the command below.`
+          : `电脑「${devLabel}」已在线，但还没有配置可用工具。你可以前往「助手与电脑」扫描或添加工具，也可以在该电脑运行下方命令打开本机管理。`;
+      return `
+        <section class="hm-onboarding" id="home-onboarding" data-onboarding="zero-tools" data-onboarding-phase="finish_connect">
+          <div class="hm-onboarding-head">
+            <h2 class="hm-onboarding-title">${tr("下一步：在本机授权至少一个工具", "Next step: Authorize at least one tool on your computer")}</h2>
+            ${skipBtn}
+          </div>
+          <p class="hm-onboarding-desc">${escapeHtml(desc)}</p>
+          <div class="card stack-sm" style="background:var(--bg);padding:10px 12px;margin-bottom:10px" data-home-zero-tools-guide="1">
+            <div class="row-between" style="gap:8px;flex-wrap:wrap">
+              <span style="font-size:12px;font-weight:600">${tr("在目标电脑终端运行本机授权界面：", "Run local authorization UI on that computer:")}</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="home-onboarding-copy-ui-cmd" data-copy-ui-cmd="${escapeHtml(uiCmd)}">${tr("复制命令", "Copy command")}</button>
+            </div>
+            <div class="code-box" style="font-size:12px">${escapeHtml(uiCmd)}</div>
+          </div>
+          <div class="hm-onboarding-actions">
+            <button type="button" class="btn btn-primary" id="home-onboarding-connect">${tr("查看电脑与工具", "View devices & tools")} ${uiIcon("arrow-right", 13)}</button>
+            <button type="button" class="btn btn-secondary" id="home-onboarding-add-device">${tr("连接另一台电脑", "Connect another computer")}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-add">${tr("接入云端助手", "Add cloud agent")}</button>
+          </div>
+        </section>
+      `;
+    }
     const desc =
       onboarding.reason === "all_paused"
         ? tr("已添加的助手或电脑当前处于暂停状态。开启后即可接收任务。", "Your added agents or devices are currently paused. Resume them to start receiving tasks.")
@@ -796,13 +834,26 @@ function renderOnboardingSection(onboarding, agentMap) {
           <label for="home-onboarding-target">${tr("发送给", "Send to")}</label>
           <select id="home-onboarding-target" name="target" required>
             <option value="">${onboarding.eligibleAiAgents.length > 1 && !selectedTarget ? tr("请选择一位助手...", "Choose an agent...") : tr("请选择助手", "Select an agent")}</option>
-            ${onboarding.eligibleAiAgents
-              .map((ag) => {
+            ${(() => {
+              const displayCounts = new Map();
+              for (const ag of onboarding.eligibleAiAgents) {
                 const fullAg = agentMap.get(ag.id) || ag;
-                const roleTag = fullAg.role === "leader" ? tr("（总管）", " (Leader)") : "";
-                return `<option value="${escapeHtml(ag.id)}" ${ag.id === selectedTarget ? "selected" : ""}>${escapeHtml(agentDisplayName(fullAg, ag.id))}${roleTag}</option>`;
-              })
-              .join("")}
+                const label = agentDisplayName(fullAg, ag.id);
+                displayCounts.set(label, (displayCounts.get(label) || 0) + 1);
+              }
+              return onboarding.eligibleAiAgents
+                .map((ag) => {
+                  const fullAg = agentMap.get(ag.id) || ag;
+                  const baseLabel = agentDisplayName(fullAg, ag.id);
+                  const disambig =
+                    (displayCounts.get(baseLabel) || 0) > 1
+                      ? ` (${fullAg.device_id || ag.id})`
+                      : "";
+                  const roleTag = fullAg.role === "leader" ? tr("（总管）", " (Leader)") : "";
+                  return `<option value="${escapeHtml(ag.id)}" ${ag.id === selectedTarget ? "selected" : ""}>${escapeHtml(`${baseLabel}${disambig}`)}${roleTag}</option>`;
+                })
+                .join("");
+            })()}
           </select>
         </div>
         <div class="hm-onboarding-field">
@@ -1509,6 +1560,15 @@ function bindHomeEvents(container, refreshFn, vm) {
     saveHomeScrollPosition();
     requestModalReset("add-modal", ["agent"]);
     setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-add-device")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
+    requestModalReset("add-modal", ["device"]);
+    setState({ showAddModal: "device", showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-copy-ui-cmd")?.addEventListener("click", (e) => {
+    const cmd = e.currentTarget?.getAttribute?.("data-copy-ui-cmd") || "";
+    if (cmd) void copyText(cmd, tr("已复制本机授权命令", "Copied local authorization command"));
   });
   container.querySelector("#home-onboarding-connect")?.addEventListener("click", () => {
     saveHomeScrollPosition();

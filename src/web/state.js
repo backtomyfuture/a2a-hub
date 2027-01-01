@@ -96,3 +96,22 @@ export function getAgentById(id) {
 export function getDeviceById(id) {
   return (store.state?.devices || []).find((d) => d.id === id) || null;
 }
+
+// 解析机主会话里的设备短码配对能力（三态，零部署模式判断）：
+// - enabled：服务端开启短码配对
+// - disabled：服务端明确关闭短码配对，附带不可用原因
+// - legacy：旧服务端未下发 capabilities.device_pairing，保持旧版令牌接入
+export function getDevicePairingCapability(session = store.session) {
+  const caps = session?.capabilities;
+  if (!caps || typeof caps !== "object" || typeof caps.device_pairing !== "boolean") {
+    return { status: "legacy", enabled: false, reason: "" };
+  }
+  if (caps.device_pairing === true) {
+    return { status: "enabled", enabled: true, reason: "" };
+  }
+  return {
+    status: "disabled",
+    enabled: false,
+    reason: String(caps.device_pairing_reason || "").trim(),
+  };
+}

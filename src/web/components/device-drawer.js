@@ -4,10 +4,11 @@
 // 安全边界：前端仅下发 imessage / worker_enabled / worker_transcript_excerpts 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
 import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
+import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
 import { deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { getDeviceById, registerUiModule, setState, store } from "../state.js";
-import { bindBackdropClose, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
+import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 function settingsErrorText(code) {
   const map = isEn()
@@ -296,7 +297,9 @@ export function renderDeviceDrawer(root, refreshFn) {
 
   const en = isEn();
   const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
-  const remoteEnabled = cap.remote_settings_enabled === true;
+  const grantControlled = isGrantControlledDevice(dev);
+  const deviceUiCmd = buildDeviceUiCommand(dev, { hubUrl: resolveHubUrlForOnboarding(store.state) });
+  const remoteEnabled = !grantControlled && cap.remote_settings_enabled === true;
   const canSubmitRemote = Boolean(dev.online && remoteEnabled);
   const imCfg = cap.imessage_config && typeof cap.imessage_config === "object" ? cap.imessage_config : null;
   const isMac = isMacDevice(dev);
@@ -330,7 +333,13 @@ export function renderDeviceDrawer(root, refreshFn) {
               remoteEnabled ? tr("已开启远程设备设置", "Remote settings enabled") : tr("未开启远程设备设置", "Remote settings disabled")
             }
           </div>
-          <span class="pill ${remoteEnabled ? "pill-success" : ""}">${remoteEnabled ? tr("可远程配置", "Remote editable") : tr("仅本机只读", "Local read-only")}</span>
+          <span class="pill ${remoteEnabled ? "pill-success" : ""}">${
+            grantControlled
+              ? tr("本机授权管理", "Managed locally")
+              : remoteEnabled
+                ? tr("可远程配置", "Remote editable")
+                : tr("仅本机只读", "Local read-only")
+          }</span>
         </div>
 
         ${
@@ -345,7 +354,19 @@ export function renderDeviceDrawer(root, refreshFn) {
         }
 
         ${
-          !remoteEnabled
+          grantControlled
+            ? `<div class="card stack-sm" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-device-local-grants-card="1">
+                <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                  <div style="font-weight:600">${tr("本机授权模式（本地管理）", "Local-Grant Mode (Managed Locally)")}</div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-device-drawer-ui-cmd">${tr("复制授权命令", "Copy command")}</button>
+                </div>
+                <div class="muted">${tr(
+                  "该电脑通过短码配对接入，工具授权、允许目录、执行档位、离线停用与永久撤权均由该电脑本地控制，中台不会远程改写其本机配置。请在该电脑终端运行下方命令管理：",
+                  "This computer was paired via short code. Tool grants, allowed directories, execution presets, pause, and permanent revocation are managed locally on that computer; the hub cannot modify its local config remotely. Run the command below on that computer:"
+                )}</div>
+                <div class="code-box" style="font-size:12px" data-device-drawer-ui-cmd>${escapeHtml(deviceUiCmd)}</div>
+              </div>`
+            : !remoteEnabled
             ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-remote-settings-gate>
                 <div style="font-weight:600;margin-bottom:4px">${tr("远程设备设置当前未开启", "Remote device settings are disabled")}</div>
                 <div class="muted">
@@ -460,6 +481,9 @@ export function renderDeviceDrawer(root, refreshFn) {
   });
   root.querySelector("#device-drawer-close")?.addEventListener("click", () => {
     setState({ selectedDeviceId: null });
+  });
+  root.querySelector("#btn-copy-device-drawer-ui-cmd")?.addEventListener("click", () => {
+    void copyText(deviceUiCmd, tr("已复制本机授权命令", "Copied local authorization command"));
   });
 
   const waitForSettingsResult = async (requestId, statusEl) => {
