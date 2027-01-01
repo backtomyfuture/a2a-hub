@@ -241,7 +241,7 @@ node scripts/check-docs.mjs && npm test
 
 Set `AH_FILE_QUOTA_BYTES` to a positive integer in `app.env` or the startup environment to limit total attachment bytes. Unset preserves existing behavior; the per-file limit still applies. Deletion and expiry cleanup free space. Run one Hub writer per database. Recovery only removes marked, uncommitted writes once the writer is known to have stopped. If both configuration sources set limits or outbound policies, the stricter setting wins for each.
 
-`AH_OUTBOUND_POLICY` accepts `default` (existing behavior), `off` (disable service outbound requests), or `public-https` (validated public HTTPS only, without redirects). Feishu approval WebSocket connections are unavailable in restricted modes. Notifications, webhooks, and MCP Events follow the policy. Restart after changing these settings.
+`AH_OUTBOUND_POLICY` accepts `default` (existing behavior), `off` (disable service outbound requests), or `public-https` (public HTTPS on port 443 only, without redirects or URL fragments). Feishu approval WebSocket connections are unavailable in restricted modes. The policy covers Hub notifications, webhooks, MCP Events and scheduled HTTP preflight checks, including manual runs. It does not control network access by device tools or Mac-side iMessage reminders. Grant-controlled paired devices disable iMessage reminders. Restart after changing these settings.
 
 ## License
 

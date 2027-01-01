@@ -704,7 +704,7 @@ export async function startHubRuntime({
     hubUrlResolver: resolvePublicUrl,
     logger,
   });
-  const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, serverSecret, logger });
+  const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, outboundMode, serverSecret, logger });
   const healthMonitor = new HubHealthMonitor({ store, broker, wakeChannels, envResolver: resolveEnv });
   const pairService = new PairService({
     store,
