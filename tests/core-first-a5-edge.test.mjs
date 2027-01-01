@@ -294,26 +294,30 @@ test("恢复到新目录：任务、消息、附件哈希、协作流和定时�
   }
 
   const rt = await startHub(dest);
-  t.after(() => rt.stop());
-  const old = new GatewayClient(rt.url, { token: OWNER_TOKEN });
-  await assert.rejects(old.listTasks(), (e) => e.status === 401);
-  const oldDevice = new GatewayClient(rt.url, { token: src.deviceToken });
-  await assert.rejects(oldDevice.claimTask(src.tasks.queued.id), (e) => e.status === 401);
+  // Windows 删除临时目录前必须释放 SQLite 文件，即使恢复断言失败也要关闭 Hub。
+  try {
+    const old = new GatewayClient(rt.url, { token: OWNER_TOKEN });
+    await assert.rejects(old.listTasks(), (e) => e.status === 401);
+    const oldDevice = new GatewayClient(rt.url, { token: src.deviceToken });
+    await assert.rejects(oldDevice.claimTask(src.tasks.queued.id), (e) => e.status === 401);
 
-  const appEnv = fs.readFileSync(path.join(dest, "app.env"), "utf8");
-  const token = /^AH_API_TOKEN=["']?([^"'\n]+)/m.exec(appEnv)?.[1];
-  assert.ok(token, "新实例应生成自己的机主口令");
-  const owner = new GatewayClient(rt.url, { token });
+    const appEnv = fs.readFileSync(path.join(dest, "app.env"), "utf8");
+    const token = /^AH_API_TOKEN=["']?([^"'\n]+)/m.exec(appEnv)?.[1];
+    assert.ok(token, "新实例应生成自己的机主口令");
+    const owner = new GatewayClient(rt.url, { token });
 
-  const done = await owner.getTask(src.tasks.done.id);
-  assert.deepEqual(pickTask(done.task), src.tasks.done.view);
-  const messages = pickMessages(done);
-  for (const m of src.tasks.done.messages) {
-    assert.ok(messages.some((x) => JSON.stringify(x) === JSON.stringify(m)), "已完成任务消息丢失");
+    const done = await owner.getTask(src.tasks.done.id);
+    assert.deepEqual(pickTask(done.task), src.tasks.done.view);
+    const messages = pickMessages(done);
+    for (const m of src.tasks.done.messages) {
+      assert.ok(messages.some((x) => JSON.stringify(x) === JSON.stringify(m)), "已完成任务消息丢失");
+    }
+    const res = await fetch(`${rt.url}/api/v1/files/${src.fileId}`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(res.status, 200);
+    assert.equal(sha256(Buffer.from(await res.arrayBuffer())), sha256(PAYLOAD));
+  } finally {
+    await rt.stop();
   }
-  const res = await fetch(`${rt.url}/api/v1/files/${src.fileId}`, { headers: { Authorization: `Bearer ${token}` } });
-  assert.equal(res.status, 200);
-  assert.equal(sha256(Buffer.from(await res.arrayBuffer())), sha256(PAYLOAD));
 });
 
 test("恢复后接回同名电脑：在途、排队、协作流与到期定时都不自动执行", async (t) => {
