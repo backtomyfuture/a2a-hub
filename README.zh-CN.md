@@ -237,6 +237,12 @@ docker run -d --name a2a-hub -p 8787:8787 \
 node scripts/check-docs.mjs && npm test
 ```
 
+## 服务资源边界
+
+可在 `app.env` 或启动环境设置 `AH_FILE_QUOTA_BYTES` 为正整数，限制附件总字节；未设置时不改变原行为，单文件大小限制仍然生效。删除或清理过期附件后空间可复用。每个数据库只运行一个写入中台。重启仅清理有标记、未提交且确认写入方已停止的附件。启动环境与配置文件同时设置时，配额和出站策略分别取更严格的值。
+
+`AH_OUTBOUND_POLICY` 支持 `default`（默认，沿用原有行为）、`off`（关闭服务出站）和 `public-https`（仅允许安全校验后的公网 HTTPS，禁止重定向）。受限模式下飞书审批 WebSocket 长连接不可用；通知、Webhook 与 MCP Events 受策略约束。修改后需重启。
+
 ## License
 
 [MIT](LICENSE)

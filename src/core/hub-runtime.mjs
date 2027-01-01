@@ -1,3 +1,4 @@
+import { resolveOutboundPolicy, createOutboundFetch, createOutboundSender } from "./outbound-policy.mjs";
 // Hub 单进程运行时编排（v2.0）。
 // 在单进程内串联 HubStore + FileStore + LongPollBroker + TaskService + HTTP 网关 + 本机 DeviceDaemon。
 
@@ -555,6 +556,16 @@ export async function startHubRuntime({
   fs.mkdirSync(configDir, { recursive: true });
   const cfg = loadConfigJsonCached(configDir);
   const appEnv = loadAppEnvCached(configDir, env);
+  const fileEnv = readEnvFileCached(path.join(configDir, "app.env"));
+  const rank = { default: 0, "public-https": 1, off: 2 };
+  const modes = [resolveOutboundPolicy(fileEnv.AH_OUTBOUND_POLICY), resolveOutboundPolicy(env?.AH_OUTBOUND_POLICY)];
+  const outboundMode = modes.reduce((a, b) => rank[a] >= rank[b] ? a : b);
+  const outboundFetch = createOutboundFetch(outboundMode, appEnv);
+  const quotas = [fileEnv.AH_FILE_QUOTA_BYTES, env?.AH_FILE_QUOTA_BYTES].filter(v => v !== undefined && v !== null && v !== "");
+  for (const value of quotas) {
+    if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) throw new Error("AH_FILE_QUOTA_BYTES 必须是正整数");
+  }
+  const quotaBytes = quotas.length ? Math.min(...quotas.map(Number)) : null;
   const enableDeviceDaemon = withDeviceDaemon !== undefined
     ? Boolean(withDeviceDaemon)
     : !resolveNoDeviceSetting({ env: appEnv, cfg });
@@ -573,7 +584,7 @@ export async function startHubRuntime({
   const telemetry = new CapabilityTelemetry();
   telemetry.warmup(store);
   store._telemetry = telemetry;
-  const fileStore = new FileStore(store, configDir);
+  const fileStore = new FileStore(store, configDir, { quotaBytes });
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
   const controllerPresence = new ControllerPresence();
@@ -615,7 +626,7 @@ export async function startHubRuntime({
   taskService.addTransitionListener((ev, payload, ctx) =>
     runRuntime.handleTransitionAfterCommit(ev, payload, ctx)
   );
-  const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
+  const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl, fetchFn: outboundFetch });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => loadAppEnvCached(configDir, env);
   // 聊天类门铃（iMessage）与 Webhook 投递分路：Webhook 保持原样回调，互不接管。
@@ -628,6 +639,7 @@ export async function startHubRuntime({
     logger,
   });
   const mcpEvents = new McpEventService({
+    httpSender: createOutboundSender(outboundMode),
     store,
     serverSecret,
     hubUrlResolver: resolvePublicUrl,
@@ -645,6 +657,7 @@ export async function startHubRuntime({
     envResolver: resolveEnv,
   });
   const notifier = new ExternalNotifier(appEnv, {
+    fetchFn: outboundFetch,
     configDir,
     processEnv: env,
     hubUrlResolver: resolvePublicUrl,
@@ -683,6 +696,8 @@ export async function startHubRuntime({
     logger,
   });
   const feishuApproval = new FeishuApprovalChannel({
+    fetchFn: outboundFetch,
+    outboundMode,
     store,
     taskService,
     envResolver: resolveEnv,

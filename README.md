@@ -237,6 +237,12 @@ Contributions are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and 
 node scripts/check-docs.mjs && npm test
 ```
 
+## Service resource boundaries
+
+Set `AH_FILE_QUOTA_BYTES` to a positive integer in `app.env` or the startup environment to limit total attachment bytes. Unset preserves existing behavior; the per-file limit still applies. Deletion and expiry cleanup free space. Run one Hub writer per database. Recovery only removes marked, uncommitted writes once the writer is known to have stopped. If both configuration sources set limits or outbound policies, the stricter setting wins for each.
+
+`AH_OUTBOUND_POLICY` accepts `default` (existing behavior), `off` (disable service outbound requests), or `public-https` (validated public HTTPS only, without redirects). Feishu approval WebSocket connections are unavailable in restricted modes. Notifications, webhooks, and MCP Events follow the policy. Restart after changing these settings.
+
 ## License
 
 [MIT](LICENSE)

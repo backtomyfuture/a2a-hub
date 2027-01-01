@@ -3,6 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { finished } from "node:stream/promises";
 
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_FILE_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -80,14 +81,102 @@ export function extractHubFileId(att) {
   return null;
 }
 
+const reservations = new WeakMap();
+const liveWrites = new Map();
+
 export class FileStore {
-  constructor(store, configDir, { maxFileBytes = DEFAULT_MAX_FILE_BYTES, defaultTtlMs = DEFAULT_FILE_TTL_MS } = {}) {
+  constructor(store, configDir, { maxFileBytes = DEFAULT_MAX_FILE_BYTES, defaultTtlMs = DEFAULT_FILE_TTL_MS, quotaBytes = null } = {}) {
     this.store = store;
+    if (quotaBytes !== null && (!Number.isSafeInteger(Number(quotaBytes)) || Number(quotaBytes) <= 0 || !/^\d+$/.test(String(quotaBytes)))) throw new Error("AH_FILE_QUOTA_BYTES 必须是正整数");
+    this.quotaBytes = quotaBytes === null ? null : Number(quotaBytes);
+    if (!reservations.has(store)) reservations.set(store, { entries: new Map(), aborted: new Set(), streams: new Set(), limit: null, used: 0 });
+    const quotaState = reservations.get(store);
+    if (this.quotaBytes !== null) quotaState.limit = quotaState.limit === null ? this.quotaBytes : Math.min(quotaState.limit, this.quotaBytes);
+    this._quotaState = quotaState;
+    this._reservations = quotaState.entries;
     this.configDir = configDir;
     this.blobsDir = path.join(configDir, "files", "blobs");
     this.maxFileBytes = Number(process.env.AH_FILE_MAX_BYTES || maxFileBytes) || DEFAULT_MAX_FILE_BYTES;
     this.defaultTtlMs = Number(process.env.AH_FILE_TTL_MS || defaultTtlMs) || DEFAULT_FILE_TTL_MS;
     fs.mkdirSync(this.blobsDir, { recursive: true });
+    if (!fs.lstatSync(path.join(configDir, "files")).isDirectory() || !fs.lstatSync(this.blobsDir).isDirectory()) throw new Error("非法附件存储目录");
+    this.markersDir = path.join(configDir, "files", "pending-writes");
+    fs.mkdirSync(this.markersDir, { recursive: true });
+    if (!fs.lstatSync(this.markersDir).isDirectory()) throw new Error("非法附件暂存目录");
+    this._recoverWrites();
+  }
+
+  _marker(id) { return path.join(this.markersDir, `${process.pid}-${id}`); }
+
+  _beginWrite(id) {
+    const marker = this._marker(id);
+    fs.writeFileSync(marker, "a2a-hub-file-write-v1", { flag: "wx", mode: 0o600 });
+    liveWrites.set(marker, this.store);
+    return marker;
+  }
+
+  _endWrite(id) {
+    const marker = this._marker(id);
+    liveWrites.delete(marker);
+    this._quotaState.aborted.delete(id);
+    this._quotaState.streams.delete(id);
+    try { fs.unlinkSync(marker); } catch {}
+  }
+
+  _recoverWrites() {
+    for (const entry of fs.readdirSync(this.markersDir, { withFileTypes: true })) {
+      const match = /^(\d+)-([a-f0-9]{32})$/.exec(entry.name);
+      if (!match || !entry.isFile()) continue;
+      const marker = path.join(this.markersDir, entry.name);
+      try { if (fs.readFileSync(marker, "utf8") !== "a2a-hub-file-write-v1") continue; } catch { continue; }
+      const owner = liveWrites.get(marker);
+      if (owner && owner.db?.isOpen !== false) continue;
+      const pid = Number(match[1]);
+      if (pid !== process.pid) {
+        try { process.kill(pid, 0); continue; } catch (err) { if (err.code !== "ESRCH") continue; }
+      } else if (!owner) continue;
+      const id = match[2];
+      const dir = path.dirname(this._blobPath(id));
+      try {
+        if (!fs.lstatSync(dir).isDirectory()) continue;
+        if (!this._stmt("SELECT 1 FROM files WHERE id = ?").get(id)) {
+          for (const file of [this._blobPath(id), `${this._blobPath(id)}.tmp`]) {
+            try { if (fs.lstatSync(file).isFile()) fs.unlinkSync(file); } catch (err) { if (err.code !== "ENOENT") throw err; }
+          }
+        }
+        fs.unlinkSync(marker);
+        liveWrites.delete(marker);
+      } catch (err) { if (err.code === "ENOENT") { try { fs.unlinkSync(marker); } catch {} } }
+    }
+  }
+
+  _reserve(id, size) {
+    const limit = this._quotaState.limit;
+    if (limit === null) return;
+    const rejected = () => {
+      const err = new Error(`附件总大小超出配额 (${limit} bytes)`);
+      err.statusCode = 413;
+      err.code = "file_quota_exceeded";
+      return err;
+    };
+    if (this._quotaState.aborted.has(id)) throw rejected();
+    if (!this._reservations.has(id)) this._quotaState.used = Number(this._stmt("SELECT COALESCE(SUM(size), 0) AS total FROM files").get().total);
+    const used = this._quotaState.used;
+    let reserved = 0;
+    for (const [key, value] of this._reservations) if (key !== id) reserved += value;
+    if (used + reserved + size > limit && this._reservations.has(id)) {
+      const entries = [...this._reservations];
+      const index = entries.findIndex(([key]) => key === id);
+      for (const [key, value] of entries.slice(index + 1).reverse()) {
+        if (!this._quotaState.streams.has(key)) continue;
+        this._reservations.delete(key);
+        this._quotaState.aborted.add(key);
+        reserved -= value;
+        if (used + reserved + size <= limit) break;
+      }
+    }
+    if (used + reserved + size > limit) throw rejected();
+    this._reservations.set(id, size);
   }
 
   _stmt(sql) {
@@ -134,6 +223,7 @@ export class FileStore {
       throw err;
     }
     const id = crypto.randomBytes(16).toString("hex");
+    this._reserve(id, buf.byteLength);
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
     const now = Date.now();
     const effectiveTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : this.defaultTtlMs;
@@ -141,9 +231,10 @@ export class FileStore {
     const safeName = path.basename(String(name || "file.bin")).slice(0, 200) || "file.bin";
     const safeMime = String(mime || "application/octet-stream").slice(0, 120);
     const dest = this._blobPath(id);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+    const tmp = `${dest}.tmp`;
     try {
+      this._beginWrite(id);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(tmp, buf, { mode: 0o600 });
       fs.renameSync(tmp, dest);
       try {
@@ -151,6 +242,8 @@ export class FileStore {
       } catch {}
     } catch (err) {
       try { fs.unlinkSync(tmp); } catch {}
+      this._reservations.delete(id);
+      this._endWrite(id);
       throw err;
     }
     return {
@@ -207,7 +300,7 @@ export class FileStore {
     }
     try {
       if (typeof this.store.createFileRecord === "function") {
-        return this.store.createFileRecord({
+        const result = this.store.createFileRecord({
           id: staged.id,
           name: staged.name,
           mime: staged.mime,
@@ -219,8 +312,10 @@ export class FileStore {
           createdAt: staged.createdAt,
           expiresAt: staged.expiresAt,
         });
+        this._finishWrite(staged.id);
+        return result;
       }
-      return this._insertFileFallback({
+      const result = this._insertFileFallback({
         id: staged.id,
         name: staged.name,
         mime: staged.mime,
@@ -232,17 +327,28 @@ export class FileStore {
         createdAt: staged.createdAt,
         expiresAt: staged.expiresAt,
       });
+      this._finishWrite(staged.id);
+      return result;
     } catch (err) {
       this.discardStagedBlob(staged);
       throw err;
     }
   }
 
+  _finishWrite(id) {
+    this._reservations.delete(id);
+    if (this._quotaState.limit !== null) this._quotaState.used = Number(this._stmt("SELECT COALESCE(SUM(size), 0) AS total FROM files").get().total);
+    if (typeof this.store.afterCommit === "function") this.store.afterCommit(() => this._endWrite(id));
+    else this._endWrite(id);
+  }
+
   discardStagedBlob(staged) {
     if (!staged?.dest) return;
+    this._reservations.delete(staged.id);
     try {
       fs.unlinkSync(staged.dest);
     } catch {}
+    this._endWrite(staged.id);
   }
 
   put({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs } = {}) {
@@ -251,7 +357,11 @@ export class FileStore {
   }
 
   // 流式上传：先增量计算 SHA-256 并落盘临时文件，仅在最终重命名完成后申请一次极短 SQLite 元数据写入锁。
-  async putFromStream(
+  async putFromStream(readableStream, options = {}) {
+    return this._putFromStream(readableStream, options);
+  }
+
+  async _putFromStream(
     readableStream,
     { name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs, maxBytes } = {}
   ) {
@@ -260,29 +370,42 @@ export class FileStore {
       err.statusCode = 400;
       throw err;
     }
-    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : this.maxFileBytes;
+    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.min(Number(maxBytes), this.maxFileBytes) : this.maxFileBytes;
     const id = crypto.randomBytes(16).toString("hex");
     const safeName = path.basename(String(name || "file.bin")).slice(0, 200) || "file.bin";
     const safeMime = String(mime || "application/octet-stream").slice(0, 120);
     const dest = this._blobPath(id);
-    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+    this._beginWrite(id);
+    this._quotaState.streams.add(id);
+    try { await fs.promises.mkdir(path.dirname(dest), { recursive: true }); } catch (err) { this._endWrite(id); throw err; }
+    const tmp = `${dest}.tmp`;
 
     const hash = crypto.createHash("sha256");
     const ws = fs.createWriteStream(tmp, { mode: 0o600 });
+    // 清理期间异步 open/write 仍可能报错，等待 close 后再删临时文件。
+    const writeDone = finished(ws);
+    writeDone.catch(() => {});
     let size = 0;
 
     const cleanupTmp = async () => {
-      try {
-        ws.destroy();
-      } catch {}
+      if (!ws.closed) {
+        await new Promise((resolve) => {
+          ws.once("close", resolve);
+          ws.destroy();
+        });
+      }
       try {
         await fs.promises.unlink(tmp);
       } catch {}
     };
 
     try {
-      for await (const rawChunk of readableStream) {
+      const iterator = readableStream[Symbol.asyncIterator]();
+      const writeFailure = writeDone.then(() => new Promise(() => {}));
+      for (;;) {
+        const next = await Promise.race([iterator.next(), writeFailure]);
+        if (next.done) break;
+        const rawChunk = next.value;
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         size += chunk.byteLength;
         if (size > limit) {
@@ -291,9 +414,10 @@ export class FileStore {
           err.code = "payload_too_large";
           throw err;
         }
+        this._reserve(id, size);
         hash.update(chunk);
         if (!ws.write(chunk)) {
-          await new Promise((resolve, reject) => {
+          await Promise.race([writeDone, new Promise((resolve, reject) => {
             const onDrain = () => {
               ws.off("error", onErr);
               resolve();
@@ -304,22 +428,31 @@ export class FileStore {
             };
             ws.once("drain", onDrain);
             ws.once("error", onErr);
-          });
+          })]);
         }
       }
-      await new Promise((resolve, reject) => {
-        ws.once("error", reject);
-        ws.end(resolve);
-      });
+      ws.end();
+      await writeDone;
+      this._reserve(id, size);
       await fs.promises.rename(tmp, dest);
+      this._reserve(id, size);
       try {
         await fs.promises.chmod(dest, 0o600);
       } catch {}
     } catch (err) {
       await cleanupTmp();
+      try { await fs.promises.unlink(dest); } catch {}
+      this._reservations.delete(id);
+      this._endWrite(id);
       throw err;
     }
 
+    try { this._reserve(id, size); } catch (err) {
+      try { await fs.promises.unlink(dest); } catch {}
+      this._reservations.delete(id);
+      this._endWrite(id);
+      throw err;
+    }
     const sha256 = hash.digest("hex");
     const now = Date.now();
     const effectiveTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : this.defaultTtlMs;
@@ -327,7 +460,7 @@ export class FileStore {
 
     try {
       if (typeof this.store.createFileRecord === "function") {
-        return this.store.createFileRecord({
+        const result = this.store.createFileRecord({
           id,
           name: safeName,
           mime: safeMime,
@@ -339,8 +472,10 @@ export class FileStore {
           createdAt: now,
           expiresAt,
         });
+        this._finishWrite(id);
+        return result;
       }
-      return this._insertFileFallback({
+      const result = this._insertFileFallback({
         id,
         name: safeName,
         mime: safeMime,
@@ -352,10 +487,14 @@ export class FileStore {
         createdAt: now,
         expiresAt,
       });
+      this._finishWrite(id);
+      return result;
     } catch (err) {
+      this._reservations.delete(id);
       try {
         await fs.promises.unlink(dest);
       } catch {}
+      this._endWrite(id);
       throw err;
     }
   }

@@ -1,6 +1,6 @@
 # #75 实施计划｜先完善个人中台，再托管多个实例
 
-2027-01-01 · 设计提案，未实施 · [需求 #75](https://github.com/backtomyfuture/a2a-hub/issues/75) · [参考实现 #287](https://github.com/backtomyfuture/a2a-hub/pull/287)
+2027-01-01 · A 阶段已拆分送审，B、C 待实施 · [需求 #75](https://github.com/backtomyfuture/a2a-hub/issues/75) · [参考实现 #287](https://github.com/backtomyfuture/a2a-hub/pull/287)
 
 ## 1. 交付目标与范围
 
@@ -50,7 +50,7 @@
 
 ## 3. 分批实施清单
 
-下列编号为计划序号。每行一个可独立审查的 PR，括号内为前置项。验收均为待执行。每次只改所在行的职责，附中英文提示、测试和必要迁移说明。
+下列编号为计划序号。每行一个可独立审查的 PR，括号内为前置项。下表列出验收标准，实机放行需另行验证。每次只改所在行的职责，附中英文提示、测试和必要迁移说明。
 
 ### A. 先在自部署环境交付
 
@@ -63,6 +63,20 @@
 | A4 统一接入体验（A1–A3） | public-auth.mjs 输出统一 capabilities.device_pairing 及不可用原因，state.js、add-modal.js、views/agents.js、home.js 共用。设备能力沿用 sync 上报。合并 hosted-pair.js 与模板命令生成，按支持版本提示安装 | 真实登录响应驱动弹窗，不手填 session。验证开启、关闭、旧服务端、空授权、第二台电脑、同名 CLI、断线恢复。安装命令必须指向已支持配对的版本。未开放时保留说明 | 隐藏新向导，保留旧接入和设备管理。新设备仍受本机策略约束 |
 | A5 数据迁移（A0） | 从 cloud/export.mjs、tar-gz.mjs、RESTORE.md 抽取单户快照、清单、校验和恢复。沿用 HubStore 和 FileStore。先实现停写后一致导出，导入仅落到空临时目录，校验后切换 | 自部署→全新自部署。核对任务、消息、附件哈希、工作流和定时。凭据、会话、审批链接和平台身份不随迁。恢复默认暂停调度，在途任务需核对，避免重跑 | 原库保持可用，失败丢弃临时目录。切回前先停新实例，核对已发生写入 |
 | A6 服务资源边界（A0） | 拆取 hosted-quota.mjs、hosted-policy.mjs，沿用 store/files.mjs、safe-https.mjs、notifier.mjs、webhooks.mjs 和 MCP Events。仅增加实际需要的限额和出站策略参数。额度分配留在平台 | 未配置时自部署行为一致。并发上传、分阶段写入、取消与清理账实相符。通知、事件、Webhook 都走指定策略，拒绝时返回可解释原因 | 自部署撤新配置。托管策略缺失时停止接流量，不得退到无限制 |
+
+**A 阶段实现记录**（按依赖顺序叠放，逐层审查）
+
+| 批次 | 代码与回归入口 | 保留的差异 |
+|---|---|---|
+| [A0 #300](https://github.com/backtomyfuture/a2a-hub/pull/300) | tests/core-first-a0*.test.mjs | 使用回环 Hub 与替身进程，不代表两台物理机实测 |
+| [A1 #301](https://github.com/backtomyfuture/a2a-hub/pull/301) | src/core/pair.mjs、src/cli/pair.mjs | 仅提供个人中台配对，旧 token 仍可用 |
+| [A2 #303](https://github.com/backtomyfuture/a2a-hub/pull/303) | src/core/device-grants.mjs | 最终授权保存在电脑上 |
+| [A3 #304](https://github.com/backtomyfuture/a2a-hub/pull/304) | src/client/device-daemon.mjs | A0 取消待办已转成强制断言，真实 CLI 仍需实机验证 |
+| [A4 #305](https://github.com/backtomyfuture/a2a-hub/pull/305) | src/web/device-pair.js、device-pair-path.js | 以登录响应驱动入口，尚未发布安装包 |
+| [A5 #306](https://github.com/backtomyfuture/a2a-hub/pull/306) | src/core/export.mjs、[迁移手册](data-migration.md) | 停写迁移，恢复后重新接入 |
+| A6 | src/store/files.mjs、src/core/outbound-policy.mjs | 以单写者为边界，受限出站模式关闭飞书审批长连接 |
+
+各批测试位于 tests/core-first-a*.test.mjs。平台账户、租户路由和跨实例配额分配仍由后续阶段负责。
 
 **A 放行条件**：在无 cloud/ 依赖的根包上完成安装、两机协作、远程审批、单机撤权与迁移。A1–A3 期间新入口仅用于测试，A4 后才宣传可用。原有 token 接入保留至有明确迁移证据。
 
