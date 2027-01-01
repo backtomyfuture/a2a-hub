@@ -233,6 +233,21 @@ function isLegacyCompletedHistoryTask(task) {
   return evaluateReceiptQualityVM(task) !== "empty";
 }
 
+function isTrackedTestCompleted(task, { threads, totalTasksKnown, hasEffectiveCompletion }) {
+  if (isLegacyCompletedHistoryTask(task)) return true;
+  if (task?.state !== "completed" || task.receipt_quality === "empty" || !hasEffectiveCompletion) return false;
+  // 摘要列表不含结构化 data；仅在服务端统计能精确归因到本测试时信任有效交付标志。
+  if (totalTasksKnown === 1) return true;
+  const thread = threads.find((item) => item?.context_id && item.context_id === task.context_id);
+  return Boolean(
+    thread &&
+    Number(thread.states?.completed) === 1 &&
+    thread.empty_receipt_count !== undefined &&
+    thread.empty_receipt_count !== null &&
+    Number(thread.empty_receipt_count) === 0
+  );
+}
+
 // 仅凭真实运行/打卡记录判定自动化老用户，不把仅新建但从未运行过的空排期当成已使用。
 function hasScheduleRunHistory(schedules) {
   if (!Array.isArray(schedules) || schedules.length === 0) return false;
@@ -485,6 +500,7 @@ function buildOnboardingModel({
     : null;
 
   const activeFirstTask = trackedTestTask && isActiveState(trackedTestTask.state) ? trackedTestTask : null;
+  const testCompleted = isTrackedTestCompleted(trackedTestTask, { threads, totalTasksKnown, hasEffectiveCompletion });
   if (hasExistingUsage) {
     // 测试刚成功后，在原引导区提供自然语言建议（只复制或预填，不自动派单或创建自动化）；
     // 复用既有 ah_onboarding_skipped，不新增持久化设置或常驻首页卡片。
@@ -496,7 +512,7 @@ function buildOnboardingModel({
       completedThreadCount === 1;
     const showPostTestSuggestions =
       !activeFirstTask &&
-      trackedTestTask && isLegacyCompletedHistoryTask(trackedTestTask) &&
+      testCompleted &&
       hasEffectiveCompletion &&
       !hasWorkflowHistory &&
       !hasScheduleUsage &&
@@ -563,7 +579,7 @@ function buildOnboardingModel({
   // 首单失败/取消提示只认本次测试任务 ID（onboardingTestTaskId），绝不把无关普通任务失败混入首单提示。
   const hadEmptyLastAttempt =
     !activeFirstTask &&
-    Boolean(trackedTestTask && trackedTestTask.state === "completed" && !isLegacyCompletedHistoryTask(trackedTestTask));
+    Boolean(trackedTestTask && trackedTestTask.state === "completed" && !testCompleted);
   const lastAttemptOutcome = hadEmptyLastAttempt
     ? "empty"
     : trackedTestTask && (trackedTestTask.state === "failed" || trackedTestTask.state === "rejected")
