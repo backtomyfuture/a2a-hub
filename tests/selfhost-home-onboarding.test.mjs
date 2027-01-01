@@ -323,3 +323,67 @@ test("自托管首单超时只允许取消明确追踪的测试任务", async ()
     setState({ session: previous.session });
   }
 });
+
+test("自托管首单响应体丢失时保留幂等键，重试不重复创建任务", async () => {
+  const previous = {
+    fetch: globalThis.fetch,
+    sessionStorage: globalThis.sessionStorage,
+    localStorage: globalThis.localStorage,
+    document: globalThis.document,
+    session: store.session,
+  };
+  const storage = makeMemoryStorage();
+  globalThis.sessionStorage = storage;
+  globalThis.localStorage = makeMemoryStorage();
+  globalThis.document = makeToastDoc().doc;
+  try {
+    await withHub(async ({ rt, call }) => {
+      const created = await call(TOKEN, "POST", "/api/v1/agents", {
+        platform: "muse", id: "muse", name: "Muse", role: "leader",
+      });
+      assert.equal(created.status, 201);
+      rt.store.touchAgentSeen("muse", Date.now());
+      const state = (await call(TOKEN, "GET", "/api/v1/state")).body;
+      setState({ session: { authenticated: true, auth_required: true }, pollConnected: true, state });
+      const keys = [];
+      let loseBody = true;
+      const realFetch = previous.fetch;
+      globalThis.fetch = async (url, options = {}) => {
+        if (String(url) === "/api/v1/tasks") keys.push(JSON.parse(options.body).idempotency_key);
+        const response = await realFetch(new URL(url, rt.url), {
+          ...options, headers: { ...options.headers, Authorization: `Bearer ${TOKEN}` },
+        });
+        if (String(url) === "/api/v1/tasks" && loseBody) {
+          loseBody = false;
+          return { ok: true, status: response.status, json: async () => { throw new Error("response lost"); } };
+        }
+        return response;
+      };
+      clearHomeTransientState();
+      const form = makeControl();
+      const box = makeMockContainer({
+        "#home-onboarding-form": form,
+        "#home-onboarding-target": makeControl({}, { value: "muse" }),
+        "#home-onboarding-prompt": makeControl({}, { value: "测试" }),
+        "#home-onboarding-send": makeControl(),
+      });
+      renderHomeView(box, async () => {});
+      await form.fire("submit");
+      assert.equal(storage.getItem("ah_onboarding_test_task_id"), null);
+      assert.equal(rt.store.listTasks({ limit: 20 }).length, 1, "服务端已经落库");
+      await form.fire("submit");
+      assert.equal(keys.length, 2);
+      assert.ok(keys[0]);
+      assert.equal(keys[0], keys[1], "响应体丢失不得换幂等键");
+      assert.equal(rt.store.listTasks({ limit: 20 }).length, 1);
+      assert.equal(storage.getItem("ah_onboarding_test_task_id"), rt.store.listTasks({ limit: 20 })[0].id);
+    });
+  } finally {
+    clearHomeTransientState();
+    globalThis.fetch = previous.fetch;
+    globalThis.sessionStorage = previous.sessionStorage;
+    globalThis.localStorage = previous.localStorage;
+    globalThis.document = previous.document;
+    setState({ session: previous.session });
+  }
+});

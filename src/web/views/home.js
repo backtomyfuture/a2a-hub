@@ -1758,6 +1758,9 @@ function bindHomeEvents(container, refreshFn, vm) {
       });
       const dispatchedTask = res?.tasks?.[0] || res?.task || null;
       const dispatchedId = String(dispatchedTask?.id || "").trim();
+      if (!dispatchedId) {
+        throw new Error(tr("无法确认测试任务是否已发出，请重试；不会重复派单", "Unable to confirm whether the test was sent. Retry safely without creating a duplicate."));
+      }
       dispatched = true;
       writeOnboardingTestTaskId(dispatchedId);
       homeOnboardingDraft.prompt = "";
