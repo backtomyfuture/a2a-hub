@@ -18,8 +18,21 @@ import {
   loadWorkersJson,
   planWorkerTemplateUpgrade,
   saveConfigJson,
+  saveWorkersJson,
   writeLockedAppEnvVars,
 } from "../../core/config.mjs";
+import {
+  buildControlledDiscoveredWorkers,
+  DEVICE_CANCELLATION_NOTICE,
+  disableDeviceLocal,
+  enableDeviceLocal,
+  getDeviceGrants,
+  grantDeviceWorker,
+  isPairedGrantDevice,
+  normalizeGrantHubUrl,
+  revokeDeviceLocal,
+  revokeDeviceWorkerGrant,
+} from "../../core/device-grants.mjs";
 import {
   resolveTranscriptExcerptsEnabled,
   resolveTranscriptExcerptsSource,
@@ -189,8 +202,11 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
   }
   const imessageEnabled = resolveImessageWakeEnabled(effectiveEnv, false);
   const imessageTargets = parseImessageWakeTargets(effectiveEnv.AH_IMESSAGE_WAKE_TARGETS || "");
+  const paired = isPairedGrantDevice(configDir, { cfg });
+  const grantsView = paired ? getDeviceGrants(configDir) : null;
   return {
     mode,
+    paired,
     config_dir: configDir,
     hub_url: stripUrlCredentials(cfg.hubUrl || ""),
     listen: String(cfg.listen || ""),
@@ -201,10 +217,24 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
     daemon_lock: daemonLock,
     service: redactDeep(service),
     platform,
+    ...(grantsView
+      ? {
+          grant_status: {
+            disabled: Boolean(grantsView.disabled),
+            disabled_reason: grantsView.disabled_reason || "",
+            revoked: Boolean(grantsView.revoked),
+            revoked_by: grantsView.revoked_by || "",
+            revoked_reason: grantsView.revoked_reason || "",
+            corrupted: Boolean(grantsView.corrupted),
+            granted_worker_count: Object.keys(grantsView.grants || {}).length,
+            granted_workspace_count: Object.keys(grantsView.workspaces || {}).length,
+          },
+        }
+      : {}),
     imessage: {
-      supported: platform === "darwin",
-      enabled: imessageEnabled,
-      targets: imessageTargets,
+      supported: !paired && platform === "darwin",
+      enabled: paired ? false : imessageEnabled,
+      targets: paired ? [] : imessageTargets,
     },
   };
 }
@@ -212,6 +242,8 @@ function buildConnectionSummary({ configDir, env, platform, homeDir }) {
 function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.platform }) {
   const raw = loadWorkersJson(configDir);
   const workersList = Array.isArray(raw) ? raw : [];
+  const paired = isPairedGrantDevice(configDir);
+  const grantsView = paired ? getDeviceGrants(configDir) : null;
   const items = workersList
     .filter((w) => w && typeof w === "object" && w.key)
     .map((w) => {
@@ -235,6 +267,13 @@ function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.p
         model: String(w.default_model || w.model || ""),
         enabled: w.enabled !== false,
       };
+      if (paired) {
+        const grant = grantsView?.grants?.[key] || null;
+        item.grant_authorized = Boolean(grant && grant.enabled !== false);
+        item.granted_workspaces = Array.isArray(grant?.workspace_names) ? [...grant.workspace_names] : [];
+        item.grant_command_blocked_reason = String(w.grant_command_blocked_reason || "");
+        return item;
+      }
       if (kind !== "script") {
         const upPlan = planWorkerTemplateUpgrade(w, { env, platform });
         if (upPlan && upPlan.reason !== "not_upgradable_builtin") {
@@ -259,7 +298,7 @@ function listLocalWorkersPayload({ configDir, env, homeDir, platform = process.p
     type: "agent",
     default_command: String(def?.command || def?.key || ""),
   }));
-  return { workers: items, presets };
+  return { workers: items, presets, ...(paired ? { paired: true } : {}) };
 }
 
 function listT3AuthItems({ configDir, env, homeDir }) {
@@ -340,9 +379,11 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   if (method === "GET" && subPath === "/session") {
     const cfg = loadConfigJson(configDir) || {};
     const mode = opts.mode || (cfg.mode === "hub" ? "hub" : "device");
+    const paired = isPairedGrantDevice(configDir, { cfg });
     return sendJson(res, 200, {
       ok: true,
       mode,
+      paired,
       csrf_token: getCsrfToken(),
       platform,
       config_dir: configDir,
@@ -365,12 +406,38 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
     }
     const cfg = { ...(loadConfigJson(configDir) || {}) };
+    const paired = isPairedGrantDevice(configDir, { cfg });
     const envUpdates = {};
 
     const rawHubUrl = body.hub_url !== undefined ? body.hub_url : body.hubUrl;
     if (rawHubUrl !== undefined) {
       const s = String(rawHubUrl || "").trim();
-      if (!s) {
+      if (paired) {
+        if (s) {
+          let parsed;
+          try {
+            parsed = parseJoinHubUrl(s);
+          } catch (err) {
+            return sendError(res, 400, redactLocalNodeText(err?.message || "Hub 地址格式非法"), "invalid_hub_url");
+          }
+          if (parsed.token) {
+            return sendError(
+              res,
+              403,
+              "配对受控模式禁止在 Hub 地址中写入长期凭据，请使用 ah join --pair 重新配对",
+              "paired_url_token_forbidden"
+            );
+          }
+          if (cfg.hubUrl && normalizeGrantHubUrl(parsed.baseUrl) !== normalizeGrantHubUrl(cfg.hubUrl)) {
+            return sendError(
+              res,
+              403,
+              "配对受控模式切换中台必须通过短码配对协议（ah join --pair）建立独立配置",
+              "paired_hub_change_requires_repair"
+            );
+          }
+        }
+      } else if (!s) {
         cfg.hubUrl = "";
       } else {
         try {
@@ -386,6 +453,14 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
     }
 
     if (body.token !== undefined && body.token !== null && String(body.token).trim() !== "") {
+      if (paired) {
+        return sendError(
+          res,
+          403,
+          "配对受控模式禁止手动写入长期凭据，请通过 ah join --pair 重新配对",
+          "paired_manual_token_forbidden"
+        );
+      }
       envUpdates.AH_API_TOKEN = String(body.token).trim();
     }
 
@@ -522,6 +597,19 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       platform,
       locale: reqLocale,
     });
+    if (isPairedGrantDevice(configDir) && report && Array.isArray(report.checks)) {
+      const enReq = isEnLocale(reqLocale);
+      const gv = getDeviceGrants(configDir);
+      const workerCount = Object.keys(gv.grants || {}).length;
+      const wsCount = Object.keys(gv.workspaces || {}).length;
+      report.checks.push({
+        level: gv.corrupted ? "ERROR" : gv.revoked || gv.disabled ? "WARN" : "OK",
+        category: "device_grants",
+        message: enReq
+          ? `Paired local-grant mode: ${gv.revoked ? "revoked" : gv.disabled ? "disabled offline" : "active"} · authorized tools=${workerCount}, isolated dirs=${wsCount}, remote settings & transcripts=locked off`
+          : `配对本机授权模式：${gv.revoked ? "已永久撤权" : gv.disabled ? "已离线暂停" : "运行就绪"} · 已授权工具=${workerCount}，隔离目录=${wsCount}，远程设置与过程摘录=已锁定关闭`,
+      });
+    }
     return sendJson(res, 200, {
       ok: true,
       report: redactDeep(report),
@@ -548,6 +636,37 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   // 8. POST /workers/scan
   if (method === "POST" && subPath === "/workers/scan") {
     const discovered = await discoverLocalWorkersFn({ platform });
+    if (isPairedGrantDevice(configDir)) {
+      // 配对受控模式：扫描仅写入安全受限且默认禁用的发现清单，绝不自动启用工具。
+      const scannedWorkers = buildControlledDiscoveredWorkers(discovered);
+      const existingWorkers = loadWorkersJson(configDir);
+      const existingByKey = new Map(existingWorkers.filter((w) => w && w.key).map((w) => [w.key, w]));
+      const added = [];
+      const nextWorkers = [];
+      for (const sw of scannedWorkers) {
+        const prev = existingByKey.get(sw.key);
+        if (!prev) added.push(sw.key);
+        nextWorkers.push({
+          ...sw,
+          enabled: false,
+          workspace_root: "",
+          save_transcript_excerpts: false,
+          grant_managed: true,
+        });
+      }
+      saveWorkersJson(configDir, nextWorkers);
+      return sendJson(res, 200, {
+        ok: true,
+        paired: true,
+        added,
+        updated: [],
+        repaired: [],
+        discovered_count: scannedWorkers.length,
+        restart_required: false,
+        grants: getDeviceGrants(configDir),
+        ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+      });
+    }
     const { merged } = applyScannedWorkers(configDir, discovered);
     return sendJson(res, 200, {
       ok: true,
@@ -563,6 +682,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   // 8b. PATCH /workers/:key/transcript-excerpts（严格只修改单个布尔开关，不重建条目、不经由网络回传 command）
   const transcriptToggleMatch = /^\/workers\/([^/]+)\/transcript-excerpts$/.exec(subPath);
   if (transcriptToggleMatch && method === "PATCH") {
+    if (isPairedGrantDevice(configDir)) {
+      return sendError(res, 403, "配对受控模式禁止开启或修改过程摘录开关", "paired_transcript_forbidden");
+    }
     let workerKey = "";
     try {
       workerKey = decodeURIComponent(transcriptToggleMatch[1]).trim();
@@ -620,6 +742,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
   // 8c. POST /workers/:key/upgrade（按单个助手预览或执行安全模板升级；写前重读并校验指纹，保留所有个性化设置）
   const upgradeMatch = /^\/workers\/([^/]+)\/upgrade$/.exec(subPath);
   if (upgradeMatch && method === "POST") {
+    if (isPairedGrantDevice(configDir)) {
+      return sendError(res, 403, "配对受控模式固定使用受限命令模板，不支持普通全权限模板升级", "paired_template_upgrade_forbidden");
+    }
     let workerKey = "";
     try {
       workerKey = decodeURIComponent(upgradeMatch[1]).trim();
@@ -685,6 +810,17 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
       }
       const kind = String(body.kind || body.type || "agent").trim().toLowerCase();
+      if (isPairedGrantDevice(configDir)) {
+        if (kind === "script") {
+          return sendError(res, 403, "配对受控模式当前不开放脚本 Worker", "paired_script_forbidden");
+        }
+        return sendError(
+          res,
+          403,
+          "配对受控模式禁止自定义覆盖 Worker 执行命令，请通过本机授权接口授权工具与隔离目录",
+          "paired_custom_command_forbidden"
+        );
+      }
       if (kind !== "agent" && kind !== "script") {
         return sendError(res, 400, "kind 仅支持 agent 或 script", "invalid_worker_kind");
       }
@@ -861,6 +997,11 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       }
       const referencedScripts = findReferencedScriptsUnderConfigDir(existing, configDir, { homeDir, platform }) || [];
       removeWorkerEntry(configDir, workerKey);
+      if (isPairedGrantDevice(configDir)) {
+        try {
+          revokeDeviceWorkerGrant(configDir, workerKey);
+        } catch {}
+      }
       return sendJson(res, 200, {
         ok: true,
         removed: workerKey,
@@ -983,6 +1124,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
   // 13. PUT /imessage
   if (method === "PUT" && subPath === "/imessage") {
+    if (isPairedGrantDevice(configDir)) {
+      return sendError(res, 403, "配对受控模式不开放 iMessage 唤醒通道", "paired_imessage_forbidden");
+    }
     if (platform !== "darwin") {
       return sendError(res, 400, "iMessage 本机提醒仅支持 macOS（darwin）设备", "unsupported_platform");
     }
@@ -1022,6 +1166,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
   // 14. POST /imessage/test
   if (method === "POST" && subPath === "/imessage/test") {
+    if (isPairedGrantDevice(configDir)) {
+      return sendError(res, 403, "配对受控模式不开放 iMessage 唤醒通道", "paired_imessage_forbidden");
+    }
     if (platform !== "darwin") {
       return sendError(res, 400, "iMessage 本机提醒仅支持 macOS（darwin）设备", "unsupported_platform");
     }
@@ -1062,6 +1209,163 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
           }
         : {}),
     });
+  }
+
+  // 15. 配对受控设备本机授权、离线暂停与永久撤权接口（仅本机回环 + CSRF 守卫开放）
+  if (subPath === "/grants" || subPath.startsWith("/grants/")) {
+    if (!isPairedGrantDevice(configDir)) {
+      return sendError(res, 400, "当前节点不是配对本机授权模式", "not_paired_grant_device");
+    }
+
+    if (method === "GET" && subPath === "/grants") {
+      return sendJson(res, 200, {
+        ok: true,
+        paired: true,
+        grants: getDeviceGrants(configDir),
+      });
+    }
+
+    const grantWorkerMatch = /^\/grants\/workers\/([^/]+)$/.exec(subPath);
+    if ((method === "POST" && subPath === "/grants/worker") || (grantWorkerMatch && method === "PUT")) {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+      }
+      const badCtrl = controlKeysIn(body);
+      if (badCtrl.length > 0) {
+        return sendError(res, 400, `禁止传入执行控制字段: ${badCtrl.join(", ")}`, "exec_control_key_forbidden");
+      }
+      let workerKey = "";
+      if (grantWorkerMatch) {
+        try {
+          workerKey = decodeURIComponent(grantWorkerMatch[1]).trim();
+        } catch {
+          return sendError(res, 400, "Worker key 编码非法", "invalid_worker_key");
+        }
+      } else {
+        workerKey = String(body.workerKey ?? body.worker_key ?? "").trim();
+      }
+      const workspaceName = String(body.workspaceName ?? body.workspace_name ?? body.workspace ?? "").trim();
+      const rawPath = String(body.path ?? "").trim();
+      let view;
+      try {
+        view = grantDeviceWorker(
+          configDir,
+          { workerKey, workspaceName, path: rawPath },
+          { homeDir, platform }
+        );
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "本机授权失败"),
+          err?.code || "grant_worker_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        grants: view,
+        ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+      });
+    }
+
+    if (grantWorkerMatch && method === "DELETE") {
+      let workerKey = "";
+      try {
+        workerKey = decodeURIComponent(grantWorkerMatch[1]).trim();
+      } catch {
+        return sendError(res, 400, "Worker key 编码非法", "invalid_worker_key");
+      }
+      const workspaceName = String(url.searchParams.get("workspace") || "").trim();
+      let view;
+      try {
+        view = revokeDeviceWorkerGrant(configDir, workerKey, { workspaceName });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "撤销工具授权失败"),
+          err?.code || "revoke_grant_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        worker_key: workerKey,
+        ...(workspaceName ? { workspace: workspaceName } : {}),
+        grants: view,
+        ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+      });
+    }
+
+    if (method === "POST" && subPath === "/grants/disable") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      let view;
+      try {
+        view = disableDeviceLocal(configDir, {
+          reason: String(body?.reason || "disabled_by_user"),
+        });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "离线暂停失败"),
+          err?.code || "disable_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        grants: view,
+        connection: buildConnectionSummary({ configDir, env: processEnv, platform, homeDir }),
+        cancellation_notice: DEVICE_CANCELLATION_NOTICE,
+      });
+    }
+
+    if (method === "POST" && subPath === "/grants/enable") {
+      let view;
+      try {
+        view = enableDeviceLocal(configDir);
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "恢复启用失败"),
+          err?.code || "enable_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        grants: view,
+        connection: buildConnectionSummary({ configDir, env: processEnv, platform, homeDir }),
+      });
+    }
+
+    if (method === "POST" && subPath === "/grants/revoke") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      let out;
+      try {
+        out = revokeDeviceLocal(configDir, {
+          reason: String(body?.reason || "revoked_locally"),
+          wipeCredentials: body?.wipe_credentials !== false,
+          clearSessions: body?.clear_sessions !== false,
+        });
+      } catch (err) {
+        return sendError(
+          res,
+          Number(err?.statusCode) || 400,
+          redactLocalNodeText(err?.message || "永久撤权失败"),
+          err?.code || "revoke_failed"
+        );
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        credentials_wiped: out.credentials_wiped,
+        sessions_cleared: out.sessions_cleared,
+        grants: getDeviceGrants(configDir),
+        connection: buildConnectionSummary({ configDir, env: processEnv, platform, homeDir }),
+        ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir, platform }),
+        cancellation_notice: out.cancellation_notice,
+      });
+    }
   }
 
   return sendError(res, 404, `未知本机节点接口: ${method} ${subPath}`, "not_found");
