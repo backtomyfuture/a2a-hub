@@ -418,8 +418,14 @@ test("PR 7 首次使用引导：区分未接入/未连通/多总管不预选/总
     devices: [],
     tasks: [{ id: "t1", context_id: "ctx_1", state: "working", to_agent_id: "solo" }],
     threads: [], schedules: [], state_completeness: freshComp,
-  });
+  }, { onboardingTestTaskId: "t1" });
   assert.equal(vmWaiting.onboarding.phase, "waiting_result");
+  const vmUntracked = buildHomeViewModel({
+    agents: [{ id: "solo", kind: "cloud", enabled: true, online: true }],
+    devices: [], tasks: [{ id: "t1", context_id: "ctx_1", state: "working", to_agent_id: "solo" }],
+    threads: [], schedules: [], state_completeness: freshComp,
+  });
+  assert.equal(vmUntracked.onboarding.phase, "send_test", "普通任务不能冒充首单测试");
 
   // 10. 已有历史或主动跳过 -> 结束引导
   const vmExisting = buildHomeViewModel({
