@@ -583,6 +583,8 @@ test("A4 正向 3：真实配对 DeviceDaemon 能力上报、安全路径清洗�
   const expectedUiCmd = buildDeviceUiCommand(dev1, { hubUrl: ctx.rt.url });
   assert.ok(expectedUiCmd.includes("ah ui --config ") && expectedUiCmd.includes("home-box"));
 
+  const expectedUiCmdHtml = expectedUiCmd.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+
   // 验证首页零工具授权引导（中英文）
   clearHomeTransientState();
   const vmZero = buildHomeViewModel(snapZero, { pollConnected: true, hasSyncedOnce: true });
@@ -592,14 +594,29 @@ test("A4 正向 3：真实配对 DeviceDaemon 能力上报、安全路径清洗�
   const homeEl = makeFakeElement();
   renderHomeView(homeEl, async () => {});
   assert.ok(homeEl.innerHTML.includes('data-home-zero-tools-guide="1"'));
-  assert.ok(homeEl.innerHTML.includes(expectedUiCmd), "首页零工具引导应展示带正确配置目录的 ah ui 命令");
+  assert.ok(homeEl.innerHTML.includes(expectedUiCmdHtml), "首页零工具引导应展示带正确配置目录的 ah ui 命令");
   assert.ok(homeEl.innerHTML.includes('id="home-onboarding-add-device"'));
 
   setLocale("en", { persist: false, notify: false });
   const homeEnEl = makeFakeElement();
   renderHomeView(homeEnEl, async () => {});
   assertNoHan(homeEnEl.innerHTML.replace(/家里的 Mac/g, "Home Mac"), "Home zero-tools EN");
-  assert.ok(homeEnEl.innerHTML.includes(expectedUiCmd));
+  assert.ok(homeEnEl.innerHTML.includes(expectedUiCmdHtml));
+
+  // 在所有测试平台验证 Windows PowerShell 命令的 HTML 转义与复制属性。
+  const windowsDir = "%USERPROFILE%\\.a2a-hub-paired\\hub--device-home-box";
+  const windowsSnap = {
+    ...snapZero,
+    devices: snapZero.devices.map((d) => d.id === "home-box"
+      ? { ...d, platform: "win32", capabilities: { ...d.capabilities, paired_config_dir: windowsDir } }
+      : d),
+  };
+  setState({ state: windowsSnap });
+  const windowsHome = makeFakeElement();
+  renderHomeView(windowsHome, async () => {});
+  assert.ok(windowsHome.innerHTML.includes('ah ui --config &quot;$env:USERPROFILE\\.a2a-hub-paired\\hub--device-home-box&quot;'));
+  assert.ok(windowsHome.innerHTML.includes('data-copy-ui-cmd="ah ui --config &quot;$env:USERPROFILE\\.a2a-hub-paired\\hub--device-home-box&quot;"'));
+  setState({ state: snapZero });
 
   // 验证「助手与电脑」零工具授权引导、本机授权标记与「连接另一台电脑」入口（中英文）
   setLocale("zh-CN", { persist: false, notify: false });
@@ -607,7 +624,7 @@ test("A4 正向 3：真实配对 DeviceDaemon 能力上报、安全路径清洗�
   renderAgentsView(agentsEl, async () => {});
   assert.ok(agentsEl.innerHTML.includes('data-device-grant-pill'));
   assert.ok(agentsEl.innerHTML.includes('data-device-grant-guide="1"'));
-  assert.ok(agentsEl.innerHTML.includes(expectedUiCmd));
+  assert.ok(agentsEl.innerHTML.includes(expectedUiCmdHtml));
   assert.ok(agentsEl.innerHTML.includes('id="btn-agents-add-device"'));
   assert.equal(agentsEl.innerHTML.includes('data-dev-scan-workers="home-box"'), false, "本机授权设备不应显示误导性的远端扫描按钮");
 
@@ -622,7 +639,7 @@ test("A4 正向 3：真实配对 DeviceDaemon 能力上报、安全路径清洗�
   const drawerEl = makeFakeElement();
   renderDeviceDrawer(drawerEl, async () => {});
   assert.ok(drawerEl.innerHTML.includes('data-device-local-grants-card="1"'));
-  assert.ok(drawerEl.innerHTML.includes(expectedUiCmd));
+  assert.ok(drawerEl.innerHTML.includes(expectedUiCmdHtml));
   assert.equal(drawerEl.innerHTML.includes("AH_REMOTE_DEVICE_SETTINGS=1"), false);
 
   setLocale("en", { persist: false, notify: false });

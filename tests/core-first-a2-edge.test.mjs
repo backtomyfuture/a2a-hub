@@ -209,7 +209,7 @@ test("双设备同名工具：授权互不串用，撤权一台不影响另一�
   const before = b.calls.length;
   await ctx.runOk(daemonB2, b, { context_id: contextId });
   assert.equal(b.calls.length, before + 1);
-  assert.match(b.calls.at(-1).command, /--resume\s+'?sess_box-b/);
+  assert.match(b.calls.at(-1).command, /--resume\s+(?:'sess_box-b'|"sess_box-b"|sess_box-b)(?=\s|$)/);
 });
 
 test("重启保持：授权与暂停状态跨设备进程和 Hub 重启持久化", async (t) => {
