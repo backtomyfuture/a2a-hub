@@ -24,6 +24,7 @@ import {
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
 import { normalizeImessageWakeTargetsInput, patchNodeAppEnv } from "../core/node-config.mjs";
+import { initDeviceGrants } from "../core/device-grants.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -271,6 +272,12 @@ export async function runDeviceJoin({
     // 新配对电脑始终以零工具落盘，不自动扫描或自动启用本机 CLI（A2 显式本机授权后再启用）。
     const workers = [];
     saveWorkersJson(configDir, workers);
+    initDeviceGrants(configDir, {
+      hubUrl: parsed.baseUrl,
+      deviceId: resolvedDeviceId,
+      reset: true,
+      clearSessions: true,
+    });
 
     const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
     if (en) {

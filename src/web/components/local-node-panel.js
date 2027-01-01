@@ -37,6 +37,7 @@ export function mountLocalNodePanel(container, {
   let state = {
     session: null,
     connection: null,
+    grants: null,
     workers: [],
     presets: [],
     t3Items: [],
@@ -48,6 +49,10 @@ export function mountLocalNodePanel(container, {
     t3Fallback: null,
     upgradePreview: null,
   };
+
+  function isPairedMode() {
+    return Boolean(state.session?.paired || state.connection?.paired || state.grants?.paired);
+  }
 
   async function reqJson(subPath, { method = "GET", body = null } = {}) {
     const headers = {
@@ -101,15 +106,21 @@ export function mountLocalNodePanel(container, {
       const ses = await reqJson("/session");
       state.session = ses;
       if (ses.csrf_token) csrfToken = ses.csrf_token;
-      const [connRes, workersRes, t3Res] = await Promise.all([
+      const [connRes, workersRes, thirdRes] = await Promise.all([
         reqJson("/connection"),
         reqJson("/workers"),
-        reqJson("/t3-auth"),
+        ses.paired ? reqJson("/grants") : reqJson("/t3-auth"),
       ]);
       state.connection = connRes.connection || null;
       state.workers = workersRes.workers || [];
       state.presets = workersRes.presets || [];
-      state.t3Items = t3Res.items || [];
+      if (ses.paired) {
+        state.grants = thirdRes.grants || null;
+        state.t3Items = [];
+      } else {
+        state.grants = null;
+        state.t3Items = thirdRes.items || [];
+      }
     } catch (err) {
       if (err.status === 403 && err.payload?.error) {
         effectiveReadOnly = true;
@@ -136,6 +147,46 @@ export function mountLocalNodePanel(container, {
     const svcText = svc.installed
       ? (svc.kind ? `${esc(svc.kind)}${svcDetail ? ` (${esc(svcDetail)})` : ""}` : esc(svcDetail || tr("已安装", "Installed")))
       : tr("未安装", "Not installed");
+
+    if (isPairedMode()) {
+      const gv = state.grants || {};
+      const statusText = gv.corrupted
+        ? tr("授权配置损坏（已阻断）", "Grants corrupted (blocked)")
+        : gv.revoked
+          ? tr("已永久撤权（需重新配对）", "Revoked (re-pair required)")
+          : gv.disabled
+            ? tr("已离线暂停", "Paused offline")
+            : tr("本机受控就绪", "Local-grant mode active");
+      const workerCount = Object.keys(gv.grants || {}).length;
+      const wsCount = Object.keys(gv.workspaces || {}).length;
+      const cancelNote = en
+        ? (gv.cancellation_notice?.en || "Disabling or revoking immediately blocks new tasks and signals active local subprocesses to stop; completed external side effects cannot be automatically rolled back.")
+        : (gv.cancellation_notice?.zh || "停用或撤权会立即阻止新任务并向运行中的本机子进程发送中止信号；已完成的外部副作用无法自动回滚。");
+      return `
+        <div class="ln-card" data-paired-grants-card="1">
+          <h4>${tr("配对设备本机控制与撤权", "Paired Device Local Control & Revocation")}</h4>
+          <div class="ln-meta-grid">
+            <div><span class="ln-label">${tr("受控状态", "Grant Status")}</span><strong>${statusText}</strong></div>
+            <div><span class="ln-label">${tr("绑定中台", "Bound Hub")}</span><strong>${esc(c.hub_url || gv.hub_url || "-")}</strong></div>
+            <div><span class="ln-label">${tr("设备 ID", "Device ID")}</span><strong>${esc(c.device_id || gv.device_id || "-")}</strong></div>
+            <div><span class="ln-label">${tr("已授权工具 / 目录", "Authorized Tools / Dirs")}</span><strong>${workerCount} / ${wsCount}</strong></div>
+            <div><span class="ln-label">${tr("凭据状态", "Credentials")}</span><strong>${c.has_token ? tr("已配对（0600 app.env）", "Paired (0600 app.env)") : tr("已清除 / 未配对", "Wiped / Unpaired")}</strong></div>
+            <div><span class="ln-label">${tr("Daemon 锁", "Daemon Lock")}</span><strong>${lockText}</strong></div>
+          </div>
+          <p class="ln-muted">${tr(
+            "该设备通过短码配对接入，遵循独立配置与零工具起步原则；不支持在此填写长期 Token 或切换中台，如需重连请重新运行 <code>ah join --pair</code>。",
+            "This device uses paired isolated configuration with zero tools by default. Manual long-lived tokens and direct Hub switching are disabled; run <code>ah join --pair</code> to reconnect."
+          )}</p>
+          <p class="ln-muted">${esc(cancelNote)}</p>
+          <div class="ln-actions">
+            ${!gv.revoked && !gv.disabled ? `<button type="button" id="ln-grant-disable" class="btn" ${dis}>${tr("离线暂停", "Pause Offline")}</button>` : ""}
+            ${!gv.revoked && gv.disabled ? `<button type="button" id="ln-grant-enable" class="btn primary" ${dis}>${tr("恢复启用", "Resume Local Device")}</button>` : ""}
+            <button type="button" id="ln-grant-revoke" class="btn danger" ${dis}>${tr("永久撤权并清除凭据与会话", "Revoke Permanently (Wipe Credentials & Sessions)")}</button>
+          </div>
+        </div>
+      `;
+    }
+
     return `
       <div class="ln-card">
         <h4>${tr("节点连接与重连", "Node Connection & Reconnect")}</h4>
@@ -230,6 +281,90 @@ export function mountLocalNodePanel(container, {
 
   function renderWorkersTab() {
     const dis = effectiveReadOnly ? "disabled" : "";
+    if (isPairedMode()) {
+      const gv = state.grants || {};
+      const grantsMap = gv.grants || {};
+      const grantDisabled = Boolean(effectiveReadOnly || gv.revoked || gv.corrupted) ? "disabled" : "";
+      const grantedKeys = Object.keys(grantsMap).sort();
+      return `
+        <div class="ln-card" data-paired-grants-workers="1">
+          <div class="ln-head-row">
+            <h4>${tr("本机工具与隔离目录授权", "Local Tool & Isolated Directory Grants")}</h4>
+            <button type="button" id="ln-scan-workers" class="btn" ${grantDisabled}>${tr("扫描本机 CLI（默认禁用）", "Scan Local CLIs (Disabled by Default)")}</button>
+          </div>
+          <p class="ln-muted">${tr(
+            "只有本机显式授权的工具与隔离目录才会上报给中台并允许执行；目录被删除、改为符号链接或真实路径变动时，执行端会在启动前直接拒绝。",
+            "Only locally granted tools and isolated directories are advertised and executable. Execution is refused before launch if a directory is deleted, replaced with a symlink, or its real path changes."
+          )}</p>
+          ${grantedKeys.length ? `
+            <div class="ln-worker-list">
+              ${grantedKeys.map((wk) => {
+                const entry = grantsMap[wk] || {};
+                const wsEntries = Object.values(entry.workspaces || {});
+                return `
+                  <div class="ln-worker-item" style="flex-direction:column;align-items:stretch" data-grant-worker="${esc(wk)}">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+                      <div>
+                        <strong>${esc(wk)}</strong>
+                        <span class="ln-badge">${tr("已授权", "Authorized")}</span>
+                      </div>
+                      <button type="button" class="btn danger ln-revoke-grant-worker" data-key="${esc(wk)}" ${dis}>${tr("撤销全部目录", "Revoke All")}</button>
+                    </div>
+                    <div class="ln-worker-list" style="margin-top:6px">
+                      ${wsEntries.map((ws) => `
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0">
+                          <div>
+                            <strong>${esc(ws.name)}</strong>
+                            <div class="ln-code">${esc(ws.path)}</div>
+                          </div>
+                          <button type="button" class="btn ln-revoke-grant-ws" data-key="${esc(wk)}" data-ws="${esc(ws.name)}" ${dis}>${tr("移除目录", "Remove Dir")}</button>
+                        </div>
+                      `).join("")}
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          ` : `<p class="ln-muted">${tr("当前尚未授权任何工具与目录（零工具起步）。", "No tools or directories authorized yet (zero-tool default).")}</p>`}
+        </div>
+        ${state.workers.length ? `
+          <div class="ln-card">
+            <h4>${tr("已发现本机工具（受限模板，默认禁用）", "Discovered Local Tools (Restricted Templates, Disabled by Default)")}</h4>
+            <div class="ln-worker-list">
+              ${state.workers.map((w) => `
+                <div class="ln-worker-item" style="flex-direction:column;align-items:stretch">
+                  <div>
+                    <strong>${esc(w.key)}</strong>
+                    ${w.grant_authorized ? `<span class="ln-badge">${tr("已授权", "Authorized")}</span>` : `<span class="ln-badge">${tr("未授权", "Not authorized")}</span>`}
+                    ${w.grant_command_blocked_reason ? `<span class="ln-badge">${esc(w.grant_command_blocked_reason)}</span>` : ""}
+                    <div class="ln-code">${esc(w.command || tr("（未开放受限命令）", "(no restricted command)"))}</div>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+        <div class="ln-card">
+          <h4>${tr("新增本机工具与目录授权", "Grant Tool Access to an Isolated Directory")}</h4>
+          <form id="ln-grant-form" class="ln-form">
+            <div class="ln-row">
+              <label>${tr("工具 Key", "Tool Key")}
+                <input name="worker_key" type="text" required placeholder="${tr("例如 codex 或 claude", "e.g. codex or claude")}" ${grantDisabled}>
+              </label>
+              <label>${tr("工作区别名", "Workspace Name")}
+                <input name="workspace_name" type="text" required placeholder="${tr("例如 my-repo", "e.g. my-repo")}" ${grantDisabled}>
+              </label>
+            </div>
+            <label>${tr("隔离目录绝对路径（禁止符号链接、根目录、主目录与敏感目录）", "Isolated Directory Path (no symlinks, root, home, or sensitive dirs)")}
+              <input name="path" type="text" required placeholder="${tr("例如 ~/Projects/my-repo 或 /path/to/repo", "e.g. ~/Projects/my-repo or /path/to/repo")}" ${grantDisabled}>
+            </label>
+            <div class="ln-actions">
+              <button type="submit" class="btn primary" ${grantDisabled}>${tr("授权该工具与目录", "Grant Tool & Directory")}</button>
+            </div>
+          </form>
+        </div>
+      `;
+    }
     const preview = state.upgradePreview;
     return `
       <div class="ln-card">
@@ -460,8 +595,8 @@ export function mountLocalNodePanel(container, {
         <div class="ln-tabs">
           <button type="button" class="ln-tab ${tab === "connection" ? "active" : ""}" data-tab="connection">${tr("① 连接与重连", "① Connection")}</button>
           <button type="button" class="ln-tab ${tab === "doctor" ? "active" : ""}" data-tab="doctor">${tr("② 离线体检与日志", "② Doctor & Logs")}</button>
-          <button type="button" class="ln-tab ${tab === "workers" ? "active" : ""}" data-tab="workers">${tr("③ 本机 Workers", "③ Local Workers")}</button>
-          <button type="button" class="ln-tab ${tab === "auth" ? "active" : ""}" data-tab="auth">${tr("④ T3 / Mac 授权", "④ T3 / Mac Auth")}</button>
+          <button type="button" class="ln-tab ${tab === "workers" ? "active" : ""}" data-tab="workers">${isPairedMode() ? tr("③ 本机授权与工具", "③ Local Grants") : tr("③ 本机 Workers", "③ Local Workers")}</button>
+          ${isPairedMode() ? "" : `<button type="button" class="ln-tab ${tab === "auth" ? "active" : ""}" data-tab="auth">${tr("④ T3 / Mac 授权", "④ T3 / Mac Auth")}</button>`}
         </div>
         <div class="ln-body">
           ${tab === "connection" ? renderConnectionTab() : ""}
@@ -567,6 +702,7 @@ export function mountLocalNodePanel(container, {
         try {
           const res = await reqJson("/workers/scan", { method: "POST", body: {} });
           state.workers = res.workers || [];
+          if (res.grants) state.grants = res.grants;
           setFlash("ok", isEn()
             ? `Scan complete: ${(res.added || []).length} added, ${(res.updated || []).length} updated, ${(res.repaired || []).length} repaired`
             : `扫描完成：新增 ${(res.added || []).length} 个，更新 ${(res.updated || []).length} 个，修复 ${(res.repaired || []).length} 个`);
@@ -576,6 +712,122 @@ export function mountLocalNodePanel(container, {
         }
       });
     }
+
+    const grantDisableBtn = container.querySelector("#ln-grant-disable");
+    if (grantDisableBtn) {
+      grantDisableBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/grants/disable", { method: "POST", body: { reason: "disabled_by_user" } });
+          state.grants = res.grants || state.grants;
+          state.connection = res.connection || state.connection;
+          setFlash("ok", tr("已在本机离线暂停，可随时恢复启用。", "Paused locally offline. You can resume anytime."));
+          if (typeof onChanged === "function") onChanged("grants");
+        } catch (err) {
+          setFlash("err", err.message || tr("离线暂停失败", "Failed to pause offline"));
+        }
+      });
+    }
+
+    const grantEnableBtn = container.querySelector("#ln-grant-enable");
+    if (grantEnableBtn) {
+      grantEnableBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/grants/enable", { method: "POST", body: {} });
+          state.grants = res.grants || state.grants;
+          state.connection = res.connection || state.connection;
+          setFlash("ok", tr("已恢复本机受控连接。", "Local device connection resumed."));
+          if (typeof onChanged === "function") onChanged("grants");
+        } catch (err) {
+          setFlash("err", err.message || tr("恢复启用失败", "Failed to resume"));
+        }
+      });
+    }
+
+    const grantRevokeBtn = container.querySelector("#ln-grant-revoke");
+    if (grantRevokeBtn) {
+      grantRevokeBtn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        try {
+          const res = await reqJson("/grants/revoke", { method: "POST", body: { reason: "revoked_locally" } });
+          state.grants = res.grants || state.grants;
+          state.connection = res.connection || state.connection;
+          state.workers = res.workers || state.workers;
+          setFlash("ok", tr("已永久撤权并清除本机凭据与会话；如需重连请重新配对并重新授权。", "Revoked permanently and wiped credentials & sessions. Re-pair and re-authorize to reconnect."));
+          if (typeof onChanged === "function") onChanged("grants");
+        } catch (err) {
+          setFlash("err", err.message || tr("永久撤权失败", "Failed to revoke"));
+        }
+      });
+    }
+
+    const grantForm = container.querySelector("#ln-grant-form");
+    if (grantForm) {
+      grantForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (effectiveReadOnly) return;
+        const fd = new FormData(grantForm);
+        const workerKey = String(fd.get("worker_key") || "").trim();
+        const workspaceName = String(fd.get("workspace_name") || "").trim();
+        const rawPath = String(fd.get("path") || "").trim();
+        try {
+          const res = await reqJson("/grants/worker", {
+            method: "POST",
+            body: {
+              workerKey,
+              workspaceName,
+              path: rawPath,
+            },
+          });
+          state.grants = res.grants || state.grants;
+          state.workers = res.workers || state.workers;
+          setFlash("ok", isEn()
+            ? `Granted "${workerKey}" access to isolated directory "${workspaceName}"`
+            : `已本机授权「${workerKey}」访问隔离目录「${workspaceName}」`);
+          if (typeof onChanged === "function") onChanged("grants");
+        } catch (err) {
+          setFlash("err", err.message || tr("本机授权失败", "Failed to grant tool"));
+        }
+      });
+    }
+
+    container.querySelectorAll(".ln-revoke-grant-worker").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const key = btn.dataset.key;
+        try {
+          const res = await reqJson(`/grants/workers/${encodeURIComponent(key)}`, { method: "DELETE" });
+          state.grants = res.grants || state.grants;
+          state.workers = res.workers || state.workers;
+          setFlash("ok", isEn() ? `Revoked grants for "${key}"` : `已撤销「${key}」的全部目录授权`);
+          if (typeof onChanged === "function") onChanged("grants");
+        } catch (err) {
+          setFlash("err", err.message || tr("撤销授权失败", "Failed to revoke grant"));
+        }
+      });
+    });
+
+    container.querySelectorAll(".ln-revoke-grant-ws").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (effectiveReadOnly) return;
+        const key = btn.dataset.key;
+        const ws = btn.dataset.ws;
+        try {
+          const res = await reqJson(`/grants/workers/${encodeURIComponent(key)}?workspace=${encodeURIComponent(ws)}`, {
+            method: "DELETE",
+          });
+          state.grants = res.grants || state.grants;
+          state.workers = res.workers || state.workers;
+          setFlash("ok", isEn()
+            ? `Removed directory "${ws}" from "${key}"`
+            : `已移除「${key}」对目录「${ws}」的授权`);
+          if (typeof onChanged === "function") onChanged("grants");
+        } catch (err) {
+          setFlash("err", err.message || tr("移除目录授权失败", "Failed to remove directory grant"));
+        }
+      });
+    });
 
     const workerForm = container.querySelector("#ln-worker-form");
     if (workerForm) {
