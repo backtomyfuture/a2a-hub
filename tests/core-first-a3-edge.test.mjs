@@ -412,7 +412,7 @@ for (const [label, change] of [
     // 变更后允许冷启动或明确拒绝（只读无法约束该 CLI），但绝不能续接旧会话。
     if (!change) {
       assert.equal(ctx.calls.length, 2);
-      assert.match(ctx.calls[1].command, /--resume\s+'?sess_a3/);
+      assert.match(ctx.calls[1].command, /--resume\s+(?:'sess_a3'|"sess_a3"|sess_a3)(?=\s|$)/);
       assert.equal((await ctx.task(second.id)).state, "completed");
     } else {
       assert.ok(ctx.calls.length <= 2);

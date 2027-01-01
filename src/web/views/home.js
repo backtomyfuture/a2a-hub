@@ -4,7 +4,7 @@
 
 import { getReliableWorkflowStepTotal, redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import { api } from "../api.js";
-import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
+import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair-path.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import {
