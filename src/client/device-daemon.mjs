@@ -21,6 +21,7 @@ import {
   resolveBuiltinCliBinary,
   resolveWorkerCliSpec,
   getCliConfigPathsForWorker,
+  invalidateConfigCache,
   isGatedBuiltinCliWorker,
   isStandardBuiltinWorkerTemplate,
   loadConfigJson,
@@ -1176,7 +1177,12 @@ export class DeviceDaemon {
     // 外部注入自定义 client 且未显式给出 hubUrl/baseUrl 时留空，避免“已连接”日志误拼本机默认地址
     this.hubUrl = String(hubUrl || cfg.hubUrl || client?.baseUrl || (client ? "" : "http://127.0.0.1:8787")).replace(/\/+$/, "");
     this.token = resolveClientToken(configDir, { explicitToken: token, prefer: "device" });
+    this._hasCustomClient = Boolean(client);
     this.client = client || new GatewayClient(this.hubUrl, { token: this.token });
+    this._credReloadPromise = null;
+    this._credFilesSig = (!this.embedded && this.configDir && !this._hasCustomClient)
+      ? this._statCredentialFiles()
+      : "";
     // 未显式传参时优先以本机 config.json 为唯一权威，缺失则回落默认 4
     this.maxConcurrent = Math.max(Number(maxConcurrent ?? cfg.maxConcurrent ?? 4) || 4, 1);
     this.runner = runner;
@@ -7756,7 +7762,71 @@ export class DeviceDaemon {
     }
   }
 
+  _statCredentialFiles() {
+    if (!this.configDir) return "";
+    const parts = [];
+    for (const fileName of ["app.env", "config.json"]) {
+      const filePath = path.join(this.configDir, fileName);
+      try {
+        const st = this.fsImpl.statSync(filePath);
+        parts.push(`${fileName}:1:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`);
+      } catch {
+        parts.push(`${fileName}:0`);
+      }
+    }
+    return parts.join("|");
+  }
+
+  async _reloadCredentialsIfChanged({ force = false } = {}) {
+    if (this.embedded || !this.configDir || this._hasCustomClient) return false;
+    const sig = this._statCredentialFiles();
+    if (!force && sig === this._credFilesSig) return false;
+    if (this._credReloadPromise) return await this._credReloadPromise;
+    this._credReloadPromise = (async () => {
+      try {
+        const latestSig = this._statCredentialFiles();
+        if (!force && latestSig === this._credFilesSig) return false;
+        this._credFilesSig = latestSig;
+        invalidateConfigCache(this.configDir);
+        const diskEnv = readEnvFileCached(path.join(this.configDir, "app.env"));
+        const cfg = loadConfigJson(this.configDir);
+        const nextToken =
+          String(diskEnv?.AH_API_TOKEN || "").trim() ||
+          resolveClientToken(this.configDir, { env: this.env, prefer: "device" });
+        const nextHubUrl = cfg?.hubUrl ? String(cfg.hubUrl).trim().replace(/\/+$/, "") : this.hubUrl;
+        const nextDeviceId = cfg?.deviceId ? sanitizeSlug(cfg.deviceId, this.deviceId) : this.deviceId;
+
+        const tokenChanged = Boolean(nextToken && nextToken !== this.token);
+        const hubChanged = Boolean(nextHubUrl && nextHubUrl !== this.hubUrl);
+        const deviceChanged = Boolean(nextDeviceId && nextDeviceId !== this.deviceId);
+        if (!tokenChanged && !hubChanged && !deviceChanged) return false;
+
+        if (tokenChanged) this.token = nextToken;
+        if (hubChanged) this.hubUrl = nextHubUrl;
+        if (deviceChanged) this.deviceId = nextDeviceId;
+        this.client = new GatewayClient(this.hubUrl, { token: this.token });
+        this._lastSyncedPayloadJson = "";
+        if (hubChanged || deviceChanged) this._seq = 0;
+
+        const changed = [
+          tokenChanged ? "token" : "",
+          hubChanged ? "hubUrl" : "",
+          deviceChanged ? "deviceId" : "",
+        ].filter(Boolean).join(",");
+        (this.logger.info || this.logger.log)?.(
+          `[device-daemon] 检测到本地凭据变更 (${changed})，正在使用新配置重新同步`
+        );
+        await this.syncNow({ onlyIfChanged: false });
+        return true;
+      } finally {
+        this._credReloadPromise = null;
+      }
+    })();
+    return await this._credReloadPromise;
+  }
+
   async runOnce() {
+    await this._reloadCredentialsIfChanged();
     if (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged()) {
       this._markConfigSyncDirty({ force: true });
     }
@@ -7841,6 +7911,18 @@ export class DeviceDaemon {
         break;
       } catch (err) {
         if (!this._running || this._pollAbort.signal.aborted) break;
+        const status = Number(err?.status);
+        if ((status === 401 || status === 403) && !this._pollAbort.signal.aborted) {
+          try {
+            const reloaded = await this._reloadCredentialsIfChanged();
+            if (reloaded) {
+              initialSynced = true;
+              break;
+            }
+          } catch (reloadErr) {
+            this.logger.warn?.(`[device-daemon] 重载凭据后同步失败: ${reloadErr?.message || reloadErr}`);
+          }
+        }
         syncErrCount += 1;
         const waitMs = this._backoffWithJitterMs(syncErrCount);
         this.logger.warn?.(`[device-daemon] 同步失败，${waitMs}ms 后重试: ${err?.message || err}`);
@@ -7905,6 +7987,7 @@ export class DeviceDaemon {
             if (this._activeTasks.size < this.maxConcurrent) {
               continue;
             }
+            await this._reloadCredentialsIfChanged();
             const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();
             const startedAt = Date.now();
             const controlRes = await this.client.pollDevice(this.deviceId, {
@@ -7923,6 +8006,10 @@ export class DeviceDaemon {
             }
             const elapsedMs = Date.now() - startedAt;
             const applied = await this._applyControlSignals(controlRes);
+            if (await this._reloadCredentialsIfChanged()) {
+              idleControlStreak = 0;
+              continue;
+            }
             // 通用防空转保险：无论新旧 Hub、设备暂停或遇到无法消费的信令，只要极短时间内返回且未产生任何进展就走退避等待
             if (
               !applied.progressed &&
@@ -8026,6 +8113,20 @@ export class DeviceDaemon {
         }
       } catch (err) {
         if (!this._running || this._pollAbort.signal.aborted) break;
+        const status = Number(err?.status);
+        if ((status === 401 || status === 403) && !this._pollAbort.signal.aborted) {
+          try {
+            const reloaded = await this._reloadCredentialsIfChanged();
+            if (reloaded) {
+              pollErrCount = 0;
+              hadPollDisconnect = false;
+              skipStreak = 0;
+              continue;
+            }
+          } catch (reloadErr) {
+            this.logger.warn?.(`[device-daemon] 重载凭据后同步失败: ${reloadErr?.message || reloadErr}`);
+          }
+        }
         hadPollDisconnect = true;
         pollErrCount += 1;
         skipStreak = 0;

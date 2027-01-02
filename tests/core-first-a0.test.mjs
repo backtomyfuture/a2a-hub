@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Issue #75 A0 基线回归测试（仅测试，零业务代码修改）：
 // 在完全隔离的临时目录中启动真实 Hub + 两个真实设备客户端（旧版 token 接入）+ 跨平台可执行替身 Worker：
 // 1. 两台电脑同名 Worker 区分（Agent ID、在线态、工作区隔离与防错派）

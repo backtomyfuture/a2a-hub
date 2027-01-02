@@ -22,6 +22,7 @@ const ALLOWED_META_KEYS = new Set(["schema_version", "seq"]);
 const FORBIDDEN_META_PREFIXES = [
   "mcp_sub:",
   "pair:session:",
+  "join:code:",
   "pending_advance:",
   "pending_hook:",
   "hook_dedup:",
@@ -66,7 +67,7 @@ const SENSITIVE_QUERY_PARAM_RE =
 const SECRET_PLACEHOLDER_ONLY_RE =
   /^(?:Bearer\s+|Basic\s+|Token\s+|ApiKey\s+)?\{\s*secret:params\.[A-Za-z0-9_.-]+\s*\}$/i;
 const LITERAL_SECRET_VALUE_RE =
-  /(?:^|\b)(?:ah_(?:oa|or|hk|tok|dev|ag|ow|own|owner)_[A-Za-z0-9._-]{6,}|whsec_[A-Za-z0-9+/=]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/-]{12,}=*)/i;
+  /(?:^|\b)(?:ah_(?:oa|or|hk|tok|dev|ag|ow|own|owner|join)_[A-Za-z0-9._-]{6,}|whsec_[A-Za-z0-9+/=]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/-]{12,}=*)/i;
 
 const TERMINAL_TASK_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
 const ACTIVE_WORKFLOW_STATUSES = new Set(["running", "waiting_confirm", "paused_error"]);
@@ -328,6 +329,7 @@ export function sanitizeExportDatabase(rawSnapshotPath, cleanOutputPath, { cutof
     cleared_meta_keys: 0,
     cleared_mcp_subscriptions: 0,
     cleared_pair_sessions: 0,
+    cleared_join_codes: 0,
     cleared_pending_advances: 0,
     cleared_pending_hooks: 0,
     cleared_oauth_grants: 0,
@@ -375,6 +377,7 @@ export function sanitizeExportDatabase(rawSnapshotPath, cleanOutputPath, { cutof
         stats.cleared_meta_keys += 1;
         if (k.startsWith("mcp_sub:")) stats.cleared_mcp_subscriptions += 1;
         else if (k.startsWith("pair:session:")) stats.cleared_pair_sessions += 1;
+        else if (k.startsWith("join:code:")) stats.cleared_join_codes += 1;
         else if (k.startsWith("pending_advance:")) stats.cleared_pending_advances += 1;
         else if (k.startsWith("pending_hook:") || k.startsWith("hook_dedup:")) stats.cleared_pending_hooks += 1;
       }
@@ -698,7 +701,7 @@ export function buildEmbeddedRestoreReadme({ cutoffIso, exportedIso, blobCount, 
     "## 4. 重新连接电脑与助手，再启用定时 / Re-Connect Devices & Re-Enable Schedules",
     "",
     "1. **先确认旧中台已停止**，禁止源库与新实例同时运行同一条定时任务。",
-    "2. 重新连接原电脑：在电脑上使用原设备 ID 发起短码配对（`ah join <新Hub地址> --pair --device <id>`）；机主在控制台核对设备身份并明确确认重新绑定。恢复包不包含设备凭据且已将设备设为暂停，按原 ID 重新绑定会保留暂停状态（以及名称、简介与备注），核对后需在控制台手动恢复启用，再按需重新授权工具与目录。",
+    "2. 重新连接原电脑：在控制台打开对应电脑卡片或详情点击「重新连接」生成一次性接入命令（10 分钟有效），并在该电脑终端粘贴执行；重连会保留原名称、简介与备注、轮换设备凭据并恢复启用，再按需检查工具与工作区根目录。",
     "3. 重新授权外部 MCP / OAuth 助手，并按需补回外部通知（`app.env`）、HTTP 前置检查密钥与事件触发器令牌。",
     "4. 逐项核对被暂停的在途任务与定时任务后再手动重跑或重新启用。",
     "",

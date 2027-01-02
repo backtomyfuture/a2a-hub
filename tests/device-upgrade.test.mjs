@@ -7,7 +7,7 @@ import { HubStore } from "../src/store/hub-store.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { saveConfigJson, saveWorkersJson, writeLockedAppEnvVars, loadAppEnv } from "../src/core/config.mjs";
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 
 const logger = { info() {}, warn() {}, error() {}, log() {} };
 function setup(t) {
@@ -35,7 +35,7 @@ test("旧库重绑保留 ID、备注、暂停状态，且重启后新凭据继�
   const rt = await start();
   const owner = new GatewayClient(rt.url, { token: rt.ownerToken });
   const paired = await pairTestDevice(owner, { id: "office", name: "Office", rebind: true });
-  assert.equal(paired.device.enabled, false);
+  assert.equal(paired.device.enabled, true, "重连应自动恢复 enabled=true");
   assert.equal(rt.store.authenticateToken(token), null, "重绑后旧凭据应立即失效");
 
   const next = await start();
@@ -55,7 +55,7 @@ test("内嵌电脑无需短码，不接受同名配对，默认自动启用并�
 
   const rt = await start(true);
   const owner = new GatewayClient(rt.url, { token: rt.ownerToken });
-  await assert.rejects(pairTestDevice(owner, { id: "local", name: "Local" }), { code: "id_conflict" });
+  await assert.rejects(pairTestDevice(owner, { id: "local", name: "Local", rebind: true }), { code: "cannot_reconnect_hub_device" });
   await rt.deviceDaemon.syncNow();
   assert.equal(rt.store.getAgent("local--echo").enabled, true);
 

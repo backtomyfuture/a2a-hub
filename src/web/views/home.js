@@ -4,7 +4,6 @@
 
 import { getReliableWorkflowStepTotal, redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import { api } from "../api.js";
-import { buildDeviceUiCommand, resolveHubUrlForOnboarding } from "../device-pair-path.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import {
@@ -734,8 +733,7 @@ function renderOnboardingSection(onboarding, agentMap) {
     if (onboarding.reason === "zero_tools") {
       const zeroDevs = Array.isArray(onboarding.zeroToolDevices) ? onboarding.zeroToolDevices : [];
       const primaryDev = zeroDevs[0] || null;
-      const hubUrl = resolveHubUrlForOnboarding(store.state);
-      const uiCmd = primaryDev ? buildDeviceUiCommand(primaryDev, { hubUrl }) : "ah ui";
+      const uiCmd = "ah ui";
       const devLabel = primaryDev ? `${primaryDev.name || primaryDev.id} (${primaryDev.id})` : tr("已连接的电脑", "your connected computer");
       const desc = isEn()
         ? `Computer "${devLabel}" is online with no local tools configured yet. Scan/add tools in Agents & Devices or open local management on that computer with the command below.`
@@ -1700,12 +1698,12 @@ function bindHomeEvents(container, refreshFn, vm) {
   container.querySelector("#home-onboarding-add")?.addEventListener("click", () => {
     saveHomeScrollPosition();
     requestModalReset("add-modal", ["agent"]);
-    setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+    setState({ showAddModal: "agent", addModalTargetId: "", showDispatchModal: false, showSettingsDrawer: false });
   });
   container.querySelector("#home-onboarding-add-device")?.addEventListener("click", () => {
     saveHomeScrollPosition();
     requestModalReset("add-modal", ["device"]);
-    setState({ showAddModal: "device", showDispatchModal: false, showSettingsDrawer: false });
+    setState({ showAddModal: "device", addModalTargetId: "", showDispatchModal: false, showSettingsDrawer: false });
   });
   container.querySelector("#home-onboarding-copy-ui-cmd")?.addEventListener("click", (e) => {
     const cmd = e.currentTarget?.getAttribute?.("data-copy-ui-cmd") || "";

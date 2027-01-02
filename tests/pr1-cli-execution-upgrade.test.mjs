@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR 1 综合回归测试：模板升级、stdin 背压/EOF/EPIPE、共享流式事件语义、Codex 原生 Schema 子集、两步流程与本机面板/CLI 安全迁移。
 
 import assert from "node:assert/strict";

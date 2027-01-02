@@ -1,4 +1,4 @@
-import { pairTestDevice } from "../pair-fixture.mjs";
+import { pairTestDevice } from "../join-fixture.mjs";
 // PR1 (#253) 测试共享夹具与临时运行环境辅助（全部隔离在临时目录，不触碰真实配置、CLI 或账号）。
 
 import assert from "node:assert/strict";

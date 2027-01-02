@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import { verifiedClaim } from "./claim-fixture.mjs";
 // 混沌并发、故障注入与事件循环稳定性测试集：
 // 覆盖同上下文串行队列与租约压测、工作区读写锁与并发 Git Worktree 隔离、

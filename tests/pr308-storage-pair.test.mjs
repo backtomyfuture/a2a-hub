@@ -11,22 +11,21 @@ import { Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import vm from "node:vm";
-import { assertSafePairConfigDir, runDevicePairJoin, validatePairJoinUrl } from "../src/cli/pair.mjs";
+import { runDeviceCodeJoin, validateJoinUrl } from "../src/cli/join.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { loadAppEnv } from "../src/core/config.mjs";
 import { exportHubToArchive, verifyExportArchive } from "../src/core/export.mjs";
 import { commitPreparedHandoff, discardPreparedHandoffs, prepareMarkdownAttachment } from "../src/core/handoff.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { buildJoinCommands } from "../src/core/join-codes.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
 import { createOutboundFetch, isNonRetryableOutboundError } from "../src/core/outbound-policy.mjs";
-import { sha256Hex } from "../src/core/pair.mjs";
 import { extractTarGzArchive, writeTarGzArchive } from "../src/core/tar-gz.mjs";
 import { WebhookDispatcher } from "../src/core/webhooks.mjs";
 import { HubStore } from "../src/store/db.mjs";
 import { FileStore } from "../src/store/files.mjs";
 import { CURRENT_SCHEMA_VERSION } from "../src/store/schema.mjs";
-import { renderAddModal, resetAddModalState } from "../src/web/components/add-modal.js";
-import { buildDevicePairCommands } from "../src/web/device-pair.js";
+import { cleanupAddModal, renderAddModal, resetAddModalState } from "../src/web/components/add-modal.js";
 import { setState, store as webStore } from "../src/web/state.js";
 
 const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
@@ -426,15 +425,15 @@ test("P1-5: 正常交接回滚清理幂等且零残留；流式入库回滚同�
   assert.equal(sumDbBytes(store), 10);
 });
 
-// ---------- P2-3: 原 ID 重配保留名称、简介、备注与暂停状态 ----------
+// ---------- P2-3: 原设备重连保留名称、简介、备注并恢复启用 ----------
 
-test("P2-3: 原 ID 重配未提供名称和简介时保留中文名称、简介、备注与暂停状态，不泄露原名", async (t) => {
-  const hubDir = tmpDir(t, "pair-preserve-hub");
-  const homeDir = tmpDir(t, "pair-preserve-home");
+test("P2-3: 通过 target_device_id 重连保留中文名称、简介与备注，轮换令牌并恢复启用", async (t) => {
+  const hubDir = tmpDir(t, "join-preserve-hub");
+  const devDir = tmpDir(t, "join-preserve-dev");
   const rt = await startTestHub(t, { dir: hubDir });
 
   // 预置设备：中文名、简介、备注、暂停状态
-  rt.store.upsertDevice({
+  const initial = rt.store.upsertDevice({
     id: "mac-study",
     name: "书房的 Mac",
     summary: "主力开发机",
@@ -443,269 +442,101 @@ test("P2-3: 原 ID 重配未提供名称和简介时保留中文名称、简介�
     issueToken: true,
   });
 
-  let startRespBody = null;
-  let lookupPair = null;
-  const wrappedFetch = async (url, init) => {
-    const resp = await globalThis.fetch(url, init);
-    if (String(url).endsWith("/api/v1/pair/start")) {
-      startRespBody = await resp.clone().json();
-    }
-    return resp;
-  };
+  const owner = new GatewayClient(rt.url, { token: rt.ownerToken });
+  const issued = await owner.post("/api/v1/devices/join-codes", { device_id: "mac-study" });
+  assert.equal(issued.ok, true);
+  assert.equal(issued.target_device_id, "mac-study");
 
-  const res = await runDevicePairJoin({
+  const res = await runDeviceCodeJoin({
+    configDir: devDir,
     joinUrl: rt.url,
-    deviceId: "mac-study",
-    homeDir,
+    code: issued.code,
+    deviceId: "different-hostname",
+    name: "不应覆盖原名称",
     skipSkill: true,
-    pollIntervalMs: 20,
-    fetchFn: wrappedFetch,
     io: silent,
-    onPending: async ({ userCode, pairId }) => {
-      const lookRes = await fetch(`${rt.url}/api/v1/pair/lookup?code=${encodeURIComponent(userCode)}`, {
-        headers: { Authorization: `Bearer ${rt.ownerToken}` },
-      });
-      lookupPair = (await lookRes.json()).pair;
-      const confRes = await fetch(`${rt.url}/api/v1/pair/confirm`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${rt.ownerToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ pair_id: pairId, replace_existing: true }),
-      });
-      assert.equal(confRes.status, 200);
-    },
   });
 
-  // 未鉴权 /start 不泄露已有设备中文名；机主鉴权 /lookup 展示真实原名与原简介
-  assert.equal(startRespBody.name, "mac-study");
-  assert.equal(lookupPair.name, "书房的 Mac");
-  assert.equal(lookupPair.summary, "主力开发机");
-
+  assert.equal(res.reconnected, true);
+  assert.equal(res.deviceId, "mac-study");
   const after = rt.store.getDevice("mac-study");
   assert.equal(after.name, "书房的 Mac");
   assert.equal(after.summary, "主力开发机");
   assert.equal(after.note, "放在二楼书桌");
-  assert.equal(after.enabled, false);
-  assert.equal(res.config.deviceName, "书房的 Mac");
-
-  // 显式传新名称和新简介时应更新两者，但仍保留备注与暂停状态
-  await runDevicePairJoin({
-    joinUrl: rt.url,
-    deviceId: "mac-study",
-    name: "书房 Mac M4",
-    summary: "已升级内存",
-    homeDir,
-    skipSkill: true,
-    pollIntervalMs: 20,
-    io: silent,
-    onPending: async ({ userCode, pairId }) => {
-      await fetch(`${rt.url}/api/v1/pair/lookup?code=${encodeURIComponent(userCode)}`, {
-        headers: { Authorization: `Bearer ${rt.ownerToken}` },
-      });
-      const confRes = await fetch(`${rt.url}/api/v1/pair/confirm`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${rt.ownerToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ pair_id: pairId, replace_existing: true }),
-      });
-      assert.equal(confRes.status, 200);
-    },
-  });
-  const updated = rt.store.getDevice("mac-study");
-  assert.equal(updated.name, "书房 Mac M4");
-  assert.equal(updated.summary, "已升级内存");
-  assert.equal(updated.note, "放在二楼书桌");
-  assert.equal(updated.enabled, false);
-
-  // HTTP /start 显式传 summary: "" 应允许清空简介
-  const secret = crypto.randomBytes(32).toString("hex");
-  const sResp = await fetch(`${rt.url}/api/v1/pair/start`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ device_id: "mac-study", summary: "", secret_hash: sha256Hex(secret) }),
-  });
-  const sData = await sResp.json();
-  await fetch(`${rt.url}/api/v1/pair/lookup?code=${encodeURIComponent(sData.user_code)}`, {
-    headers: { Authorization: `Bearer ${rt.ownerToken}` },
-  });
-  await fetch(`${rt.url}/api/v1/pair/confirm`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${rt.ownerToken}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ pair_id: sData.pair_id, replace_existing: true }),
-  });
-  const exResp = await fetch(`${rt.url}/api/v1/pair/exchange`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pair_id: sData.pair_id, secret }),
-  });
-  assert.equal(exResp.status, 200);
-  const cleared = rt.store.getDevice("mac-study");
-  assert.equal(cleared.name, "书房 Mac M4");
-  assert.equal(cleared.summary, "");
-  assert.equal(cleared.note, "放在二楼书桌");
-  assert.equal(cleared.enabled, false);
+  assert.equal(after.enabled, true, "重连应自动恢复 enabled=true");
+  assert.equal(rt.store.authenticateToken(initial.token), null, "旧凭据应立即失效");
 });
 
-// ---------- P2-4: 内网与公网地址不同仍能用原命令重配，同时保护其他配置目录 ----------
+// ---------- P2-4: 内网与公网地址不同仍保留实际连通 hubUrl ----------
 
-test("P2-4: 内网入口配对公网地址 Hub 时保留实际连通 hubUrl，可用其同步和原命令重配，且拒绝覆盖其他中台或设备目录", async (t) => {
-  const hubDir = tmpDir(t, "pair-split-hub");
-  const homeDir = tmpDir(t, "pair-split-home");
-  const otherDir = tmpDir(t, "pair-other-dir");
+test("P2-4: 内网入口接入公网地址 Hub 时保留实际连通 hubUrl，并可用原目录重连同步", async (t) => {
+  const hubDir = tmpDir(t, "join-split-hub");
+  const devDir = tmpDir(t, "join-split-dev");
   const publicUrl = "https://unreachable-public.example.com";
   const rt = await startTestHub(t, {
     dir: hubDir,
     appEnv: { AH_PUBLIC_URL: publicUrl },
   });
+  const owner = new GatewayClient(rt.url, { token: rt.ownerToken });
 
-  const confirmAll = async ({ userCode, pairId }) => {
-    await fetch(`${rt.url}/api/v1/pair/lookup?code=${encodeURIComponent(userCode)}`, {
-      headers: { Authorization: `Bearer ${rt.ownerToken}` },
-    });
-    const r = await fetch(`${rt.url}/api/v1/pair/confirm`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${rt.ownerToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ pair_id: pairId, replace_existing: true }),
-    });
-    assert.equal(r.status, 200);
-  };
-
-  // 1. 首次通过内网地址配对：即使中台配置了不同的公网地址，config.hubUrl 与授权文件仍保留实际连通的 rt.url
-  const first = await runDevicePairJoin({
+  // 1. 首次通过内网地址接入：config.hubUrl 保留实际连通的 rt.url
+  const firstCode = await owner.post("/api/v1/devices/join-codes", {});
+  const first = await runDeviceCodeJoin({
+    configDir: devDir,
     joinUrl: rt.url,
+    code: firstCode.code,
     deviceId: "lan-mac",
-    homeDir,
     skipSkill: true,
-    pollIntervalMs: 20,
     io: silent,
-    onPending: confirmAll,
   });
   assert.equal(first.config.hubUrl, rt.url);
-  assert.equal("pairHubUrl" in first.config, false);
 
-  // 直接用落盘的 config.hubUrl 与新凭据向原 Hub 同步，必须成功（不误连不可达公网地址）
+  // 直接用落盘的 config.hubUrl 与新凭据向原 Hub 同步
   const deviceToken = loadAppEnv(first.configDir).AH_API_TOKEN;
   const gw = new GatewayClient(first.config.hubUrl, { token: deviceToken });
   const syncRes = await gw.syncDevice(first.deviceId, []);
   assert.equal(syncRes.ok, true);
 
-  // 2. 用完全相同的内网命令重配，必须成功且保留同一个配置目录与 hubUrl
-  const second = await runDevicePairJoin({
+  // 2. 使用重连码在原目录重连，保留相同目录与 hubUrl
+  const secondCode = await owner.post("/api/v1/devices/join-codes", { device_id: first.deviceId });
+  const second = await runDeviceCodeJoin({
+    configDir: devDir,
     joinUrl: rt.url,
+    code: secondCode.code,
     deviceId: "lan-mac",
-    homeDir,
     skipSkill: true,
-    pollIntervalMs: 20,
     io: silent,
-    onPending: confirmAll,
   });
   assert.equal(second.configDir, first.configDir);
   assert.equal(second.config.hubUrl, rt.url);
-
-  // 3. 仍拒绝覆盖其他中台目录或不同设备 ID 的配置目录
-  fs.writeFileSync(
-    path.join(otherDir, "config.json"),
-    JSON.stringify({ mode: "device", paired: true, deviceId: "lan-mac", hubUrl: "https://other.example.com" })
-  );
-  assert.throws(
-    () => assertSafePairConfigDir(otherDir, { baseUrl: rt.url, deviceId: "lan-mac" }),
-    /拒绝覆盖|Refusing to overwrite/
-  );
-  await assert.rejects(
-    runDevicePairJoin({
-      configDir: otherDir,
-      explicitConfigDir: true,
-      joinUrl: rt.url,
-      deviceId: "lan-mac",
-      homeDir,
-      skipSkill: true,
-      io: silent,
-    }),
-    /拒绝覆盖|Refusing to overwrite/
-  );
-
-  // 不同设备 ID 也不得覆盖同中台目录
-  assert.throws(
-    () => assertSafePairConfigDir(first.configDir, { baseUrl: rt.url, deviceId: "other-mac" }),
-    /拒绝覆盖|Refusing to overwrite/
-  );
+  assert.equal(second.reconnected, true);
 });
 
-// ---------- P3-1: 网页配对子路径与 CLI 一致，并如实说明安装包尚未发布 ----------
+// ---------- P3-1: 子路径反代下一次性接入码命令、脚本托管与兑换全链路 ----------
 
-test("P3-1: 网页配对接受子路径并与 CLI 一致，同时如实提示安装状态和反代范围", () => {
-  resetAddModalState("device");
-  setState({
-    showAddModal: "device",
-    session: { authenticated: true, role: "owner", capabilities: { device_pairing: true } },
-    state: { hub_url: "https://proxy.example.com/a2a-hub/", devices: [] },
-  });
-
-  const listeners = new Map();
-  let toasted = "";
-  const urlInput = {
-    value: "https://proxy.example.com/a2a-hub/",
-    addEventListener(ev, fn) {
-      listeners.set(`#pair-hub-url:${ev}`, fn);
-    },
-  };
-  const root = {
-    _html: "",
-    get innerHTML() { return this._html; },
-    set innerHTML(v) { this._html = v; },
-    querySelector(sel) {
-      if (sel === "#pair-hub-url") return urlInput;
-      return null;
-    },
-    querySelectorAll() { return []; },
-  };
-  const prevWin = globalThis.window;
-  const prevDoc = globalThis.document;
-  globalThis.window = { ...prevWin };
-  globalThis.document = {
-    getElementById: () => null,
-    createElement: () => ({ className: "", textContent: "", setAttribute() {}, remove() {}, appendChild() {} }),
-    body: { appendChild() {} },
-  };
-  try {
-    renderAddModal(root, () => {});
-    assert.ok(root.innerHTML.includes("剥离前缀") || root.innerHTML.includes("strips the prefix"));
-    assert.ok(root.innerHTML.includes("根路径部署") || root.innerHTML.includes("root-path deployment"));
-    assert.ok(root.innerHTML.includes("/hub/pair"));
-    assert.ok(root.innerHTML.includes("尚未发布") || root.innerHTML.includes("not available yet"));
-
-    const changeFn = listeners.get("#pair-hub-url:change");
-    assert.equal(typeof changeFn, "function");
-    urlInput.value = "https://new-proxy.example.com/hub///";
-    changeFn({ target: urlInput });
-    assert.ok(root.innerHTML.includes("https://new-proxy.example.com/hub"));
-    const cliParsed = validatePairJoinUrl("https://new-proxy.example.com/hub///");
-    const webCmds = buildDevicePairCommands({ hubUrl: cliParsed.baseUrl, deviceId: "sub-pc" });
-    assert.equal(webCmds.verificationUrl, "https://new-proxy.example.com/hub/pair");
-    assert.ok(webCmds.unix.includes(`"${cliParsed.baseUrl}"`));
-
-    // 重渲染后重新取绑定的 change 处理器，验证仍拒绝带凭据、查询参数或片段的地址
-    const nextChangeFn = listeners.get("#pair-hub-url:change");
-    for (const bad of [
-      "https://tok@example.com/hub",
-      "https://example.com/hub?a=1",
-      "https://example.com/hub#frag",
-    ]) {
-      urlInput.value = bad;
-      nextChangeFn({ target: urlInput });
-      assert.equal(urlInput.value, "https://new-proxy.example.com/hub", `应拒绝非法地址: ${bad}`);
-      toasted = bad;
-    }
-    assert.ok(toasted);
-  } finally {
-    setState({ showAddModal: null, session: webStore.session });
-    globalThis.window = prevWin;
-    globalThis.document = prevDoc;
-    resetAddModalState("agent");
+test("P3-1: 子路径地址与 CLI 校验一致，且反代剥前缀下 install.sh / join-codes / exchange 全链路可用", async (t) => {
+  const cliParsed = validateJoinUrl("https://new-proxy.example.com/hub///");
+  assert.equal(cliParsed.baseUrl, "https://new-proxy.example.com/hub");
+  const cmds = buildJoinCommands({ hubUrl: cliParsed.baseUrl, code: "ah_join_demo_code" });
+  assert.equal(
+    cmds.command_sh,
+    'curl -fsSL "https://new-proxy.example.com/hub/install.sh" | sh -s -- --join "https://new-proxy.example.com/hub" --code "ah_join_demo_code"'
+  );
+  assert.equal(
+    cmds.command_ps1,
+    '$env:AH_JOIN="https://new-proxy.example.com/hub"; $env:AH_CODE="ah_join_demo_code"; irm "https://new-proxy.example.com/hub/install.ps1" | iex'
+  );
+  for (const bad of [
+    "https://tok@example.com/hub",
+    "https://example.com/hub?a=1",
+    "https://example.com/hub#frag",
+  ]) {
+    assert.throws(() => validateJoinUrl(bad));
   }
-});
 
-test("P3-1: 子路径反代剥前缀全链路登录→核对→确认/拒绝→兑换（含回环 AH_PUBLIC_URL），且区分路径/网络/密钥错误并保留根路径行为", async (t) => {
+  // 验证反代剥前缀全链路
   const hubDir = tmpDir(t, "subpath-hub");
-  const homeDir = tmpDir(t, "subpath-home");
+  const devDir = tmpDir(t, "subpath-dev");
   let hubPort = 0;
   const proxyMisses = [];
   const proxy = http.createServer((q, s) => {
@@ -740,237 +571,33 @@ test("P3-1: 子路径反代剥前缀全链路登录→核对→确认/拒绝→�
   });
   hubPort = rt.port;
 
-  function makeMiniDom(initialValues = {}) {
-    const els = new Map();
-    const get = (id) => {
-      if (!els.has(id)) {
-        const listeners = new Map();
-        const classes = new Set();
-        els.set(id, {
-          id,
-          value: initialValues[id] ?? "",
-          textContent: "",
-          innerHTML: "",
-          disabled: false,
-          children: [],
-          classList: {
-            add: (c) => classes.add(c),
-            remove: (c) => classes.delete(c),
-            contains: (c) => classes.has(c),
-          },
-          addEventListener: (ev, fn) => listeners.set(ev, fn),
-          trigger: (ev, eventObj = { preventDefault() {} }) => listeners.get(ev)?.(eventObj),
-          appendChild(child) {
-            this.children.push(child);
-            if (child.textContent) this.textContent += child.textContent;
-          },
-        });
-      }
-      return els.get(id);
-    };
-    return {
-      get,
-      document: {
-        getElementById: (id) => get(id),
-        createElement: (tag) => ({ tag, className: "", textContent: "" }),
-      },
-    };
-  }
+  // 同源 install.sh 经子路径可取
+  const shResp = await globalThis.fetch(`${subBase}/install.sh`);
+  assert.equal(shResp.status, 200);
+  assert.match(await shResp.text(), /--code/);
 
-  function extractInlineScript(html) {
-    const m = /<script>([\s\S]*?)<\/script>/.exec(html);
-    assert.ok(m, "页面应包含内联脚本");
-    return m[1];
-  }
+  // 经子路径签发并兑换
+  const owner = new GatewayClient(subBase, { token: "ah_owner_subpath_test" });
+  const issued = await owner.post("/api/v1/devices/join-codes", {});
+  assert.equal(issued.hub_url, subBase);
+  assert.ok(issued.command_sh.includes(`${subBase}/install.sh`));
 
-  async function waitFor(pred, timeoutMs = 2000) {
-    const end = Date.now() + timeoutMs;
-    while (Date.now() < end) {
-      if (pred()) return;
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    assert.ok(pred(), "等待异步页面状态超时");
-  }
-
-  async function runScript(html, { pageUrl, fetchImpl, values = {} }) {
-    const dom = makeMiniDom(values);
-    let reloaded = false;
-    const u = new URL(pageUrl);
-    const ctx = vm.createContext({
-      document: dom.document,
-      location: { origin: u.origin, host: u.host, pathname: u.pathname, reload: () => { reloaded = true; } },
-      window: { confirm: () => true },
-      fetch: fetchImpl,
-      encodeURIComponent,
-      Date,
-      JSON,
-      String,
-      setTimeout,
-      clearTimeout,
-    });
-    vm.runInContext(extractInlineScript(html), ctx);
-    return { dom, reloaded: () => reloaded };
-  }
-
-  let cookiePair = "";
-  const makePageFetch = (pageUrl, { override = null } = {}) => async (target, init = {}) => {
-    const resolved = new URL(target, pageUrl);
-    if (override) {
-      const hit = override(resolved, init);
-      if (hit) return hit;
-    }
-    const headers = new Headers(init.headers || {});
-    headers.set("Origin", resolved.origin);
-    headers.set("Sec-Fetch-Site", "same-origin");
-    if (cookiePair) headers.set("Cookie", cookiePair);
-    const resp = await globalThis.fetch(resolved.toString(), { ...init, headers });
-    const setCookie = resp.headers.get("set-cookie");
-    if (setCookie) cookiePair = setCookie.split(";")[0];
-    return resp;
-  };
-
-  // 1) 通过子路径反代发起配对、登录、核对、确认、兑换
-  let seenVerificationUrl = "";
-  let loginHtml = "";
-  let verifyHtml = "";
-  const joined = await runDevicePairJoin({
+  const joined = await runDeviceCodeJoin({
+    configDir: devDir,
     joinUrl: subBase,
+    code: issued.code,
     deviceId: "sub-pc",
-    homeDir,
     skipSkill: true,
-    pollIntervalMs: 25,
     io: silent,
-    onPending: async ({ userCode, verificationUrl }) => {
-      seenVerificationUrl = verificationUrl;
-      assert.equal(verificationUrl, `${subBase}/pair`);
-
-      const loginResp = await globalThis.fetch(`${verificationUrl}?code=${encodeURIComponent(userCode)}&lang=zh-CN`);
-      assert.equal(loginResp.status, 200);
-      loginHtml = await loginResp.text();
-      assert.match(loginHtml, /href="\?code=[^"]*&lang=en"/);
-
-      // 1a) 错误密钥提示密钥错误
-      const wrongRun = await runScript(loginHtml, {
-        pageUrl: verificationUrl,
-        fetchImpl: makePageFetch(verificationUrl),
-        values: { "owner-token": "wrong" },
-      });
-      await wrongRun.dom.get("login-form").trigger("submit", { preventDefault() {} });
-      assert.match(wrongRun.dom.get("login-err").textContent, /机主密钥不正确/);
-
-      // 1b) 404 纯文本不误报为密钥错误
-      const nfRun = await runScript(loginHtml, {
-        pageUrl: verificationUrl,
-        fetchImpl: makePageFetch(verificationUrl, {
-          override: () => new Response("Not found", { status: 404 }),
-        }),
-        values: { "owner-token": "ah_owner_subpath_test" },
-      });
-      await nfRun.dom.get("login-form").trigger("submit", { preventDefault() {} });
-      assert.match(nfRun.dom.get("login-err").textContent, /路径不可用.*404/);
-      assert.doesNotMatch(nfRun.dom.get("login-err").textContent, /密钥不正确/);
-
-      // 1c) 网络异常不误报为密钥错误
-      const netRun = await runScript(loginHtml, {
-        pageUrl: verificationUrl,
-        fetchImpl: async () => { throw new Error("ECONNRESET"); },
-        values: { "owner-token": "ah_owner_subpath_test" },
-      });
-      await netRun.dom.get("login-form").trigger("submit", { preventDefault() {} });
-      assert.match(netRun.dom.get("login-err").textContent, /网络异常/);
-      assert.doesNotMatch(netRun.dom.get("login-err").textContent, /密钥不正确/);
-
-      // 1d) 正确密钥经 /hub/api/v1/auth/login 登录并拿 Cookie
-      const okLogin = await runScript(loginHtml, {
-        pageUrl: verificationUrl,
-        fetchImpl: makePageFetch(verificationUrl),
-        values: { "owner-token": "ah_owner_subpath_test" },
-      });
-      await okLogin.dom.get("login-form").trigger("submit", { preventDefault() {} });
-      assert.equal(okLogin.reloaded(), true);
-      assert.ok(cookiePair.startsWith("ah_session="));
-
-      // 1e) 携带 Cookie 打开 /hub/pair，核对并确认
-      const vResp = await globalThis.fetch(`${verificationUrl}?lang=zh-CN`, { headers: { Cookie: cookiePair } });
-      assert.equal(vResp.status, 200);
-      verifyHtml = await vResp.text();
-      assert.match(verifyHtml, /控制台本身仍需根路径部署/);
-      assert.doesNotMatch(verifyHtml, /<a href="\/">/);
-
-      const vRun = await runScript(verifyHtml, {
-        pageUrl: verificationUrl,
-        fetchImpl: makePageFetch(verificationUrl),
-        values: { "pair-code-input": userCode },
-      });
-      await waitFor(() => vRun.dom.get("pair-details").classList.contains("show"));
-      vRun.dom.get("pair-confirm-btn").trigger("click");
-      await waitFor(() => vRun.dom.get("pair-result").classList.contains("show"));
-      assert.match(vRun.dom.get("pair-result").textContent, /已确认电脑配对/);
-    },
   });
-
-  assert.equal(seenVerificationUrl, `${subBase}/pair`);
   assert.equal(joined.config.hubUrl, subBase);
   assert.deepEqual(proxyMisses, [], `不应有漏出 /hub/ 前缀的请求: ${proxyMisses.join(", ")}`);
 
-  // 2) 子路径下拒绝流程同样命中 /hub/api/v1/pair/reject 且无漏出请求
-  const rejSecret = crypto.randomBytes(32).toString("hex");
-  const rejStart = await (
-    await globalThis.fetch(`${subBase}/api/v1/pair/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device_id: "rej-pc", secret_hash: sha256Hex(rejSecret) }),
-    })
-  ).json();
-  const rejRun = await runScript(verifyHtml, {
-    pageUrl: `${subBase}/pair`,
-    fetchImpl: makePageFetch(`${subBase}/pair`),
-    values: { "pair-code-input": rejStart.user_code },
-  });
-  await waitFor(() => rejRun.dom.get("pair-details").classList.contains("show"));
-  rejRun.dom.get("pair-reject-btn").trigger("click");
-  await waitFor(() => rejRun.dom.get("pair-result").classList.contains("show"));
-  assert.match(rejRun.dom.get("pair-result").textContent, /已拒绝本次配对请求/);
-  assert.deepEqual(proxyMisses, []);
-
-  // 3) 根路径回归：直接访问 Hub /pair（不经 /hub）仍保留返回控制台链接并可正常登录核对
-  const rootHubDir = tmpDir(t, "root-pair-hub");
-  const rootRt = await startTestHub(t, {
-    dir: rootHubDir,
-    appEnv: { AH_API_TOKEN: "ah_owner_root_test" },
-  });
-  cookiePair = "";
-  const rootLoginHtml = await (await globalThis.fetch(`${rootRt.url}/pair?lang=zh-CN`)).text();
-  const rootLogin = await runScript(rootLoginHtml, {
-    pageUrl: `${rootRt.url}/pair`,
-    fetchImpl: makePageFetch(`${rootRt.url}/pair`),
-    values: { "owner-token": "ah_owner_root_test" },
-  });
-  await rootLogin.dom.get("login-form").trigger("submit", { preventDefault() {} });
-  assert.equal(rootLogin.reloaded(), true);
-
-  const rootVerifyHtml = await (
-    await globalThis.fetch(`${rootRt.url}/pair?lang=zh-CN`, { headers: { Cookie: cookiePair } })
-  ).text();
-  assert.match(rootVerifyHtml, /<a href="\/">/);
-  const rootSecret = crypto.randomBytes(32).toString("hex");
-  const rootStart = await (
-    await globalThis.fetch(`${rootRt.url}/api/v1/pair/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device_id: "root-pc", secret_hash: sha256Hex(rootSecret) }),
-    })
-  ).json();
-  assert.equal(rootStart.verification_url, `${rootRt.url}/pair`);
-  const rootVerify = await runScript(rootVerifyHtml, {
-    pageUrl: `${rootRt.url}/pair`,
-    fetchImpl: makePageFetch(`${rootRt.url}/pair`),
-    values: { "pair-code-input": rootStart.user_code },
-  });
-  await waitFor(() => rootVerify.dom.get("pair-details").classList.contains("show"));
-  rootVerify.dom.get("pair-confirm-btn").trigger("click");
-  await waitFor(() => rootVerify.dom.get("pair-result").classList.contains("show"));
-  assert.match(rootVerify.dom.get("pair-result").textContent, /已确认电脑配对/);
+  // 清理可能被 add-modal 使用的状态（确保模块导入有效）
+  resetAddModalState("agent");
+  setState({ showAddModal: null, session: webStore.session });
+  cleanupAddModal();
+  assert.equal(typeof renderAddModal, "function");
 });
 
 // ---------- P3-2: 出站策略确定性拒绝不重试，瞬态错误保留重试 ----------
@@ -1164,13 +791,13 @@ test("P3-3: exportHubToArchive 从源库核实 schema_version 并拦截非法或
 test("P3-4: 接口文档、迁移手册与本机远程设置文案和现行行为一致", () => {
   const root = process.cwd();
   const standard = fs.readFileSync(path.join(root, "docs/standard.md"), "utf8");
-  assert.match(standard, /410 device_pairing_required/);
-  assert.match(standard, /\/api\/v1\/pair\/start/);
-  assert.match(standard, /\/api\/v1\/pair\/confirm/);
+  assert.match(standard, /410 device_join_code_required/);
+  assert.match(standard, /\/api\/v1\/devices\/join-codes/);
+  assert.match(standard, /\/api\/v1\/join\/exchange/);
 
   const migration = fs.readFileSync(path.join(root, "docs/data-migration.md"), "utf8");
-  assert.match(migration, /保留暂停状态/);
-  assert.match(migration, /preserves the paused state/i);
+  assert.match(migration, /重新连接/);
+  assert.match(migration, /reconnect/i);
 
   const configDoc = fs.readFileSync(path.join(root, "docs/configuration.md"), "utf8");
   assert.match(configDoc, /POST \/api\/v1\/devices\/:id\/settings/);

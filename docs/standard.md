@@ -50,9 +50,9 @@
   - `GET /api/v1/status/brief`（`owner`、`leader` 或控制端 `controller`：一句话全局健康简报、全量状态计数、阻塞/异常摘要；助手在线分母不含控制端）
   - `GET /api/v1/poll?since=<seq>&timeout=<sec<=40>` (`owner`)
   - 控制出口管理（仅 `owner`）：`GET /api/v1/admin/controllers`、`POST|DELETE /api/v1/admin/controllers/:id/revoke`。外部控制端统一经 OAuth 2.1 同意页创建/复用并写入 `agents` 表（`kind='controller'`）；权限对齐 Leader 控制面，可管理并打卡自己的 `edge` 定时条目，不能审批、不能改他人 `edge` 调度，也不能冒充其他发起方。`DELETE /api/v1/mcp` 结束控制端在线会话；`GET /api/v1/admin/controllers` 返回各控制端及其活跃 `oauth_grants`；撤销即吊销关联授权并立即清理在场会话。
-- **电脑宿主设备与短码配对**：
-  - `GET /api/v1/devices`, `PATCH|DELETE /api/v1/devices/:id` (`owner`)；旧接口 `POST /api/v1/devices` 与 `POST /api/v1/devices/:id/rotate-token` 已停用并返回 `410 device_pairing_required`（改走短码配对）。
-  - `POST /api/v1/pair/start`, `POST /api/v1/pair/exchange`（公开短码配对入口，私有密钥仅在客户端保存并于单次兑换时核验）；`GET /api/v1/pair/lookup`, `POST /api/v1/pair/confirm`, `POST /api/v1/pair/reject` (`owner`) 与机主核对页 `GET /pair`。若反向代理挂载子路径（如 `/hub`）并剥离前缀转发、同步配置 `AH_PUBLIC_URL`，仅 CLI/API 配对与独立核对页（如 `/hub/pair`）支持该子路径，控制台本身仍需根路径部署。
+- **电脑宿主设备与一键接入码（Issue #310 Phase 2）**：
+  - `GET /api/v1/devices`, `PATCH|DELETE /api/v1/devices/:id` (`owner`)；旧接口 `POST /api/v1/devices` 与 `POST /api/v1/devices/:id/rotate-token` 已停用并返回 `410 device_join_code_required`。
+  - `POST /api/v1/devices/join-codes` (`owner`，可选 `{ device_id }` 绑定已有非本机电脑重连)、`GET /api/v1/devices/join-codes/:id` (`owner`)；公开限流接口 `POST /api/v1/join/exchange`（1-RTT 幂等兑换，仅存 SHA-256 哈希；120s 重放窗内凭同一 `client_nonce` 可取回经 `server.secret` AES-256-GCM 加密的相同令牌，首次 `sync` 立即抹除密文）。支持子域名与子路径（如 `https://cloud.example.com/u/alice`）Cloud 租户地址。同源精确白名单托管 `GET /install.sh` 与 `GET /install.ps1`。原短码配对路由 `/pair` 与 `/api/v1/pair/*` 已移除（返回 `404`）。
   - `POST /api/v1/devices/:id/sync`, `GET /api/v1/devices/:id/poll` (`device` 仅限自身或 `owner`)
 - **Agent 管理与协作**：
   - `GET /api/v1/agents`（全网已激活能力目录，不含敏感密钥）

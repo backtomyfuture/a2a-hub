@@ -195,8 +195,8 @@ function enrichTaskWorkspaceError(err, { locale = "zh-CN", hasSummarizeBy = fals
 const HELP_COMMANDS = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
-  join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
-      通过短码配对接入已有 Hub，自动扫描并启用本机工具
+  join: `  ah join <http://host:port> --code <code> [--device <name>] [--service] [--config <dir>]
+      使用控制台生成的一次性接入码接入已有 Hub，自动扫描并启用本机工具
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--config <dir>]
@@ -242,10 +242,8 @@ const HELP_GROUPS = [
 const HELP_COMMANDS_ALL = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
-  join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      通过短码配对接入已有 Hub，自动扫描并启用本机工具
-  ah join <http://host:port> [--pair] --device <id> [--name <名称>] [--no-daemon] [--config <dir>]
-      通过短码配对将当前电脑接入已有 Hub（机主核对确认后单次兑换凭据，自动扫描并启用本机工具）
+  join: `  ah join <http://host:port> --code <code> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      使用控制台生成的一次性接入码接入已有 Hub，自动扫描并启用本机工具
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--config <dir>]
@@ -255,8 +253,8 @@ const HELP_COMMANDS_ALL = {
 const HELP_COMMANDS_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
-  join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
-      Pair this computer with a short code and auto-discover local tools
+  join: `  ah join <http://host:port> --code <code> [--device <name>] [--service] [--config <dir>]
+      Connect this computer using a one-time console join code and auto-discover local tools
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--lang en|zh] [--config <dir>]
@@ -300,10 +298,8 @@ const HELP_GROUPS_EN = [
 const HELP_COMMANDS_ALL_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
-  join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      Pair this computer with a short code and auto-discover local tools
-  ah join <http://host:port> [--pair] --device <id> [--name <label>] [--no-daemon] [--config <dir>]
-      Pair this computer with a short code (single-use exchange after owner confirmation; auto-discovers local tools)
+  join: `  ah join <http://host:port> --code <code> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      Connect this computer using a one-time console join code and auto-discover local tools
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--lang en|zh] [--config <dir>]
@@ -472,7 +468,11 @@ async function runDaemon({ configDir, flags = {} }) {
     } else if (mode === "device") {
       const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
       if (cfg.paired !== true) {
-        throw new Error(en ? "Re-pair this computer with ah join <hub-url> --device <id>." : "请运行 ah join <中台地址> --device <原设备ID> 重新配对这台电脑。");
+        throw new Error(
+          en
+            ? "Reconnect this computer using a one-time command from the console (Connect Computer / Reconnect)."
+            : "请从控制台「接入电脑」或「重新连接」获取一次性命令重新接入这台电脑。"
+        );
       }
       const { DeviceDaemon } = await import("../src/client/device-daemon.mjs");
       const daemon = new DeviceDaemon({
@@ -617,41 +617,30 @@ async function main() {
   if (cmd === "join") {
     const en = isEnLocale(cliLocale);
     const agentArgUrl = typeof flags.agent === "string" && /^https?:\/\//i.test(flags.agent) ? flags.agent : "";
-    const pairArgUrl = typeof flags.pair === "string" && /^https?:\/\//i.test(flags.pair) ? flags.pair : "";
-    const joinUrl = flags._[1] || flags.hub || agentArgUrl || pairArgUrl;
+    const joinUrl = flags._[1] || flags.hub || agentArgUrl;
     if (!joinUrl) {
       throw new Error(
         en
-          ? "Usage: ah join http://<hub-host>:8787 [--device <name>] [--service]  |  ah join http://<hub-host>:8787 --device <id>"
-          : "用法: ah join http://<hub-host>:8787 [--device <name>] [--service]  或  ah join http://<hub-host>:8787 --device <id>"
+          ? "Usage: ah join https://<hub-url> --code <code> [--device <name>] [--service]"
+          : "用法: ah join https://<hub-url> --code <code> [--device <name>] [--service]"
       );
     }
     const explicitLocale = flags.lang ? String(flags.lang) : "";
     let effectiveConfigDir = configDir;
-    if (Boolean(flags.pair) || !(Boolean(flags.agent) || flags.kind === "agent")) {
-      if (Boolean(flags.agent) || flags.kind === "agent") {
-        throw new Error(
-          en
-            ? "--pair currently supports computer device pairing (--device <id>) only"
-            : "--pair 当前仅支持电脑设备（--device <id>）短码配对"
-        );
-      }
-      const { runDevicePairJoin } = await import("../src/cli/pair.mjs");
-      const explicitConfigDir = Boolean(flags.config || (process.env.AH_HOME && process.env.AH_HOME.trim()));
-      const pairRes = await runDevicePairJoin({
+    if (!(Boolean(flags.agent) || flags.kind === "agent")) {
+      const { runDeviceCodeJoin } = await import("../src/cli/join.mjs");
+      const joinRes = await runDeviceCodeJoin({
         configDir,
-        explicitConfigDir,
         joinUrl,
+        code: typeof flags.code === "string" ? flags.code : "",
         deviceId: flags.device || flags.node || "",
         name: typeof flags.name === "string" ? flags.name : "",
-        summary: typeof flags.summary === "string" ? flags.summary : "",
-        token: flags.token || "",
-        tokenFile: flags["token-file"] || "",
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent: flags["max-concurrent"],
         locale: explicitLocale,
       });
-      effectiveConfigDir = pairRes.configDir;
+      if (joinRes?.alreadyLocalHub) return 0;
+      effectiveConfigDir = joinRes.configDir;
     } else {
       const { runAgentSetup } = await import("../src/cli/setup.mjs");
       if (flags["max-concurrent"] !== undefined) {

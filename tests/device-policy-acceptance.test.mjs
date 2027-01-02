@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // 独立对抗性验收：品牌无关的 Leader、受控工作区派单、空同步、迁移与失败恢复。
 // 只用临时目录、回环 Hub 和本地替身，不访问外网、不读取真实配置。
 import assert from "node:assert/strict";

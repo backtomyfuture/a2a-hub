@@ -50,6 +50,8 @@ const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
   "task.activities_updated",
   "thread.deleted",
   "device.synced",
+  "device.joined",
+  "device.join_synced",
   "device.deleted",
   "device.settings_applied",
   "device.doctor_reported",
@@ -61,6 +63,7 @@ const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
 function isDeviceWakeEvent(event) {
   const t = String(event?.type || "");
   if (!t) return true;
+  if (t === "device.joined") return Boolean(event?.reconnected);
   if (DEVICE_WAKE_EVENT_TYPES.has(t)) return true;
   if (DEVICE_SUPPRESS_EVENT_TYPES.has(t)) return false;
   return true;
@@ -68,6 +71,7 @@ function isDeviceWakeEvent(event) {
 
 export function isDeviceControlEvent(event) {
   const t = String(event?.type || "");
+  if (t === "device.joined") return Boolean(event?.reconnected);
   return Boolean(t) && DEVICE_CONTROL_EVENT_TYPES.has(t);
 }
 

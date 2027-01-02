@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // M3 旁路微脉搏 + M2 六项修复的对抗测试。
 // 只观察、不修补：失败用例对应报告中的缺陷；通过用例是已核对的边界。
 import assert from "node:assert/strict";

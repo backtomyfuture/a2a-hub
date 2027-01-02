@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR 3 专项测试：
 // - 设备侧 T3 过程留痕默认开启、显式 false 关闭、非法非布尔值 fail-closed false，Hub 侧严格 === true 不放宽；
 // - local-node PUT /workers/:key 新增/编辑不传字段不物化 false、显式 false 保留、非法类型 400；

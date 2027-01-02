@@ -1,10 +1,10 @@
 # a2a-hub v2.0 配置与接入说明
 
-**多台电脑升级时，请先升级并重启中台，再逐台升级接入的电脑。** 新版电脑需要中台返回服务器时间才能确认任务仍有效。若中台版本过旧，电脑会停止启动新任务。使用旧设备令牌接入的电脑需重新短码配对，并在本机确认可用工具和目录。
+**多台电脑升级时，请先升级并重启中台，再逐台升级接入的电脑。** 新版电脑需要中台返回服务器时间才能确认任务仍有效。若中台版本过旧，电脑会停止启动新任务。使用旧设备令牌接入的电脑请在控制台对应电脑卡片或详情点击「重新连接」生成一次性接入命令并在该电脑执行。
 
 ## 配置目录结构（默认 `~/.a2a-hub`，可用 `AH_HOME` 或 `--config` 覆盖）
 
-- `config.json`：运行身份（`mode: "hub" | "device" | "agent"`）、设备 ID、监听地址或上行 `hubUrl`、`maxConcurrent`（默认 4，本地执行池并发安全阀，可通过本机 `config.json` 或 `ah up` / `ah join --max-concurrent` 调整）。
+- `config.json`：运行身份（`mode: "hub" | "device" | "agent"`）、设备 ID、监听地址或上行 `hubUrl`、`maxConcurrent`（默认 4，本地执行池并发安全阀，可通过本机 `config.json` 或 `ah up` / `ah join --max-concurrent` 调整）。所有本机节点（含通过控制台一键接入码连接的电脑）统一使用 `~/.a2a-hub`（可用 `AH_HOME` 或 `--config` 覆盖），重连时自动保留自定义 `workers.json` 与 `workspaceRoot`。
 - `workers.json`：本机自动发现与自定义的可执行 CLI 列表（权限边界、工作目录 `cwd`、模型选项与 `--resume` 模板完全由本文件决定，任务参数不可覆盖）。
   - **默认模型留空语义**：`default_model` 留空（`""`）表示**跟随工具自身默认模型**；若扫描或探测到工具配置中的默认模型，会写入 `detected_model` 并仅作展示/候选提示，不强行覆盖命令行参数。
   - **思考等级与模型探测**：支持 `default_thinking`（留空跟随默认，或 `off` / `low` / `medium` / `high` / `max`）与 `thinking_levels`（各 CLI 支持的独立思考档位，不支持的工具会自动忽略思考参数）。REST 与 CLI 入口额外宽容接收 `minimal`（归一为 `low`）与 `xhigh`（归一为 `max`）；MCP 工具严格采用标准 5 档枚举。
@@ -23,7 +23,7 @@
   - `AH_NOTIFY_ON=action|all`
   - **热加载与进程环境变量优先级**：修改 `app.env` 中的 `AH_IMESSAGE_WAKE`、`AH_IMESSAGE_WAKE_TARGETS`、`AH_NATIVE_CODEX` 与 `AH_NATIVE_CLAUDE` 后，运行中的 `DeviceDaemon`（含内嵌 Hub 本机设备）将在数秒内自动热加载并同步能力，**无需重启守护进程**（其中 `AH_NATIVE_CODEX` / `AH_NATIVE_CLAUDE` 仅本机可改，远端设置硬拦截且仅影响下一次任务启动）；`AH_API_TOKEN`、`AH_PUBLIC_URL`、`AH_TIMEZONE`、`AH_NO_DEVICE` 仍需重启生效。若启动进程时显式注入了同名外部环境变量，进程级环境变量始终优先于 `app.env`（`ah doctor` 会仅列出被覆写的键名提示，不泄露任何密钥）。
 - **控制台「设备详情」与脱敏健康自检（机主专属）**。工具 `enabled` 开关（含「全部启用」）与二元审批策略 `approval_policy`（`never | always`）以 Hub 为单一真源，在线或离线均可立即修改且不会写回本机 `workers.json`（若本机 `workers.json` 设有 `always` 或历史 `risk`，控制台锁定为「始终询问」并取更严并集）。远程设备设置默认常开，支持通过 `POST /api/v1/devices/:id/settings` 修改电脑级/工具级工作区根目录、Mac iMessage 开关/收件人与执行过程留痕开关。机主可以在「助手与电脑 → 设备详情」查看或请求双重脱敏后的 `doctor` 健康自检报告（设备端与中台均自动清除 `ah_*`/`Bearer`/`sk-*` 等凭据模式，单条限长 240 字符、最多 50 条）。对已启用且确认为标准内置模板的 `claude` / `codex`，`doctor` 还会以独立 3 秒超时、有界并发直接执行 `claude auth status` / `codex login status`（按相同二进制与登录环境去重），远程仅上报固定状态码（`logged_in` / `login_required` / `unknown`）与中英双语修复文案，不传出原始输出、邮箱、组织、路径或异常文本，且登录不代表当前有可用额度。`imessage_config.targets` 与 `doctor` 检查明细仅限机主独占的控制台状态与 `/api/v1/devices/:id/doctor` 可见，绝不泄露给 Agent 或 MCP 工具；每次远程修改均写日志并异步推送机主审计通知。
-- **执行过程留痕**（`save_transcript_excerpts`）。所有设备（含配对电脑与本机 Hub）均按统一规则生效：T3 默认开启，内置 Claude Code 和 Codex 默认关闭，非法值按关闭处理。机主可在设备详情抽屉的「更多」中直接远程切换。阶段文字、待办标题和子任务标题可能包含业务信息。关闭后停止采集和上传并清空待发队列，已保存的历史记录仍会保留。
+- **执行过程留痕**（`save_transcript_excerpts`）。所有设备（含接入电脑与本机 Hub）均按统一规则生效：T3 默认开启，内置 Claude Code 和 Codex 默认关闭，非法值按关闭处理。机主可在设备详情抽屉的「更多」中直接远程切换。阶段文字、待办标题和子任务标题可能包含业务信息。关闭后停止采集和上传并清空待发队列，已保存的历史记录仍会保留。
 - **本机原生控制热开关**（`AH_NATIVE_CODEX` / `AH_NATIVE_CLAUDE`）。所有设备默认开启，可在本机 `app.env` 分别设置。变更仅影响下一次任务启动，正在运行的任务沿用原通道。
   - **升级后仍显示 `restart`**：列表里的值可能由续聊能力推导。新版标准模板未设置 `steer_mode` 时，满足下列条件就会自动启用原生纠偏。要查看当前原因，在「助手与电脑 → 设备设置 → 健康自检」点击「立即重新自检」。
     - `explicit_steer_override` 表示本机已指定纠偏方式。升级会保留 `workers.json` 里的 `restart` 或 `none`。移除该字段可恢复自动选择。写入 `native` 也要通过模板和版本检查。
@@ -47,7 +47,7 @@
 
 - **macOS / Linux 一行启动或挂载**：
   - `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --hub`
-  - `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "https://<token>@<hub-host>" --device <id>`
+  - `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "https://<hub-host>" --code "<join-code>" --device <id>`
 - **Windows 一行启动或挂载（`ah.cmd` PATH 行为）**：
   - `$env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex`
   - `install.ps1` 生成的 `%USERPROFILE%\.a2a-hub\bin\ah.cmd` 会优先检测并使用系统 `PATH` 中版本 `>= 24` 的 `node`（便于未来升级系统 Node 26+ 时自动切换），仅当未命中或版本低于 24 时回退到脚本安装的 `%USERPROFILE%\.local\node-v24\node.exe`。

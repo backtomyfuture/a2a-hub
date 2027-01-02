@@ -71,6 +71,11 @@ HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵�
 - 终态接力生成的新任务 `from_node` 是当前调用者；源任务状态、源发起人、源水位保持不变。线程级 `from_node` 始终是该线程最早的发起人。
 - 他人发起的 `workflow_run` 在只读线程视图里只保留进度摘要（状态、步数、当前步名称、截断结论）。完整目标与步骤只有发起方、中台定时（仅限 Leader/控制端只读）和机主能看；`a2a_inspect(view="workflow")` 对他人非定时流程继续拒绝。
 
+## 一次性接入码与同源安装脚本（Issue #310 Phase 2）
+
+- **零新表状态机（`src/core/join-codes.mjs` + `src/server/routes/join-codes.mjs`）**：接入码仅以 SHA-256 哈希写入 `meta`（`join:code:<code_id>`），默认 10 分钟有效。`POST /api/v1/join/exchange` 在单笔 `BEGIN IMMEDIATE` 事务内完成校验、防重名自动后缀（`mac` → `mac-2`）或绑定 `target_device_id` 原设备重连（保留名称/简介/备注、轮换令牌并恢复 `enabled = 1`）。断网重试窗（120s）仅凭同一 `client_nonce` 可取回经 `server.secret` AES-256-GCM 加密的相同令牌；首次 `POST /api/v1/devices/:id/sync` 立即抹除密文并推进为 `synced`。
+- **同源脚本与统一目录**：网关按精确白名单免鉴权提供 `GET /install.sh` 与 `GET /install.ps1`（`no-store`、`nosniff`），支持子域名与子路径 Cloud 租户地址。CLI `ah join <url> --code <code>`（`src/cli/join.mjs`）统一使用 `~/.a2a-hub`，兑换前检测本机是否为 Hub 以避免误烧码或覆盖 `hub.db`，原地重连保留自定义 `workers.json` 与 `workspaceRoot`。
+
 ## 远程设备设置与脱敏自检通道（零新表、双层守门）
 
 - **内存信令与无状态自愈**：设备能力快照、`settings_apply`（含 `imessage`、`device_workspace_root`、`worker_workspace_root`、`worker_transcript_excerpts`）及 `doctor` 触发/报告信令均存放在 `LongPollBroker` 内存 Map（带 TTL），不新增 SQLite 表；当 Hub 重启导致在线设备能力快照为空时，`pollDeviceState` 自动下发 `sync_requested: true` 触发设备补同步。

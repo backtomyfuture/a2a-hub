@@ -14,7 +14,7 @@ import { validateRemoteDeviceSettingsPatch } from "../src/core/device-settings.m
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { parseStrictWindowsCommand } from "../src/core/proc.mjs";
 import { applyDeviceWorkspaceRoot, applyWorkspaceRoot } from "../src/core/workspace-edit.mjs";
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 
 const SILENT = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 const OWNER = "adv_owner_tok";

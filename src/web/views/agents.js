@@ -5,7 +5,6 @@ import {
   resolveDeviceConnectionStatus,
 } from "../agent-view-model.js";
 import { api } from "../api.js";
-import { buildDeviceUiCommand, resolveHubUrlForOnboarding } from "../device-pair.js";
 import { renderAgentCard } from "../components/agent-card.js";
 import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
@@ -78,22 +77,22 @@ function deviceEmptyNote(allDevWorkers, devConn, filterId) {
 
 function renderDeviceGuide(d, devConn, allDevWorkers, filterId) {
   if (filterId === "paused" || filterId === "running") return "";
-  const hubUrl = resolveHubUrlForOnboarding(store.state);
   if (devConn.needsOnboarding) {
     return `
       <div class="device-connect-guide is-first-connect" data-device-first-connect="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
           <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("这台电脑还没有连上中台", "This device hasn't connected yet")}</span></div>
-          <div class="muted" style="font-size:12px">${tr("请在目标电脑运行接入命令，确认短码后即可自动发现工具。", "Run the join command on this computer and confirm its code to discover tools automatically.")}</div>
+          <div class="muted" style="font-size:12px">${tr("点击「重新连接」生成一次性接入命令，在该电脑终端粘贴运行即可自动发现工具。", "Click Reconnect to generate a one-time command, then paste and run it on this computer to discover tools automatically.")}</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
+          ${!d.is_local ? `<button type="button" class="btn btn-sm btn-primary" data-dev-reconnect="${escapeHtml(d.id)}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
         </div>
       </div>
     `;
   }
   if (devConn.code === "online" && allDevWorkers.length === 0) {
-    const uiCmd = buildDeviceUiCommand(d, { hubUrl });
+    const uiCmd = "ah ui";
     return `
       <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
@@ -180,6 +179,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         </div>
 
         <div class="row device-node-actions">
+          ${!d.is_local ? `<button type="button" class="btn btn-sm btn-secondary" data-dev-reconnect="${escapeHtml(d.id)}" title="${tr("生成一次性命令以重新连接该电脑（保留名称、简介与备注）", "Generate a one-time command to reconnect this computer (preserves name, summary, and note)")}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}" title="${tr("管理该电脑的 iMessage 提醒、Worker 启停与健康自检", "Manage iMessage alerts, worker toggles, and health checks for this device")}">${uiIcon("settings", 12)} ${tr("设备设置", "Device settings")}</button>
           <details class="device-more-menu" data-device-menu="${escapeHtml(d.id)}">
             <summary class="btn btn-sm btn-secondary device-more-trigger" aria-label="${escapeHtml(en ? `More actions (${d.name || d.id})` : `更多操作（${d.name || d.id}）`)}">${uiIcon("more-horizontal", 13)}<span>${tr("更多", "More")}</span></summary>
@@ -422,7 +422,7 @@ function bindAgentListEvents(listRoot, refreshFn) {
 
   listRoot.querySelector("#agents-empty-onboard-btn")?.addEventListener("click", () => {
     resetAddModalState("agent");
-    setState({ showAddModal: "agent" });
+    setState({ showAddModal: "agent", addModalTargetId: "" });
   });
 
   listRoot.querySelectorAll("[data-open-add-device]").forEach((btn) => {
@@ -430,7 +430,23 @@ function bindAgentListEvents(listRoot, refreshFn) {
       e.stopPropagation();
       closeClosestMenu(btn);
       resetAddModalState("device");
-      setState({ showAddModal: "device" });
+      setState({ showAddModal: "device", addModalTargetId: "" });
+    });
+  });
+
+  listRoot.querySelectorAll("[data-dev-reconnect]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeClosestMenu(btn);
+      const id = btn.getAttribute("data-dev-reconnect") || "";
+      if (!id) return;
+      resetAddModalState("device", { reconnectDeviceId: id });
+      setState({
+        showAddModal: "device",
+        addModalTargetId: id,
+        showDispatchModal: false,
+        showSettingsDrawer: false,
+      });
     });
   });
 

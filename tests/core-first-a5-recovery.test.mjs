@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // #75 A5 异常功能回归：归档防覆盖、源附件缺失/损坏、空目录恢复、二次迁移一致性。只用临时目录与合成数据。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

@@ -59,10 +59,10 @@
 | PR | 主线落点与 #287 取材 | 最小验收 | 失败时回退 |
 |---|---|---|---|
 | A0 基线（无） | 扩展 tests/device-daemon、device-settings、workspace、local-node-ui、web-console 相关测试。临时目录起真实 Hub、两个设备客户端和可记录调用次数的替身 Worker。记录旧版接入、审批、取消、续接与重启结果 | 两机同名 Worker 可区分，跨机交接只执行一次，旧配置升级前后内容相同。记录设备数、任务数和每轮调用次数 | 仅测试，可独立撤回 |
-| A1 配对（A0） | 从 cloud/pair.mjs 拆出与租户无关的短码生命周期，接入现有 devices 路由和凭据签发。复用 src/cli/pair.mjs、setup.mjs、bin/ah.mjs。电脑只支持短码配对。状态限定在当前 Hub，优先沿用 meta 与事务，不移植平台账号表 | ah join 配对、默认十分钟到期、机主核对、拒绝、同名冲突、并发兑换只成功一次、断线重试不重复注册。网页与日志无长期凭据。新配对默认零工具 | 关新配对入口并使待兑码过期，保留设备记录及暂停状态。已兑换设备可单独撤销 |
+| A1 配对（A0） | 历史短码配对实现已在 Issue #310 Phase 2 演进为一次性接入码方案（`src/core/join-codes.mjs`、`src/server/routes/join-codes.mjs`、`src/cli/join.mjs`），统一使用 `~/.a2a-hub` 与 1-RTT 幂等兑换 | 签发默认 10 分钟到期、哈希落盘、断线同 `client_nonce` 幂等重试、首同步抹除重放密文、重名自动后缀、绑定 `target_device_id` 重连保留元数据并恢复启用 | 删除待兑码记录并重新生成 |
 | A2 本机授权（A1） | 从 hosted-device-policy.mjs 提取本机授权、停用、撤权。复用 node-config.mjs、workspace.mjs、routes/local-node.mjs、local-node-panel.js。按中台和设备隔离配置，原子写入。先完成执行端拒绝与撤权，再开放授权 UI | 授权单个目录和工具，重启后保持。目录失效停止执行。离线暂停可恢复，永久撤权清凭据与会话，重连需重新授权。另一台电脑不受影响 | 停用新连接，保留限制性标记和旧配置备份。旧程序不能把受限配置当作全权限配置加载 |
 | A3 统一执行（A2） | 在 device-daemon.mjs 原审批和工作区流程前合并授权检查，复用 isTaskApproved、claim_token、租约与本机确认。将 #287 的 Codex、Claude 限制做成按工具能力选择的模板。检查冷启动、热复用、恢复、纠偏和格式修复各路径 | 三档逐项验证。普通受限任务无需人在电脑旁，严格模式确认单次有效。授权变化先废弃旧进程和会话。Codex、Claude、T3 各验证原有模式，无法满足限制时明确拒绝。撤权中止在途执行，已产生的副作用不承诺回滚 | 关闭新授权执行并停池，旧设备等待重新配对。不可通过回退绕开审批 |
-| A4 统一接入体验（A1–A3） | public-auth.mjs 输出统一 capabilities.device_pairing 及不可用原因，state.js、add-modal.js、views/agents.js、home.js 共用。设备能力沿用 sync 上报。合并 hosted-pair.js 与模板命令生成，按支持版本提示安装 | 真实登录响应驱动弹窗，不手填 session。验证开启、关闭、旧服务端、空授权、第二台电脑、同名 CLI、断线恢复。安装命令必须指向已支持配对的版本。未开放时保留说明 | 隐藏新向导，保留旧接入和设备管理。新设备仍受本机策略约束 |
+| A4 统一接入体验（A1–A3） | 历史短码配对 UI 已在 Issue #310 Phase 2 替换为 `src/web/components/add-modal.js` 的一键接入命令弹窗（macOS/Linux、Windows、AI 助手三页签，SSE + 2.5s 轮询两阶段状态与「派一个任务试试」CTA），非本机卡片与设备详情均提供「重新连接」入口 | 真实接口驱动签发/状态/重连，同源托管 `/install.sh` 与 `/install.ps1` | 停用相关入口并重新生成命令 |
 | A5 数据迁移（A0） | 从 cloud/export.mjs、tar-gz.mjs、RESTORE.md 抽取单户快照、清单、校验和恢复。沿用 HubStore 和 FileStore。先实现停写后一致导出，导入仅落到空临时目录，校验后切换 | 自部署→全新自部署。核对任务、消息、附件哈希、工作流和定时。凭据、会话、审批链接和平台身份不随迁。恢复默认暂停调度，在途任务需核对，避免重跑 | 原库保持可用，失败丢弃临时目录。切回前先停新实例，核对已发生写入 |
 | A6 服务资源边界（A0） | 拆取 hosted-quota.mjs、hosted-policy.mjs，沿用 store/files.mjs、safe-https.mjs、notifier.mjs、webhooks.mjs 和 MCP Events。仅增加实际需要的限额和出站策略参数。额度分配留在平台 | 未配置时自部署行为一致。并发上传、分阶段写入、取消与清理账实相符。通知、事件、Webhook 都走指定策略，拒绝时返回可解释原因 | 自部署撤新配置。托管策略缺失时停止接流量，不得退到无限制 |
 
@@ -71,10 +71,10 @@
 | 批次 | 代码与回归入口 | 保留的差异 |
 |---|---|---|
 | [A0 #300](https://github.com/backtomyfuture/a2a-hub/pull/300) | tests/core-first-a0*.test.mjs | 使用回环 Hub 与替身进程，不代表两台物理机实测 |
-| [A1 #301](https://github.com/backtomyfuture/a2a-hub/pull/301) | src/core/pair.mjs、src/cli/pair.mjs | 统一短码配对，旧设备凭据失效 |
+| [A1 #301](https://github.com/backtomyfuture/a2a-hub/pull/301) | （历史记录）原 `pair.mjs` 已在 #310 Phase 2 替换为 `src/core/join-codes.mjs`、`src/cli/join.mjs` | 统一一次性接入码与 `~/.a2a-hub` |
 | [A2 #303](https://github.com/backtomyfuture/a2a-hub/pull/303) | src/core/device-grants.mjs | 最终授权保存在电脑上 |
 | [A3 #304](https://github.com/backtomyfuture/a2a-hub/pull/304) | src/client/device-daemon.mjs | A0 取消待办已转成强制断言，真实 CLI 仍需实机验证 |
-| [A4 #305](https://github.com/backtomyfuture/a2a-hub/pull/305) | src/web/device-pair.js、device-pair-path.js | 以登录响应驱动入口，尚未发布安装包 |
+| [A4 #305](https://github.com/backtomyfuture/a2a-hub/pull/305) | （历史记录）原 `device-pair.js` 已在 #310 Phase 2 移除，改为一键接入命令弹窗 | 同源托管 `/install.sh` 与 `/install.ps1` |
 | [A5 #306](https://github.com/backtomyfuture/a2a-hub/pull/306) | src/core/export.mjs、[迁移手册](data-migration.md) | 停写迁移，恢复后重新接入 |
 | A6 | src/store/files.mjs、src/core/outbound-policy.mjs | 以单写者为边界，受限出站模式关闭飞书审批长连接 |
 

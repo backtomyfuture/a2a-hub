@@ -155,7 +155,7 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
     });
     const devJson = await devResp.json();
     assert.equal(devResp.status, 410);
-    assert.equal(devJson.error, "device_pairing_required");
+    assert.equal(devJson.error, "device_join_code_required");
     assert.equal(devJson.token, undefined);
 
     const stateResp = await fetch(`${rt.url}/api/v1/state`, { headers: { Cookie: cookie } });
@@ -2883,7 +2883,7 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
     assert.ok(legacyOnb.onboarding_prompt.includes("/api/v1/agents/legacy-poll-1/check"));
 
     // 4) Grok Bot 表单不强制 webhook_url 必填，默认 generic 折叠高级设置
-    const { renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
+    const { cleanupAddModal, renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
     const { setState } = await import("../src/web/state.js");
     resetAddModalState("agent");
     setState({
@@ -3010,7 +3010,7 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
 test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊、首页不重复设备统计与远端抽屉去分母", async () => {
   const { api } = await import("../src/web/api.js");
   const { setState } = await import("../src/web/state.js");
-  const { renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
+  const { cleanupAddModal, renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
   const { renderAgentsView } = await import("../src/web/views/agents.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const { renderAgentDrawer } = await import("../src/web/components/agent-drawer.js");
@@ -3036,9 +3036,9 @@ test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊�
   renderAddModal(addRoot, async () => {});
   assert.equal(addRoot.innerHTML.includes('name="max_concurrent"'), false, "连接电脑表单不应含 max_concurrent 输入框");
   assert.equal(addRoot.innerHTML.includes("同时最多处理几个任务"), false, "连接电脑表单不应出现并发数文案");
-  assert.match(addRoot.innerHTML, /data-pair-code-input/);
-  assert.match(addRoot.innerHTML, /data-pair-lookup-btn/);
+  assert.match(addRoot.innerHTML, /data-device-join-panel="1"/);
   assert.equal(deviceSubmitHandler, null, "不再创建可复制长期凭据的设备");
+  cleanupAddModal();
 
   // 2) 电脑卡片：空闲不显示「同时最多」，忙碌显示「处理中 N 个」不含分母
   const busyDevices = [

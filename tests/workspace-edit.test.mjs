@@ -1,6 +1,6 @@
 // 统一工作区根目录编辑（设备级 config.json workspaceRoot + 单工具 workers.json workspace_root 覆盖）
 // 与始终开启的 POST /api/v1/devices/:id/settings 统一管道回归测试。
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";

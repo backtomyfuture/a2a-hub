@@ -7,7 +7,7 @@ import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
 import { agentAvatar, deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
-import { getDeviceById, registerUiModule, setState, store } from "../state.js";
+import { getDeviceById, registerUiModule, requestModalReset, setState, store } from "../state.js";
 import { bindBackdropClose, escapeHtml, formatRelativeTime, isScriptAgent, showToast } from "../utils.js";
 
 function settingsErrorText(code) {
@@ -603,9 +603,12 @@ export function renderDeviceDrawer(root, refreshFn) {
         </section>
 
         <section class="row-between card" style="padding:10px 12px;background:var(--bg);gap:8px;flex-wrap:wrap" data-device-actions-footer>
-          <button type="button" class="btn btn-secondary btn-sm" id="device-toggle-enabled-btn">
-            ${dev.enabled === false ? tr("恢复电脑", "Resume device") : tr("暂停电脑", "Pause device")}
-          </button>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            ${!dev.is_local ? `<button type="button" class="btn btn-secondary btn-sm" id="device-reconnect-btn">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
+            <button type="button" class="btn btn-secondary btn-sm" id="device-toggle-enabled-btn">
+              ${dev.enabled === false ? tr("恢复电脑", "Resume device") : tr("暂停电脑", "Pause device")}
+            </button>
+          </div>
           <button type="button" class="btn btn-danger btn-sm" id="device-delete-btn">
             ${tr("移除电脑", "Remove device")}
           </button>
@@ -858,7 +861,18 @@ export function renderDeviceDrawer(root, refreshFn) {
     }
   });
 
-  // 暂停 / 恢复 / 移除电脑
+  // 重新连接 / 暂停 / 恢复 / 移除电脑
+  root.querySelector("#device-reconnect-btn")?.addEventListener("click", () => {
+    requestModalReset("add-modal", ["device", { reconnectDeviceId: dev.id }]);
+    setState({
+      selectedDeviceId: null,
+      showAddModal: "device",
+      addModalTargetId: dev.id,
+      showDispatchModal: false,
+      showSettingsDrawer: false,
+    });
+  });
+
   root.querySelector("#device-toggle-enabled-btn")?.addEventListener("click", async () => {
     const nextEnabled = dev.enabled === false;
     try {

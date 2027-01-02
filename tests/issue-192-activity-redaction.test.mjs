@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Issue #192 回归测试：工作动态三层脱敏兜底（L1 写入 / L2 唤醒与读回 / L3 本机代理前置）与正则补洞。
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";

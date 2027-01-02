@@ -69,9 +69,9 @@ export const api = {
   },
   templates: () => apiFetch("/api/v1/templates"),
 
-  lookupPair: (code) => apiFetch(`/api/v1/pair/lookup?code=${encodeURIComponent(String(code || "").trim())}`),
-  confirmPair: (payload) => apiFetch("/api/v1/pair/confirm", { method: "POST", body: payload }),
-  rejectPair: (payload) => apiFetch("/api/v1/pair/reject", { method: "POST", body: payload }),
+  createJoinCode: (payload = {}) => apiFetch("/api/v1/devices/join-codes", { method: "POST", body: payload }),
+  getJoinCodeStatus: (codeId) =>
+    apiFetch(`/api/v1/devices/join-codes/${encodeURIComponent(String(codeId || "").trim())}`),
   updateDevice: (id, patch) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteDevice: (id) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
   workerPresets: () => apiFetch("/api/v1/worker-presets"),

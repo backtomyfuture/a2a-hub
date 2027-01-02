@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { runDevicePairJoin } from "../src/cli/pair.mjs";
+import { runDeviceCodeJoin } from "../src/cli/join.mjs";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { readEnvFile, saveWorkersJson } from "../src/core/config.mjs";
@@ -82,23 +82,15 @@ async function setup(t) {
   });
   ctx.owner = new GatewayClient(ctx.rt.url, { token: OWNER_TOKEN });
 
-  await runDevicePairJoin({
+  const issued = await ctx.owner.post("/api/v1/devices/join-codes", {});
+  await runDeviceCodeJoin({
     configDir: devDir,
-    explicitConfigDir: true,
     joinUrl: ctx.rt.url,
+    code: issued.code,
     deviceId: DEVICE_ID,
     name: "A3",
     skipSkill: true,
-    pollIntervalMs: 25,
     io: silent,
-    onPending: async ({ userCode }) => {
-      const resp = await fetch(`${ctx.rt.url}/api/v1/pair/confirm`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${OWNER_TOKEN}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ user_code: userCode }),
-      });
-      assert.equal(resp.status, 200);
-    },
   });
   const token = readEnvFile(path.join(devDir, "app.env")).AH_API_TOKEN;
   saveWorkersJson(devDir, [CODEX, PLAIN, GATED]);

@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // #254 PR 4 专项回归测试：
 // - runtime-transcript.mjs 共享纯函数抽取与 t3-transcript.mjs 旧导出 100% 兼容；
 // - PR 1 遗留 P2 复核：污染流（损坏 JSONL、截断/超长帧、>1MiB 终稿、混杂协议帧、晚到 final_answer、致命错误）后收到成功帧绝不误报完成，合法回执不受影响；

@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // #75 A0 基线：审批、取消、重启续接与旧配置的异常场景。全部走临时目录、本地回环 Hub 和替身 runner。
 import assert from "node:assert/strict";
 import fs from "node:fs";

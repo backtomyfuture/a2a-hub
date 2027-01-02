@@ -237,7 +237,7 @@ export async function handleDeviceRoutes(ctx) {
 
   if (method === "POST" && (pathname === "/api/v1/devices" || /^\/api\/v1\/devices\/[A-Za-z0-9._-]+\/rotate-token$/.test(pathname))) {
     if (!requireOwner(res, actor)) return true;
-    return sendError(res, 410, "请在电脑运行 ah join <中台地址> --device <设备ID>，再由机主确认短码", "device_pairing_required");
+    return sendError(res, 410, "请在控制台点击「接入电脑」生成一次性一键接入命令，或对已有电脑点击「重新连接」", "device_join_code_required");
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)$/.exec(pathname);
@@ -254,6 +254,7 @@ export async function handleDeviceRoutes(ctx) {
       const childAgentIds = store.listAgents({ device_id: devId }).map((a) => a.id);
       const ok = store.deleteDevice(devId);
       if (!ok) return sendError(res, 404, "设备不存在", "not_found");
+      ctx.joinCodeService?.revokeForDevice?.(devId);
       broker.deleteDeviceCapabilities?.(devId, { agentIds: childAgentIds });
       return sendJson(res, 200, { ok: true });
     }
@@ -738,6 +739,7 @@ export async function handleDeviceRoutes(ctx) {
         body.capabilities && typeof body.capabilities === "object" ? body.capabilities : {}
       );
     }
+    ctx.joinCodeService?.markDeviceSynced?.(devId, synced.agents);
     return sendJson(res, 200, {
       ok: true,
       ...synced,

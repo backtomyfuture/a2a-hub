@@ -13,7 +13,7 @@ import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
 import { pollDeviceState, resolveDeviceSyncWorkers } from "./device-sync.mjs";
 import { OAuthService } from "./oauth.mjs";
-import { PairService } from "./pair.mjs";
+import { JoinCodeService } from "./join-codes.mjs";
 import {
   DAEMON_VERSION,
   inferCloudPublicUrl,
@@ -542,7 +542,7 @@ export async function startHubRuntime({
   listen = "",
   env = process.env,
   withDeviceDaemon,
-  pairOptions = null,
+  joinCodeOptions = null,
   httpListen = true,
   logger = console,
 } = {}) {
@@ -701,17 +701,15 @@ export async function startHubRuntime({
   });
   const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, outboundMode, serverSecret, logger });
   const healthMonitor = new HubHealthMonitor({ store, broker, wakeChannels, envResolver: resolveEnv });
-  const pairService = new PairService({
+  const joinCodeService = new JoinCodeService({
     hubDeviceId: enableDeviceDaemon ? deviceId : "",
+    serverSecret,
     store,
     broker,
     env: appEnv,
     envResolver: resolveEnv,
-    ...(pairOptions && typeof pairOptions === "object" ? pairOptions : {}),
+    ...(joinCodeOptions && typeof joinCodeOptions === "object" ? joinCodeOptions : {}),
   });
-
-  // 关闭配对后重新开启，也不应恢复旧的待兑换授权。
-  if (!pairService.isEnabled()) pairService.expireAllPending();
 
   store.setChangeHook((event) => {
     if (
@@ -797,7 +795,7 @@ export async function startHubRuntime({
     broker,
     controllerPresence,
     oauthService,
-    pairService,
+    joinCodeService,
     fileStore,
     webhooks,
     wakeChannels,
@@ -914,9 +912,9 @@ export async function startHubRuntime({
       logger?.error?.(`[a2a-hub] mcp events tick failed: ${err?.message || err}`);
     }
     try {
-      pairService.pruneExpired();
+      joinCodeService.pruneExpired();
     } catch (err) {
-      logger?.error?.(`[a2a-hub] pair pruneExpired failed: ${err?.message || err}`);
+      logger?.error?.(`[a2a-hub] joinCode pruneExpired failed: ${err?.message || err}`);
     }
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
@@ -959,7 +957,7 @@ export async function startHubRuntime({
       store.pruneIdempotency();
       store.pruneUnusedOAuthClients();
       schedules.pruneExpiredHookDedup?.();
-      pairService.pruneExpired();
+      joinCodeService.pruneExpired();
       store.checkpointWal("TRUNCATE");
     } catch {}
     try {
@@ -1055,7 +1053,7 @@ export async function startHubRuntime({
     broker,
     controllerPresence,
     oauthService,
-    pairService,
+    joinCodeService,
     fileStore,
     webhooks,
     wakeChannels,

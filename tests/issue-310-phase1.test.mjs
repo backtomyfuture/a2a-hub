@@ -28,7 +28,7 @@ import {
 } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { parseStrictWindowsCommand } from "../src/core/proc.mjs";
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 
 const SILENT = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 

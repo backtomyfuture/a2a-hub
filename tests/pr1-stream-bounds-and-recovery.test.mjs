@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR1 (#253) 流边界（256KiB 软阈值 / 4MiB 硬单行 / 1MiB 终稿）、截断恢复、禁重试与局部修复测试集。
 
 import assert from "node:assert/strict";

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { clearPendingModalResets, consumeModalReset, getDevicePairingCapability, getUiModule, requestModalReset, setState, store, subscribe } from "./state.js";
+import { clearPendingModalResets, consumeModalReset, getUiModule, requestModalReset, setState, store, subscribe } from "./state.js";
 import { computeHomeBadgeInfo } from "./home-view-model.js";
 import { applyStaticShellTranslations, getLocale, initLocale, onLocaleChange, toggleLocale, tr } from "./i18n.js";
 import { uiIcon } from "./icons.js";
@@ -253,6 +253,7 @@ function resetSessionUiState() {
     showSettingsDrawer: false,
     showLocalNodeDrawer: false,
     showAddModal: null,
+    addModalTargetId: "",
     showAddWorkerDeviceId: null,
     showScheduleModal: null,
     scheduleModalPrefill: null,
@@ -478,9 +479,8 @@ function renderAll() {
     lazyModuleLoaded.get("drawer:agent")?.refreshAgentDrawerStatus?.(drawerRoot);
   }
 
-  const pairCap = getDevicePairingCapability(store.session);
   const nextModalKey = store.showAddModal
-    ? `add:${store.showAddModal}:${pairCap.status}:${pairCap.reason}`
+    ? `add:${store.showAddModal}:${store.addModalTargetId || ""}`
     : store.showAddWorkerDeviceId
       ? `worker:${store.showAddWorkerDeviceId}`
       : store.showScheduleModal
@@ -489,6 +489,9 @@ function renderAll() {
           ? `dispatch:${store.dispatchMode}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
           : "";
   if (!nextModalKey) {
+    if (lastRenderedModalKey.startsWith("add:")) {
+      lazyModuleLoaded.get("modal:add")?.cleanupAddModal?.();
+    }
     modalRenderGen += 1;
     lastRenderedModalKey = "";
     modalRoot.innerHTML = "";
@@ -701,6 +704,11 @@ function openEventStream() {
           getUiModule("threads")?.invalidateTaskActivitiesCache?.(upd);
         }
       }
+      if (Array.isArray(plan.joinCodeUpdates) && plan.joinCodeUpdates.length > 0) {
+        for (const upd of plan.joinCodeUpdates) {
+          lazyModuleLoaded.get("modal:add")?.notifyJoinCodeEvent?.(upd);
+        }
+      }
       if (!plan.shouldRefreshState && !plan.shouldRefreshThread) {
         for (const tab of plan.skippedForTabs) staleTabs.add(tab);
         return;
@@ -859,7 +867,7 @@ document.getElementById("btn-open-settings")?.addEventListener("click", () => {
 
 document.getElementById("btn-open-add")?.addEventListener("click", () => {
   requestModalReset("add-modal", ["agent"]);
-  setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+  setState({ showAddModal: "agent", addModalTargetId: "", showDispatchModal: false, showSettingsDrawer: false });
 });
 
 document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
@@ -905,6 +913,7 @@ window.addEventListener("keydown", (e) => {
       requestModalReset("schedule-modal", ["hub", null]);
       setState({
         showAddModal: null,
+        addModalTargetId: "",
         showAddWorkerDeviceId: null,
         showScheduleModal: null,
         scheduleModalPrefill: null,

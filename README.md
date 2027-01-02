@@ -56,7 +56,7 @@ Whether you're adding a cloud assistant (**17 built-in presets** including Muse,
 
 <div align="center">
   <img src="docs/images/demo-connect-en.gif" alt="a2a-hub zero-code onboarding: pick a cloud preset for instant MCP prompt, or generate a 1-line join command for any computer" width="100%" />
-  <p><sub>Choose an assistant preset or pair a computer with a short code. Choose tools and folders on the computer itself.</sub></p>
+  <p><sub>Choose an assistant preset or connect a computer with one command. Manage tools and folders directly from the console.</sub></p>
 </div>
 
 ---
@@ -157,12 +157,12 @@ docker run -d --name a2a-hub -p 8787:8787 \
   ```
 
 </details>
-> **Upgrading?** Stop the Hub and back up the configuration directory. Upgrade and restart the Hub before updating connected computers. Old device credentials will expire. Pair again with the same device ID, confirm the replacement and authorize tools and folders locally. Paused devices stay paused. To roll back, stop the Hub and restore the full backup.
+> **Upgrading?** Stop the Hub and back up the configuration directory. Upgrade and restart the Hub before updating connected computers. Old device credentials will expire—open each computer card or Device Details in the console and click **Reconnect** to run the one-time onboarding command. To roll back, stop the Hub and restore the full backup.
 
 ### Step 2: Plug In Your AI Assistants & Computers
 
 1. **Choose your leader.** Use **Add Agent / Device** to connect a compatible assistant such as Dot, Grok Bots or Muse. Assign the Leader role to the assistant you want to dispatch work.
-2. **Connect another computer.** Run the command from **Connect a Computer** on that computer. Verify the short code in your signed-in console. In another terminal, run the suggested `ah ui --config …` command to scan for tools and authorize folders.
+2. **Connect another computer.** Open **Connect a Computer** and copy the single one-time command (`macOS / Linux`, `Windows`, or `Send to AI Assistant`). Paste and run it on the target computer—it installs the CLI if needed, connects to `~/.a2a-hub`, discovers local AI CLI tools, and starts the background service automatically. To reconnect an existing computer, click **Reconnect** on its card or in Device Details.
 3. **Control the Hub directly from Claude Code or Cursor (optional)**:
    ```sh
    claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"

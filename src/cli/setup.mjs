@@ -505,15 +505,13 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
       });
     }
     if (mode === "device") {
-      const { runDevicePairJoin } = await import("./pair.mjs");
-      return runDevicePairJoin({
+      const { runDeviceCodeJoin } = await import("./join.mjs");
+      return runDeviceCodeJoin({
         configDir,
-        explicitConfigDir: true,
         joinUrl: flags.join || flags.hub,
+        code: typeof flags.code === "string" ? flags.code : "",
         deviceId: flags.device || flags.node || "",
-        token: flags.token || "",
-        tokenFile: flags["token-file"] || "",
-        force: Boolean(flags.force),
+        name: typeof flags.name === "string" ? flags.name : "",
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent,
         locale: explicitLocale,
@@ -556,18 +554,25 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         en ? "Hub URL (without token)" : "请输入 Hub 地址（不要包含 Token）",
         ""
       );
-      const devId = await askPrompt(rl, en ? "Device name / ID" : "本机设备名称/ID", sanitizeSlug(os.hostname()));
-      const { runDevicePairJoin } = await import("./pair.mjs");
-      const joined = await runDevicePairJoin({
+      const joinCode = await askPrompt(
+        rl,
+        en ? "One-time join code from the console" : "请输入控制台生成的一次性接入码",
+        ""
+      );
+      const devId = await askPrompt(rl, en ? "Device name / ID (optional)" : "本机设备名称/ID（可留空使用主机名）", sanitizeSlug(os.hostname()));
+      const { runDeviceCodeJoin } = await import("./join.mjs");
+      const joined = await runDeviceCodeJoin({
         configDir,
-        explicitConfigDir: true,
         joinUrl: url,
+        code: joinCode,
         deviceId: devId,
         maxConcurrent,
         locale: explicitLocale,
         io,
       });
-      await maybeConfigureImessageWake({ configDir, rl, io, locale: resolvedLocale });
+      if (!joined?.alreadyLocalHub) {
+        await maybeConfigureImessageWake({ configDir, rl, io, locale: resolvedLocale });
+      }
       return joined;
     }
     const listen = await askPrompt(rl, en ? "Hub HTTP listen address" : "Hub HTTP 监听地址", "0.0.0.0:8787");

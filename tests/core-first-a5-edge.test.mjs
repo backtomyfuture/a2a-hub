@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // #75 A5 独立回归：导出、校验、恢复的异常场景。只经由 CLI 与 HTTP 黑盒验证，全部使用临时目录和合成样本。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
