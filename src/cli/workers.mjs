@@ -318,7 +318,7 @@ export function prepareAddWorkerEntry(flags, { cwd = process.cwd(), homeDir = os
       resume_command: String(flags.resume || ""),
       cwd: String(flags.cwd || cwd),
       timeout_sec: Number(flags.timeout || 600) || 600,
-      approval_policy: ["never", "always", "risk"].includes(flags.approval) ? flags.approval : "never",
+      approval_policy: flags.approval === "always" || flags.approval === "risk" ? "always" : "never",
       enabled: true,
     },
   };

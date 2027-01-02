@@ -277,16 +277,8 @@ export function validateAgentModelDispatch(agent, { model = "", thinkingLevel = 
   }
 }
 
-export function publicAgentWorkspaceCapabilities(agent) {
-  const meta = agent?.metadata || {};
-  const fields = {};
-  for (const key of ["workspace_required", "grant_controlled", "sandbox_enforced", "grant_unavailable"]) {
-    if (typeof meta[key] === "boolean") fields[key] = meta[key];
-  }
-  if (meta.grant_controlled === true) fields.workspace_required = true;
-  if (["strict", "restricted", "trusted"].includes(meta.grant_mode)) fields.grant_mode = meta.grant_mode;
-  if (["read-only", "workspace-write"].includes(meta.grant_access_level)) fields.grant_access_level = meta.grant_access_level;
-  return fields;
+export function publicAgentWorkspaceCapabilities() {
+  return {};
 }
 
 export function safeAgentWorkspaces(agent) {
@@ -297,19 +289,9 @@ export function safeAgentWorkspaces(agent) {
 
 export function validateAgentWorkspaceDispatch(agent, { workspace = "", stepLabel = "" } = {}) {
   const normWorkspace = validateWorkspaceName(workspace);
-  if (!agent) return normWorkspace;
+  if (!agent || !normWorkspace) return normWorkspace;
   const available = safeAgentWorkspaces(agent);
-  const required = agent.metadata?.workspace_required === true || agent.metadata?.grant_controlled === true;
   const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
-  if (agent.metadata?.grant_unavailable === true) {
-    throw makeHttpError(`${stepPrefix}目标电脑授权不可用，请联系机主重新授权`, 409, "grant_unavailable", { agent_id: agent.id, available_workspaces: [] });
-  }
-  if (!normWorkspace && required) {
-    if (available.length === 1) return available[0];
-    if (!available.length) throw makeHttpError(`${stepPrefix}目标电脑没有可用的授权工作区，请联系机主`, 400, "workspace_unavailable", { agent_id: agent.id, available_workspaces: [] });
-    throw makeHttpError(`${stepPrefix}目标电脑需要指定工作区`, 400, "workspace_required", { agent_id: agent.id, available_workspaces: available });
-  }
-  if (!normWorkspace) return "";
   const agentLabel = `Agent「${agent.name || agent.id}」(${agent.id})`;
   if (available.length === 0) {
     const isT3 =

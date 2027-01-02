@@ -1173,11 +1173,13 @@ test("P3-4: 接口文档、迁移手册与本机远程设置文案和现行行�
   assert.match(migration, /preserves the paused state/i);
 
   const configDoc = fs.readFileSync(path.join(root, "docs/configuration.md"), "utf8");
-  assert.match(configDoc, /grant_locked/);
-  assert.doesNotMatch(configDoc, /\*\*内嵌的本机 Hub 设备默认开启\*\*/);
+  assert.match(configDoc, /POST \/api\/v1\/devices\/:id\/settings/);
+  assert.match(configDoc, /~\/a2a-workspace/);
+  assert.doesNotMatch(configDoc, /grant_locked/);
 
   const archDoc = fs.readFileSync(path.join(root, "docs/architecture.md"), "utf8");
-  assert.match(archDoc, /grant_locked/);
+  assert.match(archDoc, /POST \/api\/v1\/devices\/:id\/settings/);
+  assert.doesNotMatch(archDoc, /grant_locked/);
 });
 
 // ---------- P3-5: 单附件限制与 TTL 按实例注入 ----------

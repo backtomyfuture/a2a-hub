@@ -1,34 +1,58 @@
-// 设备设置与健康自检抽屉：
-// - 管理对应设备的远程设置（iMessage 唤醒开关与联系人白名单、已有 Worker 启停、T3 / Claude Code / Codex 执行过程留痕开关）
-// - 展示脱敏后的本机 Doctor 健康自检结果并触发重新自检
-// 安全边界：前端仅下发 imessage / worker_enabled / worker_transcript_excerpts 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
+// 设备详情抽屉（Issue #310 Phase 1 重设计）：
+// 顶部：电脑级工作区根目录（默认 ~/a2a-workspace / 自定义 / 关闭）
+// 中部：工具矩阵（顶部「全部启用」，含图标与状态、启用开关、执行前问我、更多展开）
+// 底部：Mac iMessage 唤醒（仅 macOS）、健康自检（Doctor）、暂停/恢复/移除设备
+// 安全边界：仅下发 imessage / device_workspace_root / worker_workspace_root / worker_transcript_excerpts 白名单字段，绝不暴露或编辑 EXEC_CONTROL_KEYS。
 import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
-import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
-import { deviceAvatar, uiIcon } from "../icons.js";
+import { agentAvatar, deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { getDeviceById, registerUiModule, setState, store } from "../state.js";
-import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
+import { bindBackdropClose, escapeHtml, formatRelativeTime, isScriptAgent, showToast } from "../utils.js";
 
 function settingsErrorText(code) {
   const map = isEn()
     ? {
-        remote_settings_disabled: "Remote device settings are disabled on this computer (set AH_REMOTE_DEVICE_SETTINGS=1 in app.env)",
         invalid_payload: "Invalid settings format",
+        invalid_workspace_root: "Invalid directory path",
+        missing_path: "Please enter a directory path",
+        env_var_forbidden: "Environment variables are not allowed in the path",
+        relative_path_forbidden: "Path must be absolute or start with ~/ and cannot contain ..",
+        path_not_found: "Directory does not exist",
+        path_not_directory: "Path is not a directory",
+        path_inaccessible: "Directory is not accessible",
+        path_realpath_failed: "Could not resolve the real directory path",
+        trailing_symlink_forbidden: "Symlink directories are not allowed",
+        root_forbidden: "Filesystem root cannot be used",
+        home_forbidden: "Home directory itself cannot be used — choose a subfolder instead",
+        t3_trusted_override: "A T3 trusted folders list exists on this device and takes precedence",
         worker_not_found: "Local worker not found",
         not_t3_worker: "This tool does not support execution excerpts",
         transcript_excerpts_unsupported: "This tool does not support execution excerpts",
-        device_upgrade_required: "This device client is outdated and does not support toggling execution excerpts remotely; run `ah update` on that computer first",
+        device_upgrade_required: "This device client is outdated; run `ah update` on that computer first",
+        device_offline: "Device is offline; reconnect to apply changes",
         write_failed: "Failed to write local config",
         apply_failed: "Failed to apply device settings",
       }
     : {
-        remote_settings_disabled: "该电脑未开启远程设备设置（请在 app.env 设置 AH_REMOTE_DEVICE_SETTINGS=1）",
         invalid_payload: "设置参数格式不合法",
+        invalid_workspace_root: "目录路径不合法",
+        missing_path: "请填写目录路径",
+        env_var_forbidden: "路径不能含环境变量",
+        relative_path_forbidden: "路径必须是绝对路径或以 ~/ 开头，且不能含 ..",
+        path_not_found: "目录不存在",
+        path_not_directory: "不是目录",
+        path_inaccessible: "目录不可访问",
+        path_realpath_failed: "无法解析目录真实路径",
+        trailing_symlink_forbidden: "目录是符号链接，已拒绝",
+        root_forbidden: "不能使用文件系统根目录",
+        home_forbidden: "不能使用用户主目录本身，请选其下的子目录",
+        t3_trusted_override: "该电脑存在 T3 可信清单，它优先于根目录",
         worker_not_found: "找不到指定的本机 Worker",
         not_t3_worker: "该工具不支持执行过程留痕设置",
         transcript_excerpts_unsupported: "该工具不支持执行过程留痕设置",
-        device_upgrade_required: "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
+        device_upgrade_required: "该电脑客户端版本较旧，请先在该电脑运行 ah update 升级",
+        device_offline: "设备当前离线，请上线后重试",
         write_failed: "写入本机配置失败",
         apply_failed: "应用设备设置失败",
       };
@@ -56,9 +80,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let cachedDoctorByDevice = new Map();
 let doctorFetchSeq = 0;
+let expandedWorkerKeys = new Set();
 
 export function clearDeviceDrawerCache() {
   cachedDoctorByDevice = new Map();
+  expandedWorkerKeys = new Set();
   doctorFetchSeq += 1;
 }
 
@@ -66,11 +92,11 @@ function formatSettingsApplyStatus(applied) {
   if (!applied || typeof applied !== "object") return "";
   const en = isEn();
   const when = applied.at ? formatRelativeTime(applied.at) : tr("刚刚", "just now");
-  if (applied.ok) return en ? `Last applied (${when}): active` : `最近一次下发（${when}）：已生效`;
+  if (applied.ok) return en ? `Last applied (${when}): active` : `最近一次保存（${when}）：已生效`;
   const reason = settingsErrorText(applied.code) || applied.message || applied.code || tr("未知原因", "Unknown error");
   return en
     ? `Last applied (${when}): <span style="color:var(--danger)">not applied</span> · ${escapeHtml(reason)}`
-    : `最近一次下发（${when}）：<span style="color:var(--danger)">未生效</span> · ${escapeHtml(reason)}`;
+    : `最近一次保存（${when}）：<span style="color:var(--danger)">未生效</span> · ${escapeHtml(reason)}`;
 }
 
 function parseTargetsInput(raw) {
@@ -89,8 +115,7 @@ function isMacDevice(dev) {
 }
 
 function resolveDeviceTranscriptSource(w) {
-  if (!w || typeof w !== "object") return "";
-  if (w.metadata?.worker_kind === "script") return "";
+  if (!w || typeof w !== "object" || isScriptAgent(w)) return "";
   const key = String(w.worker_key || "").trim().toLowerCase();
   const platform = String(w.platform || "").trim().toLowerCase();
   const preset = String(w.preset || "").trim().toLowerCase();
@@ -107,139 +132,69 @@ function resolveDeviceTranscriptSource(w) {
 
 function deviceSupportsTranscriptSource(cap, source) {
   if (cap?.supports_worker_transcript_toggle !== true) return false;
-  if (source === "t3") return true;
-  if (!source) return true;
+  if (!source || source === "t3") return true;
   return Array.isArray(cap?.transcript_excerpts_sources) && cap.transcript_excerpts_sources.includes(source);
 }
 
-function supportsTranscriptDeviceWorker(w, cap) {
-  if (!w || typeof w !== "object") return false;
-  if (w.metadata?.worker_kind === "script") return false;
+function supportsTranscriptDeviceWorker(w, cap = null) {
+  if (!w || typeof w !== "object" || isScriptAgent(w)) return false;
   if (typeof w.metadata?.save_transcript_excerpts === "boolean") return true;
-  const source = resolveDeviceTranscriptSource(w);
-  // 已升级新设备以服务端上报布尔字段为唯一权威，避免对非标准 key 自定义工具渲染幽灵禁用行；
-  // 但对 PR3 老设备（无 transcript_excerpts_sources）上的 Claude/Codex 仍提示需升级。
-  if (cap?.supports_worker_transcript_toggle === true) {
-    if ((source === "claude" || source === "codex") && !deviceSupportsTranscriptSource(cap, source)) {
-      return true;
+  if (cap?.supports_worker_transcript_toggle === true) return false;
+  return Boolean(resolveDeviceTranscriptSource(w));
+}
+
+function loginWarningByCli(report) {
+  const out = new Map();
+  const checks = Array.isArray(report?.checks) ? report.checks : [];
+  for (const ck of checks) {
+    if (ck?.category === "login" && ck?.code === "login_required" && ck?.cli) {
+      out.set(String(ck.cli).toLowerCase(), localizeHubSystemText(ck.message || ""));
     }
-    return false;
   }
-  if (w.metadata?.worker_kind) return false;
-  return Boolean(source);
+  return out;
 }
 
-function isTemplateUpgradeLocalOnlyWorker(w) {
-  if (!w || typeof w !== "object") return false;
-  if (w.metadata?.worker_kind === "script") return false;
-  const key = String(w.worker_key || "").trim().toLowerCase();
-  const platform = String(w.platform || "").trim().toLowerCase();
-  const preset = String(w.preset || "").trim().toLowerCase();
-  return (
-    key === "claude" ||
-    key === "codex" ||
-    platform === "claude-code" ||
-    platform === "codex" ||
-    preset === "claude" ||
-    preset === "codex"
-  );
-}
-
-function renderLocalTemplateUpgradeNotice(w) {
-  return `
-    <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)" data-local-template-upgrade-notice="${escapeHtml(w.worker_key || "")}">
-      <div class="row" style="gap:6px;flex-wrap:wrap">
-        <span style="font-size:12px;font-weight:500">${tr("模板升级", "Template Upgrade")}</span>
-        <span class="pill">${tr("仅限本机操作", "Local only")}</span>
-      </div>
-      <div class="muted" style="font-size:11px;margin-top:4px">${tr(
-        "如需检查或升级 Claude Code / Codex CLI 模板，请在该电脑本地打开「本机节点管理」操作。",
-        "To check or upgrade the Claude Code or Codex CLI template, open Local Node Management on that computer."
-      )}</div>
-    </div>
-  `;
-}
-
-function renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) {
+function resolveWorkerStatusBadge(w, loginWarnings) {
+  if (isScriptAgent(w)) {
+    return {
+      text: tr("快捷命令", "Script"),
+      cls: "",
+      title: tr("本机固定快捷命令", "Local fixed script shortcut"),
+    };
+  }
+  const cmdErr = String(w.command_error || w.metadata?.command_error || "").trim();
+  if (cmdErr || w.metadata?.local_missing === true) {
+    return {
+      text: tr("本机找不到", "Not found"),
+      cls: "pill-danger",
+      title: cmdErr || tr("本机未检测到可执行文件", "Executable not found on this device"),
+    };
+  }
   const source = resolveDeviceTranscriptSource(w);
-  const isT3Source = source === "t3" || (!source && typeof w.metadata?.save_transcript_excerpts === "boolean");
-  const rawVal = w.metadata?.save_transcript_excerpts;
-  const hasKnownBool = typeof rawVal === "boolean";
-  const valueLabel = rawVal === true ? tr("已开启", "Enabled") : rawVal === false ? tr("已关闭", "Disabled") : "";
-  const valueCls = rawVal === true ? "pill-success" : "";
-  const supportsToggle = deviceSupportsTranscriptSource(cap, source);
-
-  let stateLabel = "";
-  let stateCls = "";
-  let stateHint = "";
-  let canToggle = false;
-  const grantLocked = isGrantControlledDevice(dev) || cap?.remote_settings_source === "grant_locked";
-  if (!dev?.online) {
-    stateLabel = tr("设备离线", "Device offline");
-    stateHint = tr("设备离线，上线后可调整", "Device is offline; adjust after it reconnects");
-  } else if (grantLocked) {
-    stateLabel = tr("受控锁定", "Locked by grants");
-    stateHint = tr(
-      "受本机授权策略锁定，当前不可通过控制台开启或修改执行过程留痕",
-      "Locked by local grant policy; execution excerpts cannot be enabled or changed from the console"
-    );
-  } else if (!supportsToggle) {
-    stateLabel = tr("需升级", "Upgrade required");
-    stateCls = "pill-warning";
-    stateHint = tr("请在该电脑运行 ah update 升级后远程管理", "Run `ah update` on this computer to manage this remotely");
-  } else if (!remoteEnabled) {
-    stateLabel = tr("仅本机管理", "Local only");
-    stateHint = tr("可在该电脑运行 ah ui 管理，或在 app.env 开启 AH_REMOTE_DEVICE_SETTINGS=1", "Run `ah ui` on this computer or set AH_REMOTE_DEVICE_SETTINGS=1 in app.env");
-  } else {
-    canToggle = Boolean(w.worker_key);
+  if ((source === "claude" || source === "codex") && loginWarnings.has(source)) {
+    return {
+      text: tr("需本机登录", "Sign-in required"),
+      cls: "pill-warning",
+      title: loginWarnings.get(source),
+    };
   }
-
-  const nextVal = rawVal === true ? "0" : "1";
-  const toggleBtnText = rawVal === true ? tr("关闭留痕", "Disable Excerpts") : tr("开启留痕", "Enable Excerpts");
-  const privacyHint = isT3Source
-    ? tr(
-        "仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程/工具原文/子任务正文），已脱敏上传至 Hub",
-        "Saves only T3 public phase progress and structured milestones (no private thoughts, raw tool I/O, or subtask bodies), redacted before upload to Hub"
-      )
-    : tr(
-        "默认关闭；开启后将保存阶段文字与结构化里程碑（不含隐藏推理/命令/输入回显/工具原文/子任务正文），阶段文字可能包含业务信息，脱敏后上传至 Hub。关闭仅保留基础心跳与安全计数，已存历史不会自动删除",
-        "Off by default. When enabled, saves phase notes and structured milestones (no hidden reasoning, commands, input echoes, raw tool output, or subtask bodies); phase notes may contain business information and are redacted before upload to Hub. Turning it off keeps only base heartbeat and safe counts without deleting saved history"
-      );
-
-  return `
-    <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)" data-device-transcript-row="${escapeHtml(w.worker_key || "")}">
-      <div class="row-between" style="gap:8px;flex-wrap:wrap">
-        <div class="row" style="gap:6px;flex-wrap:wrap;min-width:0">
-          <span style="font-size:12px;font-weight:500">${tr("执行过程留痕", "Execution Excerpts")}</span>
-          ${hasKnownBool ? `<span class="pill ${valueCls}" data-transcript-value-pill>${escapeHtml(valueLabel)}</span>` : ""}
-          ${stateLabel ? `<span class="pill ${stateCls}" data-transcript-state-pill>${escapeHtml(stateLabel)}</span>` : ""}
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm ${rawVal === true ? "btn-secondary" : "btn-primary"}"
-          data-device-transcript-toggle="${escapeHtml(w.worker_key || "")}"
-          data-next-transcript="${nextVal}"
-          ${canToggle && hasKnownBool ? "" : "disabled"}
-        >
-          ${toggleBtnText}
-        </button>
-      </div>
-      ${stateHint ? `<div class="muted" style="font-size:11px;margin-top:4px" data-transcript-state-hint>${escapeHtml(stateHint)}</div>` : ""}
-      <div class="muted" style="font-size:11px;margin-top:4px">${privacyHint}</div>
-    </div>
-  `;
+  return {
+    text: tr("可用", "Ready"),
+    cls: "pill-success",
+    title: "",
+  };
 }
 
 function renderDoctorBody(report, { loading = false, error = "" } = {}) {
   const en = isEn();
   if (loading && !report) {
-    return `<div class="muted" style="font-size:12px">${tr("正在加载设备自检报告…", "Loading health check report…")}</div>`;
+  return `<div class="muted" style="font-size:12px">${tr("正在加载设备自检报告…", "Loading health check report…")}</div>`;
   }
   if (error) {
-    return `<div class="error-banner" style="font-size:12px">${escapeHtml(error)}</div>`;
+  return `<div class="error-banner" style="font-size:12px">${escapeHtml(error)}</div>`;
   }
   if (!report) {
-    return `<div class="muted" style="font-size:12px">${tr("暂无自检报告。设备上线后会自动上报一次，也可点击右上角「立即重新自检」。", "No health report yet. The device reports automatically once online, or click Run check now above.")}</div>`;
+  return `<div class="muted" style="font-size:12px">${tr("暂无自检报告。设备上线后会自动上报一次，也可点击右上角「立即重新自检」。", "No health report yet. The device reports automatically once online, or click Run check now above.")}</div>`;
   }
   const summary = report.summary || { ok: 0, info: 0, warn: 0, fail: 0 };
   const checks = Array.isArray(report.checks) ? report.checks : [];
@@ -259,7 +214,7 @@ function renderDoctorBody(report, { loading = false, error = "" } = {}) {
               .map((c) => {
                 const levelKey = String(c.level || "INFO").trim().toUpperCase();
                 const meta = doctorLevelMeta(levelKey);
-                return `<div class="row" style="align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"${c.category ? ` data-doctor-category="${escapeHtml(c.category)}"` : ""}${c.code ? ` data-doctor-code="${escapeHtml(c.code)}"` : ""}>
+  return `<div class="row" style="align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;border:1px solid var(--border);border-radius:6px"${c.category ? ` data-doctor-category="${escapeHtml(c.category)}"` : ""}${c.code ? ` data-doctor-code="${escapeHtml(c.code)}"` : ""}>
                   <span class="pill ${meta.cls}" style="flex-shrink:0">${escapeHtml(meta.label)}</span>
                   <span style="word-break:break-word">${escapeHtml(localizeHubSystemText(c.message || ""))}</span>
                 </div>`;
@@ -271,13 +226,179 @@ function renderDoctorBody(report, { loading = false, error = "" } = {}) {
   `;
 }
 
+function renderDeviceWorkspaceCard(dev, cap) {
+  const dws = cap?.device_workspace_state && typeof cap.device_workspace_state === "object"
+    ? cap.device_workspace_state
+    : { root_mode: "default", root_path: "~/a2a-workspace", suggestions: [] };
+  const mode = dws.root_mode || "default";
+  const customVal = mode === "custom" ? (dws.configured_path || dws.root_path || "") : (dws.root_path || "");
+  const defaultLabel = mode === "default" && dws.root_path
+    ? (isEn() ? `Default (${dws.root_path})` : `默认（${dws.root_path}）`)
+    : tr("默认（~/a2a-workspace）", "Default (~/a2a-workspace)");
+  const canEdit = Boolean(dev.online);
+  const dis = canEdit ? "" : "disabled";
+  const suggestions = Array.isArray(dws.suggestions) ? dws.suggestions : [];
+
+  return `
+    <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-device-workspace-section>
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <h3 style="margin:0;font-size:14px">${tr("默认工作区根目录", "Default Workspace Root")}</h3>
+        <span class="muted" style="font-size:11px">${canEdit ? tr("可远程保存", "Remote editable") : tr("设备离线，暂只读", "Offline (read-only)")}</span>
+      </div>
+      <div class="muted" style="font-size:12px">${tr(
+        "本机所有未单独覆盖的工具都会继承此目录；默认使用 ~/a2a-workspace，避开系统文稿权限弹窗。",
+        "All tools without a per-tool override inherit this folder; defaults to ~/a2a-workspace to avoid OS Documents permission prompts."
+      )}</div>
+      <div class="stack-sm">
+        <select id="dev-ws-mode" ${dis}>
+          <option value="default" ${mode === "default" ? "selected" : ""}>${escapeHtml(defaultLabel)}</option>
+          <option value="custom" ${mode === "custom" ? "selected" : ""}>${tr("自定义目录…", "Custom directory…")}</option>
+          <option value="disabled" ${mode === "disabled" ? "selected" : ""}>${tr("关闭默认工作区", "Disable default workspace")}</option>
+        </select>
+        <input
+          type="text"
+          id="dev-ws-path"
+          list="dev-ws-suggest"
+          value="${escapeHtml(customVal)}"
+          placeholder="${tr("~/Projects 或 /Users/you/code", "~/Projects or /path/to/code")}"
+          ${dis}
+          style="${mode === "custom" ? "" : "display:none"}"
+        />
+        <datalist id="dev-ws-suggest">
+          ${suggestions.map((p) => `<option value="${escapeHtml(p)}"></option>`).join("")}
+        </datalist>
+      </div>
+      ${
+        !canEdit
+          ? `<div class="muted" style="font-size:11px">${tr("设备当前离线，上线后可修改工作区根目录。", "Device is offline; reconnect to change the workspace root.")}</div>`
+          : ""
+      }
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <div class="muted" style="font-size:11px" id="device-settings-apply-status">${formatSettingsApplyStatus(cap.settings_apply)}</div>
+        <button type="button" class="btn btn-primary btn-sm" id="dev-ws-save-btn" ${dis}>${tr("保存目录", "Save folder")}</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderToolMoreSection(w, { dev, cap }) {
+  const isScript = isScriptAgent(w);
+  const wk = String(w.worker_key || "");
+  const isOnline = Boolean(dev.online);
+  if (isScript) {
+  return `
+      <div class="dev-tool-more stack-sm" data-tool-more-body="${escapeHtml(wk)}">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <span class="muted" style="font-size:12px">${tr("快捷命令不使用模型、工作区或执行过程留痕。", "Script shortcuts do not use models, workspaces, or execution excerpts.")}</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-open-agent-drawer="${escapeHtml(w.id)}">${tr("打开详情", "Open details")}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const wsState = w.metadata?.workspace_state || { root_mode: "inherit", inherited: true, root_path: "", suggestions: [] };
+  const overriddenByT3 = Boolean(wsState.trusted_override);
+  const wsMode = wsState.inherited ? "inherit" : (wsState.root_mode || "inherit");
+  const wsCustomVal = wsMode === "custom" ? (wsState.configured_path || wsState.root_path || "") : (wsState.root_path || "");
+  const wsSuggestions = Array.isArray(wsState.suggestions) ? wsState.suggestions : [];
+  const canEditWs = isOnline && !overriddenByT3;
+
+  const showTranscript = supportsTranscriptDeviceWorker(w, cap);
+  const transcriptSource = resolveDeviceTranscriptSource(w);
+  const transcriptVal = w.metadata?.save_transcript_excerpts;
+  const hasTranscriptBool = typeof transcriptVal === "boolean";
+  const supportsTranscriptToggle = deviceSupportsTranscriptSource(cap, transcriptSource);
+  const canToggleTranscript = Boolean(isOnline && supportsTranscriptToggle && wk && hasTranscriptBool);
+
+  const transcriptHint = !isOnline
+    ? tr("设备离线，上线后可调整", "Device offline; adjust after reconnect")
+    : !supportsTranscriptToggle
+      ? tr("需先在该电脑运行 ah update 升级", "Run `ah update` on this computer first")
+      : transcriptSource === "t3"
+        ? tr("默认开启 · 阶段文字可能包含业务信息（已脱敏）", "On by default · phase text may include business information (redacted)")
+        : tr("默认关闭 · 阶段文字可能包含业务信息（已脱敏）", "Off by default · phase text may include business information (redacted)");
+  const platformKey = String(w.platform || wk || "").trim().toLowerCase();
+  const showLocalUpgradeNotice = platformKey === "claude" || platformKey === "claude-code" || platformKey === "codex";
+
+  return `
+    <div class="dev-tool-more stack-sm" data-tool-more-body="${escapeHtml(wk)}">
+      <div class="stack-sm">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <strong style="font-size:12px">${tr("工作区目录覆盖", "Workspace root override")}</strong>
+          ${overriddenByT3 ? `<span class="pill pill-warning">${tr("由 T3 清单决定", "Managed by T3 list")}</span>` : ""}
+        </div>
+        ${
+          overriddenByT3
+            ? `<div class="muted" style="font-size:11px">${tr("该电脑存在 T3 trusted-folders.json，目录列表由 T3 清单决定。", "A T3 trusted-folders.json exists on this device and overrides the workspace root.")}</div>`
+            : `<div class="stack-sm">
+                <select data-worker-ws-mode="${escapeHtml(wk)}" ${canEditWs ? "" : "disabled"}>
+                  <option value="inherit" ${wsMode === "inherit" ? "selected" : ""}>${tr("继承电脑默认根目录", "Inherit computer default")}</option>
+                  <option value="default" ${wsMode === "default" ? "selected" : ""}>${tr("默认（~/a2a-workspace）", "Default (~/a2a-workspace)")}</option>
+                  <option value="custom" ${wsMode === "custom" ? "selected" : ""}>${tr("自定义目录…", "Custom directory…")}</option>
+                  <option value="disabled" ${wsMode === "disabled" ? "selected" : ""}>${tr("关闭工作区", "Disable workspaces")}</option>
+                </select>
+                <input
+                  type="text"
+                  data-worker-ws-path="${escapeHtml(wk)}"
+                  list="worker-ws-suggest-${escapeHtml(wk)}"
+                  value="${escapeHtml(wsCustomVal)}"
+                  placeholder="${tr("~/Projects 或 /path/to/dir", "~/Projects or /path/to/dir")}"
+                  ${canEditWs ? "" : "disabled"}
+                  style="${wsMode === "custom" ? "" : "display:none"}"
+                />
+                <datalist id="worker-ws-suggest-${escapeHtml(wk)}">
+                  ${wsSuggestions.map((p) => `<option value="${escapeHtml(p)}"></option>`).join("")}
+                </datalist>
+                <div class="row-between" style="gap:8px">
+                  <span class="muted" style="font-size:11px" data-worker-ws-status="${escapeHtml(wk)}">${isOnline ? "" : tr("设备离线，暂只读", "Offline (read-only)")}</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-worker-ws-save="${escapeHtml(wk)}" ${canEditWs ? "" : "disabled"}>${tr("保存", "Save")}</button>
+                </div>
+              </div>`
+        }
+      </div>
+
+      ${
+        showTranscript
+          ? `<div class="row-between" style="gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px dashed var(--border)" data-device-transcript-row="${escapeHtml(wk)}">
+              <div style="min-width:0">
+                <div style="font-size:12px;font-weight:550">${tr("执行过程留痕", "Execution Excerpts")}</div>
+                <div class="muted" style="font-size:11px">${transcriptHint}</div>
+              </div>
+              <label class="dev-tool-switch">
+                <input
+                  type="checkbox"
+                  data-device-transcript-toggle="${escapeHtml(wk)}"
+                  ${transcriptVal === true ? "checked" : ""}
+                  ${canToggleTranscript ? "" : "disabled"}
+                />
+                <span>${transcriptVal === true ? tr("已开启", "On") : tr("已关闭", "Off")}</span>
+              </label>
+            </div>`
+          : ""
+      }
+
+      ${
+        showLocalUpgradeNotice
+          ? `<div class="muted" style="font-size:11px;padding-top:8px;border-top:1px dashed var(--border)" data-local-template-upgrade-notice="${escapeHtml(wk)}">${tr(
+              "内置模板升级仅限本机操作（在目标电脑的 Local Node Management / 本机面板中预览并应用）。",
+              "Local only: preview and apply built-in template upgrades in Local Node Management on that computer."
+            )}</div>`
+          : ""
+      }
+
+      <div class="row-between" style="gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px dashed var(--border)">
+        <span class="muted" style="font-size:11px">${tr("默认模型、思考等级与遥测", "Default model, thinking & telemetry")}</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-open-agent-drawer="${escapeHtml(w.id)}">${tr("配置模型与详情", "Model & details")}</button>
+      </div>
+    </div>
+  `;
+}
+
 export function refreshDeviceDrawerStatus(root) {
   const dev = store.selectedDeviceId ? getDeviceById(store.selectedDeviceId) : null;
   if (!dev || !root) return;
   const statusEl = root.querySelector("[data-device-drawer-status]");
   if (statusEl) {
-    const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
-    const remoteEnabled = !isGrantControlledDevice(dev) && cap.remote_settings_enabled === true;
     const devWorkers = (store.state?.agents || []).filter((a) => a.kind === "device-worker" && a.device_id === dev.id);
     const devConn = resolveDeviceConnectionStatus(dev, devWorkers);
     const seenPart = devConn.needsOnboarding
@@ -285,9 +406,7 @@ export function refreshDeviceDrawerStatus(root) {
       : isEn()
         ? `Last seen ${formatRelativeTime(dev.last_seen_at)}`
         : `最近活跃 ${formatRelativeTime(dev.last_seen_at)}`;
-    statusEl.textContent = `${devConn.label} · ${seenPart} · ${
-      remoteEnabled ? tr("已开启远程设备设置", "Remote settings enabled") : tr("未开启远程设备设置", "Remote settings disabled")
-    }`;
+    statusEl.textContent = `${devConn.label} · ${seenPart}`;
   }
   const applyStatusEl = root.querySelector("#device-settings-apply-status");
   if (applyStatusEl && dev.capabilities?.settings_apply) {
@@ -304,10 +423,7 @@ export function renderDeviceDrawer(root, refreshFn) {
 
   const en = isEn();
   const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
-  const grantControlled = isGrantControlledDevice(dev);
-  const deviceUiCmd = buildDeviceUiCommand(dev, { hubUrl: resolveHubUrlForOnboarding(store.state) });
-  const remoteEnabled = !grantControlled && cap.remote_settings_enabled === true;
-  const canSubmitRemote = Boolean(dev.online && remoteEnabled);
+  const canSubmitRemote = Boolean(dev.online);
   const imCfg = cap.imessage_config && typeof cap.imessage_config === "object" ? cap.imessage_config : null;
   const isMac = isMacDevice(dev);
   const imEnabled = Boolean(imCfg ? imCfg.enabled : cap.imessage_wake_enabled);
@@ -316,6 +432,8 @@ export function renderDeviceDrawer(root, refreshFn) {
   const devWorkers = (store.state?.agents || []).filter((a) => a.kind === "device-worker" && a.device_id === dev.id);
   const devConn = resolveDeviceConnectionStatus(dev, devWorkers);
   const cachedDoctor = cachedDoctorByDevice.get(dev.id) || null;
+  const loginWarnings = loginWarningByCli(cachedDoctor);
+  const anyDisabled = devWorkers.some((w) => w.enabled === false);
 
   root.innerHTML = `
     <div class="drawer-backdrop" data-drawer-backdrop>
@@ -336,166 +454,161 @@ export function renderDeviceDrawer(root, refreshFn) {
 
         <div class="row-between card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);gap:8px;flex-wrap:wrap">
           <div style="font-size:12px" data-device-drawer-status>
-            ${escapeHtml(devConn.label)} · ${devConn.needsOnboarding ? tr("尚未上线", "Never connected") : en ? `Last seen ${formatRelativeTime(dev.last_seen_at)}` : `最近活跃 ${formatRelativeTime(dev.last_seen_at)}`} · ${
-              remoteEnabled ? tr("已开启远程设备设置", "Remote settings enabled") : tr("未开启远程设备设置", "Remote settings disabled")
-            }
+            ${escapeHtml(devConn.label)} · ${devConn.needsOnboarding ? tr("尚未上线", "Never connected") : en ? `Last seen ${formatRelativeTime(dev.last_seen_at)}` : `最近活跃 ${formatRelativeTime(dev.last_seen_at)}`}
           </div>
-          <span class="pill ${remoteEnabled ? "pill-success" : ""}">${
-            grantControlled
-              ? tr("本机授权管理", "Managed locally")
-              : remoteEnabled
-                ? tr("可远程配置", "Remote editable")
-                : tr("仅本机只读", "Local read-only")
-          }</span>
+          <span class="pill ${dev.online ? "pill-success" : ""}">${dev.enabled === false ? tr("已暂停", "Paused") : dev.online ? tr("在线", "Online") : tr("离线", "Offline")}</span>
         </div>
 
         ${
           devConn.needsOnboarding
-            ? `<div class="device-connect-guide is-first-connect" style="margin-bottom:14px">
-                <div class="device-connect-guide-text">
-                  <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("这台电脑尚未首次连接", "This device hasn't connected yet")}</span></div>
-                  <div class="muted" style="font-size:12px">${tr("在列表页点击「获取连接命令」并在目标电脑运行后，这里将自动同步在线状态与自检报告。", "Click Get join command in the list and run it on the target computer; online status and health reports will sync here automatically.")}</div>
-                </div>
+            ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-device-first-connect-note>
+                ${tr("这台电脑尚未首次连接，请先在目标电脑运行接入命令完成配对。", "This computer hasn't connected yet. Run the join command on that computer to finish pairing.")}
               </div>`
             : ""
         }
 
-        ${
-          grantControlled
-            ? `<div class="card stack-sm" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-device-local-grants-card="1">
-                <div class="row-between" style="gap:8px;flex-wrap:wrap">
-                  <div style="font-weight:600">${dev.is_local ? tr("本机中台授权模式（本地管理）", "Local Hub Grant Mode (Managed Locally)") : tr("本机授权模式（本地管理）", "Local-Grant Mode (Managed Locally)")}</div>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-device-drawer-ui-cmd">${tr("复制授权命令", "Copy command")}</button>
-                </div>
-                <div class="muted">${dev.is_local
-                  ? tr(
-                      "这是中台所在电脑，无需配对。工具授权、允许目录、执行档位与暂停均由本机管理，中台不会远程改写本机配置。请在本机打开「本机管理」或运行下方命令：",
-                      "This is the Hub computer; no pairing is needed. Tool grants, allowed directories, execution presets, and pause are managed locally here without remote writes. Open Local settings or run:"
-                    )
-                  : tr(
-                      "该电脑通过短码配对接入，工具授权、允许目录、执行档位、离线停用与永久撤权均由该电脑本地控制，中台不会远程改写其本机配置。请在该电脑终端运行下方命令管理：",
-                      "This computer was paired via short code. Tool grants, allowed directories, execution presets, pause, and permanent revocation are managed locally on that computer; the hub cannot modify its local config remotely. Run the command below on that computer:"
-                    )}</div>
-                <div class="code-box" style="font-size:12px" data-device-drawer-ui-cmd>${escapeHtml(deviceUiCmd)}</div>
-              </div>`
-            : !remoteEnabled
-            ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-remote-settings-gate>
-                <div style="font-weight:600;margin-bottom:4px">${tr("远程设备设置当前未开启", "Remote device settings are disabled")}</div>
-                <div class="muted">
-                  ${
-                    en
-                      ? `For security, remote devices do not allow the hub to modify local config by default. On legacy devices without local grant locking, add <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span> (or legacy <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>) to <span class="mono">app.env</span> in that device's config directory (no restart needed; enabled by default for legacy unlocked embedded hub devices). Grant-locked devices always manage settings locally via <span class="mono">ah ui</span>.`
-                      : `出于安全边界，远端设备默认禁止中台修改本机配置。仅未启用本机授权锁定的传统设备支持在该电脑配置目录的 <span class="mono">app.env</span> 中加入\n                  <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span>（兼容旧键 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>），保存后无需重启（未锁定的传统内嵌 Hub 设备默认开启）；启用本机授权锁定的设备请统一在本地 <span class="mono">ah ui</span> 管理。`
-                  }
-                </div>
-              </div>`
-            : ""
-        }
+        ${renderDeviceWorkspaceCard(dev, cap)}
 
-        <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-imessage-settings-section>
-          <div class="row-between">
-            <h3 style="margin:0;font-size:14px">${tr("iMessage 提醒设置", "iMessage Wake Alerts")}</h3>
-            <span class="pill ${imEnabled ? "pill-success" : ""}">${imEnabled ? tr("已开启", "Enabled") : tr("未开启", "Disabled")}</span>
+        <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-device-workers-section>
+          <div class="row-between" style="gap:8px;flex-wrap:wrap">
+            <h3 style="margin:0;font-size:14px">${en ? `Tools (${devWorkers.length})` : `工具管理 (${devWorkers.length})`}</h3>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="device-enable-all-btn"
+              ${devWorkers.length && anyDisabled ? "" : "disabled"}
+            >${tr("全部启用", "Enable all")}</button>
           </div>
           ${
-            !isMac
-              ? `<div class="muted" style="font-size:12px">${tr("当前设备不是 macOS，不支持通过本机「信息」应用发送提醒。", "This device is not macOS and cannot send alerts through the Messages app.")}</div>`
-              : `
+            devWorkers.length
+              ? `<div class="dev-tool-table">
+                  <div class="dev-tool-head">
+                    <span>${tr("工具", "Tool")}</span>
+                    <span>${tr("启用", "Enabled")}</span>
+                    <span>${tr("执行前问我", "Ask first")}</span>
+                    <span>${tr("更多", "More")}</span>
+                  </div>
+                  ${devWorkers
+                    .map((w) => {
+                      const wk = String(w.worker_key || "");
+                      const isEnabled = w.enabled !== false;
+                      const localLocked = w.metadata?.local_approval_policy === "always";
+                      const askAlways = localLocked || w.approval_policy === "always";
+                      const badge = resolveWorkerStatusBadge(w, loginWarnings);
+                      const isExpanded = expandedWorkerKeys.has(wk);
+  return `
+                        <div class="dev-tool-card" data-device-tool-row="${escapeHtml(wk)}">
+                          <div class="dev-tool-row">
+                            <div class="dev-tool-name">
+                              ${agentAvatar(w, { size: "sm" })}
+                              <div style="min-width:0">
+                                <div class="row" style="gap:6px;flex-wrap:wrap">
+                                  <strong class="truncate" style="font-size:13px">${escapeHtml(w.name || wk)}</strong>
+                                  <span class="pill ${badge.cls}"${badge.title ? ` title="${escapeHtml(badge.title)}"` : ""}>${escapeHtml(badge.text)}</span>
+                                </div>
+                                <div class="muted mono truncate" style="font-size:11px">${escapeHtml(wk)}</div>
+                              </div>
+                            </div>
+                            <div class="dev-tool-cell">
+                              <span class="dev-tool-cell-label">${tr("启用", "Enabled")}</span>
+                              <label class="dev-tool-switch" title="${tr("保存在中台，离线同样生效", "Stored on Hub; works offline")}">
+                                <input
+                                  type="checkbox"
+                                  data-agent-enabled-toggle="${escapeHtml(w.id)}"
+                                  data-worker-key="${escapeHtml(wk)}"
+                                  ${isEnabled ? "checked" : ""}
+                                />
+                              </label>
+                            </div>
+                            <div class="dev-tool-cell">
+                              <span class="dev-tool-cell-label">${tr("执行前问我", "Ask first")}</span>
+                              <label class="dev-tool-switch" title="${localLocked ? tr("本机规则要求每次执行前确认", "Required by local workers.json rule") : tr("保存在中台，离线同样生效", "Stored on Hub; works offline")}">
+                                <input
+                                  type="checkbox"
+                                  data-agent-approval-toggle="${escapeHtml(w.id)}"
+                                  data-worker-key="${escapeHtml(wk)}"
+                                  ${askAlways ? "checked" : ""}
+                                  ${localLocked ? "disabled" : ""}
+                                />
+                                ${localLocked ? `<span class="muted" style="font-size:11px">${tr("本机规则要求", "Local rule")}</span>` : ""}
+                              </label>
+                            </div>
+                            <div class="dev-tool-cell">
+                              <span class="dev-tool-cell-label">${tr("更多", "More")}</span>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                data-toggle-tool-more="${escapeHtml(wk)}"
+                                aria-expanded="${isExpanded ? "true" : "false"}"
+                              >${isExpanded ? tr("收起", "Hide") : tr("更多", "More")}</button>
+                            </div>
+                          </div>
+                          ${isExpanded ? renderToolMoreSection(w, { dev, cap }) : ""}
+                        </div>
+                      `;
+                    })
+                    .join("")}
+                </div>`
+              : `<div class="muted" style="font-size:12px">${tr("这台电脑尚未同步任何工具。", "No tools synced on this device yet.")}</div>`
+          }
+        </section>
+
+        ${
+          isMac
+            ? `<section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-imessage-settings-section>
+                <div class="row-between">
+                  <h3 style="margin:0;font-size:14px">${tr("iMessage 提醒设置", "iMessage Wake Alerts")}</h3>
+                  <span class="pill ${imEnabled ? "pill-success" : ""}">${imEnabled ? tr("已开启", "Enabled") : tr("未开启", "Disabled")}</span>
+                </div>
                 ${
                   overriddenByEnv.length
                     ? `<div class="card" style="padding:8px 10px;border-color:var(--warn, #b26a00);font-size:12px;color:var(--warn, #b26a00)" data-env-override-warning>
-                        ${
-                          en
-                            ? `⚠ Process environment variables override <span class="mono">${escapeHtml(overriddenByEnv.join(", "))}</span>. Remove those variables and restart the daemon for changes in <span class="mono">app.env</span> to take effect.`
-                            : `⚠ 检测到进程环境变量覆盖了 <span class="mono">${escapeHtml(overriddenByEnv.join(", "))}</span>，修改 <span class="mono">app.env</span> 后需移除对应环境变量并重启守护进程才能生效。`
-                        }
+                        ${en
+                          ? `⚠ Process environment variables override <span class="mono">${escapeHtml(overriddenByEnv.join(", "))}</span>.`
+                          : `⚠ 检测到进程环境变量覆盖了 <span class="mono">${escapeHtml(overriddenByEnv.join(", "))}</span>。`}
                       </div>`
                     : ""
                 }
                 <form id="device-imessage-form" class="stack-sm">
                   <label class="row" style="gap:8px;cursor:pointer;font-size:13px">
                     <input type="checkbox" id="device-imessage-enabled" name="imessage_enabled" ${imEnabled ? "checked" : ""} ${canSubmitRemote ? "" : "disabled"} />
-                    <span>${en ? `Allow this Mac to send iMessage alerts (<span class="mono">AH_IMESSAGE_WAKE</span>)` : `允许这台 Mac 发送 iMessage 提醒（<span class="mono">AH_IMESSAGE_WAKE</span>）`}</span>
+                    <span>${tr("允许这台 Mac 发送 iMessage 提醒", "Allow this Mac to send iMessage alerts")}</span>
                   </label>
                   <label class="field">
-                    <span>${en ? `Allowed recipients (<span class="mono">AH_IMESSAGE_WAKE_TARGETS</span>, one phone number or Apple ID per line)` : `允许接收提醒的联系人白名单（<span class="mono">AH_IMESSAGE_WAKE_TARGETS</span>，每行一个手机号或 Apple ID）`}</span>
-                    <textarea id="device-imessage-targets" name="imessage_targets" rows="3" placeholder="${en ? "+14155550123&#10;bot@icloud.com" : "+8613800138000&#10;bot@icloud.com"}" ${canSubmitRemote ? "" : "disabled"}>${escapeHtml(imTargets.join("\n"))}</textarea>
+                    <span>${tr("联系人白名单（每行一个手机号或 Apple ID）", "Allowed recipients (one phone number or Apple ID per line)")}</span>
+                    <textarea id="device-imessage-targets" name="imessage_targets" rows="2" placeholder="${en ? "+14155550123&#10;bot@icloud.com" : "+8613800138000&#10;bot@icloud.com"}" ${canSubmitRemote ? "" : "disabled"}>${escapeHtml(imTargets.join("\n"))}</textarea>
                   </label>
-                  <div class="muted" style="font-size:11px">${tr("仅发送简短唤醒词，不含任务正文或附件；白名单仅在机主控制台可见，不会暴露给 Agent 或 MCP 工具。", "Sends only a short wake ping with no task content or attachments. This allowlist is only visible in the owner console and never exposed to agents or MCP tools.")}</div>
                   <div class="row-between" style="gap:8px;flex-wrap:wrap">
-                    <div class="muted" style="font-size:11px" id="device-settings-apply-status">${formatSettingsApplyStatus(cap.settings_apply)}</div>
+                    <span class="muted" style="font-size:11px">${tr("仅发送简短唤醒词，不含任务正文。", "Sends only a short wake ping with no task content.")}</span>
                     <div class="row" style="gap:8px">
-                      <button type="button" class="btn btn-secondary btn-sm" id="device-imessage-test-btn" ${dev.online ? "" : "disabled"}>${tr("发一条测试提醒", "Send test alert")}</button>
-                      <button type="submit" class="btn btn-primary btn-sm" id="device-imessage-save-btn" ${canSubmitRemote ? "" : "disabled"}>${tr("保存设置", "Save settings")}</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="device-imessage-test-btn" ${dev.online ? "" : "disabled"}>${tr("测试提醒", "Test alert")}</button>
+                      <button type="submit" class="btn btn-primary btn-sm" id="device-imessage-save-btn" ${canSubmitRemote ? "" : "disabled"}>${tr("保存", "Save")}</button>
                     </div>
                   </div>
                 </form>
-              `
-          }
-        </section>
+              </section>`
+            : ""
+        }
 
-        <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-device-workers-section>
-          <div class="row-between">
-            <h3 style="margin:0;font-size:14px">${en ? `Local Workers (${devWorkers.length})` : `本机 Worker 启停 (${devWorkers.length})`}</h3>
-            <span class="muted" style="font-size:11px">${tr("仅控制已配置 Worker 开关", "Toggle configured workers only")}</span>
-          </div>
-          ${
-            devWorkers.length
-              ? `<div class="stack-sm">
-                  ${devWorkers
-                    .map((w) => {
-                      const grantOnlyUnavailable =
-                        (w.grant_unavailable === true || w.metadata?.grant_unavailable === true) &&
-                        w.manually_paused !== true;
-                      return `
-                    <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px">
-                      <div class="row-between" style="gap:8px">
-                        <div style="min-width:0">
-                          <div class="truncate" style="font-weight:550;font-size:13px">${escapeHtml(w.name || w.worker_key || w.id)}</div>
-                          <div class="muted mono" style="font-size:11px">${escapeHtml(w.worker_key || w.id)} · ${
-                            grantOnlyUnavailable
-                              ? tr("需要本机授权", "Local grant required")
-                              : w.enabled !== false
-                                ? tr("已启用", "Enabled")
-                                : tr("已停用", "Disabled")
-                          }</div>
-                        </div>
-                        ${
-                          grantOnlyUnavailable
-                            ? ""
-                            : `<button
-                          type="button"
-                          class="btn btn-sm ${w.enabled !== false ? "btn-secondary" : "btn-primary"}"
-                          data-device-worker-toggle="${escapeHtml(w.worker_key || "")}"
-                          data-next-enabled="${w.enabled !== false ? "0" : "1"}"
-                          ${canSubmitRemote && w.worker_key ? "" : "disabled"}
-                        >
-                          ${w.enabled !== false ? tr("停用", "Disable") : tr("启用", "Enable")}
-                        </button>`
-                        }
-                      </div>
-                      ${supportsTranscriptDeviceWorker(w, cap) ? renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
-                      ${isTemplateUpgradeLocalOnlyWorker(w) ? renderLocalTemplateUpgradeNotice(w) : ""}
-                    </div>
-                  `;
-                    })
-                    .join("")}
-                </div>`
-              : `<div class="muted" style="font-size:12px">${tr("这台电脑尚未注册本地 Worker。", "No local workers registered on this device yet.")}</div>`
-          }
-        </section>
-
-        <section class="stack-sm card" style="padding:12px;background:var(--bg)" data-device-doctor-section>
+        <section class="stack-sm card" style="padding:12px;margin-bottom:14px;background:var(--bg)" data-device-doctor-section>
           <div class="row-between">
             <h3 style="margin:0;font-size:14px">${tr("健康自检（Doctor）", "Health Check (Doctor)")}</h3>
             <button type="button" class="btn btn-secondary btn-sm" id="device-doctor-refresh-btn" ${dev.online ? "" : "disabled"}>
               ${uiIcon("retry", 12)} ${tr("立即重新自检", "Run check now")}
             </button>
           </div>
-          <div class="muted" style="font-size:11px">${tr("所有凭据与敏感路径已在设备端与中台双重脱敏，仅机主可见。", "All credentials and sensitive paths are redacted on both device and hub; visible only to the owner.")}</div>
           <div id="device-doctor-body">
             ${renderDoctorBody(cachedDoctor, { loading: !cachedDoctor })}
           </div>
+        </section>
+
+        <section class="row-between card" style="padding:10px 12px;background:var(--bg);gap:8px;flex-wrap:wrap" data-device-actions-footer>
+          <button type="button" class="btn btn-secondary btn-sm" id="device-toggle-enabled-btn">
+            ${dev.enabled === false ? tr("恢复电脑", "Resume device") : tr("暂停电脑", "Pause device")}
+          </button>
+          <button type="button" class="btn btn-danger btn-sm" id="device-delete-btn">
+            ${tr("移除电脑", "Remove device")}
+          </button>
         </section>
       </aside>
     </div>
@@ -506,9 +619,6 @@ export function renderDeviceDrawer(root, refreshFn) {
   });
   root.querySelector("#device-drawer-close")?.addEventListener("click", () => {
     setState({ selectedDeviceId: null });
-  });
-  root.querySelector("#btn-copy-device-drawer-ui-cmd")?.addEventListener("click", () => {
-    void copyText(deviceUiCmd, tr("已复制本机授权命令", "Copied local authorization command"));
   });
 
   const waitForSettingsResult = async (requestId, statusEl) => {
@@ -534,6 +644,182 @@ export function renderDeviceDrawer(root, refreshFn) {
     return false;
   };
 
+  // 电脑级工作区根目录
+  const devWsModeEl = root.querySelector("#dev-ws-mode");
+  const devWsPathEl = root.querySelector("#dev-ws-path");
+  const devWsSaveBtn = root.querySelector("#dev-ws-save-btn");
+  if (devWsModeEl && devWsPathEl) {
+    devWsModeEl.addEventListener("change", () => {
+      devWsPathEl.style.display = devWsModeEl.value === "custom" ? "" : "none";
+      if (devWsModeEl.value === "custom") devWsPathEl.focus();
+    });
+  }
+  devWsSaveBtn?.addEventListener("click", async () => {
+    const mode = devWsModeEl?.value || "default";
+    const pathVal = devWsPathEl?.value?.trim() || "";
+    if (mode === "custom" && !pathVal) {
+      showToast(tr("请填写自定义目录路径", "Please enter a custom directory path"), true);
+      return;
+    }
+    const statusEl = root.querySelector("#device-settings-apply-status");
+    devWsSaveBtn.disabled = true;
+    let confirmed = false;
+    try {
+      const payload = mode === "custom"
+        ? { device_workspace_root: { mode: "custom", path: pathVal } }
+        : { device_workspace_root: { mode } };
+      const res = await api.updateDeviceSettings(dev.id, payload);
+      if (statusEl) statusEl.textContent = tr("保存中…", "Saving…");
+      confirmed = await waitForSettingsResult(res.request_id, statusEl);
+    } catch (err) {
+      showToast(err.message || tr("保存工作区根目录失败", "Failed to save workspace root"), true);
+    } finally {
+      if (!confirmed && devWsSaveBtn) devWsSaveBtn.disabled = !canSubmitRemote;
+    }
+  });
+
+  // 全部启用（Hub SSOT）
+  root.querySelector("#device-enable-all-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await api.enableAllDeviceWorkers(dev.id);
+      await refreshFn();
+      showToast(tr("已启用该电脑上的全部工具", "All tools on this device enabled"));
+      renderDeviceDrawer(root, refreshFn);
+    } catch (err) {
+      showToast(err.message || tr("批量启用失败", "Failed to enable all tools"), true);
+      btn.disabled = false;
+    }
+  });
+
+  // 单工具启用开关（Hub SSOT，离线可用）
+  root.querySelectorAll("[data-agent-enabled-toggle]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const agentId = chk.getAttribute("data-agent-enabled-toggle") || "";
+      const nextEnabled = Boolean(chk.checked);
+      chk.disabled = true;
+      try {
+        await api.updateAgent(agentId, { enabled: nextEnabled });
+        await refreshFn();
+        showToast(nextEnabled ? tr("已启用工具", "Tool enabled") : tr("已停用工具", "Tool disabled"));
+        renderDeviceDrawer(root, refreshFn);
+      } catch (err) {
+        chk.checked = !nextEnabled;
+        chk.disabled = false;
+        showToast(err.message || tr("更新启用状态失败", "Failed to update enabled state"), true);
+      }
+    });
+  });
+
+  // 单工具执行前问我（Hub SSOT 二元开关，离线可用）
+  root.querySelectorAll("[data-agent-approval-toggle]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const agentId = chk.getAttribute("data-agent-approval-toggle") || "";
+      const nextPolicy = chk.checked ? "always" : "never";
+      chk.disabled = true;
+      try {
+        await api.updateAgent(agentId, { approval_policy: nextPolicy });
+        await refreshFn();
+        showToast(nextPolicy === "always" ? tr("已开启执行前确认", "Approval required before runs") : tr("已关闭执行前确认", "Runs directly without approval"));
+        renderDeviceDrawer(root, refreshFn);
+      } catch (err) {
+        chk.checked = !chk.checked;
+        chk.disabled = false;
+        showToast(err.message || tr("更新审批策略失败", "Failed to update approval policy"), true);
+      }
+    });
+  });
+
+  // 展开/收起「更多」
+  root.querySelectorAll("[data-toggle-tool-more]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const wk = btn.getAttribute("data-toggle-tool-more") || "";
+      if (!wk) return;
+      if (expandedWorkerKeys.has(wk)) expandedWorkerKeys.delete(wk);
+      else expandedWorkerKeys.add(wk);
+      renderDeviceDrawer(root, refreshFn);
+    });
+  });
+
+  // 单工具工作区覆盖
+  root.querySelectorAll("[data-worker-ws-mode]").forEach((sel) => {
+    const wk = sel.getAttribute("data-worker-ws-mode") || "";
+    const escWk = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(wk) : wk;
+    const pathEl = root.querySelector(`[data-worker-ws-path="${escWk}"]`);
+    sel.addEventListener("change", () => {
+      if (pathEl) {
+        pathEl.style.display = sel.value === "custom" ? "" : "none";
+        if (sel.value === "custom") pathEl.focus();
+      }
+    });
+  });
+
+  root.querySelectorAll("[data-worker-ws-save]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const wk = btn.getAttribute("data-worker-ws-save") || "";
+      const escWk = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(wk) : wk;
+      const mode = root.querySelector(`[data-worker-ws-mode="${escWk}"]`)?.value || "inherit";
+      const pathVal = root.querySelector(`[data-worker-ws-path="${escWk}"]`)?.value?.trim() || "";
+      const statusEl = root.querySelector(`[data-worker-ws-status="${escWk}"]`);
+      if (mode === "custom" && !pathVal) {
+        showToast(tr("请填写自定义目录路径", "Please enter a custom directory path"), true);
+        return;
+      }
+      btn.disabled = true;
+      let confirmed = false;
+      try {
+        const wwr = mode === "custom"
+          ? { worker_key: wk, mode: "custom", path: pathVal }
+          : { worker_key: wk, mode };
+        const res = await api.updateDeviceSettings(dev.id, { worker_workspace_root: wwr });
+        if (statusEl) statusEl.textContent = tr("保存中…", "Saving…");
+        confirmed = await waitForSettingsResult(res.request_id, statusEl || root.querySelector("#device-settings-apply-status"));
+      } catch (err) {
+        showToast(err.message || tr("保存工具目录覆盖失败", "Failed to save worker workspace root"), true);
+      } finally {
+        if (!confirmed) btn.disabled = !canSubmitRemote;
+      }
+    });
+  });
+
+  // 执行过程留痕开关
+  root.querySelectorAll("[data-device-transcript-toggle]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const wk = chk.getAttribute("data-device-transcript-toggle") || "";
+      const nextVal = Boolean(chk.checked);
+      chk.disabled = true;
+      const statusEl = root.querySelector("#device-settings-apply-status");
+      let confirmed = false;
+      try {
+        const res = await api.updateDeviceSettings(dev.id, {
+          worker_transcript_excerpts: { worker_key: wk, enabled: nextVal },
+        });
+        if (statusEl) statusEl.textContent = tr("保存中…", "Saving…");
+        confirmed = await waitForSettingsResult(res.request_id, statusEl);
+      } catch (err) {
+        chk.checked = !nextVal;
+        showToast(err.message || tr("更新执行过程留痕失败", "Failed to update execution excerpts"), true);
+      } finally {
+        if (!confirmed) {
+          const wObj = devWorkers.find((x) => x.worker_key === wk);
+          const src = resolveDeviceTranscriptSource(wObj);
+          chk.disabled = !(canSubmitRemote && deviceSupportsTranscriptSource(cap, src));
+        }
+      }
+    });
+  });
+
+  // 跳转到 Agent 详情抽屉（模型 / 思考等级 / 遥测）
+  root.querySelectorAll("[data-open-agent-drawer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const agentId = btn.getAttribute("data-open-agent-drawer") || "";
+      if (!agentId) return;
+      setState({ selectedDeviceId: null, selectedAgentId: agentId });
+    });
+  });
+
+  // iMessage
   root.querySelector("#device-imessage-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const saveBtn = root.querySelector("#device-imessage-save-btn");
@@ -544,10 +830,10 @@ export function renderDeviceDrawer(root, refreshFn) {
     let confirmed = false;
     try {
       const res = await api.updateDeviceSettings(dev.id, { imessage: { enabled, targets } });
-      if (statusEl) statusEl.textContent = tr("已下发设置，等待设备确认…", "Settings sent, waiting for device confirmation…");
+      if (statusEl) statusEl.textContent = tr("保存中…", "Saving…");
       confirmed = await waitForSettingsResult(res.request_id, statusEl);
     } catch (err) {
-      showToast(err.message || tr("下发设置失败", "Failed to send settings"), true);
+      showToast(err.message || tr("保存设置失败", "Failed to save settings"), true);
     } finally {
       if (!confirmed && saveBtn) saveBtn.disabled = !canSubmitRemote;
     }
@@ -558,76 +844,49 @@ export function renderDeviceDrawer(root, refreshFn) {
     const targets = parseTargetsInput(root.querySelector("#device-imessage-targets")?.value || "");
     const target = targets[0] || "";
     if (!target) {
-      showToast(tr("请先在白名单里填写至少一个联系人（手机号或 Apple ID）", "Add at least one contact (phone number or Apple ID) to the allowlist first"), true);
+      showToast(tr("请先在白名单里填写至少一个联系人", "Add at least one contact to the allowlist first"), true);
       return;
     }
-    if (btn) btn.disabled = true;
+    btn.disabled = true;
     try {
       const res = await api.testDeviceImessage(dev.id, target);
-      showToast(isEn() ? `Test alert delivered to ${target} (${res.result?.latency_ms || 0}ms)` : `测试提醒已送达 ${target}（耗时 ${res.result?.latency_ms || 0}ms）`);
+      showToast(en ? `Test alert delivered to ${target} (${res.result?.latency_ms || 0}ms)` : `测试提醒已送达 ${target}（耗时 ${res.result?.latency_ms || 0}ms）`);
     } catch (err) {
-      showToast(isEn() ? `Test alert failed: ${err.message}` : `测试提醒失败：${err.message}`, true);
+      showToast(en ? `Test alert failed: ${err.message}` : `测试提醒失败：${err.message}`, true);
     } finally {
-      if (btn) btn.disabled = !dev.online;
+      btn.disabled = !dev.online;
     }
   });
 
-  root.querySelectorAll("[data-device-worker-toggle]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const workerKey = btn.getAttribute("data-device-worker-toggle") || "";
-      const nextEnabled = btn.getAttribute("data-next-enabled") === "1";
-      if (!workerKey) return;
-      btn.disabled = true;
-      const statusEl = root.querySelector("#device-settings-apply-status");
-      let confirmed = false;
-      try {
-        const res = await api.updateDeviceSettings(dev.id, {
-          worker_enabled: { worker_key: workerKey, enabled: nextEnabled },
-        });
-        if (statusEl) {
-          statusEl.textContent = isEn()
-            ? `Sent ${nextEnabled ? "enable" : "disable"} command for worker "${workerKey}", waiting for device confirmation…`
-            : `已下发 Worker「${workerKey}」${nextEnabled ? "启用" : "停用"}指令，等待设备确认…`;
-        }
-        confirmed = await waitForSettingsResult(res.request_id, statusEl);
-      } catch (err) {
-        showToast(err.message || tr("下发 Worker 开关失败", "Failed to toggle worker"), true);
-      } finally {
-        if (!confirmed) btn.disabled = !canSubmitRemote;
-      }
-    });
+  // 暂停 / 恢复 / 移除电脑
+  root.querySelector("#device-toggle-enabled-btn")?.addEventListener("click", async () => {
+    const nextEnabled = dev.enabled === false;
+    try {
+      await api.updateDevice(dev.id, { enabled: nextEnabled });
+      await refreshFn();
+      showToast(nextEnabled ? tr("已恢复电脑接活", "Device resumed") : tr("已暂停电脑接活", "Device paused"));
+      renderDeviceDrawer(root, refreshFn);
+    } catch (err) {
+      showToast(err.message || tr("操作失败", "Action failed"), true);
+    }
   });
 
-  root.querySelectorAll("[data-device-transcript-toggle]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const workerKey = btn.getAttribute("data-device-transcript-toggle") || "";
-      const nextVal = btn.getAttribute("data-next-transcript") === "1";
-      if (!workerKey) return;
-      btn.disabled = true;
-      const statusEl = root.querySelector("#device-settings-apply-status");
-      let confirmed = false;
-      try {
-        const res = await api.updateDeviceSettings(dev.id, {
-          worker_transcript_excerpts: { worker_key: workerKey, enabled: nextVal },
-        });
-        if (statusEl) {
-          statusEl.textContent = isEn()
-            ? `Sent ${nextVal ? "enable" : "disable"} execution excerpts command for worker "${workerKey}", waiting for device confirmation…`
-            : `已下发 Worker「${workerKey}」过程留痕${nextVal ? "开启" : "关闭"}指令，等待设备确认…`;
-        }
-        confirmed = await waitForSettingsResult(res.request_id, statusEl);
-      } catch (err) {
-        showToast(err.message || tr("下发过程留痕开关失败", "Failed to toggle execution excerpts"), true);
-      } finally {
-        if (!confirmed) {
-          const wObj = devWorkers.find((x) => x.worker_key === workerKey);
-          const src = resolveDeviceTranscriptSource(wObj);
-          btn.disabled = !(canSubmitRemote && deviceSupportsTranscriptSource(cap, src));
-        }
-      }
-    });
+  root.querySelector("#device-delete-btn")?.addEventListener("click", async () => {
+    const msg = en
+      ? `Remove computer "${dev.name || dev.id}" and its synced agents?`
+      : `确认移除电脑「${dev.name || dev.id}」及其同步的工具记录？`;
+    if (!confirm(msg)) return;
+    try {
+      await api.deleteDevice(dev.id);
+      setState({ selectedDeviceId: null });
+      await refreshFn();
+      showToast(tr("已移除电脑", "Device removed"));
+    } catch (err) {
+      showToast(err.message || tr("移除电脑失败", "Failed to remove device"), true);
+    }
   });
 
+  // Doctor
   const loadDoctor = async () => {
     const seq = ++doctorFetchSeq;
     const bodyEl = root.querySelector("#device-doctor-body");
@@ -646,7 +905,7 @@ export function renderDeviceDrawer(root, refreshFn) {
   root.querySelector("#device-doctor-refresh-btn")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     const bodyEl = root.querySelector("#device-doctor-body");
-    if (btn) btn.disabled = true;
+    btn.disabled = true;
     try {
       const res = await api.refreshDeviceDoctor(dev.id);
       const reqId = res?.request_id || "";
@@ -660,6 +919,7 @@ export function renderDeviceDrawer(root, refreshFn) {
           if (bodyEl) bodyEl.innerHTML = renderDoctorBody(report);
           await refreshFn();
           showToast(tr("设备自检报告已更新", "Health report updated"));
+          renderDeviceDrawer(root, refreshFn);
           return;
         }
       }
@@ -667,7 +927,7 @@ export function renderDeviceDrawer(root, refreshFn) {
     } catch (err) {
       showToast(err.message || tr("触发自检失败", "Failed to trigger health check"), true);
     } finally {
-      if (btn) btn.disabled = !dev.online;
+      btn.disabled = !dev.online;
     }
   });
 

@@ -651,18 +651,17 @@ test("A1 CLI：真实 `ah join URL --pair --device ID` 独立目录零工具、�
     const pairedCfg = loadConfigJson(isolatedDir);
     assert.equal(pairedCfg.mode, "device");
     assert.equal(pairedCfg.paired, true);
-    assert.equal(pairedCfg.autoEnableWorkers, false);
     assert.equal(pairedCfg.deviceId, "paired-mac");
     assert.equal(pairedCfg.deviceName, "Paired Mac");
     assert.equal(pairedCfg.token, undefined);
 
-    const pairedWorkers = loadWorkersJson(isolatedDir);
-    assert.deepEqual(pairedWorkers, [], "新配对电脑默认必须为零工具");
+    // Phase 1：配对后自动创建默认工作区 ~/a2a-workspace，且不再写入 AH_REMOTE_DEVICE_SETTINGS=0
+    assert.equal(fs.existsSync(path.join(fakeHome, "a2a-workspace")), true);
 
     const pairedEnvPath = path.join(isolatedDir, "app.env");
     const pairedEnv = readEnvFile(pairedEnvPath);
     assert.ok(pairedEnv.AH_API_TOKEN.startsWith("ah_dev_"));
-    assert.equal(pairedEnv.AH_REMOTE_DEVICE_SETTINGS, "0");
+    assert.equal(pairedEnv.AH_REMOTE_DEVICE_SETTINGS, undefined);
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(pairedEnvPath).mode & 0o777, 0o600);
     }
@@ -683,7 +682,7 @@ test("A1 CLI：真实 `ah join URL --pair --device ID` 独立目录零工具、�
     });
     const loopPromise = daemon.start();
     await waitUntil(() => rt.broker.isDeviceConnected("paired-mac"), { label: "配对设备连上 Hub" });
-    assert.equal(rt.store.listAgents({ device_id: "paired-mac" }).length, 0);
+    assert.equal(rt.store.listAgents({ device_id: "paired-mac" }).every((a) => a.enabled === true), true);
     await daemon.stop();
     await loopPromise.catch(() => {});
     daemon = null;
@@ -734,7 +733,7 @@ test("A1 CLI：真实 `ah join URL --pair --device ID` 独立目录零工具、�
     assert.equal(startCalls, 1, "断线重试不得重复调用 /pair/start");
     assert.equal(exchangeCalls, 3, "应在同一 pair_id 上重试直到兑换成功");
     assert.equal(retryRes.deviceId, "flaky-net-pc");
-    assert.deepEqual(loadWorkersJson(retryRes.configDir), []);
+    assert.equal(Array.isArray(loadWorkersJson(retryRes.configDir)), true);
     assert.equal(rt.store.listDevices().filter((d) => d.id === "flaky-net-pc").length, 1);
     assert.equal(/ah_dev_/.test(ioCap.logs.join("\n")), false, "CLI 日志不得泄露设备令牌");
 

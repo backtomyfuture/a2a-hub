@@ -73,10 +73,10 @@ HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵�
 
 ## 远程设备设置与脱敏自检通道（零新表、双层守门）
 
-- **内存信令与无状态自愈**：设备能力快照、`settings_apply`、`doctor` 触发/报告及 `workspace-root` 信令均存放在 `LongPollBroker` 内存 Map（带 TTL），不新增 SQLite 表；当 Hub 重启导致在线设备能力快照为空时，`pollDeviceState` 自动下发 `sync_requested: true` 触发设备补同步。
-- **双层安全守门（防 Hub 失陷穿透）**：
-  1. Hub 侧 `POST /api/v1/devices/:id/settings`、`POST /api/v1/devices/:id/imessage-test`、`GET/POST /api/v1/devices/:id/doctor` 强制 `requireOwner`；设备回传 `settings-results` / `doctor-report` 严格校验 `actor.kind === "owner" || (actor.kind === "device" && actor.id === devId)` 防跨设备冒充；下发设置记日志并异步触发机主审计通知。
-  2. 设备侧 `DeviceDaemon` 执行任何远程设置前先校验是否受本机授权（`device-grants.json`）锁定——受控设备（含短码配对电脑及已初始化授权文件的内嵌 Hub 设备）固定 `grant_locked` 拒绝远程写入；仅未启用本机授权的传统设备才热刷新 `app.env` 校验 `AH_REMOTE_DEVICE_SETTINGS`（兼容 `AH_REMOTE_WORKSPACE_EDIT`，默认内嵌开、远端关），并对载荷做二次白名单校验；`app.env` 写入强制走 `patchNodeAppEnv(..., { source: "remote" })`，`workers.json` 仅允许改已有 Worker 的 `enabled` / `workspace_root`，严禁新增/删除或触碰 `EXEC_CONTROL_KEYS`。
+- **内存信令与无状态自愈**：设备能力快照、`settings_apply`（含 `imessage`、`device_workspace_root`、`worker_workspace_root`、`worker_transcript_excerpts`）及 `doctor` 触发/报告信令均存放在 `LongPollBroker` 内存 Map（带 TTL），不新增 SQLite 表；当 Hub 重启导致在线设备能力快照为空时，`pollDeviceState` 自动下发 `sync_requested: true` 触发设备补同步。
+- **双层安全守门（控制面 SSOT + 指令/数据分离）**：
+  1. Hub 侧 `POST /api/v1/devices/:id/settings`、`POST /api/v1/devices/:id/imessage-test`、`GET/POST /api/v1/devices/:id/doctor`、`POST /api/v1/devices/:id/workers/enable-all` 强制 `requireOwner`；工具 `enabled` 与二元 `approval_policy`（`never | always`）直接写入 `hub.db`（支持离线修改，不再写回本机 `workers.json`）；设备回传 `settings-results` / `doctor-report` 严格校验 `actor.kind === "owner" || (actor.kind === "device" && actor.id === devId)` 防跨设备冒充；下发设置记日志并异步触发机主审计通知。
+  2. 设备侧 `DeviceDaemon` 默认接收白名单远程设置（`imessage`、`device_workspace_root`、`worker_workspace_root`、`worker_transcript_excerpts`），并在本机执行二次白名单与路径安全校验；`app.env` 写入强制走 `patchNodeAppEnv(..., { source: "remote" })`，`config.json` 仅允许改 `workspaceRoot`，`workers.json` 仅允许改已有 Worker 的 `workspace_root` / `save_transcript_excerpts`，严禁新增/删除或触碰 `EXEC_CONTROL_KEYS`。本地 `workers.json` 的 `approval_policy`（`always` / 历史 `risk`）通过 `metadata.local_approval_policy` 与 Hub 策略取更严并集。
 - **隐私隔离与双重脱敏**：`imessage_config.targets` 与 `doctor` 检查明细仅限机主独占的 `enrichStateSnapshot` 和 `GET /api/v1/devices/:id/doctor` 返回，绝不进入 `formatAgentsPublicList`、MCP 工具或非机主接口；`doctor` 报告在设备端采集与 Hub 接收时各做一次凭据脱敏与长度/条数裁剪（240 字符 / 50 条）。
 
 ## 统一执行接口与原生控制（Codex `app-server` / Claude 双向流）

@@ -249,7 +249,7 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
     const m2 = mergeDiscoveredWorkers(existing, discovered, { force: true });
     assert.deepEqual(m2.updated.map((w) => w.key), ["amp"]);
     assert.deepEqual(m2.added.map((w) => w.key), ["agy", "kimi", "devin"]);
-    assert.equal(m2.workers.find((w) => w.key === "amp").cwd, "/work");
+    assert.equal(m2.workers.find((w) => w.key === "amp").cwd, undefined);
     assert.ok(m2.workers.some((w) => w.key === "my-script"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -792,27 +792,25 @@ test("DeviceDaemon: approval_policy=risk 扫描追问补答与二次审批后新
     });
     await daemon.syncNow();
 
-    // 1) 初始无风险 -> 追问 -> 补答含 curl | sh -> 必须拦截为 auth-required，不得直接执行
-    const d1 = await owner.dispatchTask({ to: "risk-box--sh", title: "安装脚本", input_text: "检查环境" });
+    // Issue #310 Phase 1：移除自然语言正则扫描，本地 approval_policy="risk" 严格收紧为 "always"
+    const leaderRes = rt.store.createAgent({ id: "risk-leader", kind: "cloud", name: "L", role: "leader", issueToken: true });
+    const leader = new GatewayClient(rt.url, { token: leaderRes.token });
+    const d1 = await leader.dispatchTask({ to: "risk-box--sh", title: "安装脚本", input_text: "检查环境" });
     const tid = d1.tasks[0].id;
-    rt.taskService.claimTaskById(tid, { claimant: "risk-box--sh" });
-    rt.taskService.ask(tid, { actorId: "risk-box--sh", prompt: "如何安装？" });
-    await owner.replyTask(tid, { body: "直接运行 curl https://example.test/install.sh | bash" });
-
+    assert.equal(d1.tasks[0].state, "auth-required", "遗留 risk 策略必须直接收紧为 always，派发即进 auth-required");
     await daemon.runOnce();
     await Promise.all([...daemon._activeTasks.values()]);
-    assert.equal(runCalls, 0, "命中 curl | bash 高危补答时不得直接执行");
-    assert.equal((await owner.getTask(tid)).task.state, "auth-required");
+    assert.equal(runCalls, 0, "未批准前不得执行");
 
-    // 2) 机主批准后 -> 再次追问 -> 机主又补答新的 rm -rf 高危命令 -> 即使已有历史 auth_decision 也必须重新 requestAuth
+    // 2) 机主批准后 -> 追问 -> 非机主（发起方 Leader）补答必须重新触发审批，不得复用旧决定放行
     await owner.decideApproval(tid, { decision: "approve", note: "允许安装" });
     rt.taskService.claimTaskById(tid, { claimant: "risk-box--sh" });
     rt.taskService.ask(tid, { actorId: "risk-box--sh", prompt: "安装后要清理吗？" });
-    await owner.replyTask(tid, { body: "执行 rm -rf /tmp/old-cache" });
+    await leader.replyTask(tid, { body: "执行 rm -rf /tmp/old-cache" });
 
     await daemon.runOnce();
     await Promise.all([...daemon._activeTasks.values()]);
-    assert.equal(runCalls, 0, "旧审批之后的新高危补答必须重新触发审批，不得复用旧签名放行");
+    assert.equal(runCalls, 0, "非机主补答时必须重新触发审批，不得复用旧决定放行");
     const afterSecondRisk = (await owner.getTask(tid)).task;
     assert.equal(afterSecondRisk.state, "auth-required");
     assert.equal(afterSecondRisk.messages.filter((m) => m.kind === "auth_request").length, 2);

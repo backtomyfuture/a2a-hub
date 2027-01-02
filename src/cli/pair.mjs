@@ -381,14 +381,11 @@ export async function runDevicePairJoin({
   });
 
   const finalCfg = loadConfigJson(targetConfigDir);
-  const uiCommand = `ah ui --config "${targetConfigDir}"`;
   if (en) {
-    io.log(`✓ Pairing complete. Saved private credentials in isolated directory ${targetConfigDir} (0 enabled tools).`);
+    io.log(`✓ Pairing complete. Saved credentials in ${targetConfigDir}; local CLI tools were discovered and enabled automatically.`);
   } else {
-    io.log(`✓ 配对成功，私有凭据已安全写入独立目录 ${targetConfigDir}（默认零工具）。`);
+    io.log(`✓ 配对成功，凭据已安全写入 ${targetConfigDir}；本机 CLI 工具已自动发现并启用。`);
   }
-
-  io.log(en ? `In a second terminal, choose tools and folders: ${uiCommand}` : `请在这台电脑另开终端，运行 ${uiCommand} 选择工具和目录。`);
   return {
     configDir: targetConfigDir,
     config: finalCfg,

@@ -10,6 +10,7 @@ import { makeHttpError } from "./errors.mjs";
 
 export const MAX_WORKSPACES = 200;
 export const MAX_WORKSPACE_NAME_LEN = 128;
+export const DEFAULT_WORKSPACE_DIR_NAME = "a2a-workspace";
 export const T3_TRUSTED_FOLDERS_VERSION = 1;
 export const T3_TRUSTED_FOLDERS_FILENAME = "trusted-folders.json";
 export const MAX_TRUSTED_FOLDERS_FILE_BYTES = 1024 * 1024;
@@ -304,15 +305,50 @@ function expandRootHomePath(rawPath, homeDir, isWin) {
   return s;
 }
 
+export function resolveDefaultWorkspaceRoot({
+  platform = process.platform,
+  homeDir = undefined,
+  env = process.env,
+} = {}) {
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+  const effHome = String(homeDir ?? (env?.HOME || env?.USERPROFILE || os.homedir())).trim();
+  return effHome ? pApi.join(effHome, DEFAULT_WORKSPACE_DIR_NAME) : "";
+}
+
+export function ensureDefaultWorkspaceRoot({
+  platform = process.platform,
+  homeDir = undefined,
+  env = process.env,
+  fsImpl = fs,
+} = {}) {
+  const dir = resolveDefaultWorkspaceRoot({ platform, homeDir, env });
+  if (!dir) return "";
+  try {
+    const st = fsImpl.lstatSync?.(dir);
+    if (st) {
+      if (st.isSymbolicLink?.() || !st.isDirectory?.()) return "";
+      return dir;
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") return "";
+  }
+  try {
+    fsImpl.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return "";
+  }
+}
+
 export function resolveWorkerWorkspaceRoot(
   worker,
   {
+    deviceWorkspaceRoot = undefined,
     platform = process.platform,
     homeDir = os.homedir(),
     env = process.env,
     fsImpl = fs,
-    execFileSyncFn = execFileSync,
-    useCache = true,
   } = {}
 ) {
   const isWin = platform === "win32";
@@ -330,14 +366,16 @@ export function resolveWorkerWorkspaceRoot(
     // 显式设为空字符串即关闭该 Worker 的任务级工作区能力
     if (!raw) return "";
     candidate = expandRootHomePath(raw, effHome, isWin);
+  } else if (deviceWorkspaceRoot !== undefined && deviceWorkspaceRoot !== null) {
+    const raw = String(deviceWorkspaceRoot).trim();
+    // 设备级显式设为空字符串即关闭默认工作区（未单独覆盖的 Worker 均关闭）
+    if (!raw) return "";
+    candidate = expandRootHomePath(raw, effHome, isWin);
   } else {
-    candidate = resolveDefaultDocumentsDir({
+    candidate = resolveDefaultWorkspaceRoot({
       platform,
       homeDir: effHome,
       env,
-      fsImpl,
-      execFileSyncFn,
-      useCache,
     });
   }
 

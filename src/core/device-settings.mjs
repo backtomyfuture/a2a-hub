@@ -1,6 +1,6 @@
 // 控制台远程设备设置白名单校验、能力快照清洗与 doctor 诊断报告脱敏（纯核心域）。
 // 安全红线：
-// 1. 远程通道仅允许修改 iMessage 提醒开关/白名单（AH_IMESSAGE_WAKE / AH_IMESSAGE_WAKE_TARGETS）与已有 Worker 的 enabled 状态；
+// 1. 远程通道仅允许修改 iMessage 提醒开关/白名单（AH_IMESSAGE_WAKE / AH_IMESSAGE_WAKE_TARGETS）、工作区根目录与已有 Worker 的执行过程留痕开关；
 // 2. 严禁通过远程通道暴露或改写任何自定义 Worker 的 EXEC_CONTROL_KEYS、新增/删除 Worker 或修改敏感认证凭据；
 // 3. doctor 检查明细与错误消息在设备上报前与 Hub 接收时双重脱敏并截断，杜绝凭据经内存快照回流控制台。
 
@@ -84,19 +84,21 @@ export function formatCliLoginDoctorMessage({ cli = "", code = "unknown", locale
   return `${label} 登录状态：${LOGIN_DOCTOR_ZH_TEXT[normCode][normCli]}`;
 }
 
-const ALLOWED_TOP_LEVEL_KEYS = new Set(["imessage", "worker_enabled", "worker_transcript_excerpts"]);
-const ALLOWED_IMESSAGE_KEYS = new Set(["enabled", "targets"]);
-const ALLOWED_WORKER_ENABLED_KEYS = new Set(["worker_key", "enabled"]);
-const ALLOWED_WORKER_TRANSCRIPT_KEYS = new Set(["worker_key", "enabled"]);
-const SAFE_WORKER_KEY_RE = /^[A-Za-z0-9._-]{1,64}$/;
-const ALLOWED_REMOTE_SETTINGS_SOURCES = new Set([
-  "AH_REMOTE_DEVICE_SETTINGS",
-  "AH_REMOTE_WORKSPACE_EDIT",
-  "grant_locked",
-  "default",
+const ALLOWED_TOP_LEVEL_KEYS = new Set([
+  "imessage",
+  "worker_transcript_excerpts",
+  "device_workspace_root",
+  "worker_workspace_root",
 ]);
-const SAFE_PAIRED_CONFIG_DIR_UNIX_RE = /^~\/\.a2a-hub-paired\/[A-Za-z0-9._-]{1,120}$/;
-const SAFE_PAIRED_CONFIG_DIR_WIN_RE = /^%USERPROFILE%\\\.a2a-hub-paired\\[A-Za-z0-9._-]{1,120}$/;
+const ALLOWED_IMESSAGE_KEYS = new Set(["enabled", "targets"]);
+const ALLOWED_WORKER_TRANSCRIPT_KEYS = new Set(["worker_key", "enabled"]);
+const ALLOWED_DEVICE_WORKSPACE_KEYS = new Set(["mode", "path"]);
+const ALLOWED_WORKER_WORKSPACE_KEYS = new Set(["worker_key", "mode", "path"]);
+const ALLOWED_DEVICE_WORKSPACE_MODES = new Set(["default", "custom", "disabled"]);
+const ALLOWED_WORKER_WORKSPACE_MODES = new Set(["inherit", "default", "custom", "disabled"]);
+const MAX_WORKSPACE_ROOT_PATH_LEN = 1024;
+const SAFE_WORKER_KEY_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const ALLOWED_REMOTE_SETTINGS_SOURCES = new Set(["default", "always_on"]);
 const ALLOWED_DOCTOR_LEVELS = new Set(["OK", "WARN", "FAIL", "INFO"]);
 const SAFE_CATEGORY_RE = /^[a-z0-9._-]{1,32}$/i;
 
@@ -188,39 +190,83 @@ export function validateRemoteDeviceSettingsPatch(rawPatch) {
     normalized.imessage = nextIm;
   }
 
-  if (Object.prototype.hasOwnProperty.call(rawPatch, "worker_enabled")) {
-    const we = rawPatch.worker_enabled;
-    if (!isPlainObject(we)) {
-      return { ok: false, code: "invalid_worker_enabled", error: "worker_enabled 必须是 JSON 对象" };
+  if (Object.prototype.hasOwnProperty.call(rawPatch, "device_workspace_root")) {
+    const dwr = rawPatch.device_workspace_root;
+    if (!isPlainObject(dwr)) {
+      return { ok: false, code: "invalid_workspace_root", error: "device_workspace_root 必须是 JSON 对象" };
     }
-    const badWeControl = controlKeysIn(we);
-    if (badWeControl.length > 0) {
+    const badCtrl = controlKeysIn(dwr);
+    if (badCtrl.length > 0) {
       return {
         ok: false,
         code: "forbidden_control_key",
-        error: `禁止通过远程通道修改 Worker 执行控制字段: ${badWeControl.join(", ")}`,
+        error: `禁止通过远程通道修改执行控制字段: ${badCtrl.join(", ")}`,
       };
     }
-    const weKeys = Object.keys(we);
-    const unknownWe = weKeys.filter((k) => !ALLOWED_WORKER_ENABLED_KEYS.has(k));
-    if (unknownWe.length > 0) {
+    const unknownKeys = Object.keys(dwr).filter((k) => !ALLOWED_DEVICE_WORKSPACE_KEYS.has(k));
+    if (unknownKeys.length > 0) {
       return {
         ok: false,
         code: "unknown_settings_key",
-        error: `worker_enabled 仅允许 worker_key 与 enabled，禁止传入: ${unknownWe.join(", ")}`,
+        error: `device_workspace_root 仅允许 mode 与 path，禁止传入: ${unknownKeys.join(", ")}`,
       };
     }
-    if (typeof we.worker_key !== "string") {
+    const mode = typeof dwr.mode === "string" ? dwr.mode.trim() : "";
+    if (!ALLOWED_DEVICE_WORKSPACE_MODES.has(mode)) {
+      return { ok: false, code: "invalid_workspace_root", error: "device_workspace_root.mode 必须是 default / custom / disabled" };
+    }
+    const next = { mode };
+    if (mode === "custom") {
+      const rootPath = typeof dwr.path === "string" ? dwr.path.trim() : "";
+      if (!rootPath || rootPath.length > MAX_WORKSPACE_ROOT_PATH_LEN || /[\x00-\x1f\x7f]/.test(rootPath)) {
+        return { ok: false, code: "invalid_workspace_root", error: "自定义目录路径不合法" };
+      }
+      next.path = rootPath;
+    }
+    normalized.device_workspace_root = next;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(rawPatch, "worker_workspace_root")) {
+    const wwr = rawPatch.worker_workspace_root;
+    if (!isPlainObject(wwr)) {
+      return { ok: false, code: "invalid_workspace_root", error: "worker_workspace_root 必须是 JSON 对象" };
+    }
+    const badCtrl = controlKeysIn(wwr);
+    if (badCtrl.length > 0) {
+      return {
+        ok: false,
+        code: "forbidden_control_key",
+        error: `禁止通过远程通道修改执行控制字段: ${badCtrl.join(", ")}`,
+      };
+    }
+    const unknownKeys = Object.keys(wwr).filter((k) => !ALLOWED_WORKER_WORKSPACE_KEYS.has(k));
+    if (unknownKeys.length > 0) {
+      return {
+        ok: false,
+        code: "unknown_settings_key",
+        error: `worker_workspace_root 仅允许 worker_key / mode / path，禁止传入: ${unknownKeys.join(", ")}`,
+      };
+    }
+    if (typeof wwr.worker_key !== "string") {
       return { ok: false, code: "invalid_worker_key", error: "worker_key 必须是字符串" };
     }
-    const workerKey = we.worker_key.trim();
+    const workerKey = wwr.worker_key.trim();
     if (!SAFE_WORKER_KEY_RE.test(workerKey)) {
       return { ok: false, code: "invalid_worker_key", error: "worker_key 格式不合法" };
     }
-    if (typeof we.enabled !== "boolean") {
-      return { ok: false, code: "invalid_worker_enabled", error: "worker_enabled.enabled 必须是布尔值" };
+    const mode = typeof wwr.mode === "string" ? wwr.mode.trim() : "";
+    if (!ALLOWED_WORKER_WORKSPACE_MODES.has(mode)) {
+      return { ok: false, code: "invalid_workspace_root", error: "worker_workspace_root.mode 必须是 inherit / default / custom / disabled" };
     }
-    normalized.worker_enabled = { worker_key: workerKey, enabled: we.enabled };
+    const next = { worker_key: workerKey, mode };
+    if (mode === "custom") {
+      const rootPath = typeof wwr.path === "string" ? wwr.path.trim() : "";
+      if (!rootPath || rootPath.length > MAX_WORKSPACE_ROOT_PATH_LEN || /[\x00-\x1f\x7f]/.test(rootPath)) {
+        return { ok: false, code: "invalid_workspace_root", error: "自定义目录路径不合法" };
+      }
+      next.path = rootPath;
+    }
+    normalized.worker_workspace_root = next;
   }
 
   if (Object.prototype.hasOwnProperty.call(rawPatch, "worker_transcript_excerpts")) {
@@ -365,20 +411,29 @@ export function sanitizeDeviceCapabilities(raw, now = Date.now()) {
   if (!isPlainObject(raw)) return {};
   const out = {};
 
-  if (Object.prototype.hasOwnProperty.call(raw, "grant_controlled")) {
-    out.grant_controlled = Boolean(raw.grant_controlled);
-  }
-  if (typeof raw.paired_config_dir === "string") {
-    const dir = raw.paired_config_dir.trim();
-    if (SAFE_PAIRED_CONFIG_DIR_UNIX_RE.test(dir) || SAFE_PAIRED_CONFIG_DIR_WIN_RE.test(dir)) {
-      out.paired_config_dir = dir;
-    }
-  }
   if (Object.prototype.hasOwnProperty.call(raw, "imessage_wake_enabled")) {
     out.imessage_wake_enabled = Boolean(raw.imessage_wake_enabled);
   }
   if (Object.prototype.hasOwnProperty.call(raw, "remote_settings_enabled")) {
     out.remote_settings_enabled = Boolean(raw.remote_settings_enabled);
+  }
+  if (isPlainObject(raw.device_workspace_state)) {
+    const dws = raw.device_workspace_state;
+    const rawMode = String(dws.root_mode || "default").trim();
+    const rootMode = ALLOWED_DEVICE_WORKSPACE_MODES.has(rawMode) ? rawMode : "default";
+    const rootPath = typeof dws.root_path === "string" ? dws.root_path.slice(0, MAX_WORKSPACE_ROOT_PATH_LEN) : "";
+    const configuredPath = typeof dws.configured_path === "string" ? dws.configured_path.slice(0, MAX_WORKSPACE_ROOT_PATH_LEN) : "";
+    const suggestions = Array.isArray(dws.suggestions)
+      ? dws.suggestions
+          .filter((p) => typeof p === "string" && p.trim() && p.length <= MAX_WORKSPACE_ROOT_PATH_LEN)
+          .slice(0, 8)
+      : [];
+    out.device_workspace_state = {
+      root_mode: rootMode,
+      root_path: rootPath,
+      ...(rootMode === "custom" && configuredPath ? { configured_path: configuredPath } : {}),
+      suggestions,
+    };
   }
   if (Object.prototype.hasOwnProperty.call(raw, "supports_worker_transcript_toggle")) {
     out.supports_worker_transcript_toggle = Boolean(raw.supports_worker_transcript_toggle);

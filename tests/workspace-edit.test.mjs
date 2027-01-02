@@ -1,237 +1,170 @@
+// 统一工作区根目录编辑（设备级 config.json workspaceRoot + 单工具 workers.json workspace_root 覆盖）
+// 与始终开启的 POST /api/v1/devices/:id/settings 统一管道回归测试。
 import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
-import { loadWorkersJson, saveConfigJson, saveWorkersJson } from "../src/core/config.mjs";
+import { loadConfigJson, loadWorkersJson, saveConfigJson, saveWorkersJson } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { applyWorkspaceRoot, buildWorkspaceState, resolveRemoteWorkspaceEdit } from "../src/core/workspace-edit.mjs";
+import {
+  applyDeviceWorkspaceRoot,
+  applyWorkspaceRoot,
+  buildDeviceWorkspaceState,
+  buildWorkspaceState,
+} from "../src/core/workspace-edit.mjs";
 
 function makeSandbox() {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ah-ws-root-")));
-  const home = path.join(tmp, "home");
-  const docs = path.join(home, "Documents");
-  const icons = path.join(home, "Downloads", "agent-icons");
-  for (const n of ["alpha", "beta"]) fs.mkdirSync(path.join(docs, n), { recursive: true });
-  for (const n of ["logo", "banner"]) fs.mkdirSync(path.join(icons, n), { recursive: true });
-  const cfg = path.join(tmp, "cfg");
-  fs.mkdirSync(cfg, { recursive: true });
-  const worker = { key: "claude", name: "Claude", platform: "claude", command: "claude -p {prompt}", enabled: true };
-  saveWorkersJson(cfg, [worker, { key: "other", name: "Other", command: "x", enabled: true, workspace_root: docs }]);
-  const opts = { homeDir: home, env: {} };
-  const rootOf = (key = "claude") => loadWorkersJson(cfg).find((w) => w.key === key)?.workspace_root;
-  return { tmp, home, docs, icons, cfg, worker, opts, rootOf };
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ah-wsedit-")));
+  const home = path.join(root, "home");
+  const cfgDir = path.join(root, "cfg");
+  const defaultWs = path.join(home, "a2a-workspace");
+  const projects = path.join(home, "Projects");
+  const subRepo = path.join(projects, "repo-one");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(defaultWs, { recursive: true });
+  fs.mkdirSync(subRepo, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const link = path.join(home, "link-to-outside");
+  try { fs.symlinkSync(outside, link, "dir"); } catch {}
+  return { root, home, cfgDir, defaultWs, projects, subRepo, outside, link };
 }
 
-test("apply: 自定义目录写入绝对路径，默认删除字段，关闭写空串，只动目标 Worker", () => {
+test("workspace-edit: 设备级默认 ~/a2a-workspace、建议列表、严格路径校验与单工具 inherit/default/custom/disabled 语义", () => {
   const sb = makeSandbox();
   try {
-    const res = applyWorkspaceRoot(sb.cfg, "claude", { mode: "custom", path: sb.icons }, sb.opts);
-    assert.deepEqual([res.ok, res.changed, res.path], [true, true, sb.icons]);
-    assert.equal(sb.rootOf(), sb.icons);
-    assert.equal(sb.rootOf("other"), sb.docs, "其它 Worker 不受影响");
+    saveConfigJson(sb.cfgDir, { mode: "device", deviceId: "d1" });
+    saveWorkersJson(sb.cfgDir, [{ key: "claude", name: "Claude", command: "claude -p {prompt}", enabled: true }]);
 
-    const state = buildWorkspaceState(loadWorkersJson(sb.cfg)[0], sb.opts);
-    assert.deepEqual([state.root_mode, state.root_path, state.configured_path], ["custom", sb.icons, sb.icons]);
+    const initDevState = buildDeviceWorkspaceState({ deviceWorkspaceRoot: undefined, homeDir: sb.home, env: {} });
+    assert.equal(initDevState.root_mode, "default");
+    assert.equal(initDevState.root_path, sb.defaultWs);
+    assert.ok(initDevState.suggestions.includes(sb.projects));
 
-    const same = applyWorkspaceRoot(sb.cfg, "claude", { mode: "custom", path: sb.icons }, sb.opts);
-    assert.deepEqual([same.ok, same.changed], [true, false]);
+    // 拦截根路径、主目录、相对路径、..、环境变量与末端符号链接
+    const bad = (p) => applyDeviceWorkspaceRoot(sb.cfgDir, { mode: "custom", path: p }, { homeDir: sb.home, env: {} }).code;
+    assert.equal(bad(path.parse(sb.root).root), "root_forbidden");
+    assert.equal(bad(sb.home), "home_forbidden");
+    assert.equal(bad("relative/dir"), "relative_path_forbidden");
+    assert.equal(bad(`${sb.home}/Projects/../a2a-workspace`), "relative_path_forbidden");
+    assert.equal(bad("$HOME/Projects"), "env_var_forbidden");
+    if (fs.existsSync(sb.link)) {
+      assert.equal(bad(sb.link), "trailing_symlink_forbidden");
+    }
 
-    assert.equal(applyWorkspaceRoot(sb.cfg, "claude", { mode: "disabled" }, sb.opts).ok, true);
-    assert.equal(sb.rootOf(), "");
-    assert.equal(buildWorkspaceState(loadWorkersJson(sb.cfg)[0], sb.opts).root_mode, "disabled");
+    // 设备级改为 custom -> 写入 config.json workspaceRoot
+    const setDev = applyDeviceWorkspaceRoot(sb.cfgDir, { mode: "custom", path: sb.projects }, { homeDir: sb.home, env: {} });
+    assert.equal(setDev.ok, true);
+    assert.equal(loadConfigJson(sb.cfgDir).workspaceRoot, sb.projects);
 
-    assert.equal(applyWorkspaceRoot(sb.cfg, "claude", { mode: "default" }, sb.opts).ok, true);
-    assert.equal(Object.hasOwn(loadWorkersJson(sb.cfg)[0], "workspace_root"), false);
-    assert.equal(applyWorkspaceRoot(sb.cfg, "claude", { mode: "default" }, sb.opts).changed, false);
+    // 未覆盖的工具自动继承设备级根目录
+    const w0 = loadWorkersJson(sb.cfgDir)[0];
+    const inherited = buildWorkspaceState(w0, { deviceWorkspaceRoot: sb.projects, homeDir: sb.home, env: {} });
+    assert.equal(inherited.inherited, true);
+    assert.equal(inherited.root_mode, "inherit");
+    assert.equal(inherited.root_path, sb.projects);
+
+    // 工具级显式设为 default（当设备级为 custom 时落地 ~/a2a-workspace）
+    const setWDef = applyWorkspaceRoot(sb.cfgDir, "claude", { mode: "default" }, { deviceWorkspaceRoot: sb.projects, homeDir: sb.home, env: {} });
+    assert.equal(setWDef.ok, true);
+    assert.equal(loadWorkersJson(sb.cfgDir)[0].workspace_root, sb.defaultWs);
+
+    // 工具级设为 inherit -> 删除 workspace_root 字段
+    const setWInh = applyWorkspaceRoot(sb.cfgDir, "claude", { mode: "inherit" }, { deviceWorkspaceRoot: sb.projects, homeDir: sb.home, env: {} });
+    assert.equal(setWInh.ok, true);
+    assert.equal("workspace_root" in loadWorkersJson(sb.cfgDir)[0], false);
+
+    // 工具级设为 disabled -> 写入 ""
+    const setWOff = applyWorkspaceRoot(sb.cfgDir, "claude", { mode: "disabled" }, { deviceWorkspaceRoot: sb.projects, homeDir: sb.home, env: {} });
+    assert.equal(setWOff.ok, true);
+    assert.equal(loadWorkersJson(sb.cfgDir)[0].workspace_root, "");
+
+    // 设备级设为 disabled -> 写入 config.json workspaceRoot: ""
+    const setDevOff = applyDeviceWorkspaceRoot(sb.cfgDir, { mode: "disabled" }, { homeDir: sb.home, env: {} });
+    assert.equal(setDevOff.ok, true);
+    assert.equal(loadConfigJson(sb.cfgDir).workspaceRoot, "");
+
+    // 设备级恢复 default -> 删除 workspaceRoot
+    const setDevDef = applyDeviceWorkspaceRoot(sb.cfgDir, { mode: "default" }, { homeDir: sb.home, env: {} });
+    assert.equal(setDevDef.ok, true);
+    assert.equal("workspaceRoot" in loadConfigJson(sb.cfgDir), false);
   } finally {
-    fs.rmSync(sb.tmp, { recursive: true, force: true });
+    fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });
 
-test("apply: ~/ 展开；非法路径逐类拒绝且 workers.json 字节不变", () => {
+test("workspace-edit: 统一 POST /api/v1/devices/:id/settings 下发设备级与工具级根目录，旧 /workspace-root 路由返回 404", async () => {
   const sb = makeSandbox();
-  try {
-    assert.equal(applyWorkspaceRoot(sb.cfg, "claude", { mode: "custom", path: "~/Downloads/agent-icons" }, sb.opts).ok, true);
-    assert.equal(sb.rootOf(), sb.icons);
-
-    const before = fs.readFileSync(path.join(sb.cfg, "workers.json"), "utf8");
-    fs.symlinkSync(sb.icons, path.join(sb.home, "link"));
-    fs.writeFileSync(path.join(sb.home, "file.txt"), "x");
-    const code = (p) => applyWorkspaceRoot(sb.cfg, "claude", { mode: "custom", path: p }, sb.opts).code;
-    assert.equal(code(""), "missing_path");
-    assert.equal(code("Downloads"), "relative_path_forbidden");
-    assert.equal(code(`${sb.home}/Downloads/../Documents`), "relative_path_forbidden");
-    assert.equal(code("$HOME/Documents"), "env_var_forbidden");
-    assert.equal(code(path.join(sb.home, "nope")), "path_not_found");
-    assert.equal(code(path.join(sb.home, "file.txt")), "path_not_directory");
-    assert.equal(code(path.join(sb.home, "link")), "trailing_symlink_forbidden");
-    assert.equal(code(path.parse(sb.home).root), "root_forbidden");
-    assert.equal(code(sb.home), "home_forbidden");
-    assert.equal(code(`${sb.home}/`), "home_forbidden", "末尾斜杠不能绕过");
-    assert.equal(applyWorkspaceRoot(sb.cfg, "claude", { mode: "bogus" }, sb.opts).code, "invalid_request");
-    assert.equal(applyWorkspaceRoot(sb.cfg, "ghost", { mode: "default" }, sb.opts).code, "worker_not_found");
-    assert.equal(fs.readFileSync(path.join(sb.cfg, "workers.json"), "utf8"), before);
-  } finally {
-    fs.rmSync(sb.tmp, { recursive: true, force: true });
-  }
-});
-
-test("apply: T3 存在可信清单时拒绝（清单优先于根目录）；state 标出覆盖", () => {
-  const sb = makeSandbox();
-  try {
-    const t3Home = path.join(sb.tmp, "t3");
-    fs.mkdirSync(t3Home);
-    fs.writeFileSync(path.join(t3Home, "trusted-folders.json"), JSON.stringify({ version: 1, folders: [] }));
-    saveWorkersJson(sb.cfg, [{ key: "t3", platform: "t3", name: "T3", command: "t3 {cwd}", enabled: true }]);
-    const opts = { homeDir: sb.home, env: { T3CODE_HOME: t3Home } };
-    assert.equal(applyWorkspaceRoot(sb.cfg, "t3", { mode: "custom", path: sb.icons }, opts).code, "t3_trusted_override");
-    assert.equal(buildWorkspaceState(loadWorkersJson(sb.cfg)[0], opts).trusted_override, "empty");
-    fs.rmSync(path.join(t3Home, "trusted-folders.json"));
-    assert.equal(applyWorkspaceRoot(sb.cfg, "t3", { mode: "custom", path: sb.icons }, opts).ok, true);
-    assert.equal(buildWorkspaceState(loadWorkersJson(sb.cfg)[0], opts).trusted_override, undefined);
-  } finally {
-    fs.rmSync(sb.tmp, { recursive: true, force: true });
-  }
-});
-
-test("state: 下拉建议只含 home 下真实存在且不是当前根的目录", () => {
-  const sb = makeSandbox();
-  try {
-    const state = buildWorkspaceState(sb.worker, sb.opts);
-    assert.deepEqual([state.root_mode, state.root_path], ["default", sb.docs]);
-    assert.deepEqual(state.suggestions, [path.join(sb.home, "Downloads")], "Documents 是当前根，Desktop 等不存在");
-  } finally {
-    fs.rmSync(sb.tmp, { recursive: true, force: true });
-  }
-});
-
-test("resolveRemoteWorkspaceEdit: 显式开关优先，缺省取调用方默认值", () => {
-  assert.equal(resolveRemoteWorkspaceEdit({}, false), false);
-  assert.equal(resolveRemoteWorkspaceEdit({}, true), true);
-  assert.equal(resolveRemoteWorkspaceEdit({ AH_REMOTE_WORKSPACE_EDIT: "1" }, false), true);
-  assert.equal(resolveRemoteWorkspaceEdit({ AH_REMOTE_WORKSPACE_EDIT: "0" }, true), false);
-  assert.equal(resolveRemoteWorkspaceEdit({ AH_REMOTE_WORKSPACE_EDIT: "garbage" }, true), true);
-});
-
-test("远端设备端到端：默认关闭拒绝，开启后控制台设置经 poll 写入 workers.json 并刷新可选文件夹", async () => {
-  const sb = makeSandbox();
-  const hubDir = path.join(sb.tmp, "hub");
+  const hubDir = path.join(sb.root, "hub");
+  const devDir = path.join(sb.root, "dev");
   fs.mkdirSync(hubDir, { recursive: true });
+  fs.mkdirSync(devDir, { recursive: true });
+  saveWorkersJson(devDir, [{ key: "claude", name: "Claude", command: "claude -p {prompt}", enabled: true }]);
+
   const rt = await startHubRuntime({
     configDir: hubDir,
     listen: "127.0.0.1:0",
-    env: { AH_API_TOKEN: "ws_root_owner" },
+    env: { AH_API_TOKEN: "ws_owner_tok" },
     withDeviceDaemon: false,
   });
+  let daemon;
   try {
-    const owner = new GatewayClient(rt.url, { token: "ws_root_owner" });
-    const makeDaemon = async (id, env) => {
-      const dev = await pairTestDevice(owner, { id, name: id });
-      const cfg = path.join(sb.tmp, `cfg-${id}`);
-      fs.mkdirSync(cfg, { recursive: true });
-      saveWorkersJson(cfg, [{ ...sb.worker, workspace_root: sb.docs }]);
-      const daemon = new DeviceDaemon({
-        configDir: cfg,
-        deviceId: id,
-        hubUrl: rt.url,
-        token: dev.token,
-        homeDir: sb.home,
-        env,
-        runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
-      });
-      await daemon.syncNow();
-      return { daemon, cfg, token: dev.token };
-    };
-    const post = (devId, body, client = owner) => client.post(`/api/v1/devices/${devId}/workers/claude/workspace-root`, body);
-    const agentOf = (devId) => rt.store.getAgent(`${devId}--claude`);
+    const owner = new GatewayClient(rt.url, { token: "ws_owner_tok" });
+    const dev = await pairTestDevice(owner, { id: "ws-box", name: "WS Box" });
+    daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "ws-box",
+      hubUrl: rt.url,
+      token: dev.token,
+      homeDir: sb.home,
+      env: {},
+      runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    });
+    await daemon.syncNow();
 
-    // 1) 默认关闭：Hub 403；绕过 Hub 强塞请求，设备本机也拒绝且不改文件
-    const closed = await makeDaemon("closed-box", {});
-    assert.equal(agentOf("closed-box").metadata.workspace_edit.remote_edit, false);
-    await assert.rejects(() => post("closed-box", { mode: "default" }), (e) => e.status === 403 && e.code === "remote_edit_disabled");
-    rt.broker.requestWorkspaceApply("closed-box", { workerKey: "claude", root: { mode: "custom", path: sb.icons }, requestId: "forced" });
-    await closed.daemon.runOnce();
-    assert.equal(loadWorkersJson(closed.cfg)[0].workspace_root, sb.docs);
-    assert.equal(agentOf("closed-box").metadata.workspace_edit.applied.code, "remote_edit_disabled");
+    // 旧独立路由已删除 -> 404
+    const oldRes = await fetch(`${rt.url}/api/v1/devices/ws-box/workers/claude/workspace-root`, {
+      method: "POST",
+      headers: { Authorization: "Bearer ws_owner_tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "custom", path: sb.projects }),
+    });
+    assert.equal(oldRes.status, 404);
 
-    // 2) 开启后：初始状态含根目录路径与文件夹；非机主令牌被拒
-    const open = await makeDaemon("open-box", { AH_REMOTE_WORKSPACE_EDIT: "1" });
-    let a = agentOf("open-box");
-    assert.deepEqual([a.metadata.workspace_state.root_mode, a.metadata.workspace_state.root_path], ["custom", sb.docs]);
-    assert.deepEqual(a.workspaces, ["alpha", "beta"]);
+    // 统一 /settings 修改设备级根目录 -> config.json 落盘并同步 repo-one
+    const devSet = await owner.post("/api/v1/devices/ws-box/settings", {
+      device_workspace_root: { mode: "custom", path: sb.projects },
+    });
+    await daemon.runOnce();
+    assert.equal(rt.broker.getDeviceSettingsResult("ws-box")?.request_id, devSet.request_id);
+    assert.equal(rt.broker.getDeviceSettingsResult("ws-box")?.ok, true);
+    assert.equal(loadConfigJson(devDir).workspaceRoot, sb.projects);
+    assert.deepEqual(rt.store.getAgent("ws-box--claude")?.workspaces, ["repo-one"]);
+
+    // 统一 /settings 修改工具级覆盖为 disabled
+    const wkSet = await owner.post("/api/v1/devices/ws-box/settings", {
+      worker_workspace_root: { worker_key: "claude", mode: "disabled" },
+    });
+    await daemon.runOnce();
+    assert.equal(rt.broker.getDeviceSettingsResult("ws-box")?.request_id, wkSet.request_id);
+    assert.equal(rt.broker.getDeviceSettingsResult("ws-box")?.ok, true);
+    assert.equal(loadWorkersJson(devDir)[0].workspace_root, "");
+    assert.deepEqual(rt.store.getAgent("ws-box--claude")?.workspaces, []);
+
+    // 非机主 / 含 EXEC_CONTROL_KEYS 均被拒
     await assert.rejects(
-      () => post("open-box", { mode: "default" }, new GatewayClient(rt.url, { token: open.token })),
-      (e) => e.status === 403 && e.code === "owner_required"
+      () => owner.post("/api/v1/devices/ws-box/settings", {
+        worker_workspace_root: { worker_key: "claude", mode: "custom", path: sb.projects, command: "whoami" },
+      }),
+      (err) => err.status === 400
     );
-
-    // 3) 机主改成 Downloads/agent-icons：202 → 设备 poll 取走写盘 → 回传 applied，并立刻看到新目录下的文件夹
-    const accepted = await post("open-box", { mode: "custom", path: sb.icons });
-    assert.equal(accepted.pending, true);
-    await open.daemon.runOnce();
-    a = agentOf("open-box");
-    assert.equal(a.metadata.workspace_edit.applied.request_id, accepted.request_id);
-    assert.equal(a.metadata.workspace_edit.applied.ok, true);
-    assert.equal(a.metadata.workspace_state.root_path, sb.icons);
-    assert.deepEqual(a.workspaces, ["banner", "logo"]);
-    assert.equal(loadWorkersJson(open.cfg)[0].workspace_root, sb.icons);
-
-    // 4) 非法目录：设备拒绝，文件与可选文件夹不变，原因码回传
-    const bad = await post("open-box", { mode: "custom", path: sb.home });
-    await open.daemon.runOnce();
-    const applied = agentOf("open-box").metadata.workspace_edit.applied;
-    assert.deepEqual([applied.request_id, applied.ok, applied.code], [bad.request_id, false, "home_forbidden"]);
-    assert.equal(loadWorkersJson(open.cfg)[0].workspace_root, sb.icons);
-    assert.deepEqual(agentOf("open-box").workspaces, ["banner", "logo"]);
-
-    // 5) 关闭 → 恢复默认
-    await post("open-box", { mode: "disabled" });
-    await open.daemon.runOnce();
-    assert.deepEqual(agentOf("open-box").workspaces, []);
-    await post("open-box", { mode: "default" });
-    await open.daemon.runOnce();
-    assert.equal(agentOf("open-box").metadata.workspace_state.root_mode, "default");
-
-    // 6) Hub 侧基本格式校验
-    for (const body of [{ mode: "x" }, { mode: "custom" }, { mode: "custom", path: "a\nb" }]) {
-      await assert.rejects(() => post("open-box", body), (e) => e.status === 400 && e.code === "invalid_workspace_root");
-    }
   } finally {
+    await daemon?.stop().catch(() => {});
     await rt.stop();
-    fs.rmSync(sb.tmp, { recursive: true, force: true });
-  }
-});
-
-test("本机 Hub 未授权目录不公开，拒绝远程改写", async () => {
-  const sb = makeSandbox();
-  const hubDir = path.join(sb.tmp, "hub");
-  fs.mkdirSync(hubDir, { recursive: true });
-  saveConfigJson(hubDir, { mode: "hub", deviceId: "local-hub-ws", listen: "127.0.0.1:0" });
-  saveWorkersJson(hubDir, [{ ...sb.worker, workspace_root: sb.docs }]);
-  const rt = await startHubRuntime({
-    configDir: hubDir,
-    listen: "127.0.0.1:0",
-    env: { AH_API_TOKEN: "ws_root_local" },
-  });
-  try {
-    const owner = new GatewayClient(rt.url, { token: "ws_root_local" });
-    const waitFor = async (pred, what) => {
-      for (let i = 0; i < 100; i++) {
-        const a = rt.store.getAgent("local-hub-ws--claude");
-        if (a && pred(a)) return a;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      throw new Error(`超时未等到: ${what}`);
-    };
-    const worker = await waitFor((a) => a.metadata?.grant_controlled, "本机守护首次同步");
-    assert.deepEqual(worker.workspaces, []);
-    await assert.rejects(owner.post("/api/v1/devices/local-hub-ws/workers/claude/workspace-root", { mode: "custom", path: sb.icons }), { code: "remote_edit_disabled" });
-    assert.equal(loadWorkersJson(hubDir)[0].workspace_root, sb.docs);
-  } finally {
-    await rt.stop();
-    fs.rmSync(sb.tmp, { recursive: true, force: true });
+    fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });

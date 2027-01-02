@@ -1,4 +1,3 @@
-import { grantDeviceWorker } from "../src/core/device-grants.mjs";
 import { pairTestDevice } from "./pair-fixture.mjs";
 import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
@@ -1642,9 +1641,6 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
     assert.equal(ag.default_model, "custom-codex-v9");
     assert.equal(ag.default_thinking, "high");
 
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ah-granted-"));
-    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
-    grantDeviceWorker(hubDir, { workerKey: "codex", mode: "trusted", accessLevel: "workspace-write", workspaceName: "repo", path: fs.realpathSync(workspace) });
     await rt.deviceDaemon.syncNow();
     await owner.dispatchTask({ to: "local-e3--codex", title: "default ok", input_text: "hi" });
     await assert.rejects(

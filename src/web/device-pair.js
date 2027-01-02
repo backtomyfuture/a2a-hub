@@ -1,4 +1,4 @@
-// 统一电脑短码配对、版本核验、本机授权目录指引与内联短码核对组件（Browser ESM，零外部依赖）。
+// 统一电脑短码配对、版本核验、本机管理目录指引与内联短码核对组件（Browser ESM，零外部依赖）。
 // 仅依赖服务端通过 /api/v1/auth/session 下发的 capabilities 与设备 sync 上报的 capabilities，不做任何部署类型判断。
 
 import { api } from "./api.js";
@@ -6,7 +6,7 @@ import { isEn, tr } from "./i18n.js";
 import { copyText, escapeHtml, showToast } from "./utils.js";
 
 import { buildDeviceUiCommand, resolveHubUrlForOnboarding, resolvePairedDeviceConfigDir, sanitizeDeviceSlug, uiCommandForDir } from "./device-pair-path.js";
-export { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding, resolvePairedDeviceConfigDir, sanitizeDeviceSlug } from "./device-pair-path.js";
+export { buildDeviceUiCommand, resolveHubUrlForOnboarding, resolvePairedDeviceConfigDir, sanitizeDeviceSlug } from "./device-pair-path.js";
 
 export function suggestNextDeviceId(devices = []) {
   const existing = new Set(
@@ -69,16 +69,16 @@ export function buildDevicePairCommands({
         `1. Check that the installed ah CLI supports --pair:\n   macOS / Linux: ${unixVersionCheck}\n   Windows PowerShell: ${winVersionCheck}\n   A published release installer with --pair is not available yet; if missing or --pair is not listed, run from a source checkout that includes pairing support until the release ships.`,
         `2. Run the pairing command (do NOT pass any static long-term token in commands or chat):\n   ${unix}`,
         `3. Show me the 8-character pairing code and verification URL (${verifyUrl}).`,
-        `4. Wait for me to confirm in my signed-in browser. Credentials will be saved into the isolated directory ${unixConfigDir} with 0 enabled tools.`,
-        `5. After pairing completes, I will run:\n   ${unixUiCommand}\n   (Windows: ${winUiCommand})\n   to authorize specific local tools and directories.`,
+        `4. Wait for me to confirm in my signed-in browser. Credentials will be saved into ${unixConfigDir}, and local tools will be discovered and enabled automatically.`,
+        `5. Optionally, open local node management anytime with:\n   ${unixUiCommand}\n   (Windows: ${winUiCommand})`,
       ].join("\n")
     : [
         `请用短码配对模式把这台电脑接入我的 a2a-hub 中台（${cleanUrl}）：`,
         `1. 先检查本机 ah CLI 是否已支持 --pair：\n   macOS / Linux：${unixVersionCheck}\n   Windows PowerShell：${winVersionCheck}\n   包含 --pair 的正式发行安装包尚未发布；若未安装或没有 --pair 项，请先从包含配对功能的源码版本运行，待发行包发布后再使用安装包命令。`,
         `2. 执行配对命令（不要在命令或聊天里传入任何长期令牌）：\n   ${unix}`,
         `3. 把终端显示的 8 位配对短码和核对地址（${verifyUrl}）告诉我。`,
-        `4. 等待我在已登录的浏览器中核对确认。兑换成功后凭据会写入独立目录 ${unixConfigDir}，默认零工具。`,
-        `5. 配对完成后，请在该电脑运行以下命令打开本机授权界面勾选工具与目录：\n   ${unixUiCommand}\n   （Windows：${winUiCommand}）`,
+        `4. 等待我在已登录的浏览器中核对确认。兑换成功后凭据会写入 ${unixConfigDir}，并自动发现和启用本机工具。`,
+        `5. 如需在本机管理连接、T3 授权或自定义工具，可运行：\n   ${unixUiCommand}\n   （Windows：${winUiCommand}）`,
       ].join("\n");
 
   return {
@@ -131,7 +131,7 @@ export function bindInlinePairVerifyBox(root, { prefix = "pair-inline", hubUrl =
     currentPair = pair;
     previewEl.classList.remove("hidden");
     const uiCmd = buildDeviceUiCommand(
-      { id: pair.device_id, platform: pair.platform || "", capabilities: { grant_controlled: true } },
+      { id: pair.device_id, platform: pair.platform || "", capabilities: {} },
       { hubUrl: resolvedHubUrl, platform: pair.platform || "" }
     );
     const existing = pair.existing_device ?? existingDevices.some((d) => d.id === pair.device_id);
@@ -142,8 +142,8 @@ export function bindInlinePairVerifyBox(root, { prefix = "pair-inline", hubUrl =
           <span><strong>${escapeHtml(pair.name || pair.device_id)}</strong> <span class="mono muted">(${escapeHtml(pair.device_id)})</span></span>
           <span class="pill">${escapeHtml(osText)}</span>
         </div>
-        <div class="muted" style="font-size:12px">${tr("权限说明：新配对电脑默认零工具，不会自动开放任何本机 CLI 或目录。", "Permissions: Newly paired computers start with zero enabled tools; no local CLI or folder is exposed automatically.")}</div>
-        <div class="muted" style="font-size:11px">${tr("后续本机授权命令：", "Next local authorization command: ")}<span class="mono">${escapeHtml(uiCmd)}</span></div>
+        <div class="muted" style="font-size:12px">${tr("接入后会自动扫描并启用该电脑上的可用 CLI 工具，随后可在控制台的设备详情中随时开关、设置审批和工作区根目录。", "Once connected, available local CLI tools are discovered and enabled automatically. You can toggle tools, approval policy, and workspace root anytime from Device Details.")}</div>
+        <div class="muted" style="font-size:11px">${tr("本机管理命令（可选）：", "Local management command (optional): ")}<span class="mono">${escapeHtml(uiCmd)}</span></div>
         ${existing ? `<label><input type="checkbox" data-pair-replace="${escapeHtml(prefix)}"> ${tr("重新绑定同 ID 的现有电脑（旧连接将失效）", "Rebind the existing computer with this ID (its old connection will stop)")}</label>` : ""}
         <div class="row" style="gap:8px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost btn-sm" data-pair-reject="${escapeHtml(prefix)}">${tr("拒绝", "Reject")}</button>
@@ -178,10 +178,10 @@ export function bindInlinePairVerifyBox(root, { prefix = "pair-inline", hubUrl =
         } else {
           previewEl.innerHTML = `
             <div class="stack-sm" data-pair-confirmed-banner="${escapeHtml(targetPair.device_id)}">
-              <div class="pill pill-success" style="white-space:normal">${tr("已确认配对！终端将在几秒内自动完成单次兑换并上线（默认零工具）。", "Pairing confirmed! The terminal will redeem credentials once and come online in a few seconds (zero tools enabled by default).")}</div>
+              <div class="pill pill-success" style="white-space:normal">${tr("已确认配对！终端将在几秒内自动完成兑换并上报本机可用工具。", "Pairing confirmed! The terminal will redeem credentials and report available local tools in a few seconds.")}</div>
               <div class="card stack-sm" style="padding:8px 10px;border:1px solid var(--border)">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
-                  <span style="font-size:12px;font-weight:600">${tr("下一步：在该电脑运行本机授权", "Next: Authorize tools on that computer")}</span>
+                  <span style="font-size:12px;font-weight:600">${tr("可选：在该电脑打开本机管理（T3 / iMessage / 诊断）", "Optional: Open local management on that computer")}</span>
                   <button type="button" class="btn btn-secondary btn-sm" data-pair-copy-ui-cmd="${escapeHtml(prefix)}">${tr("复制命令", "Copy command")}</button>
                 </div>
                 <div class="code-box" style="font-size:12px">${escapeHtml(uiCmd)}</div>
@@ -189,7 +189,7 @@ export function bindInlinePairVerifyBox(root, { prefix = "pair-inline", hubUrl =
             </div>
           `;
           previewEl.querySelector(`[data-pair-copy-ui-cmd="${prefix}"]`)?.addEventListener("click", () => {
-            void copyText(uiCmd, tr("已复制本机授权命令", "Copied local authorization command"));
+            void copyText(uiCmd, tr("已复制本机管理命令", "Copied local management command"));
           });
           showToast(tr("已确认配对，等待终端完成上线", "Pairing confirmed — awaiting computer completion"));
           await onConfirmed?.(targetPair);

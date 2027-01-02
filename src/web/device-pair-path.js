@@ -1,4 +1,4 @@
-// 配对设备的路径与本机授权命令，供首屏及配对界面共用。
+// 配对设备的路径与本机管理命令，供首屏及配对界面共用。
 export function resolveHubUrlForOnboarding(state = null) {
   const fromState = String(state?.hub_url || "").trim().replace(/\/+$/, "");
   let origin = "";
@@ -18,16 +18,6 @@ export function sanitizeDeviceSlug(value, fallback = "my-computer") {
     .slice(0, 64);
   if (!slug || slug === "." || slug === "..") return fallback;
   return slug;
-}
-
-export function isGrantControlledDevice(device) {
-  if (!device || typeof device !== "object") return false;
-  const caps = device.capabilities && typeof device.capabilities === "object" ? device.capabilities : null;
-  return Boolean(
-    caps?.grant_controlled === true ||
-    caps?.remote_settings_source === "grant_locked" ||
-    caps?.paired_config_dir
-  );
 }
 
 function isWindowsPlatform(platform = "") {
@@ -64,14 +54,6 @@ export function buildDeviceUiCommand(device, { hubUrl = "", platform = "" } = {}
   const reportedDir = typeof caps?.paired_config_dir === "string" ? caps.paired_config_dir.trim() : "";
   if (reportedDir) {
     return uiCommandForDir(reportedDir);
-  }
-  if (isGrantControlledDevice(device) && device?.id) {
-    const dir = resolvePairedDeviceConfigDir({
-      hubUrl: hubUrl || resolveHubUrlForOnboarding(),
-      deviceId: device.id,
-      platform: platform || device.platform || "",
-    });
-    return uiCommandForDir(dir);
   }
   return "ah ui";
 }

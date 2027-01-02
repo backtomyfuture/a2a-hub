@@ -431,10 +431,7 @@ function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devic
   }
   lastQuickSelectionKey = nextSelKey;
   const wsField = renderQuickWorkspaceField(agents, selectedTargets, { hintContext });
-  const openMoreModes = Boolean(
-    !contextId &&
-      (wsField.policy?.mode === "split_required" || (wsField.policy?.mode === "select_required" && wsField.policy?.hasExtraUnshared))
-  );
+  const openMoreModes = false;
   const sumWsField = renderQuickSummarizeWorkspaceField(agents, defaultSum);
   const hasAdvDraft = Boolean(draftModel.trim() || draftThinkingLevel.trim() || draftTitle.trim() || contextId);
   const submitLabel = !agents.length
@@ -1062,14 +1059,6 @@ export function renderDispatchModal(root, refreshFn) {
       wsBox.classList.toggle("hidden", !nextWs.visible);
       wsBox.innerHTML = nextWs.html;
       bindQuickWorkspaceEvent();
-      const moreModesEl = root.querySelector("#dispatch-more-modes");
-      if (
-        moreModesEl &&
-        (nextWs.policy?.mode === "split_required" || (nextWs.policy?.mode === "select_required" && nextWs.policy?.hasExtraUnshared))
-      ) {
-        moreModesEl.open = true;
-        moreModesEl.setAttribute?.("open", "");
-      }
     }
     syncQuickSummarizeWorkspaceBox();
   };

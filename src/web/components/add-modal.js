@@ -695,8 +695,8 @@ function renderDevicePairPanel() {
         <div style="font-weight:600">${tr("短码安全配对（推荐 · 零长期令牌暴露）", "Short-Code Pairing (Recommended · Secret-Free)")}</div>
         <div class="muted" style="font-size:12px">
           ${tr(
-            "目标电脑发起配对并在终端显示 8 位短码，你在此核对确认后单次兑换凭据。配对完成的电脑使用独立配置目录且默认零工具，需在该电脑本地授权工具与目录。",
-            "Start pairing on the target computer, verify the 8-character code here, and redeem credentials once. Paired computers use an isolated config directory with zero enabled tools until you authorize tools and folders locally."
+            "目标电脑发起配对并在终端显示 8 位短码，你在此核对确认后单次兑换凭据。连接成功后会自动发现并启用该电脑上的可用 CLI 工具。",
+            "Start pairing on the target computer, verify the 8-character code here, and redeem credentials once. Once connected, available local CLI tools are discovered and enabled automatically."
           )}
         </div>
       </div>
@@ -754,14 +754,14 @@ function renderDevicePairPanel() {
 
       <div class="card stack-sm" style="background:var(--bg);padding:10px 12px" data-pair-ui-guide="1">
         <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <span style="font-weight:600;font-size:12px">${tr("步骤 3：配对完成后，在该电脑打开本机授权（使用独立配置目录）", "Step 3: After pairing, authorize tools locally using the isolated config directory")}</span>
+          <span style="font-weight:600;font-size:12px">${tr("步骤 3（可选）：在该电脑打开本机节点管理（T3 / iMessage / 诊断）", "Step 3 (Optional): Open local node management on that computer")}</span>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-pair-ui-cmd">${tr("复制命令", "Copy command")}</button>
         </div>
         <div class="code-box" id="pair-device-ui-cmd" style="font-size:12px">${escapeHtml(activeUiCmd)}</div>
         <div class="muted" style="font-size:11px">
           ${tr(
-            "配对默认写入独立目录以免影响旧配置；直接运行不带 --config 的 ah ui 只会打开默认目录，不会看到刚配对的电脑。",
-            "Pairing writes to an isolated directory so existing configs stay untouched; running plain `ah ui` without `--config` opens the default directory instead of this paired computer."
+            "常用开关、审批策略与工作区根目录都可以直接在控制台的「设备详情」中修改；仅 T3 授权、Mac iMessage 或离线诊断需要打开本机面板。",
+            "Tool toggles, approval policy, and workspace root can all be managed directly in Device Details. Open the local panel only for T3 authorization, Mac iMessage, or offline diagnostics."
           )}
         </div>
       </div>

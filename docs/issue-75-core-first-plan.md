@@ -2,6 +2,8 @@
 
 2027-01-02 · A 与 B1、B2 在本地集成验收，B3 和 C 待实施 · [需求 #75](https://github.com/backtomyfuture/a2a-hub/issues/75) · [参考实现 #287](https://github.com/backtomyfuture/a2a-hub/pull/287)
 
+> **2027-01-02 架构更新（Issue #310 Phase 1）**：根据真实使用反馈，产品收敛为信任 Hub 的单一控制面模型。已删除 `src/core/device-grants.mjs`、本机三档执行策略、本地单次确认与强制多工作区派单拦截（A2/A3 本机授权层下线，A1 配对暂留待 Phase 2 替换为一键接入）。新配对电脑自动发现并启用本机工具；工具 `enabled` 与二元 `approval_policy`（`never | always`）以 Hub 为单一真源并支持离线切换（本机 `workers.json` 规则仅作更严并集）；默认工作区根目录迁至 `~/a2a-workspace`（设备级设置 + 工具级覆盖，T3 无工作区沿用 `~/.t3/scratch`）；远程设备设置统一并入 `POST /api/v1/devices/:id/settings` 并默认常开；所有设备恢复原生 Codex/Claude/T3 通道与过程留痕。保留 A0/A3 执行前取消/`claim_token`/租约核验、`EXEC_CONTROL_KEYS` 拦截、独立设备凭据与撤权、A5 数据迁移、A6 资源/出站边界、B1/B2 多实例运行时以及云端宿主机隔离（无本机设备时隐藏 `/#local-node` 且 `/api/v1/worker-presets` 不探测宿主机文件系统）。
+
 ## 1. 交付目标与范围
 
 一个人先在自部署中台接入家里和办公室的两台电脑。各自在本机选择工具、目录和审批方式。人离开电脑后，用户选择的 Leader 仍能发起协作、接收结果。需要机主审批时由机主决定。换成平台托管后，同样授权、同样任务应有相同结果。另一位用户可以使用相同设备名和助手名，两户互不可见。迁出后能在全新自部署环境恢复业务数据并重新连接设备。

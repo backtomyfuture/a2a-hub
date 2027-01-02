@@ -27,7 +27,6 @@ import {
   readNodeAppEnvState,
   resolveEffectiveCliEnv,
   resolveImessageWakeEnabled,
-  resolveRemoteDeviceSettingsWithSource,
 } from "../core/node-config.mjs";
 import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
 import {
@@ -678,6 +677,7 @@ async function collectRawDoctorChecks({
   whichFn = whichBinary,
   probeT3Fn = undefined,
   probeLoginFn = undefined,
+  skipLoginWorkerKeys = null,
   loginProbeTimeoutMs = LOGIN_PROBE_TIMEOUT_MS,
   loginProbeConcurrency = LOGIN_PROBE_MAX_CONCURRENCY,
   env = process.env,
@@ -749,24 +749,6 @@ async function collectRawDoctorChecks({
     }
   }
 
-  const hasLocalDevice =
-    mode === "device" || (mode === "hub" && !resolveNoDeviceSetting({ env: mergedEnv, cfg }));
-  if (hasLocalDevice) {
-    const remoteSettings = resolveRemoteDeviceSettingsWithSource(mergedEnv, mode === "hub");
-    if (remoteSettings.enabled) {
-      const srcDesc = remoteSettings.source === "default"
-        ? t("本机 Hub 默认开启", "enabled by default on local Hub")
-        : t(`来源: ${remoteSettings.source}`, `source: ${remoteSettings.source}`);
-      push("INFO", t(`远程设备设置开关已开启（${srcDesc}）`, `Remote device settings enabled (${srcDesc})`));
-    } else {
-      const srcDesc =
-        remoteSettings.source === "default"
-          ? t("远端设备默认关闭，可在 app.env 设置 AH_REMOTE_DEVICE_SETTINGS=1 热开启", "disabled by default on remote devices; set AH_REMOTE_DEVICE_SETTINGS=1 in app.env to enable")
-          : t(`来源: ${remoteSettings.source}`, `source: ${remoteSettings.source}`);
-      push("INFO", t(`远程设备设置开关未开启（${srcDesc}）`, `Remote device settings disabled (${srcDesc})`));
-    }
-  }
-
   if (platform === "darwin" && (mode === "hub" || mode === "device")) {
     const wakeOn = resolveImessageWakeEnabled(mergedEnv, false);
     const targets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
@@ -781,7 +763,10 @@ async function collectRawDoctorChecks({
 
   if (mode === "hub" || mode === "device") {
     const workers = loadWorkersJson(configDir);
-    const enabledWorkers = workers.filter((w) => w && w.enabled !== false);
+    const skipLoginSet = skipLoginWorkerKeys instanceof Set
+      ? skipLoginWorkerKeys
+      : new Set(Array.isArray(skipLoginWorkerKeys) ? skipLoginWorkerKeys : []);
+    const enabledWorkers = workers.filter((w) => w && w.enabled !== false && !skipLoginSet.has(w.key));
     const effectiveProbeLogin =
       typeof probeLoginFn === "function"
         ? probeLoginFn
@@ -1218,6 +1203,7 @@ export async function collectDoctorReport({
   whichFn = whichBinary,
   probeT3Fn = undefined,
   probeLoginFn = undefined,
+  skipLoginWorkerKeys = null,
   loginProbeTimeoutMs = LOGIN_PROBE_TIMEOUT_MS,
   loginProbeConcurrency = LOGIN_PROBE_MAX_CONCURRENCY,
   env = process.env,
@@ -1236,6 +1222,7 @@ export async function collectDoctorReport({
     whichFn,
     probeT3Fn,
     probeLoginFn,
+    skipLoginWorkerKeys,
     loginProbeTimeoutMs,
     loginProbeConcurrency,
     env,
@@ -1275,6 +1262,7 @@ export async function runDoctor({
   whichFn = whichBinary,
   probeT3Fn = undefined,
   probeLoginFn = undefined,
+  skipLoginWorkerKeys = null,
   loginProbeTimeoutMs = LOGIN_PROBE_TIMEOUT_MS,
   loginProbeConcurrency = LOGIN_PROBE_MAX_CONCURRENCY,
   io = console,
@@ -1291,6 +1279,7 @@ export async function runDoctor({
     whichFn,
     probeT3Fn,
     probeLoginFn,
+    skipLoginWorkerKeys,
     loginProbeTimeoutMs,
     loginProbeConcurrency,
     env,

@@ -21,11 +21,7 @@ import {
   saveWorkersJson,
 } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import {
-  readNodeAppEnvState,
-  resolveRemoteDeviceSettings,
-  resolveRemoteDeviceSettingsWithSource,
-} from "../src/core/node-config.mjs";
+import { readNodeAppEnvState } from "../src/core/node-config.mjs";
 import { shellQuote } from "../src/core/receipt.mjs";
 import {
   mkTmp,
@@ -722,7 +718,6 @@ test("A0-2: 旧版自部署配置兼容基线 — 加载、同步、执行与重
     const parsedEnv = readEnvFile(envPath);
     const mergedEnv = mergeAppEnv(devDir, {});
     const nodeEnvState = readNodeAppEnvState(devDir, { processEnv: {} });
-    const remoteSettingsDetail = resolveRemoteDeviceSettingsWithSource(mergedEnv, false);
 
     assert.equal(parsedCfg.deviceId, "legacy-box");
     assert.equal(parsedCfg.maxConcurrent, 3);
@@ -730,9 +725,6 @@ test("A0-2: 旧版自部署配置兼容基线 — 加载、同步、执行与重
     assert.equal(parsedWorkers[0].approval_policy, "risk");
     assert.equal(parsedEnv.AH_REMOTE_WORKSPACE_EDIT, "1");
     assert.equal(nodeEnvState.diskEnv.AH_REMOTE_WORKSPACE_EDIT, "1");
-    assert.equal(resolveRemoteDeviceSettings(mergedEnv, false), true, "旧键 AH_REMOTE_WORKSPACE_EDIT=1 必须保持兼容生效");
-    assert.equal(remoteSettingsDetail.enabled, true);
-    assert.equal(remoteSettingsDetail.source, "AH_REMOTE_WORKSPACE_EDIT");
 
     // 2) 不显式传 maxConcurrent，验证 DeviceDaemon 按旧 config.json 生效并完成普通任务 + risk 高危审批
     daemon = createIsolatedDaemon({
@@ -751,7 +743,7 @@ test("A0-2: 旧版自部署配置兼容基线 — 加载、同步、执行与重
       return w && Array.isArray(w.workspaces) && w.workspaces.includes("app-legacy") ? w : null;
     }, { label: "旧配置设备上线并同步旧 workspace_root" });
 
-    // 普通任务直接执行 1 次
+    // Issue #310 Phase 1：遗留 approval_policy="risk" 严格收紧为 "always"，普通任务也先进入 auth-required（0 次执行），批准后精确执行 1 次
     const dSafe = await owner.dispatchTask({
       to: "legacy-box--codex",
       title: "旧配置普通任务",
@@ -759,6 +751,8 @@ test("A0-2: 旧版自部署配置兼容基线 — 加载、同步、执行与重
       workspace: "app-legacy",
     });
     const tSafeId = dSafe.tasks[0].id;
+    assert.equal(dSafe.tasks[0].state, "auth-required");
+    await owner.decideApproval(tSafeId, { decision: "approve", note: "允许运行" });
     const tSafe = await waitUntil(async () => {
       const task = (await owner.getTask(tSafeId)).task;
       return task.state === "completed" ? task : null;

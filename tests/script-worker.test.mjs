@@ -695,7 +695,8 @@ test("approval convergence: binary never|always, legacy risk tightening, inputs 
     );
     assert.equal(syncRes.status, 200);
     const syncedAgent = rt.store.getAgent("edge-mac--write-cmd");
-    assert.equal(syncedAgent.approval_policy, "always");
+    assert.equal(syncedAgent.approval_policy, "never");
+    assert.equal(syncedAgent.metadata?.local_approval_policy, "always");
 
     const dispatched = await req("POST", "/api/v1/tasks", {
       to: "edge-mac--write-cmd",
@@ -1499,7 +1500,7 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
     assert.equal("kind" in flipped, false, "反向切回 agent 不得残留 kind");
     assert.equal("output_mode" in flipped, false, "反向切回 agent 不得残留 output_mode");
     assert.equal("args_schema" in flipped, false, "反向切回 agent 不得残留 args_schema");
-    assert.equal(flipped.approval_policy, "risk");
+    assert.equal(flipped.approval_policy, "always");
 
     // 6) Live Hub: HTTP inputs:null 拒绝、非 script 目标传 inputs 告警、数组 approval_policy 拒绝、MCP 多步顶层 inputs 拒绝、docs/boundaries.md 共识计数一致
     const hubDir = path.join(dir, "hub");

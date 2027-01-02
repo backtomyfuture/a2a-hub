@@ -667,7 +667,7 @@ function buildOnboardingModel({
         d &&
         d.enabled !== false &&
         (d.online || d.connected) &&
-        !peers.some((a) => a.device_id === d.id && !a.grant_unavailable && !a.metadata?.grant_unavailable)
+        !peers.some((a) => a.device_id === d.id)
     );
     let reason = "not_connected";
     if (onlineZeroToolDevices.length > 0 && enabledPeers.length === 0) {
@@ -1476,7 +1476,7 @@ export function buildHomeViewModel(
           : tr("还没有接入助手或电脑，先完成第一步", "No agents or devices connected yet — start with step 1")
         : onboarding.phase === "finish_connect"
           ? onboarding.reason === "zero_tools"
-            ? tr("电脑已连接，还差在本机授权工具", "Device connected — authorize a local tool next")
+            ? tr("电脑已连接，还没有发现本机工具", "Device connected — add or scan a local tool next")
             : tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
           : tr("已就绪，可以发送一条测试任务验证连通", "Ready — send a quick test task to verify connection");
     }

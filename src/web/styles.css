@@ -5383,3 +5383,129 @@ a.activity-evidence-chip:hover {
   overflow-wrap: anywhere;
   line-height: 1.55;
 }
+
+/* 设备详情工具矩阵（桌面表格、窄屏纵向堆叠） */
+.dev-tool-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dev-tool-head,
+.dev-tool-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) auto auto auto;
+  align-items: center;
+  gap: 10px;
+}
+.dev-tool-head {
+  padding: 0 10px 4px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 550;
+}
+.dev-tool-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, var(--bg));
+  overflow: hidden;
+}
+.dev-tool-row {
+  padding: 10px;
+}
+.dev-tool-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.dev-tool-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.dev-tool-cell-label {
+  display: none;
+  font-size: 11px;
+  color: var(--muted);
+}
+.dev-tool-more {
+  border-top: 1px dashed var(--border);
+  padding: 10px;
+  background: var(--bg);
+}
+.dev-tool-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dev-tool-switch input:disabled {
+  cursor: not-allowed;
+}
+.ln-details {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface, var(--bg));
+  overflow: hidden;
+}
+.ln-details > summary {
+  padding: 12px 14px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ln-details > summary::-webkit-details-marker {
+  display: none;
+}
+.ln-details-body {
+  padding: 0 14px 14px;
+  border-top: 1px solid var(--border);
+}
+.ln-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  font-size: 12px;
+}
+.ln-kv-label {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.ln-log-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+}
+@media (max-width: 680px) {
+  .dev-tool-head {
+    display: none;
+  }
+  .dev-tool-row {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 8px;
+  }
+  .dev-tool-cell {
+    justify-content: space-between;
+    white-space: normal;
+  }
+  .dev-tool-cell-label {
+    display: inline;
+  }
+}

@@ -84,11 +84,11 @@ export const api = {
       method: "POST",
       body: workerKey ? { worker_key: workerKey } : {},
     }),
-  setWorkspaceRoot: (deviceId, workerKey, root) =>
-    apiFetch(
-      `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/workspace-root`,
-      { method: "POST", body: root }
-    ),
+  enableAllDeviceWorkers: (deviceId) =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/workers/enable-all`, {
+      method: "POST",
+      body: {},
+    }),
   probeWorkerModels: (deviceId, workerKey) =>
     apiFetch(
       `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/probe-models`,

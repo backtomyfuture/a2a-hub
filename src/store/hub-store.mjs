@@ -841,33 +841,6 @@ export class HubStore {
 
   // ---- Devices ----
 
-  // 启动时在接受请求前收回旧凭据。只迁移尚未配对的设备，保留设备/工具 ID 和机主设置。
-  upgradeDeviceBindings(embeddedId) {
-    const stale = this.stmt(`
-      SELECT d.id FROM devices d LEFT JOIN meta m ON m.key = 'device_paired:' || d.id
-      WHERE coalesce(d.token_hash, '') <> '' AND (d.id = ? OR coalesce(m.value, '') <> d.token_hash)
-    `).all(embeddedId);
-    if (stale.length && this.dbPath !== ":memory:") {
-      const backup = `${this.dbPath}.bak-pre-pair-${Date.now()}`;
-      this.db.prepare("VACUUM INTO ?").run(backup);
-      fs.chmodSync(backup, 0o600);
-    }
-    this.transaction(() => {
-      for (const { id } of stale) {
-        this.stmt("UPDATE devices SET token_hash = NULL, token_prefix = '', last_seen_at = NULL WHERE id = ?").run(id);
-        this.deleteMeta(`device_paired:${id}`);
-        this.suspendDeviceWorkers(id);
-      }
-      if (embeddedId) this.suspendDeviceWorkers(embeddedId);
-      this._invalidateAuthCache();
-    });
-  }
-
-  suspendDeviceWorkers(deviceId) {
-    this.stmt(`UPDATE agents SET metadata_json = json_set(metadata_json, '$.grant_unavailable', json('true')),
-      workspaces_json = '[]', updated_at = ? WHERE device_id = ? AND kind = 'device-worker'`).run(Date.now(), deviceId);
-  }
-
   upsertDevice(input) {
     return this.transaction(() => {
       const now = Date.now();
@@ -1384,9 +1357,23 @@ export class HubStore {
         // I4/I5 安全边界：设备同步载荷严禁写入或篡改仅机主可配的 metadata.wake
         delete incomingMeta.wake;
         const meta = hasIncomingMeta ? { ...prevMeta, ...incomingMeta } : { ...prevMeta };
-        // 有效授权由设备重新上报；暂停开关仍归机主，重连不代替机主开启。
-        if (incomingMeta.grant_unavailable !== true) delete meta.grant_unavailable;
-        if (meta.grant_controlled === true) meta.workspace_required = true;
+        // 清理遗留的授权层字段，避免旧库脏标记阻断派单。
+        delete meta.grant_unavailable;
+        delete meta.grant_controlled;
+        delete meta.workspace_required;
+        delete meta.grant_mode;
+        delete meta.grant_access_level;
+        delete meta.sandbox_enforced;
+        delete meta.remote_settings_forbidden;
+        // 工具重新出现在设备同步清单后清除缺失标记，恢复可派单状态。
+        delete meta.local_missing;
+        // 规范化本地 approval_policy 并存入 metadata.local_approval_policy（"always" | "never"），绝不覆盖 Hub SSOT agents.approval_policy。
+        const rawLocalApproval = w.approval_policy !== undefined
+          ? String(w.approval_policy).trim().toLowerCase()
+          : (incomingMeta.local_approval_policy !== undefined
+              ? String(incomingMeta.local_approval_policy).trim().toLowerCase()
+              : String(prevMeta.local_approval_policy || "").trim().toLowerCase());
+        meta.local_approval_policy = rawLocalApproval === "always" || rawLocalApproval === "risk" ? "always" : "never";
         if (prevMeta.wake !== undefined) {
           meta.wake = prevMeta.wake;
         } else {
@@ -1465,10 +1452,8 @@ export class HubStore {
             ? cardFields.thinking_levels
             : parseJson(prev.thinking_levels_json, []);
           const wWorkspaces = Array.isArray(w.workspaces) ? normalizeWorkspacesList(w.workspaces) : [];
-          const wIsScript = isScriptWorker({ kind: w.kind, worker_kind: meta.worker_kind, metadata: meta });
-          const wApproval = wIsScript
-            ? normalizeScriptApprovalPolicy(w.approval_policy || prev.approval_policy)
-            : sqlStr(w.approval_policy || prev.approval_policy || "never");
+          // Hub SSOT：agents.approval_policy 由中台掌控，设备同步绝不覆盖；本地规则保存在 metadata.local_approval_policy。
+          const wApproval = prev.approval_policy === "always" || prev.approval_policy === "risk" ? "always" : "never";
           const rowChanged =
             wName !== prev.name ||
             wRole !== prev.role ||
@@ -1558,10 +1543,8 @@ export class HubStore {
           const insThinkingLevels = cardFields ? cardFields.thinking_levels : [];
           const insWorkspaces = normalizeWorkspacesList(w.workspaces);
           const insDetectedModel = cardFields ? cardFields.detected_model : "";
-          const insIsScript = isScriptWorker({ kind: w.kind, worker_kind: meta.worker_kind, metadata: meta });
-          const insApproval = insIsScript
-            ? normalizeScriptApprovalPolicy(w.approval_policy)
-            : sqlStr(w.approval_policy || "never");
+          // Hub SSOT：新发现工具默认 agents.approval_policy = "never"、agents.enabled = true；本地规则保存在 metadata.local_approval_policy。
+          const insApproval = "never";
           this.stmt(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
@@ -1605,13 +1588,14 @@ export class HubStore {
         }
       }
 
-      // 空快照也可能是刚配对、撤权或目录暂时离线。只有显式删除才清理工具和 Edge 打卡。
+      // 设备上报中缺失的工具保留历史记录（不删 Edge 定时/备注），仅标记 local_missing 并清空 workspaces。
       for (const prev of existingRows) {
         if (keepIds.has(prev.id)) continue;
         const meta = parseJson(prev.metadata_json, {});
-        if (meta.grant_unavailable === true) continue;
+        if (meta.local_missing === true) continue;
         workersChanged = true;
-        meta.grant_unavailable = true;
+        meta.local_missing = true;
+        delete meta.grant_unavailable;
         this.stmt("UPDATE agents SET metadata_json = ?, workspaces_json = '[]', updated_at = ? WHERE id = ?")
           .run(JSON.stringify(meta), now, prev.id);
       }

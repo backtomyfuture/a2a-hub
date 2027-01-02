@@ -786,6 +786,11 @@ document.addEventListener("visibilitychange", () => {
 
 function syncHashDrawer() {
   if (location.hash === "#local-node") {
+    if (store.state && store.state.has_local_device === false) {
+      history.replaceState(null, "", location.pathname + location.search);
+      setState({ showLocalNodeDrawer: false });
+      return;
+    }
     setState({
       showLocalNodeDrawer: true,
       showSettingsDrawer: false,
@@ -829,6 +834,12 @@ async function bootApp() {
     api.workerPresets().catch(() => ({ presets: [] })),
     refreshState(),
   ]);
+  if (store.showLocalNodeDrawer && store.state?.has_local_device === false) {
+    if (location.hash === "#local-node") {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    store.showLocalNodeDrawer = false;
+  }
   setState({
     templates: tplRes.templates || [],
     workerPresets: presetRes.presets || [],

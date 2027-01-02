@@ -2740,7 +2740,6 @@ export function applyWorkerTemplateUpgrade(
 export function discoverLocalWorkers({
   whichFn = whichBinary,
   homeDir = os.homedir(),
-  defaultCwd = os.homedir(),
   platform = process.platform,
   env = process.env,
   fsImpl = fs,
@@ -2776,7 +2775,7 @@ export function discoverLocalWorkers({
       : { mode: "none", levels: [] };
     const resolvedWorkerCwd = spec.defaultCwd
       ? expandWorkerCwdPath(spec.defaultCwd, { homeDir, platform, env, specKey: spec.key })
-      : defaultCwd;
+      : "";
     found.push({
       key: spec.key,
       name: spec.name,
@@ -2810,9 +2809,9 @@ export function discoverLocalWorkers({
             specKey: spec.key,
           })
         : "",
-      cwd: resolvedWorkerCwd,
+      ...(resolvedWorkerCwd ? { cwd: resolvedWorkerCwd } : {}),
       timeout_sec: spec.timeoutSec,
-      approval_policy: spec.approvalPolicy,
+      approval_policy: spec.approvalPolicy === "always" || spec.approvalPolicy === "risk" ? "always" : "never",
       enabled: true,
     });
   }
@@ -3027,6 +3026,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     capabilityCard = null,
     omitCapabilityCard = false,
     workspaces = undefined,
+    deviceWorkspaceRoot = undefined,
     trustedFoldersResult = null,
     workspaceEdit = undefined,
     t3McpStatus = null,
@@ -3120,6 +3120,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
   const safeWorkspaces = Array.isArray(workspaces)
     ? normalizeWorkspacesList(workspaces)
     : listWorkspacesForWorker(workerForWorkspace, {
+        deviceWorkspaceRoot,
         homeDir,
         env,
         platform,
@@ -3127,8 +3128,9 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
         ...(trustedFoldersResult ? { trustedFoldersResult } : {}),
         ...(execFileSyncFn ? { execFileSyncFn } : {}),
       });
-  // 上报工作区根目录状态（含路径，供控制台展示与修改）；workspace_edit 由设备守护提供，缺省时沿用中台已存值。
+  // 上报工作区根目录状态（含路径与 inherited 标记，供控制台展示与修改）。
   baseMeta.workspace_state = buildWorkspaceState(workerForWorkspace, {
+    deviceWorkspaceRoot,
     homeDir,
     env,
     platform,
@@ -3137,6 +3139,13 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     ...(execFileSyncFn ? { execFileSyncFn } : {}),
   });
   if (workspaceEdit) baseMeta.workspace_edit = sanitizeWorkspaceEditMeta(workspaceEdit);
+  const localApprovalPolicy = scriptMode
+    ? normalizeScriptApprovalPolicy(worker.approval_policy)
+    : (String(worker.approval_policy || "").trim().toLowerCase() === "always" ||
+       String(worker.approval_policy || "").trim().toLowerCase() === "risk"
+        ? "always"
+        : "never");
+  baseMeta.local_approval_policy = localApprovalPolicy;
   return {
     key: worker.key,
     name: worker.name || worker.key,
@@ -3146,9 +3155,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     tools: Array.isArray(worker.tools) ? worker.tools : [],
     workspaces: safeWorkspaces,
     metadata: baseMeta,
-    approval_policy: scriptMode
-      ? normalizeScriptApprovalPolicy(worker.approval_policy)
-      : (worker.approval_policy || "never"),
+    approval_policy: localApprovalPolicy,
     enabled: worker.enabled !== false,
     ...(scriptMode
       ? { models: [], thinking_levels: [] }

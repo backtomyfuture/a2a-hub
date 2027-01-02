@@ -846,20 +846,22 @@ test("6. T3 MCP 真实契约：messages 无 error 时按需补读 activity 尾�
     issued_at: Date.now(),
     expires_at: Date.now() + 86400_000,
   });
+  const customProjDir = path.join(homeDir, "proj");
+  fs.mkdirSync(customProjDir, { recursive: true });
   saveWorkersJson(devDir, [
     {
       key: "t3",
       name: "T3",
       summary: "T3 MCP",
       command: "mock-t3 thread start {model_args} {prompt}",
-      cwd: homeDir,
+      cwd: customProjDir,
       approval_policy: "never",
     },
   ]);
 
   const owner = new GatewayClient(rt.url, { token: "owner_tok_t3act" });
   const devReg = await pairTestDevice(owner, { id: "mbp-t3act", name: "MBP-T3" });
-  const realHome = fs.realpathSync(homeDir);
+  const realHome = fs.realpathSync(customProjDir);
   const futureResetIso = new Date(Math.ceil((Date.now() + 3 * 3600_000) / 3600_000) * 3600_000).toISOString();
 
   async function runDaemonWithMock(handlers, { inspectT3ThreadFn, model = "codex/gpt-6.3-astra" } = {}) {

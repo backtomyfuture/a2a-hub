@@ -30,7 +30,6 @@ import {
   stateTone,
 } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
-import { bindWorkspaceRoot, isWorkspaceRootAgent, renderWorkspaceRootSection } from "./workspace-root.js";
 
 function categoryLabel(cat) {
   const map = isEn()
@@ -141,29 +140,26 @@ export function refreshAgentDrawerStatus(root) {
   const title = box.querySelector("div > div:first-child");
   const meta = box.querySelector("div > div:nth-child(2)");
   const btn = box.querySelector("#drawer-toggle-enabled");
-  const grantOnlyUnavailable = Boolean(avail.needsGrant && !avail.isPaused);
   const manuallyPaused = Boolean(
     agent.manually_paused === true ||
-    (agent.manually_paused === undefined && agent.enabled === false && !avail.needsGrant)
+    (agent.manually_paused === undefined && agent.enabled === false)
   );
   if (title) {
-    title.textContent = grantOnlyUnavailable
-      ? tr("需要本机授权", "Local grant required")
-      : avail.isPaused
-        ? (!manuallyPaused ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused"))
-        : tr("当前已启用接单", "Active");
+    title.textContent = avail.isPaused
+      ? (!manuallyPaused ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused"))
+      : tr("当前已启用接单", "Active");
   }
   if (meta) {
     const parts = [
       isEn() ? `Last active: ${formatRelativeTime(agent.last_seen_at)}` : `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
       avail.label,
-      (grantOnlyUnavailable || (avail.canDispatch && !avail.canStartNow)) && avail.waitReason ? avail.waitReason : "",
+      avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "",
     ].filter(Boolean);
     meta.textContent = parts.join(" · ");
   }
   if (btn) {
-    btn.hidden = grantOnlyUnavailable;
-    if (!grantOnlyUnavailable) {
+    btn.hidden = false;
+    {
       btn.textContent = manuallyPaused ? tr("恢复启用", "Resume") : tr("暂停 Agent", "Pause agent");
       btn.className = `btn btn-sm ${manuallyPaused ? "btn-primary" : "btn-secondary"}`;
     }
@@ -427,23 +423,20 @@ export function renderAgentDrawer(root, refreshFn) {
         <div class="row-between card" style="padding:10px 14px;margin-bottom:14px" data-drawer-status>
           <div>
             <div style="font-weight:600">${
-              avail.needsGrant && !avail.isPaused
-                ? tr("需要本机授权", "Local grant required")
-                : avail.isPaused
-                  ? (!(agent.manually_paused === true || (agent.manually_paused === undefined && agent.enabled === false && !avail.needsGrant))
-                      ? tr("所属电脑已暂停接单", "Host device is paused")
-                      : tr("当前已暂停接单", "Paused"))
-                  : tr("当前已启用接单", "Active")
+              avail.isPaused
+                ? (!(agent.manually_paused === true || (agent.manually_paused === undefined && agent.enabled === false))
+                    ? tr("所属电脑已暂停接单", "Host device is paused")
+                    : tr("当前已暂停接单", "Paused"))
+                : tr("当前已启用接单", "Active")
             }</div>
             <div class="muted" style="font-size:12px">${escapeHtml(drawerStatusMeta)}</div>
           </div>
           ${(() => {
-            const grantOnly = Boolean(avail.needsGrant && !avail.isPaused);
             const manuallyPaused = Boolean(
               agent.manually_paused === true ||
-              (agent.manually_paused === undefined && agent.enabled === false && !avail.needsGrant)
+              (agent.manually_paused === undefined && agent.enabled === false)
             );
-            return `<button class="btn btn-sm ${manuallyPaused ? "btn-primary" : "btn-secondary"}" id="drawer-toggle-enabled"${grantOnly ? " hidden" : ""}>
+            return `<button class="btn btn-sm ${manuallyPaused ? "btn-primary" : "btn-secondary"}" id="drawer-toggle-enabled">
             ${manuallyPaused ? tr("恢复启用", "Resume") : tr("暂停 Agent", "Pause agent")}
           </button>`;
           })()}
@@ -558,11 +551,11 @@ export function renderAgentDrawer(root, refreshFn) {
                       <option value="never" ${scriptApprovalEffective === "never" ? "selected" : ""}>${tr("直接执行（推荐用于只读查询/通知）", "Run directly (recommended for read-only/notifications)")}</option>
                       <option value="always" ${scriptApprovalEffective === "always" ? "selected" : ""}>${tr("每次执行前都问我（推荐用于修改/重启/发送等写操作）", "Ask before every run (recommended for writes/restarts/sends)")}</option>
                     </select>`
-                  : `<select name="approval_policy" ${ro("approval_policy")}>
-                      <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>${tr("直接执行（不额外确认）", "Run directly (no extra approval)")}</option>
-                      <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>${tr("敏感操作先问我", "Ask on sensitive actions")}</option>
-                      <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>${tr("每次执行前都问我", "Ask before every run")}</option>
-                    </select>`
+                  : `<select name="approval_policy" ${agent.metadata?.local_approval_policy === "always" ? "disabled" : ro("approval_policy")}>
+                      <option value="never" ${agent.approval_policy !== "always" && agent.metadata?.local_approval_policy !== "always" ? "selected" : ""}>${tr("直接执行（不额外确认）", "Run directly (no extra approval)")}</option>
+                      <option value="always" ${agent.approval_policy === "always" || agent.metadata?.local_approval_policy === "always" ? "selected" : ""}>${tr("每次执行前都问我", "Ask before every run")}</option>
+                    </select>
+                    ${agent.metadata?.local_approval_policy === "always" ? `<span class="muted" style="font-size:11px">${tr("本机规则要求每次执行前确认", "Required by local rule")}</span>` : ""}`
               }
             </label>
           </div>
@@ -809,7 +802,7 @@ export function renderAgentDrawer(root, refreshFn) {
           </div>
         </form>
 
-        ${isWorkspaceRootAgent(agent) ? renderWorkspaceRootSection(agent) : ""}
+        ${agent.kind === "device-worker" ? `<div class="muted" style="font-size:12px;margin-top:16px">${tr("工作区目录设置已整合到对应电脑的「设备详情」抽屉中。", "Workspace root settings have moved into the device details drawer.")}</div>` : ""}
 
         ${renderAgentTelemetrySection(agent)}
 
@@ -914,10 +907,9 @@ export function renderAgentDrawer(root, refreshFn) {
 
   root.querySelector("#drawer-toggle-enabled")?.addEventListener("click", async () => {
     try {
-      const grantUnavail = Boolean(agent.grant_unavailable === true || agent.metadata?.grant_unavailable === true);
       const manuallyPaused = Boolean(
         agent.manually_paused === true ||
-        (agent.manually_paused === undefined && agent.enabled === false && !grantUnavail)
+        (agent.manually_paused === undefined && agent.enabled === false)
       );
       await api.updateAgent(agent.id, { enabled: manuallyPaused });
       showToast(manuallyPaused ? tr("已恢复启用", "Agent resumed") : tr("已暂停该 Agent", "Agent paused"));
@@ -927,8 +919,6 @@ export function renderAgentDrawer(root, refreshFn) {
       showToast(err.message, true);
     }
   });
-
-  if (isWorkspaceRootAgent(agent)) bindWorkspaceRoot(root, agent, refreshFn, () => renderAgentDrawer(root, refreshFn));
 
   root.querySelector("#drawer-dispatch-btn")?.addEventListener("click", () => {
     setState({
@@ -1128,11 +1118,13 @@ export function renderAgentDrawer(root, refreshFn) {
       keepSavedConflictUntouched ||
         (isDeviceWorker && !modelTouched && !thinkingTouched && submittedModel === savedModel && curThinking && !liveSel.valid)
     );
+    const rawApprovalPolicy = fd.get("approval_policy");
+    const localLockedApproval = !isScript && agent.metadata?.local_approval_policy === "always";
     const patch = {
       name: String(fd.get("name") || "").trim(),
       summary: String(fd.get("summary") || "").trim(),
       note: String(fd.get("note") || "").trim(),
-      approval_policy: String(fd.get("approval_policy") || "never"),
+      ...(!localLockedApproval && rawApprovalPolicy !== null ? { approval_policy: String(rawApprovalPolicy || "never") } : {}),
       ...(!isScript
         ? {
             role: String(fd.get("role") || "worker"),

@@ -29,10 +29,8 @@ import {
   patchNodeAppEnv,
   readNodeAppEnvState,
   resolveImessageWakeEnabled,
-  resolveRemoteDeviceSettings,
-  resolveRemoteDeviceSettingsWithSource,
 } from "../src/core/node-config.mjs";
-import { applyWorkspaceRoot, resolveRemoteWorkspaceEdit } from "../src/core/workspace-edit.mjs";
+import { applyWorkspaceRoot } from "../src/core/workspace-edit.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AH_BIN = path.join(REPO_ROOT, "bin", "ah.mjs");
@@ -309,7 +307,7 @@ test("Suite A-5: 模拟写入/重命名/校验异常时原文件不损坏且零 
 
 test("Suite B-6: REMOTE_EDITABLE_ENV_KEYS 与 REMOTE_EDITABLE_WORKER_FIELDS 硬边界且与 EXEC_CONTROL_KEYS / 敏感键零交集", () => {
   assert.deepEqual([...REMOTE_EDITABLE_ENV_KEYS], ["AH_IMESSAGE_WAKE", "AH_IMESSAGE_WAKE_TARGETS"]);
-  assert.deepEqual([...REMOTE_EDITABLE_WORKER_FIELDS], ["enabled", "workspace_root", "save_transcript_excerpts"]);
+  assert.deepEqual([...REMOTE_EDITABLE_WORKER_FIELDS], ["workspace_root", "save_transcript_excerpts"]);
 
   const sensitiveKeys = Object.entries(NODE_ENV_FIELD_SPECS)
     .filter(([, spec]) => spec.sensitive)
@@ -324,9 +322,9 @@ test("Suite B-6: REMOTE_EDITABLE_ENV_KEYS 与 REMOTE_EDITABLE_WORKER_FIELDS 硬�
   for (const field of REMOTE_EDITABLE_WORKER_FIELDS) {
     assert.equal(EXEC_CONTROL_KEYS.has(field.toLowerCase()), false);
   }
-  // 远程编辑总开关本身绝不可被远端修改
-  assert.equal(REMOTE_EDITABLE_ENV_KEYS.has("AH_REMOTE_DEVICE_SETTINGS"), false);
-  assert.equal(REMOTE_EDITABLE_ENV_KEYS.has("AH_REMOTE_WORKSPACE_EDIT"), false);
+  // 非远端可编辑白名单键绝不可出现在 REMOTE_EDITABLE_ENV_KEYS
+  assert.equal(REMOTE_EDITABLE_ENV_KEYS.has("AH_API_TOKEN"), false);
+  assert.equal(REMOTE_EDITABLE_ENV_KEYS.has("AH_NATIVE_CODEX"), false);
 });
 
 test("Suite B-7: source='remote' 企图写入白名单外键全部抛出 remote_env_key_forbidden 且零落盘", () => {
@@ -335,8 +333,7 @@ test("Suite B-7: source='remote' 企图写入白名单外键全部抛出 remote_
     const envPath = path.join(dir, "app.env");
     const forbiddenAttempts = [
       { AH_API_TOKEN: "evil_token" },
-      { AH_REMOTE_DEVICE_SETTINGS: "1" },
-      { AH_REMOTE_WORKSPACE_EDIT: "1" },
+      { AH_NATIVE_CODEX: "0" },
       { AH_PUBLIC_URL: "https://evil.example.com" },
       { AH_IMESSAGE_WAKE: "1", AH_API_TOKEN: "mixed_evil" },
     ];
@@ -371,13 +368,13 @@ test("Suite B-8: patchNodeAppEnv 准确返回 hot_reloadable 与 requires_restar
     // 1) 纯热加载键
     const hotRes = patchNodeAppEnv(
       dir,
-      { AH_IMESSAGE_WAKE: "1", AH_REMOTE_DEVICE_SETTINGS: "1" },
+      { AH_IMESSAGE_WAKE: "1", AH_NATIVE_CODEX: "1" },
       { source: "local", processEnv: {} }
     );
     assert.equal(hotRes.hot_reloadable, true);
     assert.equal(hotRes.requires_restart, false);
     assert.equal(hotRes.restart_required, false);
-    assert.deepEqual(hotRes.hot_reloaded_keys, ["AH_IMESSAGE_WAKE", "AH_REMOTE_DEVICE_SETTINGS"]);
+    assert.deepEqual(hotRes.hot_reloaded_keys, ["AH_IMESSAGE_WAKE", "AH_NATIVE_CODEX"]);
     assert.deepEqual(hotRes.restart_keys, []);
 
     // 2) 纯需重启键
@@ -434,7 +431,6 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
       AH_INSTALL_SKIP_FETCH: "1",
       AH_API_TOKEN: procSecret,
       AH_IMESSAGE_WAKE: "0",
-      AH_REMOTE_DEVICE_SETTINGS: "0",
     };
 
     const state = readNodeAppEnvState(dir, { processEnv: procEnv });
@@ -442,7 +438,7 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
     assert.equal(state.mergedEnv.AH_IMESSAGE_WAKE, "0");
     assert.equal(state.mergedEnv.AH_PUBLIC_URL, "https://disk.example.com");
     // AH_HOME / AH_INSTALL_SKIP_FETCH 为目录选择器与安装开关，不得误报为覆写 app.env
-    assert.deepEqual(state.overrides, ["AH_API_TOKEN", "AH_IMESSAGE_WAKE", "AH_REMOTE_DEVICE_SETTINGS"]);
+    assert.deepEqual(state.overrides, ["AH_API_TOKEN", "AH_IMESSAGE_WAKE"]);
 
     const desc = describeNodeEnvKeys(
       dir,
@@ -477,10 +473,6 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
     assert.equal(serialized.includes(procSecret), false, "脱敏视图序列化不得含进程明文密钥");
     assert.equal(serialized.includes(barkSecretUrl), false, "脱敏视图序列化不得含 Bark 密钥 URL");
     assert.equal(serialized.includes(feishuWebhook), false, "脱敏视图序列化不得含 Webhook 密钥 URL");
-
-    // 修改旧别名 AH_REMOTE_WORKSPACE_EDIT 时，若进程级规范键 AH_REMOTE_DEVICE_SETTINGS 已设置，必须检出覆写
-    const aliasPatch = patchNodeAppEnv(dir, { AH_REMOTE_WORKSPACE_EDIT: "1" }, { source: "local", processEnv: procEnv });
-    assert.deepEqual(aliasPatch.overridden_by_env, ["AH_REMOTE_WORKSPACE_EDIT"]);
 
     // Issue #233 (S13-1 + 对抗回归)：兜底敏感键同时覆盖下划线词段、复数形式与兼容旧版紧贴后缀，且不误伤非下划线词根
     const probeEnv = {
@@ -533,57 +525,7 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
   }
 });
 
-test("Suite C-10: resolveRemoteDeviceSettings 覆盖新旧键优先级与默认值完整矩阵", () => {
-  // 均未设 -> 回退 defaultValue
-  assert.equal(resolveRemoteDeviceSettings({}, false), false);
-  assert.equal(resolveRemoteDeviceSettings({}, true), true);
-  assert.deepEqual(resolveRemoteDeviceSettingsWithSource({}, true), {
-    enabled: true,
-    source: "default",
-    key: "",
-  });
-
-  // 仅旧键 AH_REMOTE_WORKSPACE_EDIT
-  assert.equal(resolveRemoteDeviceSettings({ AH_REMOTE_WORKSPACE_EDIT: "1" }, false), true);
-  assert.equal(resolveRemoteDeviceSettings({ AH_REMOTE_WORKSPACE_EDIT: "0" }, true), false);
-  assert.deepEqual(resolveRemoteDeviceSettingsWithSource({ AH_REMOTE_WORKSPACE_EDIT: "true" }, false), {
-    enabled: true,
-    source: "AH_REMOTE_WORKSPACE_EDIT",
-    key: "AH_REMOTE_WORKSPACE_EDIT",
-  });
-
-  // 仅新键 AH_REMOTE_DEVICE_SETTINGS
-  assert.equal(resolveRemoteDeviceSettings({ AH_REMOTE_DEVICE_SETTINGS: "1" }, false), true);
-  assert.equal(resolveRemoteDeviceSettings({ AH_REMOTE_DEVICE_SETTINGS: "0" }, true), false);
-  assert.deepEqual(resolveRemoteDeviceSettingsWithSource({ AH_REMOTE_DEVICE_SETTINGS: "off" }, true), {
-    enabled: false,
-    source: "AH_REMOTE_DEVICE_SETTINGS",
-    key: "AH_REMOTE_DEVICE_SETTINGS",
-  });
-
-  // 同时存在时新键严格优先于旧键
-  assert.equal(
-    resolveRemoteDeviceSettings({ AH_REMOTE_DEVICE_SETTINGS: "0", AH_REMOTE_WORKSPACE_EDIT: "1" }, true),
-    false
-  );
-  assert.equal(
-    resolveRemoteDeviceSettings({ AH_REMOTE_DEVICE_SETTINGS: "1", AH_REMOTE_WORKSPACE_EDIT: "0" }, false),
-    true
-  );
-
-  // 非法值回退下一级或默认值
-  assert.equal(
-    resolveRemoteDeviceSettings({ AH_REMOTE_DEVICE_SETTINGS: "garbage", AH_REMOTE_WORKSPACE_EDIT: "1" }, false),
-    true
-  );
-  assert.equal(
-    resolveRemoteDeviceSettings({ AH_REMOTE_DEVICE_SETTINGS: "garbage", AH_REMOTE_WORKSPACE_EDIT: "bogus" }, true),
-    true
-  );
-
-  // workspace-edit 兼容出口与重导出校验
-  assert.equal(resolveRemoteWorkspaceEdit({ AH_REMOTE_DEVICE_SETTINGS: "1" }, false), true);
-  assert.equal(resolveRemoteWorkspaceEdit({ AH_REMOTE_DEVICE_SETTINGS: "0", AH_REMOTE_WORKSPACE_EDIT: "1" }, true), false);
+test("Suite C-10: parseBoolEnv 与 normalizeImessageWakeTargetsInput 归一化校验", () => {
   assert.equal(reexportedResolveImessageWakeEnabled, resolveImessageWakeEnabled);
   assert.equal(parseBoolEnv("yes", false), true);
   assert.equal(parseBoolEnv("no", true), false);
@@ -685,7 +627,7 @@ test("Suite D-12: applyWorkspaceRoot 走共享 mutateWorkersJson 回归无 .tmp 
 
 // ==================== Suite E：DeviceDaemon 与内嵌 HubRuntime 热加载及进程 env 覆写（13-15） ====================
 
-test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARGETS 与 AH_REMOTE_DEVICE_SETTINGS", async () => {
+test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARGETS", async () => {
   const root = makeTempDir("ah-nc-e13-");
   try {
     const home = path.join(root, "home");
@@ -700,8 +642,6 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     const sent = [];
     const wakeReports = [];
     const syncedMetas = [];
-    // 拆分为 darwin 实例测 macOS iMessage 热加载 + process.platform 实例测工作区根路径热加载，
-    // 避免 Windows CI 上宿主机盘符路径（C:\...）与硬编码 darwin POSIX 规则冲突。
     const imessageDaemon = new DeviceDaemon({
       configDir: cfgDir,
       deviceId: "mac-hot",
@@ -709,7 +649,6 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
       homeDir: home,
       platform: "darwin",
       env: {},
-      allowRemoteWorkspaceEdit: false,
       imessageSenderFn: async ({ target, message }) => {
         sent.push({ target, message });
         return { ok: true };
@@ -726,27 +665,8 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
       },
       logger: { info() {}, warn() {}, error() {}, log() {} },
     });
-    const wsDaemon = new DeviceDaemon({
-      configDir: cfgDir,
-      deviceId: "host-hot",
-      hubUrl: "http://127.0.0.1:8787",
-      homeDir: home,
-      platform: process.platform,
-      env: {},
-      allowRemoteWorkspaceEdit: false,
-      client: {
-        async syncDevice() {
-          return { ok: true };
-        },
-      },
-      logger: { info() {}, warn() {}, error() {}, log() {} },
-    });
 
-    // 初始均关闭
     assert.equal(imessageDaemon.imessageWakeReady, false);
-    assert.equal(wsDaemon.remoteWorkspaceEdit, false);
-
-    // 1) 未开启时收到 wake 与 workspace_apply 均拒绝
     await imessageDaemon._handlePendingWakes([
       {
         wake_id: "wk_1",
@@ -759,35 +679,21 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     ]);
     assert.equal(wakeReports.at(-1)?.error_code, "disabled");
 
-    await wsDaemon._applyWorkspaceRequests([
-      { request_id: "req_1", worker_key: "claude", root: { mode: "custom", path: targetDir }, operator: "owner" },
-    ]);
-    assert.equal(wsDaemon._lastWorkspaceApply.get("claude")?.code, "remote_edit_disabled");
-
-    // 2) 运行期改写 app.env，不重启 daemon
     patchNodeAppEnv(
       cfgDir,
       {
         AH_IMESSAGE_WAKE: "1",
         AH_IMESSAGE_WAKE_TARGETS: "+8613800138000, Bot@iCloud.com",
-        AH_REMOTE_DEVICE_SETTINGS: "1",
       },
       { source: "local", processEnv: {} }
     );
-
-    // _refreshAppEnvState 感知变化并置 _pendingConfigSync = true
     assert.equal(imessageDaemon._refreshAppEnvState(), true);
     assert.equal(imessageDaemon._pendingConfigSync, true);
     assert.equal(imessageDaemon.imessageWakeReady, true);
-    assert.equal(wsDaemon._refreshAppEnvState(), true);
-    assert.equal(wsDaemon._pendingConfigSync, true);
-    assert.equal(wsDaemon.remoteWorkspaceEdit, true);
-
     await imessageDaemon._flushLocalConfigChanges();
     assert.equal(imessageDaemon._pendingConfigSync, false);
     assert.equal(syncedMetas.at(-1)?.capabilities?.imessage_wake_enabled, true);
 
-    // _handlePendingWakes 与 _applyWorkspaceRequests 立即按新磁盘值放行
     await imessageDaemon._handlePendingWakes([
       {
         wake_id: "wk_2",
@@ -801,12 +707,6 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     assert.equal(wakeReports.at(-1)?.ok, true);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].target, "bot@icloud.com");
-
-    await wsDaemon._applyWorkspaceRequests([
-      { request_id: "req_2", worker_key: "claude", root: { mode: "custom", path: targetDir }, operator: "owner" },
-    ]);
-    assert.equal(wsDaemon._lastWorkspaceApply.get("claude")?.ok, true);
-    assert.equal(loadWorkersJson(cfgDir)[0].workspace_root, targetDir);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -935,7 +835,6 @@ test("Suite F-16: maybeConfigureImessageWake 与 runDoctor 联动通过，进程
       fetchFn: async () => ({ ok: false, status: 599, json: async () => ({}) }),
     });
     assert.ok(okLogs.some((l) => l.includes("本机 iMessage 任务提醒已开启") && l.includes("2 个联系人")));
-    assert.ok(okLogs.some((l) => l.includes("远程设备设置开关")));
 
     // 存在进程级环境变量覆写（包含高敏 AH_API_TOKEN）时，doctor 必须明示覆写键名且绝不泄露明文密钥
     const secretVal = "ah_owner_TOP_SECRET_DO_NOT_LOG_42";
@@ -946,7 +845,6 @@ test("Suite F-16: maybeConfigureImessageWake 与 runDoctor 联动通过，进程
       env: {
         AH_API_TOKEN: secretVal,
         AH_IMESSAGE_WAKE: "0",
-        AH_REMOTE_DEVICE_SETTINGS: "1",
       },
       io: { log: (m) => overrideLogs.push(String(m)) },
       fetchFn: async () => ({ ok: false, status: 599, json: async () => ({}) }),
@@ -955,7 +853,6 @@ test("Suite F-16: maybeConfigureImessageWake 与 runDoctor 联动通过，进程
     assert.ok(combined.includes("进程环境变量正在覆写"), "存在覆写时必须给出明确提示");
     assert.ok(combined.includes("AH_IMESSAGE_WAKE"));
     assert.ok(combined.includes("AH_API_TOKEN"));
-    assert.ok(combined.includes("AH_REMOTE_DEVICE_SETTINGS"));
     assert.equal(combined.includes(secretVal), false, "doctor 输出严禁泄露任何明文密钥");
 
     // hub + noDevice（纯控制面 Hub）不应输出无关的远程设备设置开关提示

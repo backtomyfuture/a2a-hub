@@ -233,15 +233,19 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
         ${renderMcpOutletSection(s)}
 
-        <section class="card" style="background:var(--bg);margin-bottom:16px">
-          <div class="row-between" style="gap:10px">
-            <div>
-              <h3 class="section-title" style="font-size:14px;margin:0 0 4px">${tr("本机节点管理（ah ui）", "Local Node Management (ah ui)")}</h3>
-              <p class="muted" style="margin:0;font-size:12px">${tr("配置本机连接、离线 Doctor/日志、本机 Workers 与 T3/iMessage 授权（仅本机回环可写）。", "Manage local connection, offline doctor/logs, local workers, and T3/iMessage authorization (loopback only).")}</p>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-open-local-node" style="flex-shrink:0">${tr("打开本机面板", "Open Panel")}</button>
-          </div>
-        </section>
+        ${
+          s.has_local_device === true
+            ? `<section class="card" style="background:var(--bg);margin-bottom:16px" data-local-node-settings-card>
+                <div class="row-between" style="gap:10px">
+                  <div>
+                    <h3 class="section-title" style="font-size:14px;margin:0 0 4px">${tr("本机节点管理（ah ui）", "Local Node Management (ah ui)")}</h3>
+                    <p class="muted" style="margin:0;font-size:12px">${tr("查看连接状态、启停本机服务、管理 T3/iMessage 授权与离线诊断（仅本机回环可写）。", "View connection status, start/stop local service, manage T3/iMessage auth and diagnostics (loopback only).")}</p>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-open-local-node" style="flex-shrink:0">${tr("打开本机面板", "Open Panel")}</button>
+                </div>
+              </section>`
+            : ""
+        }
 
         <form id="settings-form">
         <section class="card" style="background:var(--bg);margin-bottom:16px">

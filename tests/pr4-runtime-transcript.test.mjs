@@ -967,15 +967,36 @@ test("PR4-6: local-node API、device-drawer 隐私与升级提示、thread-view-
         }],
       };
       setState({ selectedDeviceId: "d1" });
+      const makeExpandRoot = () => {
+        const listeners = new Map();
+        const root = {
+          innerHTML: "",
+          querySelector() { return null; },
+          querySelectorAll(sel) {
+            if (sel === "[data-toggle-tool-more]") {
+              return [...root.innerHTML.matchAll(/data-toggle-tool-more="([^"]+)"/g)].map((m) => ({
+                getAttribute: () => m[1],
+                addEventListener: (_ev, fn) => listeners.set(m[1], fn),
+              }));
+            }
+            return [];
+          },
+          expand(wk) { listeners.get(wk)?.(); },
+        };
+        return root;
+      };
       setLocale("zh-CN", { persist: false, notify: false });
-      const zhRoot = makeFakeRoot();
+      const zhRoot = makeExpandRoot();
       renderDeviceDrawer(zhRoot, async () => {});
+      zhRoot.expand("codex");
       assert.ok(zhRoot.innerHTML.includes("默认关闭"));
       assert.ok(zhRoot.innerHTML.includes("阶段文字可能包含业务信息"));
 
+      clearDeviceDrawerCache();
       setLocale("en", { persist: false, notify: false });
-      const enRoot = makeFakeRoot();
+      const enRoot = makeExpandRoot();
       renderDeviceDrawer(enRoot, async () => {});
+      enRoot.expand("codex");
       assert.ok(enRoot.innerHTML.includes("Off by default"));
       assert.ok(enRoot.innerHTML.includes("business information"));
       assertNoHan(enRoot.innerHTML, "device-drawer EN codex");

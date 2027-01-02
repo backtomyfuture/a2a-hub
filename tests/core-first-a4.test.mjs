@@ -447,13 +447,13 @@ test("A4 正向 2：真实登录驱动弹窗（短码配对、版本检查、内
   const previewEl = root.el('[data-pair-preview="add-device-pair"]');
   assert.equal(previewEl.classList.contains("hidden"), false);
   assert.ok(previewEl.innerHTML.includes("office-mac"));
-  assert.ok(previewEl.innerHTML.includes(`ah ui --config ${expectedDir}`));
+  assert.ok(previewEl.innerHTML.includes("ah ui"));
 
   const approveBtn = previewEl.child('[data-pair-approve="add-device-pair"]');
   assert.ok(approveBtn, "预览卡片应渲染确认按钮");
   await approveBtn.dispatch("click");
   assert.ok(previewEl.innerHTML.includes('data-pair-confirmed-banner="office-mac"'));
-  assert.ok(previewEl.innerHTML.includes(`ah ui --config ${expectedDir}`));
+  assert.ok(previewEl.innerHTML.includes("ah ui"));
   assert.equal(refreshCount, 1);
 
   const exchanged = await ctx.pairExchange(started.data.pair_id, started.secret);
@@ -505,18 +505,16 @@ test("A4 正向 3：真实配对 DeviceDaemon 能力上报、安全路径清洗�
   const ctx = await setupBrowserHub(t, { pairing: "1" });
   await ctx.login();
 
-  // 安全边界校验：sanitizeDeviceCapabilities 仅允许受控白名单路径，拦截任意宿主机绝对路径
+  // 安全边界校验：sanitizeDeviceCapabilities 仅允许受控白名单字段，不透传 grant_controlled/arbitrary paths
   const sanitized = sanitizeDeviceCapabilities({
-    grant_controlled: true,
-    remote_settings_source: "grant_locked",
-    paired_config_dir: "~/.a2a-hub-paired/127.0.0.1-8787--device-home-box",
+    remote_settings_enabled: true,
+    remote_settings_source: "always_on",
+    device_workspace_state: { root_mode: "default", root_path: "~/a2a-workspace", suggestions: [] },
   });
-  assert.equal(sanitized.grant_controlled, true);
-  assert.equal(sanitized.remote_settings_source, "grant_locked");
-  assert.equal(sanitized.paired_config_dir, "~/.a2a-hub-paired/127.0.0.1-8787--device-home-box");
+  assert.equal(sanitized.remote_settings_enabled, true);
+  assert.equal(sanitized.grant_controlled, undefined);
 
   const rejectedPath = sanitizeDeviceCapabilities({
-    grant_controlled: true,
     paired_config_dir: "/Users/alice/.a2a-hub-paired/../../etc/passwd",
   });
   assert.equal(rejectedPath.paired_config_dir, undefined, "不得透传任意绝对路径或穿越路径");
@@ -558,87 +556,57 @@ test("A4 正向 3：真实配对 DeviceDaemon 能力上报、安全路径清洗�
   setState({ state: snapZero });
   const dev1 = snapZero.devices.find((d) => d.id === "home-box");
   assert.ok(dev1, "配对设备应出现在 /api/v1/state");
-  assert.equal(dev1.capabilities?.grant_controlled, true);
-  assert.equal(dev1.capabilities?.remote_settings_source, "grant_locked");
-  const expectedPairedHint = resolvePairedDeviceConfigDir({
-    hubUrl: ctx.rt.url,
-    deviceId: "home-box",
-    platform: process.platform,
-  });
-  assert.equal(dev1.capabilities?.paired_config_dir, expectedPairedHint);
+  assert.equal(dev1.capabilities?.remote_settings_enabled, true);
+  assert.equal(dev1.capabilities?.remote_settings_source, "always_on");
   const expectedUiCmd = buildDeviceUiCommand(dev1, { hubUrl: ctx.rt.url });
-  assert.ok(expectedUiCmd.includes("ah ui --config ") && expectedUiCmd.includes("home-box"));
+  assert.equal(expectedUiCmd, "ah ui");
 
-  const expectedUiCmdHtml = expectedUiCmd.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
-
-  // 验证首页零工具授权引导（中英文）
+  // 验证首页零工具指引（中英文）
   clearHomeTransientState();
   const vmZero = buildHomeViewModel(snapZero, { pollConnected: true, hasSyncedOnce: true });
   assert.equal(vmZero.onboarding.phase, "finish_connect");
   assert.equal(vmZero.onboarding.reason, "zero_tools");
   const localDevice = { ...dev1, is_local: true };
   assert.equal(buildDeviceUiCommand(localDevice), "ah ui");
-  const ungranted = { id: "home-box--tool", device_id: dev1.id, kind: "device-worker", enabled: false, grant_unavailable: true };
-  const localSnapshot = { ...snapZero, devices: [localDevice], agents: [ungranted] };
-  assert.equal(buildHomeViewModel(localSnapshot, { pollConnected: true, hasSyncedOnce: true }).onboarding.reason, "zero_tools");
-  ungranted.grant_unavailable = false;
+  const pausedTool = { id: "home-box--tool", device_id: dev1.id, kind: "device-worker", enabled: false };
+  const localSnapshot = { ...snapZero, devices: [localDevice], agents: [pausedTool] };
   assert.equal(buildHomeViewModel(localSnapshot, { pollConnected: true, hasSyncedOnce: true }).onboarding.reason, "all_paused");
 
   const homeEl = makeFakeElement();
   renderHomeView(homeEl, async () => {});
   assert.ok(homeEl.innerHTML.includes('data-home-zero-tools-guide="1"'));
-  assert.ok(homeEl.innerHTML.includes(expectedUiCmdHtml), "首页零工具引导应展示带正确配置目录的 ah ui 命令");
   assert.ok(homeEl.innerHTML.includes('id="home-onboarding-add-device"'));
 
   setLocale("en", { persist: false, notify: false });
   const homeEnEl = makeFakeElement();
   renderHomeView(homeEnEl, async () => {});
   assertNoHan(homeEnEl.innerHTML.replace(/家里的 Mac/g, "Home Mac"), "Home zero-tools EN");
-  assert.ok(homeEnEl.innerHTML.includes(expectedUiCmdHtml));
 
-  // 在所有测试平台验证 Windows PowerShell 命令的 HTML 转义与复制属性。
-  const windowsDir = "%USERPROFILE%\\.a2a-hub-paired\\hub--device-home-box";
-  const windowsSnap = {
-    ...snapZero,
-    devices: snapZero.devices.map((d) => d.id === "home-box"
-      ? { ...d, platform: "win32", capabilities: { ...d.capabilities, paired_config_dir: windowsDir } }
-      : d),
-  };
-  setState({ state: windowsSnap });
-  const windowsHome = makeFakeElement();
-  renderHomeView(windowsHome, async () => {});
-  assert.ok(windowsHome.innerHTML.includes('ah ui --config &quot;$env:USERPROFILE\\.a2a-hub-paired\\hub--device-home-box&quot;'));
-  assert.ok(windowsHome.innerHTML.includes('data-copy-ui-cmd="ah ui --config &quot;$env:USERPROFILE\\.a2a-hub-paired\\hub--device-home-box&quot;"'));
-  setState({ state: snapZero });
-
-  // 验证「助手与电脑」零工具授权引导、本机授权标记与「连接另一台电脑」入口（中英文）
+  // 验证「助手与电脑」零工具扫描/添加入口与「连接另一台电脑」入口（中英文）
   setLocale("zh-CN", { persist: false, notify: false });
   const agentsEl = makeFakeElement();
   renderAgentsView(agentsEl, async () => {});
-  assert.ok(agentsEl.innerHTML.includes('data-device-grant-pill'));
-  assert.ok(agentsEl.innerHTML.includes('data-device-grant-guide="1"'));
-  assert.ok(agentsEl.innerHTML.includes(expectedUiCmdHtml));
   assert.ok(agentsEl.innerHTML.includes('id="btn-agents-add-device"'));
-  assert.equal(agentsEl.innerHTML.includes('data-dev-scan-workers="home-box"'), false, "本机授权设备不应显示误导性的远端扫描按钮");
+  assert.ok(agentsEl.innerHTML.includes('data-dev-scan-workers="home-box"'));
 
   setLocale("en", { persist: false, notify: false });
   const agentsEnEl = makeFakeElement();
   renderAgentsView(agentsEnEl, async () => {});
   assertNoHan(agentsEnEl.innerHTML.replace(/家里的 Mac/g, "Home Mac"), "Agents zero-tools EN");
 
-  // 验证设备抽屉：展示本机授权卡片与正确 ah ui --config 命令，不误导去改 AH_REMOTE_DEVICE_SETTINGS=1
+  // 验证设备抽屉：展示设备级工作区根目录与工具矩阵，不含 grant lock 文案
   setLocale("zh-CN", { persist: false, notify: false });
   setState({ selectedDeviceId: "home-box" });
   const drawerEl = makeFakeElement();
   renderDeviceDrawer(drawerEl, async () => {});
-  assert.ok(drawerEl.innerHTML.includes('data-device-local-grants-card="1"'));
-  assert.ok(drawerEl.innerHTML.includes(expectedUiCmdHtml));
+  assert.ok(drawerEl.innerHTML.includes("data-device-workspace-section"));
   assert.equal(drawerEl.innerHTML.includes("AH_REMOTE_DEVICE_SETTINGS=1"), false);
+  assert.equal(drawerEl.innerHTML.includes("data-device-local-grants-card"), false);
 
   setLocale("en", { persist: false, notify: false });
   const drawerEnEl = makeFakeElement();
   renderDeviceDrawer(drawerEnEl, async () => {});
-  assertNoHan(drawerEnEl.innerHTML.replace(/家里的 Mac/g, "Home Mac"), "DeviceDrawer grant-controlled EN");
+  assertNoHan(drawerEnEl.innerHTML.replace(/家里的 Mac/g, "Home Mac"), "DeviceDrawer EN");
 
   // 验证多台电脑同名工具（即使两台电脑连显示名称都相同）在首页下拉与助手页都可区分
   setLocale("zh-CN", { persist: false, notify: false });

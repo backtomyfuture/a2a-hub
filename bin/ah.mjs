@@ -162,7 +162,7 @@ async function parseSummarizeWorkspaceFlag(flags, { summarizeBy = "", locale = "
 
 function enrichTaskWorkspaceError(err, { locale = "zh-CN", hasSummarizeBy = false } = {}) {
   const code = String(err?.code || "").trim();
-  if (!["workspace_required", "invalid_workspace", "workspace_unavailable", "workspace_not_found", "grant_unavailable"].includes(code)) {
+  if (!["invalid_workspace", "workspace_unavailable", "workspace_not_found"].includes(code)) {
     return err;
   }
   const en = isEnLocale(locale);
@@ -171,30 +171,18 @@ function enrichTaskWorkspaceError(err, { locale = "zh-CN", hasSummarizeBy = fals
   const flagName = isSummaryTarget ? "--summarize-workspace" : "--workspace";
   const available = Array.isArray(err?.payload?.available_workspaces) ? err.payload.available_workspaces : [];
   let hint = "";
-  if (code === "workspace_required") {
-    const preview = available.slice(0, 12).join(en ? ", " : "、");
-    const extra = available.length > 12 ? (en ? ` (+${available.length - 12} more)` : ` 等共 ${available.length} 个`) : "";
-    hint = preview
-      ? (en
-          ? `Pass ${flagName} <name>. Available folders: ${preview}${extra}`
-          : `请传入 ${flagName} <目录名>。可选授权目录：${preview}${extra}`)
-      : (en ? `Pass ${flagName} <name> to select an authorized folder.` : `请传入 ${flagName} <目录名> 指定授权目录。`);
-  } else if (code === "invalid_workspace") {
+  if (code === "invalid_workspace") {
     hint = available.length
       ? (en
           ? `Check ${flagName} <name>; available folders: ${available.slice(0, 12).join(", ")}${available.length > 12 ? ` (+${available.length - 12} more)` : ""}`
           : `请检查 ${flagName} <目录名>；可选目录：${available.slice(0, 12).join("、")}${available.length > 12 ? ` 等共 ${available.length} 个` : ""}`)
       : (en
-          ? `Pass a valid single-level folder name via ${flagName} <name>, or authorize/check workspaces on the target computer.`
-          : `请通过 ${flagName} <目录名> 传入合法的一级子目录名，或在目标电脑确认已开启/授权工作区。`);
+          ? `Pass a valid single-level folder name via ${flagName} <name>, or check workspaces on the target computer.`
+          : `请通过 ${flagName} <目录名> 传入合法的一级子目录名，或在目标电脑确认已开启工作区。`);
   } else if (code === "workspace_unavailable" || code === "workspace_not_found") {
     hint = en
-      ? `Authorize or confirm the folder exists on the target computer, then retry with ${flagName} <name>.`
-      : `请先在目标电脑授权或确认该目录存在，再使用 ${flagName} <目录名> 重试。`;
-  } else if (code === "grant_unavailable") {
-    hint = en
-      ? "Re-authorize the workspace grant on the target computer before dispatching."
-      : "请先在目标电脑重新完成本机工作区授权后再派发任务。";
+      ? `Confirm the folder exists on the target computer, then retry with ${flagName} <name>.`
+      : `请先在目标电脑确认该目录存在，再使用 ${flagName} <目录名> 重试。`;
   }
   if (!hint) return err;
   const wrapped = new Error(`${rawMsg}\n${en ? "Tip" : "提示"}: ${hint}`);
@@ -208,7 +196,7 @@ const HELP_COMMANDS = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
   join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
-      通过短码配对接入已有 Hub，默认零工具
+      通过短码配对接入已有 Hub，自动扫描并启用本机工具
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--config <dir>]
@@ -255,9 +243,9 @@ const HELP_COMMANDS_ALL = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
   join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      通过短码配对接入已有 Hub，默认零工具
+      通过短码配对接入已有 Hub，自动扫描并启用本机工具
   ah join <http://host:port> [--pair] --device <id> [--name <名称>] [--no-daemon] [--config <dir>]
-      通过短码配对将当前电脑接入已有 Hub（独立配置目录、默认零工具，机主核对确认后单次兑换凭据）
+      通过短码配对将当前电脑接入已有 Hub（机主核对确认后单次兑换凭据，自动扫描并启用本机工具）
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--config <dir>]
@@ -268,7 +256,7 @@ const HELP_COMMANDS_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
   join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
-      Pair this computer with a short code; zero tools enabled by default
+      Pair this computer with a short code and auto-discover local tools
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--lang en|zh] [--config <dir>]
@@ -313,9 +301,9 @@ const HELP_COMMANDS_ALL_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
   join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      Pair this computer with a short code; zero tools enabled by default
+      Pair this computer with a short code and auto-discover local tools
   ah join <http://host:port> [--pair] --device <id> [--name <label>] [--no-daemon] [--config <dir>]
-      Pair this computer with a short code (isolated config dir, zero tools by default, single-use exchange after owner confirmation)
+      Pair this computer with a short code (single-use exchange after owner confirmation; auto-discovers local tools)
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--lang en|zh] [--config <dir>]

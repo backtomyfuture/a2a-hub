@@ -961,7 +961,6 @@ export class PairService {
       });
 
       if (session.confirmed_binding) {
-        this.store.suspendDeviceWorkers(session.device_id);
         const agentIds = this.store.listAgents({ device_id: session.device_id }).map((agent) => agent.id);
         this.store.afterCommit(() => this.broker?.deleteDeviceCapabilities?.(session.device_id, { agentIds }));
       }

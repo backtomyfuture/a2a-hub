@@ -32,8 +32,6 @@ const FORBIDDEN_ARCHIVE_EXACT_NAMES = new Set([
   "app.env",
   "config.json",
   "workers.json",
-  "device-grants.json",
-  "device-grants.json.bak",
   "t3-mcp-auth.json",
   "daemon.lock",
   "daemon.log",
@@ -124,7 +122,7 @@ function pathExistsNoFollow(targetPath) {
 function isForbiddenArchiveEntry(entryPath) {
   const clean = String(entryPath || "");
   if (FORBIDDEN_ARCHIVE_EXACT_NAMES.has(clean)) return true;
-  if (clean.startsWith("hub.db.bak-") || clean.startsWith("device-grants.json.bak")) return true;
+  if (clean.startsWith("hub.db.bak-")) return true;
   return FORBIDDEN_ARCHIVE_PREFIXES.some((prefix) => clean.startsWith(prefix));
 }
 
@@ -672,7 +670,7 @@ export function buildEmbeddedRestoreReadme({ cutoffIso, exportedIso, blobCount, 
     "",
     "## 安全边界 / Security Notice",
     "",
-    "1. 本导出包已排除 `server.secret`、`approval_key.pem`、`app.env`、`config.json`、`workers.json`、`device-grants.json`、`t3-mcp-auth.json`、`runs/` 与 `sessions/`，并清空数据库中的设备/助手 Token、OAuth 客户端与授权、配对会话、一次性审批链接记录、Webhook 门铃、MCP Events 订阅、HTTP 前置检查密钥与事件触发器盐值。",
+    "1. 本导出包已排除 `server.secret`、`approval_key.pem`、`app.env`、`config.json`、`workers.json`、`t3-mcp-auth.json`、`runs/` 与 `sessions/`，并清空数据库中的设备/助手 Token、OAuth 客户端与授权、配对会话、一次性审批链接记录、Webhook 门铃、MCP Events 订阅、HTTP 前置检查密钥与事件触发器盐值。",
     "2. **任务正文、消息与附件内容由您自行输入或产出，仍可能包含您粘贴过的敏感信息**，请将导出包妥善存放在受保护的私有介质中。",
     "3. 恢复后全部定时任务、设备与助手默认为停用态，所有非终态任务与活跃协作流均已收敛为 `canceled` 防重放，离线打开副本不会自动派单或外发通知。",
     "",

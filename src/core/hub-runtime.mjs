@@ -13,7 +13,6 @@ import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
 import { pollDeviceState, resolveDeviceSyncWorkers } from "./device-sync.mjs";
 import { OAuthService } from "./oauth.mjs";
-import { deviceGrantsPath, initDeviceGrants } from "./device-grants.mjs";
 import { PairService } from "./pair.mjs";
 import {
   DAEMON_VERSION,
@@ -148,15 +147,6 @@ export function createInProcessDeviceClient({
       const saved = typeof broker.setDeviceSettingsResult === "function"
         ? broker.setDeviceSettingsResult(devId, result)
         : null;
-      if (saved && typeof broker.consumeConfirmedWorkerEnabled === "function") {
-        const confirmed = broker.consumeConfirmedWorkerEnabled(devId, saved.request_id, { ok: saved.ok });
-        if (confirmed) {
-          const agentId = `${devId}--${confirmed.worker_key}`;
-          if (store.getAgent(agentId)) {
-            store.updateAgent(agentId, { enabled: confirmed.enabled });
-          }
-        }
-      }
       broker.publish({ type: "device.settings_applied", seq: store.nextSeq(), deviceId: devId });
       return { ok: true, result: saved };
     },
@@ -586,15 +576,6 @@ export async function startHubRuntime({
   const dbPath = path.join(configDir, "hub.db");
   const deviceId = sanitizeSlug(cfg.deviceId || os.hostname(), "hub-local");
   const store = new HubStore(dbPath);
-  try {
-    if (enableDeviceDaemon && !fs.existsSync(deviceGrantsPath(configDir))) {
-      initDeviceGrants(configDir, { deviceId, clearSessions: false });
-    }
-    store.upgradeDeviceBindings(enableDeviceDaemon ? deviceId : "");
-  } catch (err) {
-    store.close();
-    throw err;
-  }
   const telemetry = new CapabilityTelemetry();
   telemetry.warmup(store);
   store._telemetry = telemetry;
