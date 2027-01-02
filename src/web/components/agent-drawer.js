@@ -340,7 +340,12 @@ export function renderAgentDrawer(root, refreshFn) {
             : `带锁定的字段由 ${escapeHtml(agent.device_name || "所属电脑")} 上的 workers.json 管理，请在该电脑上修改，中台仅可编辑备注、默认模型与思考等级。`
       }</div>`
     : "";
-  const scriptApprovalEffective = isScript && agent.approval_policy === "risk" ? "always" : agent.approval_policy;
+  const localApprovalLocked = agent.metadata?.local_approval_policy === "always";
+  const scriptApprovalEffective = isScript && (localApprovalLocked || agent.approval_policy === "always" || agent.approval_policy === "risk")
+    ? "always"
+    : "never";
+  const legacyAiApprovalAlways = !isScript && agent.approval_policy === "always";
+  const legacyAiLocalApproval = !isScript && localApprovalLocked;
   const drawerScriptAiGuide = en
     ? `Please help me update the script shortcut "${agent.worker_key || agent.name}" on ${agent.is_local_worker ? "this computer" : `device "${agent.device_name || agent.device_id || "the target computer"}"`} (if you need to add parameters or trim output fields, keep a thin script under ~/.a2a-hub/scripts/ and test it with: ah workers add --kind script --key ${agent.worker_key || "<key>"} ... --test).`
     : `请帮我修改${agent.is_local_worker ? "本机" : `电脑「${agent.device_name || agent.device_id || "对应电脑"}」`}的快捷命令「${agent.worker_key || agent.name}」（如需加参数或裁剪返回字段，可在 ~/.a2a-hub/scripts/ 维护薄脚本，并用 ah workers add --kind script --key ${agent.worker_key || "<key>"} ... --test 试跑校验后保存）。`;
@@ -537,6 +542,24 @@ export function renderAgentDrawer(root, refreshFn) {
             : ""
         }
 
+        ${
+          legacyAiApprovalAlways || legacyAiLocalApproval
+            ? `<div class="row-between card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);border-color:var(--warn, #b26a00);gap:10px;flex-wrap:wrap" data-agent-legacy-approval-note>
+                <div style="min-width:0;font-size:12px">
+                  <div style="font-weight:600;color:var(--warn, #b26a00)">${tr("当前处于「每次执行前确认」状态", "Pre-run approval is currently active")}</div>
+                  <div class="muted" style="margin-top:2px">${
+                    legacyAiApprovalAlways && legacyAiLocalApproval
+                      ? tr("中台与本机 workers.json 均设置了每次执行前确认；可先关闭中台设置，如需彻底取消请同时清理本机 workers.json 的 approval_policy。", "Both the Hub and local workers.json require approval before every run; clear Hub first and remove approval_policy in local workers.json to disable completely.")
+                      : legacyAiApprovalAlways
+                        ? tr("AI 助手默认直接执行（「执行前问我」仅针对固定脚本）；点击右侧按钮即可恢复直接执行。", "AI agents run directly by default (pre-run approval is meant for fixed scripts). Click the button to restore direct execution.")
+                        : tr("本机 workers.json 配置了每次执行前确认规则；如需恢复直接执行，请在该电脑 workers.json 中移除 approval_policy。", "Local workers.json requires approval before every run. Remove approval_policy in workers.json on that computer to restore direct execution.")
+                  }</div>
+                </div>
+                ${legacyAiApprovalAlways ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-reset-approval-btn">${tr("恢复直接执行", "Restore direct run")}</button>` : ""}
+              </div>`
+            : ""
+        }
+
         <form id="drawer-agent-form" class="stack-md">
           ${syncHint}
           <label class="field">
@@ -551,37 +574,30 @@ export function renderAgentDrawer(root, refreshFn) {
             <span>${tr("私人备注（仅自己可见）", "Private note (only visible to you)")}</span>
             <input type="text" name="note" value="${escapeHtml(agent.note || "")}" placeholder="${tr("例如：高费用模型慎用 / 仅工作时间运行", "e.g. Expensive model — use selectively / business hours only")}" />
           </label>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
-            ${
-              isScript
-                ? `<div class="field">
+          ${
+            isScript
+              ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
+                  <div class="field">
                     <span class="muted" style="font-size:12px">${tr("运行类型", "Type")}</span>
                     <div style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);font-size:13px">${tr("快捷命令（固定脚本 · 零 Token）", "Script shortcut (Fixed script · Zero tokens)")}</div>
-                  </div>`
-                : `<label class="field">
-                    <span>${tr("角色分工", "Role")}</span>
-                    <select name="role" ${ro("role")}>
-                      <option value="worker" ${agent.role === "worker" ? "selected" : ""}>${tr("执行 Agent（专注干活）", "Worker (executes tasks)")}</option>
-                      <option value="leader" ${agent.role === "leader" ? "selected" : ""}>${tr("总管 Agent（可给别人派活）", "Leader (can delegate to others)")}</option>
-                    </select>
-                  </label>`
-            }
-            <label class="field">
-              <span>${tr("安全确认策略", "Approval policy")}</span>
-              ${
-                isScript
-                  ? `<select name="approval_policy" ${ro("approval_policy")}>
+                  </div>
+                  <label class="field">
+                    <span>${tr("执行前问我（安全确认）", "Ask before running")}</span>
+                    <select name="approval_policy" ${localApprovalLocked ? "disabled" : ro("approval_policy")}>
                       <option value="never" ${scriptApprovalEffective === "never" ? "selected" : ""}>${tr("直接执行（推荐用于只读查询/通知）", "Run directly (recommended for read-only/notifications)")}</option>
                       <option value="always" ${scriptApprovalEffective === "always" ? "selected" : ""}>${tr("每次执行前都问我（推荐用于修改/重启/发送等写操作）", "Ask before every run (recommended for writes/restarts/sends)")}</option>
-                    </select>`
-                  : `<select name="approval_policy" ${agent.metadata?.local_approval_policy === "always" ? "disabled" : ro("approval_policy")}>
-                      <option value="never" ${agent.approval_policy !== "always" && agent.metadata?.local_approval_policy !== "always" ? "selected" : ""}>${tr("直接执行（不额外确认）", "Run directly (no extra approval)")}</option>
-                      <option value="always" ${agent.approval_policy === "always" || agent.metadata?.local_approval_policy === "always" ? "selected" : ""}>${tr("每次执行前都问我", "Ask before every run")}</option>
                     </select>
-                    ${agent.metadata?.local_approval_policy === "always" ? `<span class="muted" style="font-size:11px">${tr("本机规则要求每次执行前确认", "Required by local rule")}</span>` : ""}`
-              }
-            </label>
-          </div>
+                    ${localApprovalLocked ? `<span class="muted" style="font-size:11px">${tr("本机规则要求每次执行前确认", "Required by local rule")}</span>` : ""}
+                  </label>
+                </div>`
+              : `<label class="field">
+                  <span>${tr("角色分工", "Role")}</span>
+                  <select name="role" ${ro("role")}>
+                    <option value="worker" ${agent.role === "worker" ? "selected" : ""}>${tr("执行 Agent（专注干活）", "Worker (executes tasks)")}</option>
+                    <option value="leader" ${agent.role === "leader" ? "selected" : ""}>${tr("总管 Agent（可给别人派活）", "Leader (can delegate to others)")}</option>
+                  </select>
+                </label>`
+          }
           ${
             isScript
               ? `<div class="stack-sm card" style="padding:10px 12px;background:var(--bg)">
@@ -1106,6 +1122,20 @@ export function renderAgentDrawer(root, refreshFn) {
     }
   });
 
+  root.querySelector("#drawer-reset-approval-btn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      await api.updateAgent(agent.id, { approval_policy: "never" });
+      showToast(tr("已恢复直接执行", "Restored direct execution"));
+      await refreshFn();
+      renderAgentDrawer(root, refreshFn);
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(err.message || tr("恢复直接执行失败", "Failed to restore direct execution"), true);
+    }
+  });
+
   root.querySelector("#drawer-agent-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -1142,12 +1172,13 @@ export function renderAgentDrawer(root, refreshFn) {
         (isDeviceWorker && !modelTouched && !thinkingTouched && submittedModel === savedModel && curThinking && !liveSel.valid)
     );
     const rawApprovalPolicy = fd.get("approval_policy");
-    const localLockedApproval = !isScript && agent.metadata?.local_approval_policy === "always";
     const patch = {
       name: String(fd.get("name") || "").trim(),
       summary: String(fd.get("summary") || "").trim(),
       note: String(fd.get("note") || "").trim(),
-      ...(!localLockedApproval && rawApprovalPolicy !== null ? { approval_policy: String(rawApprovalPolicy || "never") } : {}),
+      ...(isScript && !localApprovalLocked && rawApprovalPolicy !== null
+        ? { approval_policy: String(rawApprovalPolicy || "never") }
+        : {}),
       ...(!isScript
         ? {
             role: String(fd.get("role") || "worker"),

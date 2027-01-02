@@ -100,7 +100,10 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
       ? `<span class="pill pill-primary">${tr("总管", "Leader")}</span>`
       : `<span class="pill">${tr("执行", "Worker")}</span>`;
 
-  const needsApproval = Boolean(agent.approval_policy && agent.approval_policy !== "never");
+  const needsApproval = Boolean(
+    agent.metadata?.local_approval_policy === "always" ||
+    (agent.approval_policy && agent.approval_policy !== "never")
+  );
   const footMeta = needsApproval ? tr("执行前需确认", "Approval required") : "";
   const footTitle = [
     avail.label,

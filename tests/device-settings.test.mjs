@@ -621,7 +621,7 @@ test("Suite E1: device-drawer.js 渲染 iMessage 开关/白名单、远端关闭
     assert.ok(root.innerHTML.includes("+8613800138000"), "应回显白名单联系人");
     assert.ok(root.innerHTML.includes("data-env-override-warning"), "应展示环境变量覆盖告警");
     assert.ok(root.innerHTML.includes("data-agent-enabled-toggle=\"mac-mini--claude\""), "应展示 Hub SSOT 工具启用开关");
-    assert.ok(root.innerHTML.includes("data-agent-approval-toggle=\"mac-mini--claude\""), "应展示 Hub SSOT 二元审批开关");
+    assert.equal(root.innerHTML.includes("data-agent-approval-toggle=\"mac-mini--claude\""), false, "AI CLI 工具矩阵不再展示「执行前问我」开关");
     assert.equal(root.innerHTML.includes("resume_command"), false, "绝不暴露自定义 Worker 执行控制字段");
 
     // live-sync: schedules 页打开设备抽屉时，收到 device.* 事件应触发刷新

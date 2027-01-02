@@ -311,25 +311,157 @@ test("Phase1: 云端宿主机隔离（has_local_device=false 隐藏 /#local-node
   assert.equal(loadWorkersJson(nodeDir)[0].key, "keep-worker", "断开连接必须保留 workers.json");
 });
 
-test("Phase1: DeviceDetails 抽屉渲染 local_approval_policy 锁定与工具矩阵", async () => {
+test("Phase1: DeviceDetails 工具矩阵仅对固定脚本暴露「执行前问我」，AI 工具隐藏并提供历史 always 恢复入口", async () => {
   const { store, setState } = await import("../src/web/state.js");
   const { renderDeviceDrawer, clearDeviceDrawerCache } = await import("../src/web/components/device-drawer.js");
+  const { renderAgentDrawer } = await import("../src/web/components/agent-drawer.js");
+  const { renderAddWorkerModal, resetAddWorkerModalState } = await import("../src/web/components/add-worker-modal.js");
   clearDeviceDrawerCache();
+
+  const agents = [
+    { id: "dev-ui--claude", kind: "device-worker", device_id: "dev-ui", worker_key: "claude", name: "Claude", enabled: false, approval_policy: "never", metadata: {} },
+    { id: "dev-ui--legacy-ai", kind: "device-worker", device_id: "dev-ui", worker_key: "legacy-ai", name: "Legacy AI", enabled: true, approval_policy: "always", metadata: {} },
+    { id: "dev-ui--scr", kind: "device-worker", device_id: "dev-ui", worker_key: "scr", name: "Script", enabled: true, approval_policy: "never", metadata: { worker_kind: "script" } },
+    { id: "dev-ui--scr-lock", kind: "device-worker", device_id: "dev-ui", worker_key: "scr-lock", name: "Locked Script", enabled: true, approval_policy: "never", metadata: { worker_kind: "script", local_approval_policy: "always" } },
+    { id: "cloud-muse", kind: "cloud", name: "Muse", role: "leader", enabled: true, approval_policy: "never", metadata: {} },
+  ];
   store.state = {
     devices: [{ id: "dev-ui", name: "My Mac", platform: "darwin", online: true, enabled: true, last_seen_at: Date.now(), capabilities: {} }],
-    agents: [
-      { id: "dev-ui--claude", kind: "device-worker", device_id: "dev-ui", worker_key: "claude", name: "Claude", enabled: false, approval_policy: "never", metadata: { local_approval_policy: "always" } },
-      { id: "dev-ui--scr", kind: "device-worker", device_id: "dev-ui", worker_key: "scr", name: "Script", enabled: true, approval_policy: "never", metadata: { worker_kind: "script" } },
-    ],
+    agents,
+    tasks: [],
   };
   setState({ selectedDeviceId: "dev-ui" });
-  const root = { innerHTML: "", querySelector() { return null; }, querySelectorAll() { return []; } };
+
+  const makeExpandableRoot = () => {
+    const moreButtons = new Map();
+    return {
+      innerHTML: "",
+      moreButtons,
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (sel === "[data-toggle-tool-more]") {
+          moreButtons.clear();
+          const matches = [...this.innerHTML.matchAll(/data-toggle-tool-more="([^"]+)"/g)];
+          return matches.map((m) => {
+            const wk = m[1];
+            return {
+              getAttribute(attr) { return attr === "data-toggle-tool-more" ? wk : null; },
+              addEventListener(ev, fn) { if (ev === "click") moreButtons.set(wk, fn); },
+            };
+          });
+        }
+        return [];
+      },
+    };
+  };
+
+  // 1) Device Details 顶层工具矩阵：3 列布局，不展示「执行前问我」列头或 AI 工具开关
+  const root = makeExpandableRoot();
   renderDeviceDrawer(root, async () => {});
-  assert.ok(root.innerHTML.includes("本机规则要求"));
-  assert.ok(/data-agent-approval-toggle="dev-ui--claude"[^>]*checked[^>]*disabled/.test(root.innerHTML));
   assert.ok(root.innerHTML.includes("快捷命令"));
   assert.ok(root.innerHTML.includes('id="device-enable-all-btn"'));
+  assert.equal(root.innerHTML.includes('data-agent-approval-toggle="dev-ui--claude"'), false, "AI CLI 不得暴露执行前问我开关");
+  assert.equal(root.innerHTML.includes('data-agent-approval-toggle="dev-ui--legacy-ai"'), false, "历史 always AI CLI 也不得暴露复选开关");
+  const headMatch = /<div class="dev-tool-head">([\s\S]*?)<\/div>/.exec(root.innerHTML);
+  assert.ok(headMatch, "应渲染工具矩阵表头");
+  assert.equal(headMatch[1].includes("执行前问我"), false, "工具矩阵表头不应包含「执行前问我」列");
+
+  // 展开固定脚本（scr / scr-lock）与 AI 工具（claude / legacy-ai）
+  root.moreButtons.get("claude")();
+  root.moreButtons.get("legacy-ai")();
+  root.moreButtons.get("scr")();
+  root.moreButtons.get("scr-lock")();
+  assert.equal(root.innerHTML.includes('data-agent-approval-toggle="dev-ui--claude"'), false);
+  assert.equal(root.innerHTML.includes('data-ai-legacy-approval-row="claude"'), false, "正常 AI 工具展开项不应出现任何审批提示");
+  assert.ok(root.innerHTML.includes('data-ai-legacy-approval-row="legacy-ai"'), "历史 always 的 AI 工具应显示恢复提示");
+  assert.ok(root.innerHTML.includes('data-agent-reset-approval="dev-ui--legacy-ai"'), "历史 always 的 AI 工具应提供一键恢复直接执行按钮");
+  assert.ok(root.innerHTML.includes('data-agent-approval-toggle="dev-ui--scr"'), "固定脚本展开项应提供执行前问我开关");
+  assert.ok(/data-agent-approval-toggle="dev-ui--scr-lock"[^>]*checked[^>]*disabled/.test(root.innerHTML), "本机规则锁定的固定脚本应勾选且禁用");
+  assert.ok(root.innerHTML.includes("本机规则要求"));
   setState({ selectedDeviceId: null });
+
+  // 2) Agent Details 抽屉：仅固定脚本渲染 approval_policy 下拉；AI CLI / 云端助手隐藏；历史 always 显示一键恢复按钮
+  const blankRoot = () => ({ innerHTML: "", querySelector() { return null; }, querySelectorAll() { return []; } });
+  setState({ selectedAgentId: "dev-ui--claude" });
+  const rClaude = blankRoot();
+  renderAgentDrawer(rClaude, async () => {});
+  assert.equal(rClaude.innerHTML.includes('name="approval_policy"'), false, "AI CLI 详情抽屉不得显示 approval_policy 下拉");
+  assert.equal(rClaude.innerHTML.includes("data-agent-legacy-approval-note"), false);
+
+  setState({ selectedAgentId: "cloud-muse" });
+  const rCloud = blankRoot();
+  renderAgentDrawer(rCloud, async () => {});
+  assert.equal(rCloud.innerHTML.includes('name="approval_policy"'), false, "云端 AI 助手详情抽屉不得显示 approval_policy 下拉");
+
+  setState({ selectedAgentId: "dev-ui--legacy-ai" });
+  const rLegacy = blankRoot();
+  renderAgentDrawer(rLegacy, async () => {});
+  assert.equal(rLegacy.innerHTML.includes('name="approval_policy"'), false);
+  assert.ok(rLegacy.innerHTML.includes('id="drawer-reset-approval-btn"'), "历史 always AI 助手应提供一键恢复直接执行");
+
+  setState({ selectedAgentId: "dev-ui--scr" });
+  const rScr = blankRoot();
+  renderAgentDrawer(rScr, async () => {});
+  assert.ok(rScr.innerHTML.includes('<select name="approval_policy"'), "固定脚本详情抽屉必须保留 approval_policy 下拉");
+
+  setState({ selectedAgentId: "dev-ui--scr-lock" });
+  const rScrLock = blankRoot();
+  renderAgentDrawer(rScrLock, async () => {});
+  assert.ok(/<select name="approval_policy"[^>]*disabled/.test(rScrLock.innerHTML), "本机规则锁定的固定脚本下拉应禁用");
+  setState({ selectedAgentId: null });
+
+  // 3) Add Worker 弹窗：AI 工具页签无 approval_policy，快捷命令页签保留
+  setState({ showAddWorkerDeviceId: "dev-ui" });
+  resetAddWorkerModalState("agent");
+  const rAddAi = blankRoot();
+  renderAddWorkerModal(rAddAi, async () => {});
+  assert.equal(rAddAi.innerHTML.includes('name="approval_policy"'), false, "添加 AI 工具弹窗不得显示 approval_policy");
+
+  resetAddWorkerModalState("script");
+  const rAddScr = blankRoot();
+  renderAddWorkerModal(rAddScr, async () => {});
+  assert.ok(rAddScr.innerHTML.includes('<select name="approval_policy">'), "添加快捷命令弹窗必须保留 approval_policy");
+  setState({ showAddWorkerDeviceId: null });
+
+  // 4) 一键恢复直接执行交互：点击 #drawer-reset-approval-btn 应发送 { approval_policy: "never" }
+  const { api } = await import("../src/web/api.js");
+  const origUpdateAgent = api.updateAgent;
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById() { return null; } };
+  const patches = [];
+  api.updateAgent = async (id, body) => {
+    patches.push({ id, body });
+    const target = agents.find((a) => a.id === id);
+    if (target && body.approval_policy !== undefined) target.approval_policy = body.approval_policy;
+    return { ok: true, agent: target };
+  };
+  try {
+    let resetClick = null;
+    const interactiveRoot = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#drawer-reset-approval-btn" && this.innerHTML.includes('id="drawer-reset-approval-btn"')) {
+          return {
+            disabled: false,
+            addEventListener(ev, fn) { if (ev === "click") resetClick = fn; },
+          };
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    setState({ selectedAgentId: "dev-ui--legacy-ai" });
+    renderAgentDrawer(interactiveRoot, async () => {});
+    assert.equal(typeof resetClick, "function", "应绑定一键恢复直接执行点击事件");
+    await resetClick({ currentTarget: { disabled: false } });
+    assert.deepEqual(patches, [{ id: "dev-ui--legacy-ai", body: { approval_policy: "never" } }]);
+    assert.equal(interactiveRoot.innerHTML.includes("data-agent-legacy-approval-note"), false, "恢复后提示卡应立即消失");
+    setState({ selectedAgentId: null });
+  } finally {
+    api.updateAgent = origUpdateAgent;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
 });
 
 test("Phase1: parseStrictWindowsCommand 提取后正确解析含空格命令并拒绝 Shell 元字符", () => {
