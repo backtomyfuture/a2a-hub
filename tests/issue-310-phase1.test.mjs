@@ -472,3 +472,118 @@ test("Phase1: parseStrictWindowsCommand 提取后正确解析含空格命令并�
   assert.equal(parseStrictWindowsCommand("node.exe a.js | more"), null);
   assert.equal(parseStrictWindowsCommand('node.exe "unclosed'), null);
 });
+
+test("device-drawer 展开/收起工具「更多」保留滚动位置、最小化露出溢出卡片且不重复请求自检", async () => {
+  const { store, setState } = await import("../src/web/state.js");
+  const { api } = await import("../src/web/api.js");
+  const { renderDeviceDrawer, clearDeviceDrawerCache } = await import("../src/web/components/device-drawer.js");
+  clearDeviceDrawerCache();
+
+  const origGetDoctor = api.getDeviceDoctor;
+  let doctorCalls = 0;
+  api.getDeviceDoctor = async () => {
+    doctorCalls += 1;
+    return { report: { summary: { ok: 1, info: 0, warn: 0, fail: 0 }, checks: [] } };
+  };
+
+  try {
+    store.state = {
+      devices: [
+        { id: "dev-scroll-1", name: "Mac 1", platform: "darwin", online: true, enabled: true, last_seen_at: Date.now(), capabilities: {} },
+        { id: "dev-scroll-2", name: "Mac 2", platform: "darwin", online: true, enabled: true, last_seen_at: Date.now(), capabilities: {} },
+      ],
+      agents: [
+        { id: "dev-scroll-1--claude", kind: "device-worker", device_id: "dev-scroll-1", worker_key: "claude", name: "Claude", enabled: true, metadata: {} },
+        { id: "dev-scroll-1--codex", kind: "device-worker", device_id: "dev-scroll-1", worker_key: "codex", name: "Codex", enabled: true, metadata: {} },
+        { id: "dev-scroll-2--claude", kind: "device-worker", device_id: "dev-scroll-2", worker_key: "claude", name: "Claude", enabled: true, metadata: {} },
+      ],
+      tasks: [],
+    };
+    setState({ selectedDeviceId: "dev-scroll-1" });
+
+    let currentPanel = null;
+    let cardRect = { top: 200, bottom: 320 };
+    const panelRect = { top: 0, bottom: 600 };
+    const moreButtons = new Map();
+    const focusCalls = [];
+
+    const makePanel = (deviceId) => ({
+      scrollTop: 0,
+      getAttribute(attr) { return attr === "data-device-drawer-panel" ? deviceId : null; },
+      getBoundingClientRect() { return panelRect; },
+      querySelector(sel) {
+        if (sel.startsWith('[data-device-tool-row="')) {
+          return { getBoundingClientRect: () => cardRect };
+        }
+        return null;
+      },
+    });
+
+    const root = {
+      _html: "",
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = val;
+        const m = /data-device-drawer-panel="([^"]+)"/.exec(val);
+        currentPanel = m ? makePanel(m[1]) : null;
+      },
+      querySelector(sel) {
+        if (sel === ".drawer-panel") return currentPanel;
+        const btnMatch = /^\[data-toggle-tool-more="([^"]+)"\]$/.exec(sel);
+        if (btnMatch && this._html.includes(`data-toggle-tool-more="${btnMatch[1]}"`)) {
+          return { focus(opts) { focusCalls.push({ wk: btnMatch[1], opts }); } };
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-toggle-tool-more]") {
+          moreButtons.clear();
+          return [...this._html.matchAll(/data-toggle-tool-more="([^"]+)"/g)].map((m) => ({
+            getAttribute(attr) { return attr === "data-toggle-tool-more" ? m[1] : null; },
+            addEventListener(ev, fn) { if (ev === "click") moreButtons.set(m[1], fn); },
+          }));
+        }
+        return [];
+      },
+    };
+
+    renderDeviceDrawer(root, async () => {});
+    // 等待首次 loadDoctor 写入缓存
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(doctorCalls, 1);
+
+    // 1) 滚动到底部后展开已完全可见的工具：scrollTop 必须保持 420，不跳回 0，也不重复拉取自检
+    currentPanel.scrollTop = 420;
+    cardRect = { top: 200, bottom: 480 };
+    moreButtons.get("codex")();
+    assert.equal(currentPanel.scrollTop, 420, "展开工具后 scrollTop 必须保持原位");
+    assert.equal(root.innerHTML.includes('data-tool-more-body="codex"'), true);
+    assert.equal(doctorCalls, 1, "已缓存自检时展开/收起不应重复请求 doctor");
+    assert.deepEqual(focusCalls.at(-1), { wk: "codex", opts: { preventScroll: true } });
+
+    // 2) 收起工具：scrollTop 仍保持 420
+    moreButtons.get("codex")();
+    assert.equal(currentPanel.scrollTop, 420, "收起工具后 scrollTop 必须保持原位");
+    assert.equal(root.innerHTML.includes('data-tool-more-body="codex"'), false);
+
+    // 3) 展开底部溢出的工具：只向下微调露出卡片（+12px 留白，且不超过 card.top 保护工具标题）
+    currentPanel.scrollTop = 300;
+    cardRect = { top: 520, bottom: 700 };
+    moreButtons.get("claude")();
+    assert.equal(currentPanel.scrollTop, 412, "溢出底部时应仅向下微调 overflow+12");
+
+    // 4) 展开超高卡片时，最多滚动 card.top 避免把工具标题滚出顶部
+    currentPanel.scrollTop = 300;
+    cardRect = { top: 80, bottom: 900 };
+    moreButtons.get("codex")();
+    assert.equal(currentPanel.scrollTop, 380, "超高卡片不得把工具标题滚出抽屉顶部");
+
+    // 5) 切换到另一台设备时，不沿用上一台设备的 scrollTop
+    setState({ selectedDeviceId: "dev-scroll-2" });
+    renderDeviceDrawer(root, async () => {});
+    assert.equal(currentPanel.scrollTop, 0, "切换不同设备应从顶部开始");
+  } finally {
+    api.getDeviceDoctor = origGetDoctor;
+    clearDeviceDrawerCache();
+  }
+});
