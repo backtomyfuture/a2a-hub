@@ -295,12 +295,14 @@ function makeMockFetch(handler) {
   };
 }
 
-function withMockedClock({ dateNowOffsetMs = 0, perfNowSteps = null } = {}, fn) {
+function withMockedClock({ dateNowOffsetMs = 0, perfNowSteps = null, perfNow = null } = {}, fn) {
   const origDateNow = Date.now;
   const origPerfNow = performance.now.bind(performance);
   let idx = 0;
   Date.now = () => origDateNow() + dateNowOffsetMs;
-  if (Array.isArray(perfNowSteps)) {
+  if (perfNow) {
+    performance.now = perfNow;
+  } else if (Array.isArray(perfNowSteps)) {
     performance.now = () => {
       const val = perfNowSteps[Math.min(idx, perfNowSteps.length - 1)];
       idx += 1;
@@ -1283,16 +1285,26 @@ test("P1-3: 受保护任务 (replayGuardArm) 在 ±180s 时钟偏差下正常启
     ["late_response_exhausts_lease", (out) => ({ ...out, task: { ...out.task, lease_until: out.server_now + 20 } })],
   ]) {
     fs.rmSync(counterFile, { force: true });
+    let mono = 1000;
+    let armResponses = 0;
     const daemonBad = makeDaemon(async (real, id, opts = {}) => {
       const out = await real.heartbeat(id, opts);
-      if (opts.replayGuardArm || opts.replay_guard_arm) return mutate(out);
+      if (opts.replayGuardArm || opts.replay_guard_arm) {
+        armResponses++;
+        // 只在确认回包时推进时钟，避免不同平台的额外读钟消耗预设时间序列。
+        if (label === "late_response_exhausts_lease") mono += 50;
+        return mutate(out);
+      }
       return out;
     });
     await daemonBad.syncNow();
     const task = ctx.rt.taskService.dispatchTasks({ fromNode: "owner", to: [agentId], inputText: label }).tasks[0];
     const claimed = (await dev.client.claimTask(task.id, { leaseSec: 60 })).task;
-    const perfSteps = label === "late_response_exhausts_lease" ? [100, 110, 200, 250] : null;
-    await withMockedClock({ dateNowOffsetMs: -180_000, perfNowSteps: perfSteps }, () => daemonBad.executeTask(claimed));
+    await withMockedClock({ dateNowOffsetMs: -180_000, perfNow: () => mono }, () => daemonBad.executeTask(claimed));
+    assert.ok(armResponses > 0, `${label} 必须实际进入防重放确认`);
+    const rejected = ctx.rt.store.getTask(task.id);
+    assert.equal(rejected.state, "failed", label);
+    assert.match(rejected.receipt?.summary || "", /replay_guard_confirmation_missing/, label);
     assert.equal(readCalls(), 0, `${label} 必须阻止启动受保护进程`);
     await daemonBad.stop({ graceMs: 100 });
   }

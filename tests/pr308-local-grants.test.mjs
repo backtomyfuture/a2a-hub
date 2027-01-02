@@ -44,6 +44,11 @@ import { renderAgentsView } from "../src/web/views/agents.js";
 
 const SILENT_LOGGER = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
+// 模拟 macOS 唤醒时仍会用宿主的临时目录。两种命令解析器均接受带引号的正斜杠路径。
+function scriptCommand(file) {
+  return `node "${file.split(path.sep).join("/")}"`;
+}
+
 function setupTestDir(t, prefix) {
   // Windows 必须先停服务并关闭 SQLite，再删除临时目录。
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -531,7 +536,7 @@ test("P1-2: 内嵌 Mac iMessage 配置/上报/执行一致，本机与远程配�
     method: "PUT",
     path: "/local-api/v1/workers/job",
     headers: hubAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "risk" },
+    body: { kind: "script", command: scriptCommand(scriptFile), approval_policy: "risk" },
   });
   assert.equal(hubScriptRisk.status, 400);
   assert.equal(hubScriptRisk.json.error, "invalid_approval_policy");
@@ -541,9 +546,9 @@ test("P1-2: 内嵌 Mac iMessage 配置/上报/执行一致，本机与远程配�
     method: "PUT",
     path: "/local-api/v1/workers/job",
     headers: hubAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "always", description: "测试脚本" },
+    body: { kind: "script", command: scriptCommand(scriptFile), approval_policy: "always", description: "测试脚本" },
   });
-  assert.equal(hubScriptOk.status, 200);
+  assert.equal(hubScriptOk.status, 200, hubScriptOk.json?.message);
   assert.equal(hubScriptOk.json.requires_trusted_grant, true);
   assert.equal(hubScriptOk.json.worker.enabled, false, "新增脚本必须默认禁用等待显式信任授权");
   assert.equal(hubScriptOk.json.worker.approval_policy, "always");
@@ -571,7 +576,7 @@ test("P1-2: 内嵌 Mac iMessage 配置/上报/执行一致，本机与远程配�
     method: "PUT",
     path: "/local-api/v1/workers/job",
     headers: hubAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "never" },
+    body: { kind: "script", command: scriptCommand(scriptFile), approval_policy: "never" },
   });
   assert.equal(hubScriptEdit.status, 200);
   assert.equal(hubScriptEdit.json.regrant_required, true);
@@ -661,7 +666,7 @@ test("P1-2: 内嵌 Mac iMessage 配置/上报/执行一致，本机与远程配�
     method: "PUT",
     path: "/local-api/v1/workers/job",
     headers: remoteAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "always" },
+    body: { kind: "script", command: scriptCommand(scriptFile), approval_policy: "always" },
   });
   assert.equal(remoteScriptPut.status, 403);
   assert.equal(remoteScriptPut.json.error, "paired_script_forbidden");
@@ -942,27 +947,26 @@ test("P2-2: 全部 28 种 CLI 模板的 strict 能力与实际提交一致，不
   });
 
   const discovered = discoverLocalWorkers({
-    platform: "darwin",
     homeDir,
     defaultCwd: homeDir,
-    whichFn: (bin) => `/usr/local/bin/${bin}`,
+    whichFn: (bin) => path.join(homeDir, "bin", bin),
     fsImpl: { statSync: () => ({ isFile: () => true }), realpathSync: () => "/opt/@genie/agent-cli/cli", openSync: () => 1, readSync: () => 0, closeSync: () => {} },
     env: {},
   });
   assert.equal(discovered.length, KNOWN_CLIS.length);
-  const controlled = buildControlledDiscoveredWorkers(discovered, { platform: "darwin" });
+  const controlled = buildControlledDiscoveredWorkers(discovered);
   saveWorkersJson(devDir, controlled);
 
   let strictDisabledCount = 0;
   for (const w of controlled) {
-    const caps = evaluateToolGrantCapabilities(w, { platform: "darwin" });
+    const caps = evaluateToolGrantCapabilities(w);
     if (caps.supportedModes.includes("strict")) {
       assert.ok(w.command, `${w.key} 声明支持 strict，命令不得为空`);
       assert.equal(caps.strictSupported, true);
       const granted = grantDeviceWorker(
         devDir,
         { workerKey: w.key, workspaceName: "ws", path: wsDir, mode: "strict", accessLevel: caps.sandboxSupported ? "read-only" : "workspace-write" },
-        { homeDir, platform: "darwin" }
+        { homeDir }
       );
       assert.equal(granted.grants[w.key].mode, "strict");
     } else {
@@ -971,7 +975,7 @@ test("P2-2: 全部 28 种 CLI 模板的 strict 能力与实际提交一致，不
       assert.ok(caps.strictBlockedReason, `${w.key} 不可用 strict 时必须说明原因`);
       assert.match(caps.summaryZh, /不会自动切换/);
       assert.throws(
-        () => grantDeviceWorker(devDir, { workerKey: w.key, workspaceName: "ws", path: wsDir, mode: "strict" }, { homeDir, platform: "darwin" }),
+        () => grantDeviceWorker(devDir, { workerKey: w.key, workspaceName: "ws", path: wsDir, mode: "strict" }, { homeDir }),
         (err) => err?.code === caps.strictBlockedReason
       );
     }
@@ -984,14 +988,14 @@ test("P2-2: 全部 28 种 CLI 模板的 strict 能力与实际提交一致，不
   try {
     globalThis.window = { location: { hostname: "127.0.0.1" } };
     const gemini = controlled.find((w) => w.key === "gemini");
-    const gCaps = evaluateToolGrantCapabilities(gemini, { platform: "darwin" });
+    const gCaps = evaluateToolGrantCapabilities(gemini);
     globalThis.fetch = async (urlStr) => {
       const u = String(urlStr);
       let payload = { ok: true };
       if (u.endsWith("/session")) {
-        payload = { ok: true, mode: "device", paired: true, grant_controlled: true, is_local_hub: false, csrf_token: "c", platform: "darwin" };
+        payload = { ok: true, mode: "device", paired: true, grant_controlled: true, is_local_hub: false, csrf_token: "c", platform: process.platform };
       } else if (u.endsWith("/connection")) {
-        payload = { ok: true, connection: { mode: "device", paired: true, grant_controlled: true, is_local_hub: false, hub_url: "http://127.0.0.1:8787", device_id: "dev-strict", has_token: true, platform: "darwin", daemon_lock: { status: "running", pid: 1 }, service: { installed: false } } };
+        payload = { ok: true, connection: { mode: "device", paired: true, grant_controlled: true, is_local_hub: false, hub_url: "http://127.0.0.1:8787", device_id: "dev-strict", has_token: true, platform: process.platform, daemon_lock: { status: "running", pid: 1 }, service: { installed: false } } };
       } else if (u.endsWith("/workers")) {
         payload = {
           ok: true,
@@ -1078,7 +1082,7 @@ test("收尾回归：本机脚本重名拦截（试跑前）、编辑/删除撤�
       key: "extra-ungranted",
       name: "未授权脚本",
       kind: "script",
-      command: `node ${otherScriptFile}`,
+      command: scriptCommand(otherScriptFile),
       approval_policy: "always",
       output_mode: "json",
       enabled: false,
@@ -1120,7 +1124,7 @@ test("收尾回归：本机脚本重名拦截（试跑前）、编辑/删除撤�
     headers: hubAuth.writeHeaders,
     body: {
       kind: "script",
-      command: `node ${scriptFile}`,
+      command: scriptCommand(scriptFile),
       approval_policy: "always",
       dry_test: true,
     },
@@ -1137,9 +1141,9 @@ test("收尾回归：本机脚本重名拦截（试跑前）、编辑/删除撤�
     method: "PUT",
     path: "/local-api/v1/workers/job",
     headers: hubAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "always", description: "v1" },
+    body: { kind: "script", command: scriptCommand(scriptFile), approval_policy: "always", description: "v1" },
   });
-  assert.equal(saveJob.status, 200);
+  assert.equal(saveJob.status, 200, saveJob.json?.message);
   grantDeviceWorker(hubDir, { workerKey: "job", workspaceName: "ws", path: wsDir, mode: "trusted", accessLevel: "workspace-write" }, { homeDir });
 
   const editMetaOnly = await rawHttpRequest({
@@ -1147,7 +1151,7 @@ test("收尾回归：本机脚本重名拦截（试跑前）、编辑/删除撤�
     method: "PUT",
     path: "/local-api/v1/workers/job",
     headers: hubAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptFile}`, description: "v2" },
+    body: { kind: "script", command: scriptCommand(scriptFile), description: "v2" },
   });
   assert.equal(editMetaOnly.status, 200);
   assert.equal(editMetaOnly.json.regrant_required, false);
@@ -1181,11 +1185,11 @@ test("收尾回归：本机脚本重名拦截（试跑前）、编辑/删除撤�
       method: "PUT",
       path: "/local-api/v1/workers/job",
       headers: hubAuth.writeHeaders,
-      body: { kind: "script", command: `node ${otherScriptFile}`, approval_policy: "never" },
+      body: { kind: "script", command: scriptCommand(otherScriptFile), approval_policy: "never" },
     });
     assert.equal(badEdit.status, 400, `${label} 时编辑脚本必须失败`);
     const persistedJob = loadWorkersJson(hubDir).find((w) => w.key === "job");
-    assert.equal(persistedJob.command, `node ${scriptFile}`, `${label} 时不得覆盖原脚本命令`);
+    assert.equal(persistedJob.command, scriptCommand(scriptFile), `${label} 时不得覆盖原脚本命令`);
     assert.equal(persistedJob.approval_policy, "always", `${label} 时不得修改原审批策略`);
 
     const badDel = await rawHttpRequest({
@@ -1616,9 +1620,9 @@ test("Droid 收尾回归：hidden 样式优先、未确认新命令提示、模�
     method: "PUT",
     path: "/local-api/v1/workers/ro-job",
     headers: hubAuth.writeHeaders,
-    body: { kind: "script", command: `node ${scriptPath}`, approval_policy: "always" },
+    body: { kind: "script", command: scriptCommand(scriptPath), approval_policy: "always" },
   });
-  assert.equal(putJob.status, 200);
+  assert.equal(putJob.status, 200, putJob.json?.message);
   grantDeviceWorker(hubDir, { workerKey: "ro-job", workspaceName: "ws", path: wsDir, mode: "trusted", accessLevel: "workspace-write" }, { homeDir });
 
   if (typeof process.getuid === "function" && process.getuid() !== 0) {
