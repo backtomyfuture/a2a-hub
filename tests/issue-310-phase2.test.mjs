@@ -834,3 +834,177 @@ test("控制台 UI：一键接入弹窗（OS/AI 页签、两阶段状态、派�
     resetAddModalState("agent");
   }
 });
+
+test("控制台 UI 回归：从「接入助手 / 电脑」切换至「接入电脑」不卡在生成中，且支持双向切页与 SSE/失败渲染", async (t) => {
+  const prevCreate = api.createJoinCode;
+  const prevStatus = api.getJoinCodeStatus;
+  const prevState = webStore.state;
+  const prevShow = webStore.showAddModal;
+  const prevTarget = webStore.addModalTargetId;
+
+  let seq = 0;
+  let shouldFail = false;
+  let pollCalls = 0;
+  let statusResp = {
+    ok: true,
+    code_id: "jc_tab_switch_1",
+    status: "pending",
+    expires_at: Date.now() + 600_000,
+    device_id: null,
+    device_name: null,
+    reconnected: false,
+    worker_count: 0,
+    tool_names: [],
+    agent_ids: [],
+  };
+  api.createJoinCode = async () => {
+    if (shouldFail) throw new Error("模拟生成失败");
+    seq += 1;
+    const codeId = `jc_tab_switch_${seq}`;
+    statusResp = { ...statusResp, code_id: codeId, status: "pending" };
+    return {
+      ok: true,
+      code_id: codeId,
+      code: `ah_join_tab_${seq}`,
+      expires_at: Date.now() + 600_000,
+      ttl_ms: 600_000,
+      hub_url: "https://hub.example.com",
+      command_sh: `curl -fsSL "https://hub.example.com/install.sh" | sh -s -- --join "https://hub.example.com" --code "ah_join_tab_${seq}"`,
+      command_ps1: `$env:AH_JOIN="https://hub.example.com"; $env:AH_CODE="ah_join_tab_${seq}"; irm "https://hub.example.com/install.ps1" | iex`,
+      ai_prompt: `AI_TAB_${seq}`,
+    };
+  };
+  api.getJoinCodeStatus = async () => {
+    pollCalls += 1;
+    return statusResp;
+  };
+
+  t.after(() => {
+    cleanupAddModal();
+    api.createJoinCode = prevCreate;
+    api.getJoinCodeStatus = prevStatus;
+    setState({
+      state: prevState,
+      showAddModal: prevShow,
+      addModalTargetId: prevTarget,
+    });
+    resetAddModalState("agent");
+  });
+
+  // 1) 从顶栏「接入助手 / 电脑」打开（showAddModal === "agent"）再点击「接入电脑」标签
+  const root = makeModalRoot();
+  resetAddModalState("agent");
+  setState({
+    showAddModal: "agent",
+    addModalTargetId: "",
+    state: { hub_url: "https://hub.example.com", devices: [], agents: [], tasks: [] },
+  });
+  renderAddModal(root, async () => {});
+  assert.ok(root.innerHTML.includes('id="form-create-agent"'), "初始应停留在独立 Agent 表单");
+
+  const deviceTabBtn = root.querySelectorAll("[data-add-tab]").find((b) => b.getAttribute("data-add-tab") === "device");
+  assert.ok(deviceTabBtn, "应渲染接入电脑标签按钮");
+  deviceTabBtn.trigger("click");
+  await flushMicrotasks();
+
+  assert.ok(root.innerHTML.includes('data-join-phase="ready"'), "切换至接入电脑后不得卡在生成中");
+  assert.ok(root.innerHTML.includes("ah_join_tab_1"), "应展示生成的一次性接入命令");
+
+  // SSE 通知在 showAddModal === "agent" && modalTab === "device" 时也应生效
+  statusResp = {
+    ...statusResp,
+    status: "synced",
+    device_id: "mac-tab",
+    device_name: "Tab Mac",
+    worker_count: 1,
+    tool_names: ["Codex"],
+    agent_ids: ["mac-tab--codex"],
+  };
+  notifyJoinCodeEvent({ type: "device.join_synced", codeId: "jc_tab_switch_1", deviceId: "mac-tab" });
+  await flushMicrotasks();
+  assert.ok(pollCalls >= 1, "SSE 应触发状态查询");
+  assert.ok(root.innerHTML.includes('data-join-status="synced"'), "应更新为已上线状态");
+  assert.ok(root.innerHTML.includes("Tab Mac"));
+
+  // 2) 生成失败时同样必须离开 loading 并展示错误横幅
+  shouldFail = true;
+  root.querySelectorAll("[data-add-tab]").find((b) => b.getAttribute("data-add-tab") === "agent").trigger("click");
+  assert.ok(root.innerHTML.includes('id="form-create-agent"'));
+  root.querySelectorAll("[data-add-tab]").find((b) => b.getAttribute("data-add-tab") === "device").trigger("click");
+  await flushMicrotasks();
+  assert.ok(root.innerHTML.includes('data-join-phase="error"'), "接口失败时应展示错误态而非卡在生成中");
+  assert.ok(root.innerHTML.includes("模拟生成失败"));
+
+  // 3) 直接以 showAddModal === "device" 打开后，点击「接入独立 Agent」不应被弹回「接入电脑」
+  shouldFail = false;
+  cleanupAddModal();
+  resetAddModalState("device");
+  setState({ showAddModal: "device", addModalTargetId: "" });
+  renderAddModal(root, async () => {});
+  await flushMicrotasks();
+  assert.ok(root.innerHTML.includes('data-join-phase="ready"'));
+
+  const agentTabBtn = root.querySelectorAll("[data-add-tab]").find((b) => b.getAttribute("data-add-tab") === "agent");
+  assert.ok(agentTabBtn, "应渲染接入独立 Agent 标签按钮");
+  agentTabBtn.trigger("click");
+  assert.ok(root.innerHTML.includes('id="form-create-agent"'), "应切回独立 Agent 表单而不是弹回接入电脑");
+  assert.equal(root.innerHTML.includes('data-device-join-panel="1"'), false);
+
+  // 再切回「接入电脑」应正常生成新命令
+  const seqBeforeReopen = seq;
+  root.querySelectorAll("[data-add-tab]").find((b) => b.getAttribute("data-add-tab") === "device").trigger("click");
+  await flushMicrotasks();
+  assert.equal(seq, seqBeforeReopen + 1);
+  assert.ok(root.innerHTML.includes('data-join-phase="ready"'));
+});
+
+test("Cookie 鉴权 POST /api/v1/devices/join-codes：同源直连与无 X-Forwarded-Proto 的 HTTPS 反代均正常返回 201", async (t) => {
+  const rt = await startHub(t);
+  const loginRes = await fetch(`${rt.url}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: OWNER_TOKEN }),
+  });
+  assert.equal(loginRes.status, 200);
+  const setCookie = loginRes.headers.get("set-cookie") || "";
+  const cookiePair = setCookie.split(";")[0];
+  assert.ok(cookiePair.startsWith("ah_session="));
+
+  const directRes = await rawJson(`${rt.url}/api/v1/devices/join-codes`, {
+    method: "POST",
+    headers: {
+      Cookie: cookiePair,
+      Origin: rt.url,
+      "Sec-Fetch-Site": "same-origin",
+    },
+    body: {},
+  });
+  assert.equal(directRes.status, 201);
+  assert.ok(directRes.json?.code_id);
+
+  // 模拟反代终止 TLS 但漏传 X-Forwarded-Proto（Origin 为 https://<Host>，Sec-Fetch-Site 为 same-origin）
+  const hostHeader = new URL(rt.url).host;
+  const proxyRes = await rawJson(`${rt.url}/api/v1/devices/join-codes`, {
+    method: "POST",
+    headers: {
+      Cookie: cookiePair,
+      Origin: `https://${hostHeader}`,
+      "Sec-Fetch-Site": "same-origin",
+    },
+    body: {},
+  });
+  assert.equal(proxyRes.status, 201);
+  assert.ok(proxyRes.json?.code_id);
+
+  // 同站不同端口仍必须 403 拦截
+  const crossPortRes = await rawJson(`${rt.url}/api/v1/devices/join-codes`, {
+    method: "POST",
+    headers: {
+      Cookie: cookiePair,
+      Origin: "http://127.0.0.1:1",
+      "Sec-Fetch-Site": "same-site",
+    },
+    body: {},
+  });
+  assert.equal(crossPortRes.status, 403);
+});
