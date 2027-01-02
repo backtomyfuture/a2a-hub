@@ -120,9 +120,10 @@ test("Phase1: Hub SSOT 二元 approval_policy（拒 risk、本机 Hub 不写回 
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(hubDir, { recursive: true });
   saveConfigJson(hubDir, { mode: "hub", deviceId: "local-ap" });
+  const nodeCmd = `"${process.execPath}" -e "console.log(1)" {prompt}`;
   saveWorkersJson(hubDir, [
-    { key: "claude", name: "Claude", platform: "claude-code", command: "mock-claude {prompt}", approval_policy: "never", enabled: true },
-    { key: "legacy", name: "Legacy", platform: "codex", command: "mock-codex {prompt}", approval_policy: "risk", enabled: true },
+    { key: "claude", name: "Claude", platform: "claude-code", command: nodeCmd, approval_policy: "never", enabled: true },
+    { key: "legacy", name: "Legacy", platform: "codex", command: nodeCmd, approval_policy: "risk", enabled: true },
   ]);
   const rt = await startHubRuntime({
     configDir: hubDir,

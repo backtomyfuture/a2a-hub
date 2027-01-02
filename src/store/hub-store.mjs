@@ -79,33 +79,33 @@ export class HubStore {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA journal_size_limit = 16777216;");
-    this.db.exec("PRAGMA cache_size = -65536;");
-    this.db.exec("PRAGMA mmap_size = 268435456;");
-    this.db.exec("PRAGMA temp_store = MEMORY;");
-    this.db.exec("PRAGMA wal_autocheckpoint = 4000;");
-    const hadExistingTables = Boolean(
-      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get()
-    );
-    this.db.exec(SCHEMA_SQL);
-    // 仅当未记录 schema_version 或版本落后时执行增量迁移与附件回填，避免已升级库每次启动重复全表扫描。
-    const rawSchemaVersion = Number(this.getMeta("schema_version", "0"));
-    const schemaVersion = Number.isFinite(rawSchemaVersion) ? rawSchemaVersion : 0;
-    if (schemaVersion < CURRENT_SCHEMA_VERSION) {
-      if (dbPath !== ":memory:" && hadExistingTables && fs.existsSync(dbPath)) {
-        // 执行不可逆迁移前先截断 WAL 并留一份 0600 备份，避免迁移异常后无回退点。
-        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        const backupPath = `${dbPath}.bak-v${schemaVersion}-${Date.now()}`;
-        fs.copyFileSync(dbPath, backupPath);
-        try {
-          fs.chmodSync(backupPath, 0o600);
-        } catch {}
-      }
-      try {
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA journal_size_limit = 16777216;");
+      this.db.exec("PRAGMA cache_size = -65536;");
+      this.db.exec("PRAGMA mmap_size = 268435456;");
+      this.db.exec("PRAGMA temp_store = MEMORY;");
+      this.db.exec("PRAGMA wal_autocheckpoint = 4000;");
+      const hadExistingTables = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get()
+      );
+      this.db.exec(SCHEMA_SQL);
+      // 仅当未记录 schema_version 或版本落后时执行增量迁移与附件回填，避免已升级库每次启动重复全表扫描。
+      const rawSchemaVersion = Number(this.getMeta("schema_version", "0"));
+      const schemaVersion = Number.isFinite(rawSchemaVersion) ? rawSchemaVersion : 0;
+      if (schemaVersion < CURRENT_SCHEMA_VERSION) {
+        if (dbPath !== ":memory:" && hadExistingTables && fs.existsSync(dbPath)) {
+          // 执行不可逆迁移前先截断 WAL 并留一份 0600 备份，避免迁移异常后无回退点。
+          this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          const backupPath = `${dbPath}.bak-v${schemaVersion}-${Date.now()}`;
+          fs.copyFileSync(dbPath, backupPath);
+          try {
+            fs.chmodSync(backupPath, 0o600);
+          } catch {}
+        }
         this.migrateAgentsSchema();
         this.migrateV2ControllersSchema();
         this.migrateTasksSchema();
@@ -115,20 +115,21 @@ export class HubStore {
         this.backfillFileLinks();
         this.migrateV6PerfSchema();
         this.setMeta("schema_version", String(CURRENT_SCHEMA_VERSION));
-      } catch (err) {
-        try {
-          this._stmtCache.clear();
-          this.db.close();
-        } catch {}
-        throw err;
       }
-    }
-    ensurePhase7Indexes(this.db);
-    this._seq = Number(this.getMeta("seq", "0")) || 0;
-    if (dbPath !== ":memory:") {
+      ensurePhase7Indexes(this.db);
+      this._seq = Number(this.getMeta("seq", "0")) || 0;
+      if (dbPath !== ":memory:") {
+        try {
+          fs.chmodSync(dbPath, 0o600);
+        } catch {}
+      }
+    } catch (err) {
+      // 任何建表/PRAGMA/迁移异常（例如损坏的 hub.db）都必须立刻关闭句柄，防止 Windows 回滚或清理目录遭遇 EPERM。
       try {
-        fs.chmodSync(dbPath, 0o600);
+        this._stmtCache.clear();
+        this.db.close();
       } catch {}
+      throw err;
     }
   }
 

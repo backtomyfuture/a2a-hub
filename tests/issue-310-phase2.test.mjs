@@ -484,7 +484,9 @@ test("统一 ~/.a2a-hub CLI：中台本机拒绝且不烧码、网络重试复�
   assert.ok(savedTok);
   assert.equal(joinLogs.join("\n").includes(codeForHub.code), false);
   assert.equal(joinLogs.join("\n").includes(savedTok), false);
-  assert.equal(fs.statSync(path.join(devDir, "app.env")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(path.join(devDir, "app.env")).mode & 0o777, 0o600);
+  }
 
   // 4) 原地重连保留自定义 workers.json 与 workspaceRoot
   const customWorker = {
