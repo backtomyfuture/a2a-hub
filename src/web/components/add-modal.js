@@ -119,6 +119,10 @@ function isJoinTerminal() {
   return joinState.liveStatus === "synced" || joinState.liveStatus === "expired" || joinState.phase === "error";
 }
 
+function isDeviceJoinTabActive() {
+  return Boolean(store.showAddModal) && modalTab === "device";
+}
+
 function applyJoinStatusPayload(payload, reqSeq) {
   if (reqSeq !== joinIssueSeq || !payload || typeof payload !== "object") return false;
   const prevStatus = joinState.liveStatus;
@@ -147,7 +151,7 @@ function applyJoinStatusPayload(payload, reqSeq) {
   }
 
   const changed = nextStatus !== prevStatus || nextWorkerCount !== prevCount;
-  if (changed && activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+  if (changed && activeModalRoot && isDeviceJoinTabActive()) {
     renderAddModal(activeModalRoot, activeRefreshFn);
   }
   if ((nextStatus === "exchanged" || nextStatus === "synced") && nextStatus !== prevStatus) {
@@ -166,7 +170,7 @@ async function pollJoinStatusNow(reqSeq = joinIssueSeq) {
     if (reqSeq === joinIssueSeq && err?.status === 404) {
       joinState = { ...joinState, liveStatus: "expired" };
       stopJoinWatchers();
-      if (activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+      if (activeModalRoot && isDeviceJoinTabActive()) {
         renderAddModal(activeModalRoot, activeRefreshFn);
       }
     }
@@ -176,7 +180,7 @@ async function pollJoinStatusNow(reqSeq = joinIssueSeq) {
 }
 
 export function notifyJoinCodeEvent(ev) {
-  if (!ev || store.showAddModal !== "device" || modalTab !== "device" || !joinState.codeId) return;
+  if (!ev || !isDeviceJoinTabActive() || !joinState.codeId) return;
   const hitCode = ev.codeId && ev.codeId === joinState.codeId;
   const hitDevice = ev.deviceId && joinState.deviceId && ev.deviceId === joinState.deviceId;
   if (hitCode || hitDevice) {
@@ -189,7 +193,7 @@ function startJoinWatchers(reqSeq) {
   if (typeof setInterval !== "function") return;
 
   joinCountdownTimer = setInterval(() => {
-    if (reqSeq !== joinIssueSeq || store.showAddModal !== "device" || modalTab !== "device") {
+    if (reqSeq !== joinIssueSeq || !isDeviceJoinTabActive()) {
       stopJoinWatchers();
       return;
     }
@@ -199,7 +203,7 @@ function startJoinWatchers(reqSeq) {
   if (typeof joinCountdownTimer?.unref === "function") joinCountdownTimer.unref();
 
   joinPollTimer = setInterval(() => {
-    if (reqSeq !== joinIssueSeq || store.showAddModal !== "device" || modalTab !== "device" || isJoinTerminal()) {
+    if (reqSeq !== joinIssueSeq || !isDeviceJoinTabActive() || isJoinTerminal()) {
       stopJoinWatchers();
       return;
     }
@@ -216,7 +220,7 @@ async function issueJoinCode(root, refreshFn) {
     phase: "loading",
     targetDeviceId: reconnectDeviceId || null,
   };
-  if (root && store.showAddModal === "device" && modalTab === "device") {
+  if (root && isDeviceJoinTabActive()) {
     renderAddModal(root, refreshFn);
   }
   try {
@@ -241,7 +245,7 @@ async function issueJoinCode(root, refreshFn) {
       liveStatus: "pending",
     };
     startJoinWatchers(reqSeq);
-    if (activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+    if (activeModalRoot && isDeviceJoinTabActive()) {
       renderAddModal(activeModalRoot, activeRefreshFn);
     }
   } catch (err) {
@@ -252,7 +256,7 @@ async function issueJoinCode(root, refreshFn) {
       targetDeviceId: reconnectDeviceId || null,
       error: err?.message || tr("生成一次性接入命令失败", "Failed to generate onboarding command"),
     };
-    if (activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+    if (activeModalRoot && isDeviceJoinTabActive()) {
       renderAddModal(activeModalRoot, activeRefreshFn);
     }
   }
@@ -327,10 +331,11 @@ export function renderAddModal(root, refreshFn) {
     return;
   }
 
+  const wasClosed = !activeModalRoot;
   activeModalRoot = root;
   activeRefreshFn = refreshFn;
 
-  if (store.showAddModal === "device" && modalTab !== "device") {
+  if (wasClosed && store.showAddModal === "device" && modalTab !== "device") {
     modalTab = "device";
   }
 
