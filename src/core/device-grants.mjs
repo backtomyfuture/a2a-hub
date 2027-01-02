@@ -597,8 +597,9 @@ function findNodeScriptArgIndex(args = []) {
 function quoteGrantCommandToken(tok, { platform = process.platform } = {}) {
   const s = String(tok || "");
   if (!s) return "";
-  if (!/\s/.test(s)) return s;
   const isWin = platform === "win32" || /^[A-Za-z]:[\\/]/.test(s);
+  // Windows 短路径（如 RUNNER~1）和括号即使不含空格，也需要引号才能通过受限命令复核。
+  if (!/\s/.test(s) && !(isWin && WIN_UNQUOTED_META_RE.test(s))) return s;
   if (isWin) {
     if (s.includes('"') || s.endsWith("\\") || WIN_DQUOTE_META_RE.test(s)) return "";
     return `"${s}"`;

@@ -33,6 +33,7 @@ import {
   validateGrantCommandForMode,
 } from "../src/core/device-grants.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { renderWorkerCommand } from "../src/core/receipt.mjs";
 import { serializeAgent } from "../src/store/serialize.mjs";
 import { resolveAgentAvailability } from "../src/web/agent-view-model.js";
 import { renderAgentDrawer, refreshAgentDrawerStatus } from "../src/web/components/agent-drawer.js";
@@ -754,29 +755,37 @@ test("P1-2: 内嵌 Mac iMessage 配置/上报/执行一致，本机与远程配�
 // ============================================================================
 
 test("P1-4: Windows 含空格可执行文件与 Node+脚本受限命令识别正确，且仍拒绝 Shell 注入/危险参数", () => {
-  for (const userDir of ["Jane", "Jane Smith"]) {
-    const codexBin = `C:\\Users\\${userDir}\\AppData\\Roaming\\npm\\codex.cmd`;
+  for (const userDir of ["Jane", "Jane Smith", "RUNNER~1", "Tools(32)"]) {
+    const homeDir = path.win32.join("C:\\Users", userDir);
+    const binaries = new Map(["claude", "codex"].map((bin) => [
+      bin, path.win32.join(homeDir, "AppData", "Roaming", "npm", `${bin}.cmd`),
+    ]));
     const found = discoverLocalWorkers({
       platform: "win32",
-      homeDir: `C:\\Users\\${userDir}`,
-      defaultCwd: `C:\\Users\\${userDir}`,
-      whichFn: (bin) => (bin === "codex" ? codexBin : null),
+      homeDir,
+      defaultCwd: homeDir,
+      whichFn: (bin) => binaries.get(bin) || null,
       env: {},
     });
-    assert.equal(found.length, 1);
-    const caps = evaluateToolGrantCapabilities(found[0], { platform: "win32" });
-    assert.equal(caps.sandboxSupported, true, `${userDir} 应识别为可受限 Codex`);
+    assert.equal(found.length, binaries.size);
     const controlled = buildControlledDiscoveredWorkers(found, { platform: "win32" });
-    assert.match(controlled[0].command, /--sandbox read-only/, `${userDir} 必须生成 read-only 受限命令`);
-    assert.equal(controlled[0].command.includes("dangerously"), false);
-    const check = validateGrantCommandForMode(controlled[0].command, {
-      mode: "restricted",
-      accessLevel: "read-only",
-      specKey: "codex",
-      sandboxRequired: true,
-      platform: "win32",
-    });
-    assert.equal(check.ok, true, `${userDir} 生成命令必须通过 Windows 严格校验: ${JSON.stringify(check)}`);
+    assert.equal(controlled.length, binaries.size);
+    for (const worker of controlled) {
+      const label = `${userDir} / ${worker.key}`;
+      const caps = evaluateToolGrantCapabilities(worker, { platform: "win32" });
+      assert.equal(caps.sandboxSupported, true, label);
+      assert.ok(worker.command, `${label} 应生成受限命令`);
+      const rendered = renderWorkerCommand({ worker, homeDir, platform: "win32", env: {}, prompt: "ok" });
+      assert.equal(parseStrictWindowsCommand(rendered)?.file, binaries.get(worker.key), label);
+      assert.match(worker.command, worker.key === "codex" ? /--sandbox read-only/ : /--permission-mode plan --tools ""/, label);
+      assert.equal(worker.command.includes("dangerously"), false, label);
+      for (const mode of ["restricted", "strict"]) {
+        const check = validateGrantCommandForMode(worker.command, {
+          mode, accessLevel: "read-only", specKey: worker.key, sandboxRequired: true, platform: "win32",
+        });
+        assert.equal(check.ok, true, `${label} ${mode}: ${JSON.stringify(check)}`);
+      }
+    }
   }
 
   // Node + 含空格脚本路径（含可选 --no-warnings）
