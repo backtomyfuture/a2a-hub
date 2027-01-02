@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -46,7 +47,7 @@ test("远端 device-worker PATCH: 同步字段实质变更返回 409 且不落�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "ro_owner_tok" });
-    const devCreated = await owner.post("/api/v1/devices", { id: "workstation", name: "工作站", max_concurrent: 2 });
+    const devCreated = await pairTestDevice(owner, { id: "workstation", name: "工作站", max_concurrent: 2 });
     const devClient = new GatewayClient(rt.url, { token: devCreated.token });
     await devClient.syncDevice("workstation", [
       { key: "claude", name: "Claude CLI", summary: "代码重构", skills: ["coding"] },

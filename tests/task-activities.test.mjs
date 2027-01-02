@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -377,7 +378,7 @@ test("M1 DeviceDaemon Loopback + WarmWorkerPool 隔离 + ah report 客户端脱�
   let daemon = null;
   try {
     const owner = new GatewayClient(rt.url, { token: "m1_daemon_owner" });
-    const devRes = await owner.post("/api/v1/devices", { id: "mac-m1", name: "Mac M1" });
+    const devRes = await pairTestDevice(owner, { id: "mac-m1", name: "Mac M1" });
     const devClient = new GatewayClient(rt.url, { token: devRes.token });
 
     const seenColdEnvs = [];

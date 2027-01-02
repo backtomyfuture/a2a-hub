@@ -112,7 +112,7 @@ test("setup.mjs: 纯函数、初始化幂等与干净控制台地址", async () 
     const calls = [];
     const join = await runDeviceJoin({
       configDir: joinDir,
-      joinUrl: "http://join_tok@10.0.0.8:8787/",
+      joinUrl: "http://10.0.0.8:8787/", paired: true, token: "join_tok",
       deviceId: "office-mac",
       skipSkill: true,
       fetchFn: async (url, opts) => {
@@ -317,19 +317,14 @@ test("setup / CLI --max-concurrent: 显式写入、未传保留原配置、边�
 
     // 2) ah join（设备模式）--max-concurrent 写入 config.json，重跑未传时保留原配置
     const joinDir = path.join(root, "edge");
-    execFileSync(
-      process.execPath,
-      [ahBin, "join", "http://tok@127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", joinDir, "--max-concurrent", "6"],
-      { encoding: "utf8" }
-    );
+    const rejected = spawnSync(process.execPath, [ahBin, "join", "http://tok@127.0.0.1:65530", "--config", joinDir], { encoding: "utf8" });
+    assert.notEqual(rejected.status, 0);
+    assert.equal(fs.existsSync(joinDir), false);
+    const paired = { configDir: joinDir, joinUrl: "http://127.0.0.1:65530", token: "fixture", paired: true, skipSkill: true, io: captureIo().io };
+    await runDeviceJoin({ ...paired, maxConcurrent: 6 });
     assert.equal(loadConfigJson(joinDir).maxConcurrent, 6);
-
-    execFileSync(
-      process.execPath,
-      [ahBin, "join", "http://tok@127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", joinDir],
-      { encoding: "utf8" }
-    );
-    assert.equal(loadConfigJson(joinDir).maxConcurrent, 6, "重跑 ah join 未传 --max-concurrent 应保留原配置");
+    await runDeviceJoin(paired);
+    assert.equal(loadConfigJson(joinDir).maxConcurrent, 6, "重新配对保留并发设置");
 
     // 3) ah setup 透传 --max-concurrent
     const setupDir = path.join(root, "setup-hub");
@@ -360,7 +355,7 @@ test("setup / CLI --max-concurrent: 显式写入、未传保留原配置、边�
       [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad5"), "--max-concurrent", "04"],
       [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad6"), "--max-concurrent", "-1"],
       [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad7"), "--max-concurrent", "--service"],
-      [ahBin, "join", "http://tok@127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", path.join(root, "bad8"), "--max-concurrent", "abc"],
+      [ahBin, "join", "http://127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", path.join(root, "bad8"), "--max-concurrent", "abc"],
       [ahBin, "setup", "--mode", "hub", "--yes", "--no-device", "--skip-skill", "--config", path.join(root, "bad9"), "--max-concurrent"],
     ]) {
       const res = spawnSync(process.execPath, args, { encoding: "utf8" });

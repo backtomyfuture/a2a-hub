@@ -4,10 +4,11 @@
 // 安全边界：前端仅下发 imessage / worker_enabled / worker_transcript_excerpts 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
 import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
+import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
 import { deviceAvatar, uiIcon } from "../icons.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { getDeviceById, registerUiModule, setState, store } from "../state.js";
-import { bindBackdropClose, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
+import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 function settingsErrorText(code) {
   const map = isEn()
@@ -172,9 +173,16 @@ function renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) {
   let stateCls = "";
   let stateHint = "";
   let canToggle = false;
+  const grantLocked = isGrantControlledDevice(dev) || cap?.remote_settings_source === "grant_locked";
   if (!dev?.online) {
     stateLabel = tr("设备离线", "Device offline");
     stateHint = tr("设备离线，上线后可调整", "Device is offline; adjust after it reconnects");
+  } else if (grantLocked) {
+    stateLabel = tr("受控锁定", "Locked by grants");
+    stateHint = tr(
+      "受本机授权策略锁定，当前不可通过控制台开启或修改执行过程留痕",
+      "Locked by local grant policy; execution excerpts cannot be enabled or changed from the console"
+    );
   } else if (!supportsToggle) {
     stateLabel = tr("需升级", "Upgrade required");
     stateCls = "pill-warning";
@@ -269,7 +277,7 @@ export function refreshDeviceDrawerStatus(root) {
   const statusEl = root.querySelector("[data-device-drawer-status]");
   if (statusEl) {
     const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
-    const remoteEnabled = cap.remote_settings_enabled === true;
+    const remoteEnabled = !isGrantControlledDevice(dev) && cap.remote_settings_enabled === true;
     const devWorkers = (store.state?.agents || []).filter((a) => a.kind === "device-worker" && a.device_id === dev.id);
     const devConn = resolveDeviceConnectionStatus(dev, devWorkers);
     const seenPart = devConn.needsOnboarding
@@ -296,7 +304,9 @@ export function renderDeviceDrawer(root, refreshFn) {
 
   const en = isEn();
   const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
-  const remoteEnabled = cap.remote_settings_enabled === true;
+  const grantControlled = isGrantControlledDevice(dev);
+  const deviceUiCmd = buildDeviceUiCommand(dev, { hubUrl: resolveHubUrlForOnboarding(store.state) });
+  const remoteEnabled = !grantControlled && cap.remote_settings_enabled === true;
   const canSubmitRemote = Boolean(dev.online && remoteEnabled);
   const imCfg = cap.imessage_config && typeof cap.imessage_config === "object" ? cap.imessage_config : null;
   const isMac = isMacDevice(dev);
@@ -330,7 +340,13 @@ export function renderDeviceDrawer(root, refreshFn) {
               remoteEnabled ? tr("已开启远程设备设置", "Remote settings enabled") : tr("未开启远程设备设置", "Remote settings disabled")
             }
           </div>
-          <span class="pill ${remoteEnabled ? "pill-success" : ""}">${remoteEnabled ? tr("可远程配置", "Remote editable") : tr("仅本机只读", "Local read-only")}</span>
+          <span class="pill ${remoteEnabled ? "pill-success" : ""}">${
+            grantControlled
+              ? tr("本机授权管理", "Managed locally")
+              : remoteEnabled
+                ? tr("可远程配置", "Remote editable")
+                : tr("仅本机只读", "Local read-only")
+          }</span>
         </div>
 
         ${
@@ -345,14 +361,31 @@ export function renderDeviceDrawer(root, refreshFn) {
         }
 
         ${
-          !remoteEnabled
+          grantControlled
+            ? `<div class="card stack-sm" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-device-local-grants-card="1">
+                <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                  <div style="font-weight:600">${dev.is_local ? tr("本机中台授权模式（本地管理）", "Local Hub Grant Mode (Managed Locally)") : tr("本机授权模式（本地管理）", "Local-Grant Mode (Managed Locally)")}</div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-device-drawer-ui-cmd">${tr("复制授权命令", "Copy command")}</button>
+                </div>
+                <div class="muted">${dev.is_local
+                  ? tr(
+                      "这是中台所在电脑，无需配对。工具授权、允许目录、执行档位与暂停均由本机管理，中台不会远程改写本机配置。请在本机打开「本机管理」或运行下方命令：",
+                      "This is the Hub computer; no pairing is needed. Tool grants, allowed directories, execution presets, and pause are managed locally here without remote writes. Open Local settings or run:"
+                    )
+                  : tr(
+                      "该电脑通过短码配对接入，工具授权、允许目录、执行档位、离线停用与永久撤权均由该电脑本地控制，中台不会远程改写其本机配置。请在该电脑终端运行下方命令管理：",
+                      "This computer was paired via short code. Tool grants, allowed directories, execution presets, pause, and permanent revocation are managed locally on that computer; the hub cannot modify its local config remotely. Run the command below on that computer:"
+                    )}</div>
+                <div class="code-box" style="font-size:12px" data-device-drawer-ui-cmd>${escapeHtml(deviceUiCmd)}</div>
+              </div>`
+            : !remoteEnabled
             ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-remote-settings-gate>
                 <div style="font-weight:600;margin-bottom:4px">${tr("远程设备设置当前未开启", "Remote device settings are disabled")}</div>
                 <div class="muted">
                   ${
                     en
-                      ? `For security, remote devices do not allow the hub to modify local config by default. To toggle iMessage alerts or local workers remotely, add <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span> (or legacy <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>) to <span class="mono">app.env</span> in that device's config directory. No restart needed (enabled by default for the embedded hub device).`
-                      : `出于安全边界，远端设备默认禁止中台修改本机配置。如需在控制台远程修改 iMessage 提醒开关或启停本机 Worker，请在该电脑配置目录的 <span class="mono">app.env</span> 中加入\n                  <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span>（兼容旧键 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>），保存后无需重启（内嵌 Hub 设备默认已开启）。`
+                      ? `For security, remote devices do not allow the hub to modify local config by default. On legacy devices without local grant locking, add <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span> (or legacy <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>) to <span class="mono">app.env</span> in that device's config directory (no restart needed; enabled by default for legacy unlocked embedded hub devices). Grant-locked devices always manage settings locally via <span class="mono">ah ui</span>.`
+                      : `出于安全边界，远端设备默认禁止中台修改本机配置。仅未启用本机授权锁定的传统设备支持在该电脑配置目录的 <span class="mono">app.env</span> 中加入\n                  <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span>（兼容旧键 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>），保存后无需重启（未锁定的传统内嵌 Hub 设备默认开启）；启用本机授权锁定的设备请统一在本地 <span class="mono">ah ui</span> 管理。`
                   }
                 </div>
               </div>`
@@ -410,15 +443,27 @@ export function renderDeviceDrawer(root, refreshFn) {
             devWorkers.length
               ? `<div class="stack-sm">
                   ${devWorkers
-                    .map(
-                      (w) => `
+                    .map((w) => {
+                      const grantOnlyUnavailable =
+                        (w.grant_unavailable === true || w.metadata?.grant_unavailable === true) &&
+                        w.manually_paused !== true;
+                      return `
                     <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px">
                       <div class="row-between" style="gap:8px">
                         <div style="min-width:0">
                           <div class="truncate" style="font-weight:550;font-size:13px">${escapeHtml(w.name || w.worker_key || w.id)}</div>
-                          <div class="muted mono" style="font-size:11px">${escapeHtml(w.worker_key || w.id)} · ${w.enabled !== false ? tr("已启用", "Enabled") : tr("已停用", "Disabled")}</div>
+                          <div class="muted mono" style="font-size:11px">${escapeHtml(w.worker_key || w.id)} · ${
+                            grantOnlyUnavailable
+                              ? tr("需要本机授权", "Local grant required")
+                              : w.enabled !== false
+                                ? tr("已启用", "Enabled")
+                                : tr("已停用", "Disabled")
+                          }</div>
                         </div>
-                        <button
+                        ${
+                          grantOnlyUnavailable
+                            ? ""
+                            : `<button
                           type="button"
                           class="btn btn-sm ${w.enabled !== false ? "btn-secondary" : "btn-primary"}"
                           data-device-worker-toggle="${escapeHtml(w.worker_key || "")}"
@@ -426,13 +471,14 @@ export function renderDeviceDrawer(root, refreshFn) {
                           ${canSubmitRemote && w.worker_key ? "" : "disabled"}
                         >
                           ${w.enabled !== false ? tr("停用", "Disable") : tr("启用", "Enable")}
-                        </button>
+                        </button>`
+                        }
                       </div>
                       ${supportsTranscriptDeviceWorker(w, cap) ? renderWorkerTranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
                       ${isTemplateUpgradeLocalOnlyWorker(w) ? renderLocalTemplateUpgradeNotice(w) : ""}
                     </div>
-                  `
-                    )
+                  `;
+                    })
                     .join("")}
                 </div>`
               : `<div class="muted" style="font-size:12px">${tr("这台电脑尚未注册本地 Worker。", "No local workers registered on this device yet.")}</div>`
@@ -460,6 +506,9 @@ export function renderDeviceDrawer(root, refreshFn) {
   });
   root.querySelector("#device-drawer-close")?.addEventListener("click", () => {
     setState({ selectedDeviceId: null });
+  });
+  root.querySelector("#btn-copy-device-drawer-ui-cmd")?.addEventListener("click", () => {
+    void copyText(deviceUiCmd, tr("已复制本机授权命令", "Copied local authorization command"));
   });
 
   const waitForSettingsResult = async (requestId, statusEl) => {

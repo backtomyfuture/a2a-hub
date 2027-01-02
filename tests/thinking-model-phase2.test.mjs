@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -370,7 +371,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     assert.equal(piAfterProbe.default_model, "");
     assert.equal(piAfterProbe.default_model_invalid, false);
 
-    await owner.post("/api/v1/devices", { id: "remote-p2", name: "Remote P2" });
+    await pairTestDevice(owner, { id: "remote-p2", name: "Remote P2" });
     const remoteAdd = await owner.post("/api/v1/devices/remote-p2/workers", {
       key: "codex",
       name: "Remote Codex",
@@ -577,7 +578,7 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p2_dd_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "legacy-box", name: "Legacy Box" });
+    const devReg = await pairTestDevice(owner, { id: "legacy-box", name: "Legacy Box" });
 
     // 老版本 workers.json（不含 detected_model 与 thinking_levels，command 不含 {thinking_args}）
     saveWorkersJson(devDir, [

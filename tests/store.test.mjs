@@ -54,7 +54,7 @@ test("HubStore: SQLite WAL 持久化、事务回滚不触发事件与 0600 权�
   }
 });
 
-test("HubStore: syncDeviceWorkers 保留机主备注与暂停状态并清理已删除 Worker", () => {
+test("HubStore: syncDeviceWorkers 保留机主备注与暂停状态并暂停缺席的 Worker", () => {
   const dir = makeTempDir();
   try {
     const store = new HubStore(path.join(dir, "hub.db"));
@@ -71,7 +71,7 @@ test("HubStore: syncDeviceWorkers 保留机主备注与暂停状态并清理已�
 
     store.updateAgent("mbp--claude", { note: "机主自定义备注", enabled: false });
 
-    // 重新同步时仅传 claude：应保留 note 与 enabled=false，并删除移除的 codex
+    // 重新同步时仅传 claude：应保留 note 与 enabled=false，并暂停缺席的 codex
     store.syncDeviceWorkers("mbp", [
       { key: "claude", name: "Claude Code Pro", summary: "升级描述", skills: ["coding", "git"] },
     ]);
@@ -81,7 +81,8 @@ test("HubStore: syncDeviceWorkers 保留机主备注与暂停状态并清理已�
     assert.equal(after.summary, "升级描述");
     assert.equal(after.note, "机主自定义备注");
     assert.equal(after.enabled, false);
-    assert.equal(store.getAgent("mbp--codex"), null);
+    assert.equal(store.getAgent("mbp--codex").enabled, false);
+    assert.equal(store.getAgent("mbp--codex").metadata.grant_unavailable, true);
 
     // 再次用完全相同配置同步（设备仍在在线窗口内）：不应自增 seq 或广播 device.synced
     const events = [];

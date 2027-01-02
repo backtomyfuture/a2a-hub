@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -593,7 +594,7 @@ test("extractDeliverables 单元边界与 DeviceDaemon 端到端自动回传 tas
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_dd_owner" });
-    const reg = await owner.post("/api/v1/devices", { id: "dd-deliv-box", name: "Deliv Box", max_concurrent: 2 });
+    const reg = await pairTestDevice(owner, { id: "dd-deliv-box", name: "Deliv Box", max_concurrent: 2 });
     fs.writeFileSync(
       path.join(devDir, "workers.json"),
       JSON.stringify([{ key: "claude", name: "Claude", command: "mock-claude {prompt}" }]),

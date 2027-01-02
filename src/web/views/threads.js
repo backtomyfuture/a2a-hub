@@ -3,10 +3,15 @@
 
 import { api } from "../api.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
-import { bindTaskActionEvents } from "../components/task-actions.js";
+import { bindTaskActionEvents } from "../components/task-action-events.js";
 import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
 import { bindWorkflowActionEvents, updateWorkflowActionDisabledState } from "../components/workflow-actions.js";
+import {
+  renderWorkspaceFieldContent,
+  resolveWorkspaceFieldPolicy,
+  validateWorkspacePolicyValue,
+} from "../components/workspace-picker.js";
 import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { registerUiModule, setState, store } from "../state.js";
 import {
@@ -115,7 +120,7 @@ const replyDrafts = new Map(); // taskId -> reply input draft
 const steerDrafts = new Map(); // rootTaskId -> steer input draft
 const continueDrafts = new Map(); // rootTaskId -> continue textarea draft
 const openCoordContinueRoots = new Set();
-const relayDrafts = new Map(); // contextId -> { instruction, toIds: string[] }
+const relayDrafts = new Map(); // contextId -> { taskId, contextId, instruction, toIds: string[], workspace: string }
 const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error, truncated }
 const visibleTimelineIds = new Set();
 const nodeActivitiesCache = new Map(); // taskId -> { items, afterId, hasMore, loading, loadingMore, loaded, partial, error, stale, contextId, reqSeq }
@@ -1067,9 +1072,15 @@ export function extractSchedulePrefillFromThread(detail) {
     }
     const rawInput = rawSlice.trim();
     const leaderId = coord.agent_id || rootTask?.to_agent_id || "";
+    const coordWorkspace = String(rootTask?.workspace || "").trim();
     return {
       name: baseName,
-      steps: [{ name: tr("负责人异步协作", "Leader Collaboration"), agents: leaderId ? [leaderId] : [], instruction: "" }],
+      steps: [{
+        name: tr("负责人异步协作", "Leader Collaboration"),
+        agents: leaderId ? [leaderId] : [],
+        instruction: "",
+        ...(coordWorkspace ? { workspace: coordWorkspace } : {}),
+      }],
       coordinator: {
         enabled: true,
         max_rounds: Number(coord.max_rounds || 8),
@@ -1090,18 +1101,24 @@ export function extractSchedulePrefillFromThread(detail) {
       Array.isArray(lastStep?.agents) &&
       lastStep.agents.length === 1;
     const execSteps = (hasSummarizeTail ? rawSteps.slice(0, -1) : rawSteps).slice(0, 6);
-    const steps = execSteps.map((st) => ({
-      name: String(st?.name || "").trim(),
-      agents: Array.isArray(st?.agents) ? [...st.agents].map(String).filter(Boolean) : [],
-      instruction: String(st?.instruction || "").trim(),
-    }));
+    const steps = execSteps.map((st) => {
+      const stepWorkspace = String(st?.workspace || "").trim();
+      return {
+        name: String(st?.name || "").trim(),
+        agents: Array.isArray(st?.agents) ? [...st.agents].map(String).filter(Boolean) : [],
+        instruction: String(st?.instruction || "").trim(),
+        ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
+      };
+    });
     const summarizeBy = hasSummarizeTail ? String(lastStep.agents[0] || "").trim() : "";
     const summarizePrompt = hasSummarizeTail ? String(lastStep.instruction || "").trim() : "";
+    const summarizeWorkspace = hasSummarizeTail ? String(lastStep.workspace || "").trim() : "";
     return {
       name: baseName,
       steps,
       ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
       ...(summarizeBy && summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
+      ...(summarizeBy && summarizeWorkspace ? { summarize_workspace: summarizeWorkspace } : {}),
       input_text: String(wf.goal_text || rawSteps[0]?.instruction || baseName).trim(),
     };
   }
@@ -1121,9 +1138,18 @@ export function extractSchedulePrefillFromThread(detail) {
   );
   const pickTasks = firstRound.length ? firstRound : [tasks[0]];
   const to = [...new Set(pickTasks.map((t) => t.to_agent_id).filter(Boolean))];
+  const taskWorkspaces = pickTasks.map((t) => String(t?.workspace || "").trim());
+  const uniqueWs = [...new Set(taskWorkspaces.filter(Boolean))];
+  // 仅当本轮全部任务都显式指向同一目录时才保留；避免把某台电脑的目录强套给并行派出的另一台电脑。
+  const sharedWs = uniqueWs.length === 1 && taskWorkspaces.every((w) => w === uniqueWs[0]) ? uniqueWs[0] : "";
   return {
     name: baseName,
-    steps: [{ name: "", agents: to, instruction: "" }],
+    steps: [{
+      name: "",
+      agents: to,
+      instruction: "",
+      ...(sharedWs ? { workspace: sharedWs } : {}),
+    }],
     input_text: String(pickTasks[0]?.input_text || baseName).trim(),
   };
 }
@@ -1582,7 +1608,9 @@ function captureInteractionSnapshot(container) {
       const checkedIds = Array.from(relayForm.querySelectorAll?.('input[name="relay_to"]:checked') || [])
         .map((el) => el.value)
         .filter(Boolean);
-      relayDraft = { taskId: openRelayTaskId, contextId: detailCtxId, instruction: ta?.value || "", toIds: checkedIds };
+      const wsEl = relayForm.querySelector?.("[data-thread-relay-workspace]");
+      const workspace = wsEl ? String(wsEl.value || "").trim() : "";
+      relayDraft = { taskId: openRelayTaskId, contextId: detailCtxId, instruction: ta?.value || "", toIds: checkedIds, workspace };
       relayDrafts.set(detailCtxId, relayDraft);
     }
     container.querySelectorAll?.("details[data-fold-key]").forEach((el) => {
@@ -1665,6 +1693,11 @@ function restoreInteractionSnapshot(container, snap) {
     relayForm.querySelectorAll?.('input[name="relay_to"]').forEach((el) => {
       if (picked.has(el.value)) el.checked = true;
     });
+    const wsEl = relayForm.querySelector?.("[data-thread-relay-workspace]");
+    if (wsEl && savedRelay.workspace) {
+      const hasOption = Array.from(wsEl.options || []).some((opt) => opt.value === savedRelay.workspace);
+      if (hasOption) wsEl.value = savedRelay.workspace;
+    }
   }
   restoreFocusSpec(container, snap.focusSpec);
 }
@@ -1892,6 +1925,7 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
       replyDrafts,
       replyFilesMap: replyPendingFiles,
       relaySourceTaskId: openRelayContextId === activeContextId ? openRelayTaskId : "",
+      relayDraft: openRelayContextId === activeContextId ? (relayDrafts.get(activeContextId) || null) : null,
       agents: s.agents || [],
       expandedNodeIds,
       expandedChainIds,
@@ -2431,6 +2465,9 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       showToast(tr("当前记录暂无可接力的终态任务", "No terminal task available to relay"), true);
       return;
     }
+    if (openRelayContextId !== cid || openRelayTaskId !== latestTerminal.id) {
+      relayDrafts.delete(cid);
+    }
     openRelayContextId = cid;
     openRelayTaskId = latestTerminal.id;
     setState({});
@@ -2443,28 +2480,113 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     setState({});
   });
 
-  container.querySelector("[data-thread-relay-form]")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget;
-    const sourceTaskId = form.getAttribute("data-thread-relay-form") || "";
-    const to = Array.from(form.querySelectorAll('input[name="relay_to"]:checked')).map((el) => el.value).filter(Boolean);
-    const instruction = String(form.querySelector('textarea[name="instruction"]')?.value || "").trim();
-    if (!sourceTaskId) return;
-    if (!to.length) {
-      showToast(tr("请至少选择一位接力成员", "Please select at least one agent to relay to"), true);
-      return;
-    }
-    try {
-      await api.relayTask(sourceTaskId, { to, instruction });
-      openRelayContextId = "";
-      openRelayTaskId = "";
-      relayDrafts.delete(cid);
-      showToast(tr("已接力给下一位成员", "Relayed to next agent"));
-      await reloadThreadAndState();
-    } catch (err) {
-      showToast(err?.message || tr("接力失败", "Relay failed"), true);
-    }
-  });
+  const relayFormEl = container.querySelector("[data-thread-relay-form]");
+  if (relayFormEl) {
+    const relayTaskId = relayFormEl.getAttribute("data-thread-relay-form") || "";
+    const getRelayCheckedIds = () =>
+      Array.from(relayFormEl.querySelectorAll('input[name="relay_to"]:checked')).map((el) => el.value).filter(Boolean);
+    const getRelayPolicy = (toIds, currentValue = "") => {
+      const allAgents = store.state?.agents || [];
+      const agentById = new Map(allAgents.map((a) => [a.id, a]));
+      const selectedAgents = toIds.map((id) => agentById.get(id)).filter(Boolean);
+      const missingAgentIds = toIds.filter((id) => !agentById.has(id));
+      return resolveWorkspaceFieldPolicy(selectedAgents, {
+        currentValue,
+        missingAgentIds,
+        hintContext: "relay",
+      });
+    };
+    const saveRelayDraft = ({ toIds, workspace }) => {
+      const ta = relayFormEl.querySelector('textarea[name="instruction"]');
+      relayDrafts.set(cid, {
+        taskId: relayTaskId,
+        contextId: cid,
+        instruction: ta?.value || "",
+        toIds,
+        workspace,
+      });
+    };
+    const bindRelayWorkspaceSelect = () => {
+      relayFormEl.querySelector("[data-thread-relay-workspace]")?.addEventListener("change", (ev) => {
+        saveRelayDraft({
+          toIds: getRelayCheckedIds(),
+          workspace: String(ev.target?.value || "").trim(),
+        });
+      });
+    };
+    bindRelayWorkspaceSelect();
+
+    relayFormEl.querySelectorAll('input[name="relay_to"]').forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const prevDraft = relayDrafts.get(cid);
+        const prevIds = new Set(prevDraft?.taskId === relayTaskId ? (prevDraft.toIds || []) : []);
+        const wsEl = relayFormEl.querySelector("[data-thread-relay-workspace]");
+        const prevWs = wsEl ? String(wsEl.value || "").trim() : String(prevDraft?.workspace || "").trim();
+        const nextIds = getRelayCheckedIds();
+        const hasOverlap = nextIds.some((id) => prevIds.has(id));
+        // 切换为完全不同的目标时清空旧目录，避免把原目标目录带给新成员；增删并行目标时若旧目录不在共有列表也立即清空。
+        const nextPolicy = getRelayPolicy(nextIds, "");
+        const nextWs =
+          hasOverlap &&
+          prevWs &&
+          !nextPolicy.automatic &&
+          !nextPolicy.blocked &&
+          nextPolicy.mode !== "hidden" &&
+          nextPolicy.workspaces.includes(prevWs)
+            ? prevWs
+            : "";
+        saveRelayDraft({ toIds: nextIds, workspace: nextWs });
+        const wsSlot = relayFormEl.querySelector("[data-thread-relay-workspace-slot]");
+        if (wsSlot) {
+          const rendered = renderWorkspaceFieldContent({
+            policy: nextPolicy,
+            value: nextWs,
+            selectId: "thread-relay-workspace-select",
+            name: "workspace",
+            extraAttrs: 'data-thread-relay-workspace="1"',
+          });
+          wsSlot.classList?.toggle?.("hidden", !rendered.visible);
+          wsSlot.innerHTML = rendered.html;
+          bindRelayWorkspaceSelect();
+        }
+      });
+    });
+
+    relayFormEl.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const sourceTaskId = relayFormEl.getAttribute("data-thread-relay-form") || "";
+      const to = getRelayCheckedIds();
+      const instruction = String(relayFormEl.querySelector('textarea[name="instruction"]')?.value || "").trim();
+      const wsEl = relayFormEl.querySelector("[data-thread-relay-workspace]");
+      const rawWs = wsEl ? String(wsEl.value || "").trim() : "";
+      if (!sourceTaskId) return;
+      if (!to.length) {
+        showToast(tr("请至少选择一位接力成员", "Please select at least one agent to relay to"), true);
+        return;
+      }
+      const wsPolicy = getRelayPolicy(to, rawWs);
+      const wsErr = validateWorkspacePolicyValue(wsPolicy, rawWs);
+      if (wsErr) {
+        showToast(wsErr, true);
+        return;
+      }
+      const workspace = wsPolicy.automatic || wsPolicy.mode === "hidden" ? "" : rawWs;
+      try {
+        await api.relayTask(sourceTaskId, {
+          to,
+          instruction,
+          ...(workspace ? { workspace } : {}),
+        });
+        openRelayContextId = "";
+        openRelayTaskId = "";
+        relayDrafts.delete(cid);
+        showToast(tr("已接力给下一位成员", "Relayed to next agent"));
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err?.message || tr("接力失败", "Relay failed"), true);
+      }
+    });
+  }
 
   container.querySelector("[data-thread-make-schedule]")?.addEventListener("click", () => {
     openMenuContextId = "";

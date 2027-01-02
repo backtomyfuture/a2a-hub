@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #228 PR 2 (P1) 单元测试、集成测试与对抗回归测试：
 // 覆盖真实 T3 MCP local 格式、严格 runId 归属、微脉搏防串轮、短期单次授权（HTTP + 同进程）、
 // 近 2 MiB 回执、零编排副作用、delivery_hint 仅被当前 claim 真实自报消除、
@@ -69,8 +70,8 @@ async function bootHub({ ownerToken = "ah_owner_p1_test" } = {}) {
   });
   const baseUrl = rt.url;
   const owner = new GatewayClient(baseUrl, { token: ownerToken });
-  const deviceRec = await owner.post("/api/v1/devices", { name: "mac-p1", id: "mac-p1" });
-  const otherDeviceRec = await owner.post("/api/v1/devices", { name: "mac-other", id: "mac-other" });
+  const deviceRec = await pairTestDevice(owner, { name: "mac-p1", id: "mac-p1" });
+  const otherDeviceRec = await pairTestDevice(owner, { name: "mac-other", id: "mac-other" });
   const leaderRec = await owner.post("/api/v1/agents", { id: "leader-p1", name: "Leader P1", role: "leader", platform: "generic-http" });
   const workerRec = await owner.post("/api/v1/agents", { id: "worker-p1", name: "Worker P1", role: "worker", platform: "generic-http" });
   return {

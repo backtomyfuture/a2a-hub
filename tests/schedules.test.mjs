@@ -1,3 +1,5 @@
+import { grantDeviceWorker } from "../src/core/device-grants.mjs";
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -549,7 +551,7 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
 
 // 守护红线：中台派发（driver='hub'）支持休眠 fire_once 合并补跑一次、扇出兄弟任务防重入跳过，
 // 以及本机 DeviceDaemon 使用内联 `node -e`（零临时脚本文件）完成端到端真实子进程执行与回执闭环。
-test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and DeviceDaemon inline node -e execution", async () => {
+test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and DeviceDaemon inline node -e execution", async (t) => {
   const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-daemon-"));
   const ownerToken = "ah_daemon_cron_tok";
 
@@ -595,6 +597,10 @@ test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and
       platform: "generic-http",
     });
     const peer = new GatewayClient(rt.url, { token: peerCreated.token });
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ah-granted-"));
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    grantDeviceWorker(configDir, { workerKey: "cronbot", mode: "trusted", accessLevel: "workspace-write", workspaceName: "repo", path: fs.realpathSync(workspace) });
+    await rt.deviceDaemon.syncNow();
     const workerId = "localbox--cronbot";
 
     const waitDeadline = Date.now() + 5000;
@@ -1732,7 +1738,7 @@ test("Phase 2: Leader Hub schedule governance, 30m guardrail, Edge immutability,
     const owner = new GatewayClient(rt.url, { token: ownerToken });
     const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
     const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
-    const devRes = await owner.post("/api/v1/devices", { id: "mac-1", name: "Mac 1" });
+    const devRes = await pairTestDevice(owner, { id: "mac-1", name: "Mac 1" });
 
     const muse = new GatewayClient(rt.url, { token: museRes.token });
     const worker = new GatewayClient(rt.url, { token: workerRes.token });
@@ -1982,7 +1988,7 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     const a1Res = await owner.post("/api/v1/agents", { id: "agent-1", name: "Agent 1", role: "worker", platform: "generic-http" });
     const a2Res = await owner.post("/api/v1/agents", { id: "agent-2", name: "Agent 2", role: "worker", platform: "generic-http" });
     const ctlRes = issueTestOAuthController(rt.store, { name: "外部控制端" });
-    const devRes = await owner.post("/api/v1/devices", { id: "dev-x", name: "Dev X" });
+    const devRes = await pairTestDevice(owner, { id: "dev-x", name: "Dev X" });
 
     const muse = new GatewayClient(rt.url, { token: museRes.token });
     const a1 = new GatewayClient(rt.url, { token: a1Res.token });

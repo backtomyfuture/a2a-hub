@@ -662,8 +662,17 @@ function buildOnboardingModel({
       const dev = a.device_id ? devMap.get(a.device_id) : null;
       return !dev || dev.enabled !== false;
     });
+    const onlineZeroToolDevices = devices.filter(
+      (d) =>
+        d &&
+        d.enabled !== false &&
+        (d.online || d.connected) &&
+        !peers.some((a) => a.device_id === d.id && !a.grant_unavailable && !a.metadata?.grant_unavailable)
+    );
     let reason = "not_connected";
-    if (peers.length > 0 && enabledPeers.length === 0) {
+    if (onlineZeroToolDevices.length > 0 && enabledPeers.length === 0) {
+      reason = "zero_tools";
+    } else if (peers.length > 0 && enabledPeers.length === 0) {
       reason = "all_paused";
     } else if (
       enabledPeers.length > 0 &&
@@ -672,10 +681,13 @@ function buildOnboardingModel({
       )
     ) {
       reason = "config_blocked";
+    } else if (onlineZeroToolDevices.length > 0) {
+      reason = "zero_tools";
     }
     return {
       show: true,
       phase: "finish_connect",
+      zeroToolDevices: onlineZeroToolDevices,
       reason,
       hasConnectedPeer: false,
       controllerOnly: false,
@@ -1463,7 +1475,9 @@ export function buildHomeViewModel(
           ? tr("已接入外部控制端，还差一位可执行助手", "External controller connected — add an executable agent next")
           : tr("还没有接入助手或电脑，先完成第一步", "No agents or devices connected yet — start with step 1")
         : onboarding.phase === "finish_connect"
-          ? tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
+          ? onboarding.reason === "zero_tools"
+            ? tr("电脑已连接，还差在本机授权工具", "Device connected — authorize a local tool next")
+            : tr("已添加助手或电脑，还差一步连通", "Agent or device added — finish connecting it")
           : tr("已就绪，可以发送一条测试任务验证连通", "Ready — send a quick test task to verify connection");
     }
   } else {

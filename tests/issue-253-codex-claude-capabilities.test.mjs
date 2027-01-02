@@ -1,3 +1,6 @@
+import { grantDeviceWorker } from "../src/core/device-grants.mjs";
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -481,7 +484,7 @@ test("PR2: 端到端 DeviceDaemon 文件变化/损坏保护/恢复/零 CLI 探�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "pr2_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "edge-pr2", name: "Edge PR2" });
+    const devReg = await pairTestDevice(owner, { id: "edge-pr2", name: "Edge PR2" });
     let cliProbes = 0;
     const daemon = new DeviceDaemon({
       configDir: devDir,
@@ -773,7 +776,7 @@ test("PR2 修复1: suggested 永不清空机主默认(含 thinking=false)、跨�
 
     // 2) P0-1A 端到端：Codex 保存 synth-codex-ultra + ultra，缓存清空/缺档位时仅放行同一非空已保存组合
     const owner = new GatewayClient(rt.url, { token: "fix1_owner" });
-    await owner.post("/api/v1/devices", { id: "dev-p01a", name: "Dev P01A" });
+    await pairTestDevice(owner, { id: "dev-p01a", name: "Dev P01A" });
     rt.store.syncDeviceWorkers("dev-p01a", [
       {
         key: "codex",
@@ -1213,8 +1216,11 @@ test("PR2 修复3(P0-2/P1-3): probe-models 与内嵌 daemon 一致无回滚、ap
 
     // 远端 daemon 同样读取自身 app.env 的 CODEX_HOME，且执行子进程 env 含 CODEX_HOME 但不含 AH_API_TOKEN
     let capturedTaskEnv = null;
+    const remoteDir = path.join(fakeHome, "remote");
+    saveWorkersJson(remoteDir, loadWorkersJson(hubDir));
+    fs.copyFileSync(path.join(hubDir, "app.env"), path.join(remoteDir, "app.env"));
     const remoteDaemon = new DeviceDaemon({
-      configDir: hubDir,
+      configDir: remoteDir,
       deviceId: "remote-fix3",
       hubUrl: "http://127.0.0.1:1",
       token: "tok",
@@ -1223,7 +1229,7 @@ test("PR2 修复3(P0-2/P1-3): probe-models 与内嵌 daemon 一致无回滚、ap
       validateWorker: null,
       client: {
         claimTask: async () => ({}),
-        heartbeat: async () => ({ ok: true, pending_steers: [] }),
+        heartbeat: async (id, opts) => opts?.verifyOnly ? verifiedClaim(id) : ({ ok: true, pending_steers: [] }),
         complete: async () => ({ ok: true }),
         fail: async () => ({ ok: true }),
       },
@@ -1236,6 +1242,7 @@ test("PR2 修复3(P0-2/P1-3): probe-models 与内嵌 daemon 一致无回滚、ap
     const remotePayload = remoteDaemon._buildSyncPayload();
     assert.deepEqual(remotePayload.find((w) => w.key === "codex")?.models, ["model-b-hot"]);
     await remoteDaemon.executeTask({
+      claim_token: "clm_fixture",
       id: "task-env-check",
       context_id: "ctx-env-check",
       to_agent_id: "remote-fix3--codex",
@@ -1425,7 +1432,7 @@ test("PR2 修复4(P1-4/P1-5): T3 全链路忽略 suggested、add-worker 半写�
   }
 });
 
-test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首次 Codex 不可读缓存持久化空建议卡", async () => {
+test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首次 Codex 不可读缓存持久化空建议卡", async (t) => {
   const utils = await import("../src/web/utils.js");
   const { renderAgentDrawer } = await import("../src/web/components/agent-drawer.js");
   const { setState, store: webStore } = await import("../src/web/state.js");
@@ -1635,6 +1642,10 @@ test("PR2 二次修复: EDGE 1/2 冲突提示与显式清除恢复、EDGE 3 首�
     assert.equal(ag.default_model, "custom-codex-v9");
     assert.equal(ag.default_thinking, "high");
 
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ah-granted-"));
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    grantDeviceWorker(hubDir, { workerKey: "codex", mode: "trusted", accessLevel: "workspace-write", workspaceName: "repo", path: fs.realpathSync(workspace) });
+    await rt.deviceDaemon.syncNow();
     await owner.dispatchTask({ to: "local-e3--codex", title: "default ok", input_text: "hi" });
     await assert.rejects(
       () => owner.dispatchTask({ to: "local-e3--codex", model: "custom-codex-v9", thinking_level: "ultra", input_text: "hi" }),

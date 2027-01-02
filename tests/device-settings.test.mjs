@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -139,7 +140,7 @@ test("Suite B1: Hub 设置/测试/doctor 路由强制 requireOwner，拒绝设�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_b1" });
-    const dev = await owner.post("/api/v1/devices", { id: "mac-b1", name: "Mac B1" });
+    const dev = await pairTestDevice(owner, { id: "mac-b1", name: "Mac B1" });
     const ag = await owner.post("/api/v1/agents", { id: "ag-b1", name: "Agent B1", platform: "generic-http", summary: "test" });
     const devClient = new GatewayClient(rt.url, { token: dev.token });
     const agClient = new GatewayClient(rt.url, { token: ag.token });
@@ -178,8 +179,8 @@ test("Suite B2: settings-results 与 doctor-report 严格防跨设备冒充，�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_b2" });
-    const devA = await owner.post("/api/v1/devices", { id: "dev-a", name: "Dev A" });
-    const devB = await owner.post("/api/v1/devices", { id: "dev-b", name: "Dev B" });
+    const devA = await pairTestDevice(owner, { id: "dev-a", name: "Dev A" });
+    const devB = await pairTestDevice(owner, { id: "dev-b", name: "Dev B" });
     const ag = await owner.post("/api/v1/agents", { id: "ag-b2", name: "Agent B2", platform: "generic-http", summary: "test" });
 
     const clientA = new GatewayClient(rt.url, { token: devA.token });
@@ -222,7 +223,7 @@ test("Suite B3: 隐私隔离 — imessage_config.targets 与 doctor 明细仅机
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_b3" });
-    const dev = await owner.post("/api/v1/devices", { id: "mac-b3", name: "Mac B3" });
+    const dev = await pairTestDevice(owner, { id: "mac-b3", name: "Mac B3" });
     const leader = await owner.post("/api/v1/agents", { id: "leader-b3", name: "Leader", role: "leader", platform: "generic-http", summary: "lead" });
     const devClient = new GatewayClient(rt.url, { token: dev.token });
     const leaderClient = new GatewayClient(rt.url, { token: leader.token });
@@ -288,7 +289,7 @@ test("Suite B4: 远程下发设置异步推送机主审计通知", async () => {
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_b4" });
-    const dev = await owner.post("/api/v1/devices", { id: "mac-b4", name: "Mac B4" });
+    const dev = await pairTestDevice(owner, { id: "mac-b4", name: "Mac B4" });
     const devClient = new GatewayClient(rt.url, { token: dev.token });
     await devClient.post("/api/v1/devices/mac-b4/sync", {
       platform: "darwin",
@@ -322,7 +323,7 @@ test("Suite B4: 远程下发设置异步推送机主审计通知", async () => {
 // Suite C: End-to-End Embedded & Remote DeviceDaemon + Adversarial Defense
 // ---------------------------------------------------------------------------
 
-test("Suite C1: 内嵌 Hub 设备默认开启远程设置，闭环写入 app.env 与 workers.json", async () => {
+test("Suite C1: 内嵌 Hub 设备只在本机授权，远程设置不能开启工具", async () => {
   const tmp = makeTempDir();
   saveConfigJson(tmp, { mode: "hub", deviceId: "local-hub-c1", listen: "127.0.0.1:0" });
   saveWorkersJson(tmp, [{ key: "claude", name: "Claude", platform: "claude", command: "claude -p {prompt}", enabled: true }]);
@@ -342,23 +343,13 @@ test("Suite C1: 内嵌 Hub 设备默认开启远程设置，闭环写入 app.env
       throw new Error(`超时未等到: ${label}`);
     };
 
-    await waitForCap((c) => c.remote_settings_enabled === true, "内嵌设备首次同步");
-    const accepted = await owner.post("/api/v1/devices/local-hub-c1/settings", {
-      imessage: { enabled: true, targets: ["+8613800138000", "bot@icloud.com"] },
-      worker_enabled: { worker_key: "claude", enabled: false },
-    });
-    const cap = await waitForCap((c) => c.settings_apply?.request_id === accepted.request_id, "设置应用回执");
-    assert.equal(cap.settings_apply.ok, true);
-    assert.equal(cap.imessage_config.enabled, true);
-    assert.deepEqual(cap.imessage_config.targets, ["+8613800138000", "bot@icloud.com"]);
-
-    const envVars = loadAppEnv(tmp);
-    assert.equal(envVars.AH_IMESSAGE_WAKE, "1");
-    assert.equal(envVars.AH_IMESSAGE_WAKE_TARGETS, "+8613800138000,bot@icloud.com");
-    const workers = loadWorkersJson(tmp);
-    assert.equal(workers.find((w) => w.key === "claude")?.enabled, false);
-    assert.equal(workers.find((w) => w.key === "claude")?.command, "claude -p {prompt}", "command 保持原样未被篡改");
-    assert.equal(rt.store.getAgent("local-hub-c1--claude")?.enabled, false, "Hub agents.enabled 应随确认回执同步停用");
+    const caps = await waitForCap((c) => c.grant_controlled === true, "内嵌设备首次同步");
+    assert.equal(caps.remote_settings_enabled, false);
+    await assert.rejects(owner.post("/api/v1/devices/local-hub-c1/settings", {
+      worker_enabled: { worker_key: "claude", enabled: true },
+    }), { code: "remote_settings_disabled" });
+    assert.equal(loadWorkersJson(tmp)[0].command, "claude -p {prompt}");
+    assert.equal(rt.store.getAgent("local-hub-c1--claude").enabled, false);
   } finally {
     await rt.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -381,7 +372,7 @@ test("Suite C2: 远端设备默认关闭对抗绕过 Hub 强塞信令；热开�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_c2" });
-    const dev = await owner.post("/api/v1/devices", { id: "remote-c2", name: "Remote C2" });
+    const dev = await pairTestDevice(owner, { id: "remote-c2", name: "Remote C2" });
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "remote-c2",
@@ -463,7 +454,7 @@ test("Suite C3: Hub 重启能力快照为空时 poll 下发 sync_requested 触�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_c3" });
-    const dev = await owner.post("/api/v1/devices", { id: "remote-c3", name: "Remote C3" });
+    const dev = await pairTestDevice(owner, { id: "remote-c3", name: "Remote C3" });
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "remote-c3",
@@ -520,7 +511,7 @@ test("Suite D1: collectDoctorReport 脱敏采集并通过 POST/GET /doctor 闭�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_d1" });
-    const dev = await owner.post("/api/v1/devices", { id: "dev-d1", name: "Dev D1" });
+    const dev = await pairTestDevice(owner, { id: "dev-d1", name: "Dev D1" });
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "dev-d1",
@@ -573,7 +564,7 @@ test("Suite D2: Hub 接收 doctor-report 二次脱敏（凭据清除、240 字�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_d2" });
-    const dev = await owner.post("/api/v1/devices", { id: "dev-d2", name: "Dev D2" });
+    const dev = await pairTestDevice(owner, { id: "dev-d2", name: "Dev D2" });
     const devClient = new GatewayClient(rt.url, { token: dev.token });
 
     const rawChecks = Array.from({ length: 65 }, (_, i) => ({
@@ -736,7 +727,7 @@ test("Suite B5: /imessage-test 失败返回 HTTP 400 与可读错误，成功返
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_b5" });
-    await owner.post("/api/v1/devices", { id: "mac-b5", name: "Mac B5" });
+    await pairTestDevice(owner, { id: "mac-b5", name: "Mac B5" });
 
     // 1) 失败路径：未开启或权限不足 -> 必须返回 HTTP 400 + 可读 message + error_code + result
     rt.wakeChannels.testDeviceImessageWake = async () => ({
@@ -785,7 +776,7 @@ test("Suite C4: 进程环境变量覆写 app.env 时回传 env_overridden/change
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_c4" });
-    const dev = await owner.post("/api/v1/devices", { id: "remote-c4", name: "Remote C4" });
+    const dev = await pairTestDevice(owner, { id: "remote-c4", name: "Remote C4" });
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "remote-c4",

@@ -39,7 +39,7 @@ import {
   sanitizeSettingsApplyResult,
   validateRemoteDeviceSettingsPatch,
 } from "../../core/device-settings.mjs";
-import { pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
+import { applyEmbeddedGrants, pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
 import {
   normalizeScriptApprovalPolicy,
@@ -50,7 +50,6 @@ import {
 } from "../../core/script-worker.mjs";
 import { validateImessageTarget } from "../../core/wake-channels.mjs";
 import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
-import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
@@ -220,7 +219,7 @@ function localizeWorkerPresets(presets, locale) {
 }
 
 export async function handleDeviceRoutes(ctx) {
-  const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId, getHubUrl } = ctx;
+  const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId } = ctx;
   // 仅从 app.env 动态叠加白名单目录键（CODEX_HOME / T3CODE_HOME），显式进程/注入环境优先，绝不把其余 app.env 密钥传入探测或执行子进程。
   const cliEnv = resolveEffectiveCliEnv(configDir, ctx.processEnv || ctx.env || process.env);
   let m;
@@ -235,63 +234,9 @@ export async function handleDeviceRoutes(ctx) {
     return sendJson(res, 200, { ok: true, devices });
   }
 
-  if (method === "POST" && pathname === "/api/v1/devices") {
+  if (method === "POST" && (pathname === "/api/v1/devices" || /^\/api\/v1\/devices\/[A-Za-z0-9._-]+\/rotate-token$/.test(pathname))) {
     if (!requireOwner(res, actor)) return true;
-    const body = await readJsonBody(req);
-    const name = String(body.name || body.id || "").trim();
-    if (!name) return sendError(res, 400, "请填写设备名称 name", "missing_name");
-    const explicitId = String(body.id || "").trim();
-    let id;
-    if (explicitId) {
-      id = sanitizeSlug(explicitId, "");
-      if (!id || id.length > 64) {
-        return sendError(res, 400, "英文代号仅支持 1~64 位字母、数字、点、下划线或短横线", "invalid_device_id");
-      }
-      // 显式指定已存在的电脑代号时默认拒绝，防止意外覆盖并吊销线上电脑令牌（需重设连接命令请走 rotate-token 或显式 rotate: true）
-      if (store.getDevice(id) && body.rotate !== true) {
-        return sendError(
-          res,
-          409,
-          `电脑代号「${id}」已存在，请换一个代号；如需重新生成该电脑的连接命令，请在列表页点击「获取连接命令」`,
-          "already_exists"
-        );
-      }
-    } else {
-      // 未显式传 id 时截断基名并顺延后缀（如 device-2），避开已有电脑/控制端/Agent ID，防止纯中文名退化后冲突或静默覆盖
-      const baseId = sanitizeSlug(name, "device").slice(0, 56).replace(/-+$/, "") || "device";
-      id = baseId;
-      let seq = 2;
-      while (store.getDevice(id) || store.getController?.(id) || store.getAgent?.(id)) {
-        id = `${baseId}-${seq}`;
-        seq += 1;
-      }
-    }
-    const { device, token } = store.upsertDevice({
-      id,
-      name,
-      platform: String(body.platform || ""),
-      os_info: String(body.os_info || ""),
-      transport: body.transport === "poll" ? "poll" : "longpoll",
-      poll_interval_min: Number(body.poll_interval_min || 5),
-      max_concurrent: clampMaxConcurrent(body.max_concurrent, 4),
-      summary: String(body.summary || ""),
-      note: String(body.note || ""),
-      enabled: true,
-      issueToken: true,
-    });
-    const join_commands = buildDeviceJoinCommands({
-      hubUrl: getHubUrl(),
-      deviceToken: token,
-      deviceId: device.id,
-    });
-    return sendJson(res, 201, {
-      ok: true,
-      device,
-      token,
-      hub_url: getHubUrl(),
-      join_command: join_commands.unix,
-      join_commands,
-    });
+    return sendError(res, 410, "请在电脑运行 ah join <中台地址> --device <设备ID>，再由机主确认短码", "device_pairing_required");
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)$/.exec(pathname);
@@ -311,19 +256,6 @@ export async function handleDeviceRoutes(ctx) {
       broker.deleteDeviceCapabilities?.(devId, { agentIds: childAgentIds });
       return sendJson(res, 200, { ok: true });
     }
-  }
-
-  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/rotate-token$/.exec(pathname);
-  if (method === "POST" && m) {
-    if (!requireOwner(res, actor)) return true;
-    const rotated = store.rotateDeviceToken(m[1]);
-    if (!rotated) return sendError(res, 404, "设备不存在", "not_found");
-    const join_commands = buildDeviceJoinCommands({
-      hubUrl: getHubUrl(),
-      deviceToken: rotated.token,
-      deviceId: rotated.device.id,
-    });
-    return sendJson(res, 200, { ok: true, ...rotated, join_command: join_commands.unix, join_commands });
   }
 
   if (method === "GET" && pathname === "/api/v1/worker-presets") {
@@ -371,7 +303,7 @@ export async function handleDeviceRoutes(ctx) {
         synced = refreshed?.synced || { device: store.getDevice(devId), agents: store.listAgents({ device_id: devId }) };
       } else {
         const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers: merged.workers, env: cliEnv, configDir });
-        synced = store.syncDeviceWorkers(devId, syncEntries, {});
+        synced = store.syncDeviceWorkers(devId, applyEmbeddedGrants(configDir, syncEntries), {});
       }
       return sendJson(res, 200, {
         ok: true,
@@ -417,7 +349,7 @@ export async function handleDeviceRoutes(ctx) {
         if (workers.length > 0 || fs.existsSync(path.join(configDir, "workers.json"))) {
           saveWorkersJsonIfChanged(configDir, workers);
         }
-        const synced = store.syncDeviceWorkers(devId, syncEntries, {});
+        const synced = store.syncDeviceWorkers(devId, applyEmbeddedGrants(configDir, syncEntries), {});
         agents = synced?.agents || [];
         refreshedCount = workerKey ? 1 : syncEntries.length;
       }
@@ -520,7 +452,7 @@ export async function handleDeviceRoutes(ctx) {
     } else {
       const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey, env: cliEnv, configDir });
       saveWorkersJsonIfChanged(configDir, workers);
-      store.syncDeviceWorkers(devId, syncEntries, {});
+      store.syncDeviceWorkers(devId, applyEmbeddedGrants(configDir, syncEntries), {});
       targetEntry = syncEntries.find((e) => e.key === workerKey) || null;
     }
     const updatedAgent = store.getAgent(`${devId}--${workerKey}`);
@@ -736,11 +668,11 @@ export async function handleDeviceRoutes(ctx) {
       saveWorkersJson(configDir, workers);
       let synced = store.syncDeviceWorkers(
         devId,
-        workers.map((w) =>
+        applyEmbeddedGrants(configDir, workers.map((w) =>
           reusedPreviewEntry && w?.key === key
             ? reusedPreviewEntry
             : buildValidatedWorkerSyncEntry(w, { env: cliEnv, ...t3McpSyncOpt(w, { configDir, env: cliEnv }) })
-        ),
+        ), workers),
         {}
       );
       if (explicitDefaultModel || defaultThinking) {

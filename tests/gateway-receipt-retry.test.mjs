@@ -1,3 +1,4 @@
+import { verifiedClaim } from "./claim-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -193,7 +194,8 @@ test("DeviceDaemon: complete() 遭遇网关 502 或单次 AbortError 时不反�
       });
 
       daemon.client = {
-        async heartbeat() {
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
           return { ok: true, state: "working" };
         },
         async complete() {
@@ -268,7 +270,8 @@ test("DeviceDaemon: 409 冲突时区分已到达目标终态与租约回收，�
       });
 
       daemon.client = {
-        async heartbeat() {
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
           return { ok: true, state: "working" };
         },
         async complete() {

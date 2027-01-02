@@ -56,7 +56,7 @@ Whether you're adding a cloud assistant (**17 built-in presets** including Muse,
 
 <div align="center">
   <img src="docs/images/demo-connect-en.gif" alt="a2a-hub zero-code onboarding: pick a cloud preset for instant MCP prompt, or generate a 1-line join command for any computer" width="100%" />
-  <p><sub>Pick a preset to generate a dedicated MCP URL &amp; setup prompt — or switch to Connect a Computer for a single zero-prerequisite join command that auto-discovers 28+ local CLIs</sub></p>
+  <p><sub>Choose an assistant preset or pair a computer with a short code. Choose tools and folders on the computer itself.</sub></p>
 </div>
 
 ---
@@ -130,7 +130,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install
 $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 ```
 
-The terminal prints your Web Console URL and owner password. Open it in your browser — local tools already installed on your machine (Claude Code, Codex, Cursor, Gemini, etc.) appear automatically.
+Open the one-time sign-in link printed in the terminal. On the Hub computer, open local settings or run `ah ui` to grant access to tools and folders. No pairing is needed for this computer.
 
 #### Option B: Always-on 24/7 Cloud Hub (Docker or Railway)
 
@@ -157,11 +157,12 @@ docker run -d --name a2a-hub -p 8787:8787 \
   ```
 
 </details>
+> **Upgrading?** Stop the Hub and back up the configuration directory. Upgrade and restart the Hub before updating connected computers. Old device credentials will expire. Pair again with the same device ID, confirm the replacement and authorize tools and folders locally. Paused devices stay paused. To roll back, stop the Hub and restore the full backup.
 
 ### Step 2: Plug In Your AI Assistants & Computers
 
-1. **Add a cloud assistant (start with a Chief of Staff like Muse or AutoClaw)**: Click **+ Add Agent / Device** in the top right → choose a platform preset → click **Create & Generate Setup Guide**, then paste the generated MCP URL or prompt into your assistant.
-2. **Attach another computer (home Mac, office Windows PC, Linux workstation)**: Switch to the **Connect a Computer** tab and paste the generated one-line command on the target machine.
+1. **Choose your leader.** Use **Add Agent / Device** to connect a compatible assistant such as Dot, Grok Bots or Muse. Assign the Leader role to the assistant you want to dispatch work.
+2. **Connect another computer.** Run the command from **Connect a Computer** on that computer. Verify the short code in your signed-in console. In another terminal, run the suggested `ah ui --config …` command to scan for tools and authorize folders.
 3. **Control the Hub directly from Claude Code or Cursor (optional)**:
    ```sh
    claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
@@ -217,6 +218,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`, `workers.json`, workspace roots, `app.env` notifiers |
 | [`docs/standard.md`](docs/standard.md) | Normative A2A 8-state machine, append-only message log, REST API |
 | [`docs/workflow-upgrade.md`](docs/workflow-upgrade.md) | Upgrading legacy saved playbooks & step confirmation workflows |
+| [`docs/data-migration.md`](docs/data-migration.md) | Offline export, verification, restore and rollback |
 | [`SECURITY.md`](SECURITY.md) | Threat model, command/data separation, owner-only approval gating |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history (pre-v2 history in [`HISTORY.md`](HISTORY.md)) |
 
@@ -235,6 +237,12 @@ Contributions are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and 
 ```sh
 node scripts/check-docs.mjs && npm test
 ```
+
+## Service resource boundaries
+
+Set `AH_FILE_QUOTA_BYTES` to a positive integer in `app.env` or the startup environment to limit total attachment bytes. Unset preserves existing behavior; the per-file limit still applies. Deletion and expiry cleanup free space. Run one Hub writer per database. Recovery only removes marked, uncommitted writes once the writer is known to have stopped. If both configuration sources set limits or outbound policies, the stricter setting wins for each.
+
+`AH_OUTBOUND_POLICY` accepts `default` (existing behavior), `off` (disable service outbound requests), or `public-https` (public HTTPS on port 443 only, without redirects or URL fragments). Feishu approval WebSocket connections are unavailable in restricted modes. The policy covers Hub notifications, webhooks, MCP Events and scheduled HTTP preflight checks, including manual runs. It does not control network access by device tools or Mac-side iMessage reminders. Grant-controlled paired devices disable iMessage reminders. Restart after changing these settings.
 
 ## License
 

@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -522,7 +523,7 @@ test("P0-7: 暂停设备长轮询不空转（timeout>0 挂起）与 Agent poll e
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "p0_poll_tok" });
-    const devReg = await owner.post("/api/v1/devices", { id: "dev-paused", name: "PausedMac" });
+    const devReg = await pairTestDevice(owner, { id: "dev-paused", name: "PausedMac" });
     await owner.patch("/api/v1/devices/dev-paused", { enabled: false });
     const devClient = new GatewayClient(rt.url, { token: devReg.token });
 

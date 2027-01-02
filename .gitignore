@@ -33,3 +33,8 @@ approval_key.pem
 t3-mcp-auth.json
 runs/
 references/
+device-grants.json*
+device-local.secret
+hub.db.bak-*
+workers.pre-pair-*.json
+sessions/

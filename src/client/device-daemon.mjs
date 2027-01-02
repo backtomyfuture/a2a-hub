@@ -13,6 +13,7 @@ import path from "node:path";
 import {
   applyResolvedBuiltinBinary,
   clampTimeoutSec,
+  controlKeysIn,
   enrichWorkerSyncEntry,
   expandWorkerCwdPath,
   extractLeadingCommandToken,
@@ -152,6 +153,31 @@ import { normalizeThinkingLevel } from "../core/thinking.mjs";
 import { WARM_STDOUT_MAX_LINE_BYTES, WarmWorkerPool } from "../core/worker-transport.mjs";
 import { collectDoctorReport } from "../cli/doctor.mjs";
 import { sanitizeDoctorReport, validateRemoteDeviceSettingsPatch } from "../core/device-settings.mjs";
+import {
+  buildGrantFingerprint,
+  buildGrantSessionContextKey,
+  computeGrantCommandHash,
+  computeGrantTaskParamsHash,
+  DEFAULT_CONFIRMATION_TTL_MS,
+  DEVICE_CANCELLATION_NOTICE,
+  deviceGrantsPath,
+  findForbiddenGrantParamKeys,
+  grantRoundKey,
+  isPairedGrantDevice,
+  listGrantedWorkspacesForWorker,
+  loadDeviceGrants,
+  markDeviceRevokedByHub,
+  normalizeGrantHubUrl,
+  onDeviceGrantsChanged,
+  parseStrictWindowsCommand,
+  removeDevicePendingConfirmation,
+  resolveEffectiveGrantedWorker,
+  resolveGrantedWorkspaceDir,
+  upsertDevicePendingConfirmation,
+  validateGrantCommandForMode,
+  validateGrantWorkerCommand,
+  verifyDeviceLocalConfirmation,
+} from "../core/device-grants.mjs";
 import { isEnLocale } from "../core/i18n.mjs";
 import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
 import {
@@ -186,6 +212,7 @@ import { GatewayClient, isTransientGatewayError } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
   collectAnswersSinceLastQuestion,
+  computeAuthoritativeLeaseRemainingMs,
   isClaimConflictError,
   prepareTaskRunDir,
   saveTaskRunLogs,
@@ -277,13 +304,6 @@ const NODE_RUNTIME_NO_VALUE_OPTS = new Set([
   "--no-warnings",
   "--no-deprecation",
 ]);
-const WIN_UNQUOTED_META_RE = /[|&;><$`*?(){}\[\]\n\r#~!%^]/;
-const WIN_DQUOTE_META_RE = /[$`!\n\r%^]/;
-const WIN_SQUOTE_META_RE = /[|&;><%^\n\r]/;
-const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:$/;
-const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
-const WIN_POSIX_ABS_PATH_RE = /^\/(?!\/)[A-Za-z0-9._/+-]+$/;
-const WIN_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
 const REPAIR_PLACEHOLDER_TOKEN_RE = /(^|[\s='"])\{(bin|session|prompt_file|prompt|model|cwd)\}(?=$|[\s'"])/g;
 const FORBIDDEN_CODEX_CONFIG_RE = /(?:sandbox_mode|sandbox|approval_policy|ask_for_approval)/i;
 
@@ -304,102 +324,10 @@ function makeUniqueRepairSentinel(raw, label) {
   return token;
 }
 
-// Windows 单遍严格词法分词器：与 splitCommandLine/CommandLineToArgvW 保持零失步。
-// 单引号按字面保留（拒绝 cmd.exe 元字符及 \'、\"、\\ 转义失步）；双引号拒绝 $/`/!/%/^/换行、\" 与 \\；
-// 引号外拒绝非 ASCII 空白、壳元字符、裸 VAR=VAL、壳内建与非盘符路径的反斜杠（含 UNC \\）。
-function parseStrictWindowsCommand(command) {
-  const raw = String(command || "").trim();
-  if (!raw) return null;
-
-  const parts = [];
-  let current = "";
-  let hasToken = false;
-  let inQuotes = false;
-  let quoteChar = "";
-  let tokenInWinPath = false;
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (!inQuotes) {
-      if (ch === " " || ch === "\t") {
-        if (hasToken || current.length > 0) {
-          parts.push(current);
-          current = "";
-          hasToken = false;
-        }
-        tokenInWinPath = false;
-        continue;
-      }
-      if (/\s/.test(ch)) return null;
-      if (ch === "'" || ch === '"') {
-        inQuotes = true;
-        quoteChar = ch;
-        hasToken = true;
-        continue;
-      }
-      if (ch === "\\") {
-        const next = i + 1 < raw.length ? raw[i + 1] : "";
-        if (!next || /\s/.test(next) || next === "'" || next === '"') return null;
-        if (tokenInWinPath) {
-          if (next === "\\") return null;
-          current += ch;
-          hasToken = true;
-          continue;
-        }
-        const seg = current.slice(current.lastIndexOf("=") + 1);
-        if (WIN_DRIVE_PREFIX_RE.test(seg)) {
-          if (next === "\\") return null;
-          tokenInWinPath = true;
-          current += ch;
-          hasToken = true;
-          continue;
-        }
-        return null;
-      }
-      if (WIN_UNQUOTED_META_RE.test(ch)) return null;
-      if (ch === "=") tokenInWinPath = false;
-      current += ch;
-      hasToken = true;
-    } else if (quoteChar === "'") {
-      if (ch === "'") {
-        inQuotes = false;
-        quoteChar = "";
-        continue;
-      }
-      if (WIN_SQUOTE_META_RE.test(ch)) return null;
-      if (ch === "\\") {
-        const next = i + 1 < raw.length ? raw[i + 1] : "";
-        if (next === "'" || next === '"' || next === "\\") return null;
-      }
-      current += ch;
-    } else {
-      if (ch === '"') {
-        inQuotes = false;
-        quoteChar = "";
-        continue;
-      }
-      if (WIN_DQUOTE_META_RE.test(ch)) return null;
-      if (ch === "\\") {
-        const next = i + 1 < raw.length ? raw[i + 1] : "";
-        if (next === '"' || next === "\\") return null;
-      }
-      current += ch;
-    }
-  }
-  if (inQuotes) return null;
-  if (hasToken || current.length > 0) parts.push(current);
-  if (!parts.length) return null;
-
-  const bin = parts[0];
-  if (!bin || bin.startsWith("~") || ENV_ASSIGN_RE.test(bin)) return null;
-  if (REPAIR_SHELL_BUILTINS.has(bin.toLowerCase())) return null;
-  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_POSIX_ABS_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
-  return { file: bin, args: parts.slice(1) };
-}
-
 // 受保护轮次下的 repair_command 严格参数校验：
 // POSIX 复用 runDetachedCommand 唯一权威的 parseDirectPosixCommand 零壳分词器，彻底消除校验与执行词法分叉；
-// Windows 使用等价严格单遍分词器；渲染态禁止占位符替换，保证与实际直跑 argv 100% 一致。
+// Windows 复用 device-grants.mjs 的 parseStrictWindowsCommand 并额外拦截壳内建；
+// 渲染态禁止占位符替换，保证与实际直跑 argv 100% 一致。
 export function isSafeReplayGuardedRepairCommand(
   command,
   { specKey = "", platform = process.platform, isRendered = false } = {}
@@ -422,6 +350,7 @@ export function isSafeReplayGuardedRepairCommand(
     ? parseStrictWindowsCommand(parseInput)
     : parseDirectPosixCommand(parseInput);
   if (!parsed) return false;
+  if (platform === "win32" && REPAIR_SHELL_BUILTINS.has(String(parsed.file || "").toLowerCase())) return false;
 
   const exeTok = String(parsed.file || "");
   const args = parsed.args;
@@ -1230,6 +1159,7 @@ export class DeviceDaemon {
     validateWorker = undefined,
     pollTimeoutSec = 35,
     heartbeatIntervalMs = undefined,
+    prelaunchVerifyTimeoutMs = 5000,
     maintenanceIntervalMs = 3600 * 1000,
     modelProbeIntervalMs = DEFAULT_MODEL_PROBE_INTERVAL_MS,
     configWatchIntervalMs = DEFAULT_CONFIG_WATCH_INTERVAL_MS,
@@ -1249,6 +1179,7 @@ export class DeviceDaemon {
     fsImpl = fs,
     execFileSyncFn = undefined,
     manageLocalRetention = true,
+    embedded = false,
     allowRemoteWorkspaceEdit = undefined,
     imessageWakeEnabled = undefined,
     imessageSenderFn = sendMacImessage,
@@ -1271,6 +1202,18 @@ export class DeviceDaemon {
     this.fsImpl = fsImpl;
     this.execFileSyncFn = execFileSyncFn;
     const cfg = loadConfigJson(configDir);
+    this.embedded = embedded;
+    this.isGrantControlled = isPairedGrantDevice(configDir, { cfg, fsImpl: this.fsImpl });
+    this._grantRevoked = false;
+    this._grantRevokedReason = "";
+    this._grantDisabled = false;
+    this._grantSig = "";
+    this._lastGrantFingerprintByWorker = new Map();
+    this._pendingConfirmHeartbeats = new Map();
+    this._activeGrantWatchTimer = null;
+    this._pausePollAbort = new AbortController();
+    this._grantWakeResolvers = new Set();
+    this._unsubscribeGrants = null;
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
     // 外部注入自定义 client 且未显式给出 hubUrl/baseUrl 时留空，避免“已连接”日志误拼本机默认地址
     this.hubUrl = String(hubUrl || cfg.hubUrl || client?.baseUrl || (client ? "" : "http://127.0.0.1:8787")).replace(/\/+$/, "");
@@ -1288,6 +1231,11 @@ export class DeviceDaemon {
     this.heartbeatIntervalMs = heartbeatIntervalMs !== undefined
       ? Math.max(Number(heartbeatIntervalMs) || 0, 20)
       : taskHeartbeatIntervalMs();
+    const rawPrelaunchTimeoutMs = Number(prelaunchVerifyTimeoutMs);
+    this.prelaunchVerifyTimeoutMs =
+      Number.isFinite(rawPrelaunchTimeoutMs) && rawPrelaunchTimeoutMs > 0
+        ? Math.max(50, Math.min(rawPrelaunchTimeoutMs, 15_000))
+        : 5000;
     this.maintenanceIntervalMs = Math.max(Number(maintenanceIntervalMs) || 3600 * 1000, 1000);
     const rawProbeMs = Number(modelProbeIntervalMs);
     this.modelProbeIntervalMs = Number.isFinite(rawProbeMs) && rawProbeMs > 0 ? rawProbeMs : 0;
@@ -1332,7 +1280,8 @@ export class DeviceDaemon {
     this.logger = logger;
     // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
     // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
-    this._allowRemoteWorkspaceEditDefault = allowRemoteWorkspaceEdit === true;
+    // 受控模式关闭远程设置和工作区编辑，内嵌中台可沿用机主在本机配置的 iMessage。
+    this._allowRemoteWorkspaceEditDefault = this.isGrantControlled ? false : allowRemoteWorkspaceEdit === true;
     this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
     this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
@@ -1428,6 +1377,11 @@ export class DeviceDaemon {
     this._reportUrl = "";
     this._reportServerPromise = null;
     this._reportTokens = new Map(); // reportToken -> { taskId, agentId, claimToken, expiresAt }
+    if (this.isGrantControlled && this.configDir) {
+      this._unsubscribeGrants = onDeviceGrantsChanged(this.configDir, (ev) => {
+        this._onLocalGrantsEvent(ev);
+      });
+    }
     this._t3McpForcedInvalid = false;
   }
 
@@ -1566,7 +1520,7 @@ export class DeviceDaemon {
     return Boolean(explicitSteer && explicitSteer !== "native");
   }
 
-  _evaluateCodexAppServerSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
+  _evaluateCodexAppServerSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "", allowNativeOverride = false } = {}) {
     const deny = (reason, policy = null, binPath = "", version = "") => ({
       ready: false,
       reason,
@@ -1580,7 +1534,7 @@ export class DeviceDaemon {
       return deny("custom_runner");
     }
     if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
-    if (!this.nativeCodexEnabled) return deny("native_codex_disabled");
+    if (!this.nativeCodexEnabled && !allowNativeOverride) return deny("native_codex_disabled");
     if (this._isExplicitSteerOverride(worker)) return deny("explicit_steer_override");
     const spec = cliSpec || resolveWorkerCliSpec(worker);
     if (!spec || spec.key !== "codex") return deny("not_codex");
@@ -1613,7 +1567,7 @@ export class DeviceDaemon {
     };
   }
 
-  _evaluateClaudeStreamSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "" } = {}) {
+  _evaluateClaudeStreamSupport(worker, { cliSpec = null, cliEnv = null, activeTpl = "", allowNativeOverride = false } = {}) {
     const deny = (reason, eligibility = null, binPath = "", version = "") => ({
       ready: false,
       reason,
@@ -1626,7 +1580,7 @@ export class DeviceDaemon {
       return deny("custom_runner");
     }
     if (!this._canUseProtectedNativeExecution()) return deny("hub_no_replay_guard");
-    if (!this.nativeClaudeEnabled) return deny("native_claude_disabled");
+    if (!this.nativeClaudeEnabled && !allowNativeOverride) return deny("native_claude_disabled");
     if (this._isExplicitSteerOverride(worker)) return deny("explicit_steer_override");
     const spec = cliSpec || resolveWorkerCliSpec(worker);
     if (!spec || spec.key !== "claude") return deny("not_claude");
@@ -1685,7 +1639,563 @@ export class DeviceDaemon {
     }
   }
 
+  _sessionContextKey(contextId, grant = null) {
+    if (!this.isGrantControlled) return contextId;
+    return buildGrantSessionContextKey(this.hubUrl, this.deviceId, contextId, grant);
+  }
+
+  _isHubRevocationError(err) {
+    if (!err) return false;
+    const status = Number(err?.status);
+    if (status === 401 || status === 403) return true;
+    const code = String(err?.code || "").trim().toLowerCase();
+    return (
+      code === "device_revoked" ||
+      code === "token_revoked" ||
+      code === "unauthorized" ||
+      code === "forbidden" ||
+      code === "device_not_found"
+    );
+  }
+
+  _wakeGrantWaiters() {
+    if (!this._grantWakeResolvers || this._grantWakeResolvers.size === 0) return;
+    for (const resolve of [...this._grantWakeResolvers]) {
+      try {
+        resolve();
+      } catch {}
+    }
+    this._grantWakeResolvers.clear();
+  }
+
+  _clearPendingConfirmHeartbeats(filterFn = null) {
+    if (!this._pendingConfirmHeartbeats || this._pendingConfirmHeartbeats.size === 0) return;
+    for (const [roundKey, item] of [...this._pendingConfirmHeartbeats.entries()]) {
+      if (filterFn && !filterFn(item, roundKey)) continue;
+      this._pendingConfirmHeartbeats.delete(roundKey);
+      try {
+        item?.hb?.stop?.();
+      } catch {}
+    }
+  }
+
+  _trackPendingConfirmHeartbeat(roundKey, { taskId, workerKey, workspace = "", claimToken, expiresAt } = {}) {
+    if (!this._running || !roundKey || !taskId || !claimToken || typeof this.client?.heartbeat !== "function") return;
+    if (this._pendingConfirmHeartbeats.has(roundKey)) return;
+    const hb = startTaskHeartbeat({
+      client: {
+        heartbeat: (id, payload = {}) => {
+          if (expiresAt && Date.now() >= expiresAt) {
+            hb.abort("local_confirmation_expired");
+            removeDevicePendingConfirmation(this.configDir, taskId, claimToken, { fsImpl: this.fsImpl });
+            this._pendingConfirmHeartbeats.delete(roundKey);
+            return Promise.resolve({ ok: false });
+          }
+          return this.client.heartbeat(id, {
+            ...payload,
+            progress: { stage: "waiting_local_confirmation", detail: "等待本机确认" },
+          });
+        },
+      },
+      taskId,
+      leaseSec: taskLivenessLeaseSec(),
+      claimToken,
+      intervalMs: this.heartbeatIntervalMs,
+      baseSignal: this._taskAbort.signal,
+    });
+    hb.signal.addEventListener(
+      "abort",
+      () => {
+        this._pendingConfirmHeartbeats.delete(roundKey);
+        removeDevicePendingConfirmation(this.configDir, taskId, claimToken, { fsImpl: this.fsImpl });
+      },
+      { once: true }
+    );
+    this._pendingConfirmHeartbeats.set(roundKey, { taskId, workerKey, workspace, claimToken, hb, expiresAt });
+  }
+
+  _ensureActiveGrantWatcher() {
+    if (!this.isGrantControlled || this._activeGrantWatchTimer || this._activeTasks.size === 0) return;
+    let lastSig = this._statSig(deviceGrantsPath(this.configDir));
+    this._activeGrantWatchTimer = setInterval(() => {
+      if (this._activeTasks.size === 0) {
+        this._maybeStopActiveGrantWatcher();
+        return;
+      }
+      const nextSig = this._statSig(deviceGrantsPath(this.configDir));
+      if (nextSig !== lastSig) {
+        lastSig = nextSig;
+        this._grantSig = nextSig;
+        this._syncGrantFingerprintsAndAbort({ reason: "worker_grant_revoked" });
+      }
+    }, 150);
+    if (typeof this._activeGrantWatchTimer.unref === "function") this._activeGrantWatchTimer.unref();
+  }
+
+  _maybeStopActiveGrantWatcher() {
+    if (this._activeGrantWatchTimer && this._activeTasks.size === 0) {
+      clearInterval(this._activeGrantWatchTimer);
+      this._activeGrantWatchTimer = null;
+    }
+  }
+
+  _abortActiveTasksForWorker(workerKey, { workspace = "", reason = "worker_grant_revoked" } = {}) {
+    const cleanKey = String(workerKey || "").trim();
+    const cleanWs = String(workspace || "").trim();
+    if (!cleanKey) return;
+    try {
+      this.warmPool?.evictByWorker?.(cleanKey, reason);
+    } catch {}
+    this._clearPendingConfirmHeartbeats(
+      (item) => item?.workerKey === cleanKey && (!cleanWs || item.workspace === cleanWs)
+    );
+    for (const hook of [...this._taskControlHooks.values()]) {
+      if (hook?.workerKey !== cleanKey) continue;
+      if (cleanWs && hook.workspace && hook.workspace !== cleanWs) continue;
+      try {
+        hook.abortRemote?.(reason);
+      } catch {}
+    }
+  }
+
+  _syncGrantFingerprintsAndAbort({ state = null, reason = "grant_changed" } = {}) {
+    if (!this.isGrantControlled) return;
+    const curState = state || loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+    if (!curState || curState.corrupted || curState.revoked || curState.disabled) {
+      this._inspectGrantControlState();
+      return;
+    }
+    const grants = curState.grants || {};
+    const checkedKeys = new Set([
+      ...this._lastGrantFingerprintByWorker.keys(),
+      ...Object.keys(grants),
+    ]);
+    for (const hook of this._taskControlHooks.values()) {
+      if (hook?.workerKey) checkedKeys.add(hook.workerKey);
+    }
+    for (const wk of checkedKeys) {
+      const prevFp = this._lastGrantFingerprintByWorker.get(wk) || "";
+      const curGrant = grants[wk] && grants[wk].enabled !== false ? grants[wk] : null;
+      const nextFp = curGrant ? buildGrantFingerprint(curGrant) : "";
+      if (!curGrant) {
+        this._lastGrantFingerprintByWorker.delete(wk);
+        if (prevFp || [...this._taskControlHooks.values()].some((h) => h?.workerKey === wk)) {
+          this._abortActiveTasksForWorker(wk, { reason: "worker_grant_revoked" });
+        }
+        continue;
+      }
+      this._lastGrantFingerprintByWorker.set(wk, nextFp);
+      if (prevFp && prevFp !== nextFp) {
+        try {
+          this.warmPool?.evictByWorker?.(wk, reason);
+        } catch {}
+        // 核对在途任务对应的工作区或模式/权限是否变化，变化即精准中止该工具受影响任务（不波及其他工具）
+        for (const hook of [...this._taskControlHooks.values()]) {
+          if (hook?.workerKey !== wk) continue;
+          const wsStillAllowed = !hook.workspace || Boolean(curGrant.workspaces?.[hook.workspace]);
+          const fpChanged = Boolean(hook.grantFingerprint && hook.grantFingerprint !== nextFp);
+          if (!wsStillAllowed || fpChanged) {
+            try {
+              hook.abortRemote?.(!wsStillAllowed ? "worker_grant_revoked" : reason);
+            } catch {}
+          }
+        }
+      }
+    }
+  }
+
+  _recheckLiveGrantState(grantGate, task) {
+    if (!this.isGrantControlled || !grantGate) return { ok: true };
+    const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+    if (!state || state.corrupted) {
+      return { ok: false, code: state?.disabled_reason || "device_grants_corrupted", message: "本机授权配置已损坏或不可信" };
+    }
+    if (state.revoked) {
+      this._grantRevoked = true;
+      return { ok: false, code: "device_revoked", message: "该设备已被永久撤权，拒绝执行任务" };
+    }
+    if (state.disabled) {
+      this._grantDisabled = true;
+      return { ok: false, code: "device_disabled", message: "该设备已在本机离线暂停，拒绝执行任务" };
+    }
+    const wk = String(grantGate.grant?.worker_key || grantGate.effectiveWorker?.key || "");
+    const liveGrant = state.grants?.[wk];
+    if (!liveGrant || liveGrant.enabled === false) {
+      return { ok: false, code: "worker_not_authorized", message: `Worker「${wk}」授权已被撤销` };
+    }
+    if (grantGate.grantFingerprint && buildGrantFingerprint(liveGrant) !== grantGate.grantFingerprint) {
+      return { ok: false, code: "grant_changed", message: `Worker「${wk}」本机授权策略已变更，需按新策略重新执行` };
+    }
+    const wsRes = resolveGrantedWorkspaceDir(state, wk, task?.workspace || grantGate.workspaceName, {
+      configDir: this.configDir,
+      homeDir: this.homeDir,
+      platform: this.platform,
+      fsImpl: this.fsImpl,
+    });
+    if (!wsRes.ok) {
+      return { ok: false, code: wsRes.code, message: wsRes.message };
+    }
+    if (grantGate.workspaceRealPath && wsRes.realPath !== grantGate.workspaceRealPath) {
+      return { ok: false, code: "workspace_realpath_changed", message: "隔离目录真实路径已变更，执行前已拒绝" };
+    }
+    return { ok: true };
+  }
+
+  async _verifyTaskActiveBeforeLaunch(task, { claimToken = undefined, hb = null, grantGate = null, timeoutMs = undefined } = {}) {
+    if (hb?.isAborted?.() || hb?.signal?.aborted || this._taskAbort?.signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+    if (this.isGrantControlled && grantGate) {
+      const liveCheck = this._recheckLiveGrantState(grantGate, task);
+      if (!liveCheck.ok) {
+        hb?.abort?.(liveCheck.code);
+        return { ok: false, reason: liveCheck.code, message: liveCheck.message, localGrantDenied: true };
+      }
+    }
+    const baseSignal = hb?.signal || this._taskAbort?.signal || null;
+    const rawTimeout = Number(timeoutMs ?? this.prelaunchVerifyTimeoutMs);
+    const safeTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.max(50, Math.min(rawTimeout, 15_000)) : 5000;
+    const timeoutSignal = AbortSignal.timeout(safeTimeoutMs);
+    const checkSignal = baseSignal ? AbortSignal.any([baseSignal, timeoutSignal]) : timeoutSignal;
+
+    if (claimToken && typeof this.client?.heartbeat === "function") {
+      try {
+        // 只读核验任务状态、认领轮次与租约存活：不传 progress（避免丢失历史心跳进度或污染模式遥测）、
+        // 不延长 lease_until、不抢先消费 pending_steers；断线/超时在有限时间内 fail-closed 阻断启动。
+        const verifyStartMono = performance.now();
+        const res = await this.client.heartbeat(task.id, {
+          claimToken,
+          leaseSec: taskLivenessLeaseSec(),
+          verifyOnly: true,
+          noRetry: true,
+          timeoutMs: safeTimeoutMs,
+          signal: checkSignal,
+        });
+        if (!res || res.ok !== true || res.verify_only !== true) {
+          this.logger?.warn?.("中台未确认只读核验，已阻止执行，请升级中台");
+          hb?.abort?.("中台不支持启动前认领核验，请升级中台");
+          return { ok: false, reason: "upgrade_required", message: "中台不支持启动前认领核验，请升级中台" };
+        }
+        if (String(res.task?.id || "") !== String(task.id)) {
+          hb?.abort?.("启动前核验返回的任务 ID 不匹配");
+          return { ok: false, reason: "verify_task_mismatch" };
+        }
+        if (res.task?.state !== "working") {
+          hb?.abort?.("任务不处于执行状态");
+          return { ok: false, reason: "verify_task_not_working" };
+        }
+        // 统一以 Hub 同刻 server_now 与 task.lease_until 配合单调时钟扣除请求耗时，避免跨机时钟偏差误拒合法任务。
+        const remainingMs = computeAuthoritativeLeaseRemainingMs(res, verifyStartMono);
+        if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+          if (res.server_now == null) {
+            this.logger?.warn?.("中台未返回服务器时间，已阻止执行。请先升级并重启中台。");
+          }
+          hb?.abort?.("任务租约无效或已过期");
+          return { ok: false, reason: "verify_lease_invalid" };
+        }
+        if (hb?.isAborted?.() || hb?.signal?.aborted || this._taskAbort?.signal?.aborted) {
+          return { ok: false, reason: "aborted" };
+        }
+        return { ok: true };
+      } catch (err) {
+        if (this.isGrantControlled && this._isHubRevocationError(err)) {
+          this._handleGrantRevokedByHub(err);
+          hb?.abort?.("device_revoked");
+          return { ok: false, reason: "device_revoked" };
+        }
+        if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
+          hb?.abort?.(`启动前复核发现任务已取消或认领轮次已失效 (${err?.status || err?.code})`);
+          return { ok: false, reason: err?.code || "stale_claim" };
+        }
+        const transient =
+          isTransientGatewayError(err, baseSignal) || err?.name === "AbortError" || err?.name === "TimeoutError";
+        this.logger.warn?.(
+          `[device-daemon] 任务 ${task.id} 启动前核验失败（无法确认服务端状态），已阻止启动业务进程: ${err?.message || err}`
+        );
+        hb?.abort?.(`启动前核验失败: ${err?.code || err?.name || "network_error"}`);
+        return {
+          ok: false,
+          reason: transient ? "verify_network_error" : (err?.code || "verify_failed"),
+          transient,
+          message: String(err?.message || err),
+        };
+      }
+    }
+    hb?.abort?.("缺少认领令牌或核验接口，请升级中台");
+    return { ok: false, reason: "upgrade_required", message: "缺少认领令牌或核验接口，请升级中台" };
+  }
+
+  async _processDecidedLocalConfirmations() {
+    if (!this.isGrantControlled || typeof this.client?.getTask !== "function") return 0;
+    const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+    if (!state || state.corrupted || state.disabled || state.revoked) return 0;
+    const normHub = normalizeGrantHubUrl(this.hubUrl);
+    if (state.hub_url && normHub && state.hub_url !== normHub) return 0;
+    if (state.device_id && state.device_id !== this.deviceId) return 0;
+
+    const now = Date.now();
+    const candidates = Object.values(state.local_confirmations || {}).filter(
+      (rec) =>
+        rec &&
+        rec.used_at == null &&
+        Number(rec.expires_at || 0) > now &&
+        rec.task_id &&
+        rec.execution_round &&
+        (!rec.hub_url || !normHub || rec.hub_url === normHub) &&
+        (!rec.device_id || rec.device_id === this.deviceId) &&
+        !state.consumed_rounds?.[rec.confirmation_key]
+    );
+    if (candidates.length === 0) return 0;
+
+    let started = 0;
+    for (const rec of candidates) {
+      if (this._activeTasks.size >= this.maxConcurrent) break;
+      if (this._activeTasks.has(rec.task_id)) continue;
+      this._clearPendingConfirmHeartbeats((_item, rk) => rk === rec.confirmation_key);
+      let fetched = null;
+      try {
+        const res = await this.client.getTask(rec.task_id);
+        fetched = res?.task || null;
+      } catch (err) {
+        if (this._isHubRevocationError(err)) {
+          this._handleGrantRevokedByHub(err);
+          break;
+        }
+        continue;
+      }
+      if (!fetched || fetched.state !== "working") {
+        removeDevicePendingConfirmation(this.configDir, rec.task_id, rec.execution_round, { fsImpl: this.fsImpl });
+        continue;
+      }
+      started += 1;
+      this._enqueueExecution({
+        ...fetched,
+        claim_token: rec.execution_round,
+      });
+    }
+    return started;
+  }
+
+  _abortActiveTasksForGrant(reason) {
+    this._clearPendingConfirmHeartbeats();
+    for (const hook of [...this._taskControlHooks.values()]) {
+      try {
+        hook?.abortRemote?.(reason);
+      } catch {}
+    }
+    try {
+      this._taskAbort.abort();
+    } catch {}
+    try {
+      void this.warmPool?.stopAll?.();
+    } catch {}
+  }
+
+  _onLocalGrantsEvent(ev) {
+    if (!this.isGrantControlled) return;
+    const type = String(ev?.type || "");
+    if (type === "revoked") {
+      this._grantRevoked = true;
+      this._grantRevokedReason = String(ev?.state?.revoked_reason || "revoked_locally");
+      this._grantDisabled = true;
+      this._running = false;
+      this._lastGrantFingerprintByWorker.clear();
+      this._abortActiveTasksForGrant("device_revoked");
+      try {
+        this._pollAbort.abort();
+      } catch {}
+      this._wakeGrantWaiters();
+      return;
+    }
+    if (type === "disabled") {
+      this._grantDisabled = true;
+      this._abortActiveTasksForGrant("device_disabled");
+      try {
+        this._pausePollAbort.abort();
+      } catch {}
+      this._wakeGrantWaiters();
+      return;
+    }
+    if (type === "enabled") {
+      this._grantDisabled = false;
+      const resetAbortsIfIdle = () => {
+        if (!this._grantDisabled && !this._grantRevoked && this._activeTasks.size === 0) {
+          if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
+          if (this._pausePollAbort.signal.aborted) this._pausePollAbort = new AbortController();
+        }
+      };
+      if (this._activeTasks.size === 0) {
+        resetAbortsIfIdle();
+      } else {
+        void Promise.allSettled([...this._activeTasks.values()]).then(resetAbortsIfIdle);
+      }
+      this._markConfigSyncDirty({ force: true });
+      this._wakeGrantWaiters();
+      return;
+    }
+    if (type === "grant_removed") {
+      if (ev?.workerKey) {
+        this._abortActiveTasksForWorker(ev.workerKey, {
+          workspace: ev.workspaceName || "",
+          reason: "worker_grant_revoked",
+        });
+      }
+      this._syncGrantFingerprintsAndAbort({ state: ev?.state || null, reason: "worker_grant_revoked" });
+      this._markConfigSyncDirty({ force: true });
+      this._wakeGrantWaiters();
+      return;
+    }
+    if (type === "grant_policy_changed") {
+      if (ev?.workerKey) {
+        this._abortActiveTasksForWorker(ev.workerKey, { reason: "grant_changed" });
+      }
+      this._syncGrantFingerprintsAndAbort({ state: ev?.state || null, reason: "grant_changed" });
+      this._markConfigSyncDirty({ force: true });
+      this._wakeGrantWaiters();
+      return;
+    }
+    if (type === "confirmation_decided") {
+      if (ev?.confirmationKey) {
+        this._clearPendingConfirmHeartbeats((_item, rk) => rk === ev.confirmationKey);
+      }
+      this._wakeGrantWaiters();
+      if (this._running) {
+        void this._processDecidedLocalConfirmations().catch(() => {});
+      }
+      return;
+    }
+    if (type === "granted" || type === "init") {
+      this._syncGrantFingerprintsAndAbort({ state: ev?.state || null, reason: "grant_changed" });
+      this._markConfigSyncDirty({ force: true });
+      this._wakeGrantWaiters();
+    }
+  }
+
+  _handleGrantRevokedByHub(err) {
+    if (!this.isGrantControlled) return;
+    const reason = String(err?.code || (err?.status ? `http_${err.status}` : "revoked_by_hub"));
+    this._grantRevoked = true;
+    this._grantRevokedReason = reason;
+    this._grantDisabled = true;
+    this._running = false;
+    this._abortActiveTasksForGrant("device_revoked");
+    try {
+      this._pollAbort.abort();
+    } catch {}
+    markDeviceRevokedByHub(this.configDir, {
+      reason,
+      wipeCredentials: true,
+      clearSessions: true,
+      fsImpl: this.fsImpl,
+    });
+    this.logger.warn?.(
+      `[device-daemon] 受控设备 ${this.deviceId} 已被服务端撤权（${reason}），已中止在途执行、停止轮询并清除本机凭据与会话。${DEVICE_CANCELLATION_NOTICE.zh}`
+    );
+    this._wakeGrantWaiters();
+  }
+
+  _inspectGrantControlState() {
+    if (!this.isGrantControlled) {
+      return { status: "active", state: null, reason: "" };
+    }
+    const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+    if (!state || state.corrupted) {
+      const reason = state?.disabled_reason || "device_grants_corrupted";
+      this._grantDisabled = true;
+      this._running = false;
+      this._abortActiveTasksForGrant("device_grants_corrupted");
+      try {
+        this._pollAbort.abort();
+      } catch {}
+      return { status: "corrupted", state, reason };
+    }
+    if (state.revoked) {
+      const reason = state.revoked_reason || "revoked";
+      this._grantRevoked = true;
+      this._grantRevokedReason = reason;
+      this._grantDisabled = true;
+      this._running = false;
+      this._abortActiveTasksForGrant("device_revoked");
+      try {
+        this._pollAbort.abort();
+      } catch {}
+      return { status: "revoked", state, reason };
+    }
+    if (state.disabled) {
+      const reason = state.disabled_reason || "disabled";
+      if (!this._grantDisabled) {
+        this._grantDisabled = true;
+        this._abortActiveTasksForGrant("device_disabled");
+        try {
+          this._pausePollAbort.abort();
+        } catch {}
+      }
+      return { status: "disabled", state, reason };
+    }
+    this._grantDisabled = false;
+    return { status: "active", state, reason: "" };
+  }
+
+  async _waitWhileGrantDisabled() {
+    while (this._running && !this._pollAbort.signal.aborted) {
+      const check = this._inspectGrantControlState();
+      if (check.status === "revoked" || check.status === "corrupted") {
+        return check.status;
+      }
+      if (check.status === "active") {
+        // 等已有在途任务收尾后再重置 taskAbort / pausePollAbort，避免污染旧任务收尾判断。
+        if (this._activeTasks.size > 0) {
+          await Promise.allSettled([...this._activeTasks.values()]);
+        }
+        if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
+        if (this._pausePollAbort.signal.aborted) this._pausePollAbort = new AbortController();
+        return "active";
+      }
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this._grantWakeResolvers.delete(done);
+          this._pollAbort.signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, 200);
+        if (typeof timer.unref === "function") timer.unref();
+        this._grantWakeResolvers.add(done);
+        this._pollAbort.signal.addEventListener("abort", done, { once: true });
+      });
+    }
+    return "stopped";
+  }
+
+  _getAuthorizedAgentIds() {
+    const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+    if (!state || state.corrupted || state.disabled || state.revoked) return [];
+    const normHub = normalizeGrantHubUrl(this.hubUrl);
+    if (state.hub_url && normHub && state.hub_url !== normHub) return [];
+    if (state.device_id && state.device_id !== this.deviceId) return [];
+    const out = [];
+    for (const w of this.workers) {
+      if (!w || !w.key) continue;
+      const grant = state.grants?.[w.key];
+      if (!grant || grant.enabled === false) continue;
+      const resolved = resolveEffectiveGrantedWorker(w, grant, { platform: this.platform });
+      if (!resolved.ok) continue;
+      const dirs = listGrantedWorkspacesForWorker(state, w.key, {
+        configDir: this.configDir,
+        homeDir: this.homeDir,
+        platform: this.platform,
+        fsImpl: this.fsImpl,
+      });
+      if (dirs.length > 0) out.push(`${this.deviceId}--${w.key}`);
+    }
+    return out;
+  }
+
   _isTranscriptEnabledForWorker(workerKey, fallbackWorker = null) {
+    if (this.isGrantControlled) return false;
     try {
       if (this._workersMtime > 0 || fs.existsSync(path.join(this.configDir, "workers.json"))) {
         this._loadWorkersIfChanged();
@@ -1718,6 +2228,7 @@ export class DeviceDaemon {
     isCompleted = true,
     resumeAfterQuestion = false,
   } = {}) {
+    if (this.isGrantControlled) return;
     if (!task?.id || !worker || !supportsTranscriptExcerpts(worker)) return;
     if (abortedByToggle) return;
     if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
@@ -2163,14 +2674,29 @@ export class DeviceDaemon {
     } catch {
       mtime = 0;
     }
+    let grantFileChanged = false;
+    if (this.isGrantControlled) {
+      const nextGrantSig = this._statSig(deviceGrantsPath(this.configDir));
+      if (nextGrantSig !== this._grantSig) {
+        this._grantSig = nextGrantSig;
+        grantFileChanged = true;
+        this._syncGrantFingerprintsAndAbort({ reason: "grant_changed" });
+      }
+    }
+    const workersFileChanged = mtime !== this._workersMtime;
     // workers 为空时也要比较 mtime，否则每轮都判定“已变更”并重复同步，形成热循环
-    if (mtime === this._workersMtime) return false;
+    if (!workersFileChanged && !grantFileChanged) return false;
+    if (!workersFileChanged) return true;
     this._workersMtime = mtime;
+    // 磁盘尚无 workers.json 且内存已由调用方注入 workers 时保留内存列表，避免误清空
+    if (mtime === 0 && this.workers.length > 0) {
+      return grantFileChanged;
+    }
     const prevEnabled = this._lastTranscriptEnabledByKey;
     const nextWorkers = loadWorkersJson(this.configDir);
     const nextEnabled = new Map();
     for (const w of nextWorkers) {
-      if (w?.key) nextEnabled.set(w.key, resolveTranscriptExcerptsEnabled(w));
+      if (w?.key) nextEnabled.set(w.key, this.isGrantControlled ? false : resolveTranscriptExcerptsEnabled(w));
     }
     this.workers = nextWorkers;
     this._lastTranscriptEnabledByKey = nextEnabled;
@@ -2365,6 +2891,83 @@ export class DeviceDaemon {
   }
 
   _buildSyncPayload() {
+    // 同机中台在接收端按磁盘授权裁剪，保留本机模型目录。
+    if (this.isGrantControlled && !this.embedded) {
+      // 配对受控模式：仅上报本机显式授权、通过安全命令校验且至少绑定一个实时有效隔离目录的 Worker；
+      // 未授权工具、脚本或目录已失效的工具绝不上报中台。
+      const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+      if (!state || state.corrupted || state.disabled || state.revoked) {
+        return [];
+      }
+      const normHub = normalizeGrantHubUrl(this.hubUrl);
+      if (state.hub_url && normHub && state.hub_url !== normHub) {
+        return [];
+      }
+      if (state.device_id && state.device_id !== this.deviceId) {
+        return [];
+      }
+      const cliEnv = this._effectiveCliEnv();
+      const synced = [];
+      for (const w of this.workers) {
+        if (!w || !w.key) continue;
+        const grant = state.grants?.[w.key];
+        if (!grant || grant.enabled === false) continue;
+        const resolved = resolveEffectiveGrantedWorker(w, grant, { platform: this.platform });
+        if (!resolved.ok) continue;
+        const effectiveW = resolved.worker;
+        const allowedWorkspaces = listGrantedWorkspacesForWorker(state, w.key, {
+          configDir: this.configDir,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+        });
+        if (allowedWorkspaces.length === 0) continue;
+        let commandError = "";
+        if (typeof this.validateWorker === "function") {
+          const check = this.validateWorker(effectiveW);
+          if (check && check.ok === false && check.blocking !== false) {
+            commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
+          }
+        }
+        const entry = enrichWorkerSyncEntry(
+          {
+            ...effectiveW,
+            enabled: true,
+            save_transcript_excerpts: false,
+            workspace_root: "",
+          },
+          {
+            homeDir: this.homeDir,
+            env: cliEnv,
+            platform: this.platform,
+            fsImpl: this.fsImpl,
+            commandError,
+            omitCapabilityCard: true,
+            workspaceEdit: { remote_edit: false },
+          }
+        );
+        entry.workspaces = allowedWorkspaces;
+        entry.workspace_state = {
+          root_mode: "grant_allowlist",
+          root_path: "",
+          suggestions: [],
+        };
+        entry.save_transcript_excerpts = false;
+        entry.metadata = {
+          ...(entry.metadata || {}),
+          grant_controlled: true,
+          workspace_required: true,
+          grant_mode: resolved.mode,
+          grant_access_level: resolved.accessLevel,
+          sandbox_enforced: Boolean(resolved.sandboxEnforced),
+          transcript_excerpts_supported: false,
+          save_transcript_excerpts: false,
+          remote_settings_forbidden: true,
+        };
+        synced.push(entry);
+      }
+      return synced;
+    }
     const cliEnv = this._effectiveCliEnv();
     const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
     for (const k of this._capabilityCards.keys()) {
@@ -2499,7 +3102,8 @@ export class DeviceDaemon {
       const workerKey = String(req?.worker_key || "");
       const root = req?.root || {};
       let res;
-      if (!this.remoteWorkspaceEdit) res = { ok: false, code: "remote_edit_disabled" };
+      if (this.isGrantControlled) res = { ok: false, code: "grant_remote_control_forbidden" };
+      else if (!this.remoteWorkspaceEdit) res = { ok: false, code: "remote_edit_disabled" };
       else {
         res = applyWorkspaceRoot(this.configDir, workerKey, root, {
           homeDir: this.homeDir,
@@ -2541,7 +3145,16 @@ export class DeviceDaemon {
       const operator = String(req?.operator || "owner");
       let result;
       try {
-        if (!this.remoteWorkspaceEdit) {
+        if (this.isGrantControlled) {
+          result = {
+            request_id: requestId,
+            at: Date.now(),
+            ok: false,
+            code: "grant_remote_control_forbidden",
+            message: "配对受控模式禁止远端更改本机权限、设置或过程摘录",
+            operator,
+          };
+        } else if (!this.remoteWorkspaceEdit) {
           result = {
             request_id: requestId,
             at: Date.now(),
@@ -2831,21 +3444,27 @@ export class DeviceDaemon {
       : { mergedEnv: this._mergedRuntimeEnv(), overrides: [] };
     const mergedEnv = envState.mergedEnv || this._mergedRuntimeEnv();
     const remoteRes = resolveRemoteDeviceSettingsWithSource(mergedEnv, this._allowRemoteWorkspaceEditDefault);
-    this.remoteWorkspaceEdit = Boolean(remoteRes.enabled);
-    this.remoteSettingsSource = remoteRes.source || "default";
-    this.nativeCodexEnabled = resolveNativeCodexEnabled(mergedEnv, true);
-    this.nativeClaudeEnabled = resolveNativeClaudeEnabled(mergedEnv, true);
-    this.imessageOverriddenByEnv = (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
-      (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
-    );
-    this.imessageWakeEnabled =
-      this._imessageWakeEnabledOverride !== undefined
+    this.remoteWorkspaceEdit = this.isGrantControlled ? false : Boolean(remoteRes.enabled);
+    this.remoteSettingsSource = this.isGrantControlled ? "grant_locked" : (remoteRes.source || "default");
+    this._envNativeCodexEnabled = resolveNativeCodexEnabled(mergedEnv, true);
+    this._envNativeClaudeEnabled = resolveNativeClaudeEnabled(mergedEnv, true);
+    this.nativeCodexEnabled = this.isGrantControlled ? false : this._envNativeCodexEnabled;
+    this.nativeClaudeEnabled = this.isGrantControlled ? false : this._envNativeClaudeEnabled;
+    const remotePaired = this.isGrantControlled && !this.embedded;
+    this.imessageOverriddenByEnv = remotePaired
+      ? []
+      : (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
+          (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
+        );
+    this.imessageWakeEnabled = remotePaired
+      ? false
+      : this._imessageWakeEnabledOverride !== undefined
         ? Boolean(this._imessageWakeEnabledOverride)
         : resolveImessageWakeEnabled(mergedEnv, false);
-    this.imessageWakeTargets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
+    this.imessageWakeTargets = remotePaired ? [] : parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
     // 开启开关但白名单为空时视为未就绪，防止远程任意号码触发本机 Messages。
     this.imessageWakeReady = Boolean(
-      this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
+      !remotePaired && this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
     );
 
     const nextTargetsSig = this.imessageWakeTargets.join(",");
@@ -2952,6 +3571,14 @@ export class DeviceDaemon {
   }
 
   async _executeSyncDeviceOnce({ onlyIfChanged = false } = {}) {
+    if (this.isGrantControlled) {
+      const check = this._inspectGrantControlState();
+      if (check.status !== "active") {
+        const err = new Error(`本机受控设备当前处于 ${check.status} 状态（${check.reason}），拒绝同步`);
+        err.code = check.status === "revoked" ? "device_revoked" : "device_disabled";
+        throw err;
+      }
+    }
     this._refreshAppEnvState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
@@ -2963,6 +3590,19 @@ export class DeviceDaemon {
       if (live) this._t3McpForcedInvalid = false;
     }
     const payload = this._buildSyncPayload();
+    const pairedConfigDir = (() => {
+      if (!this.isGrantControlled || !this.configDir) return "";
+      const home = this.homeDir || os.homedir();
+      if (!home) return "";
+      const rel = path.relative(path.resolve(home), path.resolve(this.configDir));
+      const parts = rel.split(/[\\/]+/).filter(Boolean);
+      if (parts.length === 2 && parts[0] === ".a2a-hub-paired" && /^[A-Za-z0-9._-]{1,120}$/.test(parts[1])) {
+        return this.platform === "win32"
+          ? `%USERPROFILE%\\.a2a-hub-paired\\${parts[1]}`
+          : `~/.a2a-hub-paired/${parts[1]}`;
+      }
+      return "";
+    })();
     const deviceMeta = {
       platform: os.platform(),
       os_info: `${os.type()} ${os.release()} (${os.arch()})`,
@@ -2970,18 +3610,22 @@ export class DeviceDaemon {
       max_concurrent: this.maxConcurrent,
       capabilities: {
         // 上方刚执行过 _refreshAppEnvState()，直接读取最新结果避免重复读取 app.env。
+        ...(this.isGrantControlled ? { grant_controlled: true } : {}),
+        ...(pairedConfigDir ? { paired_config_dir: pairedConfigDir } : {}),
         imessage_wake_enabled: Boolean(this.imessageWakeReady),
-        remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
-        remote_settings_source: this.remoteSettingsSource || "default",
-        supports_worker_transcript_toggle: true,
-        transcript_excerpts_sources: [...TRANSCRIPT_EXCERPTS_SOURCES],
-        imessage_config: {
-          supported: this.platform === "darwin",
-          enabled: Boolean(this.imessageWakeEnabled),
-          ready: Boolean(this.imessageWakeReady),
-          targets: Array.isArray(this.imessageWakeTargets) ? [...this.imessageWakeTargets] : [],
-          overridden_by_env: Array.isArray(this.imessageOverriddenByEnv) ? [...this.imessageOverriddenByEnv] : [],
-        },
+        remote_settings_enabled: this.isGrantControlled ? false : Boolean(this.remoteWorkspaceEdit),
+        remote_settings_source: this.isGrantControlled ? "grant_locked" : (this.remoteSettingsSource || "default"),
+        supports_worker_transcript_toggle: this.isGrantControlled ? false : true,
+        transcript_excerpts_sources: this.isGrantControlled ? [] : [...TRANSCRIPT_EXCERPTS_SOURCES],
+        imessage_config: this.isGrantControlled && !this.embedded
+          ? { supported: false, enabled: false, ready: false, targets: [], overridden_by_env: [] }
+          : {
+              supported: this.platform === "darwin",
+              enabled: Boolean(this.imessageWakeEnabled),
+              ready: Boolean(this.imessageWakeReady),
+              targets: Array.isArray(this.imessageWakeTargets) ? [...this.imessageWakeTargets] : [],
+              overridden_by_env: Array.isArray(this.imessageOverriddenByEnv) ? [...this.imessageOverriddenByEnv] : [],
+            },
         ...(this._lastSettingsApply ? { settings_apply: this._lastSettingsApply } : {}),
       },
     };
@@ -3239,9 +3883,19 @@ export class DeviceDaemon {
 
   async _checkLocalConfigWatchTick() {
     if (!this._running || this._pollAbort.signal.aborted) return;
+    if (this.isGrantControlled) {
+      const check = this._inspectGrantControlState();
+      if (check.status !== "active") return;
+      this._syncGrantFingerprintsAndAbort({ state: check.state, reason: "grant_changed" });
+      void this._processDecidedLocalConfirmations().catch(() => {});
+    }
     try {
       await this._flushLocalConfigChanges();
     } catch (err) {
+      if (this.isGrantControlled && this._isHubRevocationError(err)) {
+        this._handleGrantRevokedByHub(err);
+        return;
+      }
       if (!this._pollAbort.signal.aborted && !err?._configSyncLogged) {
         this.logger.warn?.(`[device-daemon] 本地配置变更同步失败，将在下轮自动重试: ${err?.message || err}`);
       }
@@ -3579,11 +4233,13 @@ export class DeviceDaemon {
     });
   }
 
-  async _executeScriptTask(task, worker, { claimToken, claimTokenOpt } = {}) {
+  async _executeScriptTask(task, worker, { claimToken, claimTokenOpt, grantGate = null } = {}) {
     const cliEnv = this._effectiveCliEnv();
     const requestedWorkspace = String(task.workspace || "").trim();
     let resolvedWorkspaceDir = "";
-    if (requestedWorkspace) {
+    if (this.isGrantControlled && grantGate?.workspaceRealPath) {
+      resolvedWorkspaceDir = grantGate.workspaceRealPath;
+    } else if (requestedWorkspace) {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
@@ -3644,12 +4300,17 @@ export class DeviceDaemon {
       intervalMs: this.heartbeatIntervalMs,
       baseSignal: this._taskAbort.signal,
     });
+    let scriptLocalAbortReason = "";
     const unregisterControlHook = () => {
       this._taskControlHooks.delete(task.id);
     };
     this._taskControlHooks.set(task.id, {
+      workerKey: worker.key,
+      workspace: requestedWorkspace,
+      grantFingerprint: grantGate?.grantFingerprint || "",
       deliverSteers: () => false,
       abortRemote: (reason) => {
+        scriptLocalAbortReason = String(reason || "");
         unregisterControlHook();
         hb.abort(reason);
       },
@@ -3696,6 +4357,21 @@ export class DeviceDaemon {
         AH_RUN_DIR: runDir,
         ...(requestedWorkspace ? { AH_WORKSPACE: requestedWorkspace } : {}),
       };
+      const preLaunch = await this._verifyTaskActiveBeforeLaunch(task, { claimToken, hb, grantGate });
+      if (!preLaunch.ok) {
+        unregisterControlHook();
+        hb.settle();
+        if (preLaunch.localGrantDenied) {
+          await this.client.fail(task.id, {
+            error: preLaunch.message || "本机授权已变更或撤销，拒绝启动",
+            retryable: false,
+            data: { ...buildMeta(), grant_error: preLaunch.reason || "grant_changed" },
+            ...claimTokenOpt,
+          }).catch(() => {});
+        }
+        rememberReceipt();
+        return;
+      }
       const res = await this.argvRunner(cmdSpec.file, cmdSpec.args, null, timeoutSec, execCwd, taskEnv, {
         signal: hb.signal,
         onSpawn: (child) => {
@@ -3706,6 +4382,14 @@ export class DeviceDaemon {
       unregisterControlHook();
       hb.settle();
       if (hb.isAborted()) {
+        if (scriptLocalAbortReason === "worker_grant_revoked" || scriptLocalAbortReason === "grant_changed") {
+          await this.client.fail(task.id, {
+            error: "本机已撤销或变更该工具授权，已中止在途执行",
+            retryable: false,
+            data: { ...buildMeta(), grant_error: scriptLocalAbortReason },
+            ...claimTokenOpt,
+          }).catch(() => {});
+        }
         rememberReceipt();
         return;
       }
@@ -3798,9 +4482,270 @@ export class DeviceDaemon {
     }
   }
 
+  async _verifyGrantExecutionGate(task, worker, { claimToken = undefined, claimTokenOpt = {} } = {}) {
+    const failGate = async (code, message) => {
+      try {
+        await this.client.fail(task.id, {
+          error: String(message || code),
+          retryable: false,
+          data: {
+            worker_key: worker?.key || "",
+            grant_error: String(code || "device_grant_denied"),
+            ...(task?.workspace ? { workspace: String(task.workspace) } : {}),
+          },
+          ...claimTokenOpt,
+        });
+      } catch {}
+      return { ok: false, code };
+    };
+
+    const badControlKeys = controlKeysIn(task?.params);
+    if (badControlKeys.length > 0) {
+      return await failGate(
+        "exec_control_key_forbidden",
+        `受控模式拒绝任务参数携带执行控制字段: ${badControlKeys.join(", ")}`
+      );
+    }
+    const spoofKeys = findForbiddenGrantParamKeys(task?.params);
+    if (spoofKeys.length > 0) {
+      return await failGate(
+        "grant_param_spoof_forbidden",
+        `受控模式禁止传入伪造本机授权或绕过字段: ${spoofKeys.join(", ")}`
+      );
+    }
+
+    const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
+    if (!state || state.corrupted) {
+      return await failGate(
+        state?.disabled_reason || "device_grants_corrupted",
+        "本机授权配置已损坏或不可信，执行前已拒绝"
+      );
+    }
+    if (state.revoked) {
+      this._grantRevoked = true;
+      return await failGate("device_revoked", "该设备已被永久撤权，拒绝执行任务");
+    }
+    if (state.disabled) {
+      this._grantDisabled = true;
+      return await failGate("device_disabled", "该设备已在本机离线暂停，拒绝执行任务");
+    }
+
+    const normHub = normalizeGrantHubUrl(this.hubUrl);
+    if (state.hub_url && normHub && state.hub_url !== normHub) {
+      return await failGate("grant_hub_mismatch", "本机授权绑定的中台地址与当前连接不一致，拒绝执行");
+    }
+    if (state.device_id && state.device_id !== this.deviceId) {
+      return await failGate("grant_device_mismatch", "本机授权绑定的设备 ID 与当前节点不一致，拒绝执行");
+    }
+
+    const grant = state.grants?.[worker.key];
+    if (!grant || grant.enabled === false) {
+      return await failGate("worker_not_authorized", `Worker「${worker.key}」尚未在本机显式授权`);
+    }
+
+    const resolved = resolveEffectiveGrantedWorker(worker, grant, { platform: this.platform });
+    if (!resolved.ok) {
+      return await failGate(resolved.code, resolved.message);
+    }
+    const {
+      worker: effectiveWorker,
+      mode,
+      accessLevel,
+      sandboxEnforced,
+    } = resolved;
+
+    const requestedIsolation = String(task?.params?.isolation || "").trim().toLowerCase();
+    if (requestedIsolation === "worktree" && mode !== "trusted") {
+      return await failGate("grant_worktree_forbidden", "配对受控模式禁止创建隔离目录之外的 git worktree");
+    }
+
+    const wsRes = resolveGrantedWorkspaceDir(state, worker.key, task?.workspace, {
+      configDir: this.configDir,
+      homeDir: this.homeDir,
+      platform: this.platform,
+      fsImpl: this.fsImpl,
+    });
+    if (!wsRes.ok) {
+      return await failGate(wsRes.code, wsRes.message);
+    }
+
+    const grantFingerprint = buildGrantFingerprint(grant);
+    this._lastGrantFingerprintByWorker.set(worker.key, grantFingerprint);
+
+    // 信任模式（trusted）：跳过每轮本机确认，沿用本地 Worker 模板与既有审批/脚本规则（仍受已授权目录与暂停/撤权约束）。
+    if (mode === "trusted") {
+      return {
+        ok: true,
+        grant,
+        effectiveWorker,
+        mode,
+        accessLevel,
+        sandboxEnforced: false,
+          workspaceName: wsRes.name,
+        workspacePath: wsRes.path,
+        workspaceRealPath: wsRes.realPath,
+        grantFingerprint,
+        ownerApprovalHandled: false,
+      };
+    }
+
+    // 受限（restricted）与严格（strict）模式统一机主审批判定：
+    // 写入档位（workspace-write）、命中高危正则、本地策略为 always 或已存在审批请求时，必须经机主批准最新 request_id。
+    const authReq = extractLastAuthRequest(task);
+    const isWriteLevel = accessLevel === "workspace-write";
+    const policyAlways = effectiveWorker.approval_policy === "always";
+    const msgs = Array.isArray(task.messages) ? task.messages : [];
+    const riskHitInitial = [
+      String(task.input_text || ""),
+      ...msgs.filter((m) => m?.kind === "answer" && m.body).map((m) => String(m.body)),
+    ].some((txt) => DEFAULT_RISK_PATTERNS.some((re) => re.test(txt)));
+    const needOwnerApproval = isWriteLevel || policyAlways || Boolean(authReq) || riskHitInitial;
+    let expectedAuthRequestId = "";
+
+    if (needOwnerApproval) {
+      if (!authReq) {
+        const reason = isWriteLevel
+          ? `受控模式写入权限（${effectiveWorker.key} · ${wsRes.name} · ${accessLevel}）需要机主审批后执行`
+          : riskHitInitial
+            ? `任务指令命中高危规则（${effectiveWorker.key} · ${wsRes.name}）需要机主审批后执行`
+            : `本地 Worker「${effectiveWorker.name || effectiveWorker.key}」要求机主确认后执行`;
+        await this.client.requestAuth(task.id, {
+          reason,
+          commandPreview: `${effectiveWorker.key} [${mode}/${accessLevel}] @ ${wsRes.name}`,
+          riskLevel: isWriteLevel || riskHitInitial ? "high" : "preflight",
+          ...claimTokenOpt,
+        });
+        return { ok: false, code: "owner_approval_requested" };
+      }
+      const verdict = isTaskApproved(task);
+      if (!verdict.ok) {
+        return await failGate("owner_approval_required", verdict.error || "操作未获机主批准");
+      }
+      const postApproveAnswers = msgs
+        .slice(verdict.approvedIndex + 1)
+        .filter((m) => m?.kind === "answer" && m.body);
+      if (
+        postApproveAnswers.length > 0 &&
+        (isWriteLevel || postApproveAnswers.some((m) => DEFAULT_RISK_PATTERNS.some((re) => re.test(String(m.body)))))
+      ) {
+        await this.client.requestAuth(task.id, {
+          reason: "审批后追加了新的指令内容，需要重新经机主审批",
+          commandPreview: String(postApproveAnswers[postApproveAnswers.length - 1]?.body || "").slice(0, 200),
+          riskLevel: "high",
+          ...claimTokenOpt,
+        });
+        return { ok: false, code: "owner_approval_re_requested" };
+      }
+      expectedAuthRequestId = String(authReq.data?.request_id || "default");
+    }
+
+    // 受限模式（restricted）：普通只读任务无人值守自动执行；写入/高危经机主批准后亦直接执行，无需人在电脑旁本机确认。
+    if (mode === "restricted") {
+      return {
+        ok: true,
+        grant,
+        effectiveWorker,
+        mode,
+        accessLevel,
+        sandboxEnforced,
+        workspaceName: wsRes.name,
+        workspacePath: wsRes.path,
+        workspaceRealPath: wsRes.realPath,
+        grantFingerprint,
+        ownerApprovalHandled: true,
+      };
+    }
+
+    // 严格模式（strict）：每轮必须经本机单次 HMAC 确认（绑定中台/设备/工具/任务/轮次/目录/模式/权限/参数/命令/审批 ID）。
+    const executionRound = String(claimToken || "").trim();
+    if (!executionRound) {
+      return await failGate("missing_execution_round", "严格模式要求任务携带有效的 claim_token 执行轮次");
+    }
+    const paramsHash = computeGrantTaskParamsHash(task);
+    const commandHash = computeGrantCommandHash(effectiveWorker, { mode, accessLevel });
+    const verifyArgs = {
+      hubUrl: this.hubUrl,
+      deviceId: this.deviceId,
+      workerKey: effectiveWorker.key,
+      taskId: task.id,
+      executionRound,
+      workspace: wsRes.name,
+      workspaceRealPath: wsRes.realPath,
+      mode,
+      accessLevel,
+      paramsHash,
+      commandHash,
+      authRequestId: expectedAuthRequestId,
+      fsImpl: this.fsImpl,
+    };
+
+    const preCheck = verifyDeviceLocalConfirmation(this.configDir, { ...verifyArgs, consume: false });
+    if (preCheck.status === "missing") {
+      const alive = await this._verifyTaskActiveBeforeLaunch(task, { claimToken: executionRound });
+      if (!alive.ok) {
+        if (!alive.transient) {
+          removeDevicePendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+        }
+        return { ok: false, code: alive.reason || "aborted" };
+      }
+      const pendingEntry = upsertDevicePendingConfirmation(this.configDir, {
+        ...verifyArgs,
+        title: task.title || "",
+        inputPreview: task.input_text || "",
+        ttlMs: DEFAULT_CONFIRMATION_TTL_MS,
+      });
+      this._trackPendingConfirmHeartbeat(grantRoundKey(task.id, executionRound), {
+        taskId: task.id,
+        workerKey: effectiveWorker.key,
+        workspace: wsRes.name,
+        claimToken: executionRound,
+        expiresAt: pendingEntry?.expires_at || (Date.now() + DEFAULT_CONFIRMATION_TTL_MS),
+      });
+      return { ok: false, code: "local_confirmation_pending" };
+    }
+
+    if (preCheck.status === "approved") {
+      // 消费本机单次确认前先向 Hub 复核任务未被取消且认领轮次有效，避免取消后空消费或误启动。
+      const alive = await this._verifyTaskActiveBeforeLaunch(task, { claimToken: executionRound });
+      if (!alive.ok) {
+        if (!alive.transient) {
+          removeDevicePendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+        }
+        return { ok: false, code: alive.reason || "aborted" };
+      }
+      const consumed = verifyDeviceLocalConfirmation(this.configDir, { ...verifyArgs, consume: true });
+      if (!consumed.ok) {
+        return await failGate(consumed.code, consumed.message);
+      }
+      return {
+        ok: true,
+        grant,
+        effectiveWorker,
+        mode,
+        accessLevel,
+        sandboxEnforced,
+        workspaceName: wsRes.name,
+        workspacePath: wsRes.path,
+        workspaceRealPath: wsRes.realPath,
+        grantFingerprint,
+        ownerApprovalHandled: true,
+        confirmationId: consumed.confirmation_id,
+      };
+    }
+
+    if (preCheck.status === "rejected") {
+      verifyDeviceLocalConfirmation(this.configDir, { ...verifyArgs, consume: true });
+    }
+    removeDevicePendingConfirmation(this.configDir, task.id, executionRound, { fsImpl: this.fsImpl });
+    return await failGate(preCheck.code, preCheck.message);
+  }
+
   async executeTask(task) {
     // 每次启动新任务前热刷新本机开关（如 AH_NATIVE_CODEX / AH_NATIVE_CLAUDE），已运行任务保持原通道收尾。
     this._refreshAppEnvState();
+    if (this.isGrantControlled) {
+      this._loadWorkersIfChanged();
+    }
     const claimToken = task.claim_token || undefined;
     const claimTokenOpt = claimToken ? { claimToken } : {};
     let worker = this._findWorkerByAgentId(task.to_agent_id);
@@ -3813,78 +4758,91 @@ export class DeviceDaemon {
       return;
     }
 
-    // 校验高危审批或预检放行（快捷命令不再支持 risk 正则扫描，存量 risk 统一按 always 安全收紧）
-    const isScript = isScriptWorker(worker);
-    const policyAlways = isScript ? scriptRequiresApproval(worker) : worker.approval_policy === "always";
-    const authReq = extractLastAuthRequest(task);
-    const needApproval = policyAlways || Boolean(authReq);
-    let lastApprovedDecisionIdx = -1;
-
-    if (needApproval) {
-      if (!authReq) {
-        const scriptInputs =
-          isScript && task.params?.inputs && typeof task.params.inputs === "object" && !Array.isArray(task.params.inputs)
-            ? task.params.inputs
-            : {};
-        const inputsPreview = isScript ? formatScriptInputsPreview(scriptInputs, { maxLen: 280 }) : "";
-        const reason = isScript
-          ? `快捷命令「${worker.name || worker.key}」要求机主确认后执行${inputsPreview ? `（参数：${inputsPreview}）` : "（无额外参数）"}`
-          : `本地 Worker「${worker.name || worker.key}」要求机主确认后执行`;
-        const commandPreview = isScript
-          ? (inputsPreview ? `参数: ${inputsPreview}` : `快捷命令: ${worker.name || worker.key}（无额外参数）`)
-          : "";
-        const actionSummary = isScript
-          ? (inputsPreview ? `快捷命令「${worker.name || worker.key}」参数：${inputsPreview}` : `快捷命令「${worker.name || worker.key}」（无额外参数）`)
-          : "";
-        await this.client.requestAuth(task.id, {
-          reason,
-          ...(commandPreview ? { commandPreview: commandPreview.slice(0, 300) } : {}),
-          ...(actionSummary ? { actionSummary: actionSummary.slice(0, 300) } : {}),
-          riskLevel: "preflight",
-          ...(isScript
-            ? {
-                data: {
-                  worker_kind: "script",
-                  inputs: scriptInputs,
-                  ...(actionSummary ? { action_summary: actionSummary.slice(0, 300) } : {}),
-                },
-              }
-            : {}),
-          ...claimTokenOpt,
-        });
+    let grantGate = null;
+    if (this.isGrantControlled) {
+      grantGate = await this._verifyGrantExecutionGate(task, worker, { claimToken, claimTokenOpt });
+      if (!grantGate.ok) {
         return;
       }
-      const verdict = isTaskApproved(task);
-      if (!verdict.ok) {
-        await this.client.fail(task.id, { error: verdict.error, retryable: false, ...claimTokenOpt });
-        return;
+      if (grantGate.effectiveWorker) {
+        worker = grantGate.effectiveWorker;
       }
-      lastApprovedDecisionIdx = verdict.approvedIndex;
     }
 
-    // 快捷命令仅支持 never / always 二元硬开关，绝不运行针对自然语言 Prompt 的高危正则扫描。
-    if (!isScript && worker.approval_policy === "risk") {
-      // 独立检查未覆盖在已批准签名之后的新增文本：
-      // 1) 首次未审批时扫描原始指令与全部追问补答；
-      // 2) 曾经审批过但后续（如机主或发起方补答）又追加了新的高危指令时，也必须重新发起审批。
-      const msgs = Array.isArray(task.messages) ? task.messages : [];
-      const unscannedMsgs = lastApprovedDecisionIdx >= 0 ? msgs.slice(lastApprovedDecisionIdx + 1) : msgs;
-      const answerTexts = unscannedMsgs.filter((m) => m.kind === "answer" && m.body).map((m) => String(m.body));
-      const riskTexts = lastApprovedDecisionIdx >= 0 ? answerTexts : [String(task.input_text || ""), ...answerTexts];
-      const hitText = riskTexts.find((txt) => DEFAULT_RISK_PATTERNS.some((re) => re.test(txt)));
-      if (hitText) {
-        await this.client.requestAuth(task.id, {
-          reason: "任务文本或补充回复命中高危命令关键词，等待机主确认放行",
-          commandPreview: hitText.slice(0, 200),
-          riskLevel: "high",
-          ...claimTokenOpt,
-        });
-        return;
+    // 校验高危审批或预检放行（快捷命令不再支持 risk 正则扫描，存量 risk 统一按 always 安全收紧）
+    const isScript = isScriptWorker(worker);
+    if (!grantGate?.ownerApprovalHandled) {
+      const policyAlways = isScript ? scriptRequiresApproval(worker) : worker.approval_policy === "always";
+      const authReq = extractLastAuthRequest(task);
+      const needApproval = policyAlways || Boolean(authReq);
+      let lastApprovedDecisionIdx = -1;
+
+      if (needApproval) {
+        if (!authReq) {
+          const scriptInputs =
+            isScript && task.params?.inputs && typeof task.params.inputs === "object" && !Array.isArray(task.params.inputs)
+              ? task.params.inputs
+              : {};
+          const inputsPreview = isScript ? formatScriptInputsPreview(scriptInputs, { maxLen: 280 }) : "";
+          const reason = isScript
+            ? `快捷命令「${worker.name || worker.key}」要求机主确认后执行${inputsPreview ? `（参数：${inputsPreview}）` : "（无额外参数）"}`
+            : `本地 Worker「${worker.name || worker.key}」要求机主确认后执行`;
+          const commandPreview = isScript
+            ? (inputsPreview ? `参数: ${inputsPreview}` : `快捷命令: ${worker.name || worker.key}（无额外参数）`)
+            : "";
+          const actionSummary = isScript
+            ? (inputsPreview ? `快捷命令「${worker.name || worker.key}」参数：${inputsPreview}` : `快捷命令「${worker.name || worker.key}」（无额外参数）`)
+            : "";
+          await this.client.requestAuth(task.id, {
+            reason,
+            ...(commandPreview ? { commandPreview: commandPreview.slice(0, 300) } : {}),
+            ...(actionSummary ? { actionSummary: actionSummary.slice(0, 300) } : {}),
+            riskLevel: "preflight",
+            ...(isScript
+              ? {
+                  data: {
+                    worker_kind: "script",
+                    inputs: scriptInputs,
+                    ...(actionSummary ? { action_summary: actionSummary.slice(0, 300) } : {}),
+                  },
+                }
+              : {}),
+            ...claimTokenOpt,
+          });
+          return;
+        }
+        const verdict = isTaskApproved(task);
+        if (!verdict.ok) {
+          await this.client.fail(task.id, { error: verdict.error, retryable: false, ...claimTokenOpt });
+          return;
+        }
+        lastApprovedDecisionIdx = verdict.approvedIndex;
+      }
+
+      // 快捷命令仅支持 never / always 二元硬开关，绝不运行针对自然语言 Prompt 的高危正则扫描。
+      if (!isScript && worker.approval_policy === "risk") {
+        // 独立检查未覆盖在已批准签名之后的新增文本：
+        // 1) 首次未审批时扫描原始指令与全部追问补答；
+        // 2) 曾经审批过但后续（如机主或发起方补答）又追加了新的高危指令时，也必须重新发起审批。
+        const msgs = Array.isArray(task.messages) ? task.messages : [];
+        const unscannedMsgs = lastApprovedDecisionIdx >= 0 ? msgs.slice(lastApprovedDecisionIdx + 1) : msgs;
+        const answerTexts = unscannedMsgs.filter((m) => m.kind === "answer" && m.body).map((m) => String(m.body));
+        const riskTexts = lastApprovedDecisionIdx >= 0 ? answerTexts : [String(task.input_text || ""), ...answerTexts];
+        const hitText = riskTexts.find((txt) => DEFAULT_RISK_PATTERNS.some((re) => re.test(txt)));
+        if (hitText) {
+          await this.client.requestAuth(task.id, {
+            reason: "任务文本或补充回复命中高危命令关键词，等待机主确认放行",
+            commandPreview: hitText.slice(0, 200),
+            riskLevel: "high",
+            ...claimTokenOpt,
+          });
+          return;
+        }
       }
     }
 
     if (isScript) {
-      await this._executeScriptTask(task, worker, { claimToken, claimTokenOpt });
+      await this._executeScriptTask(task, worker, { claimToken, claimTokenOpt, grantGate });
       return;
     }
 
@@ -3895,7 +4853,9 @@ export class DeviceDaemon {
     const requestedIsolation = String(task.params?.isolation || "").trim().toLowerCase() === "worktree" ? "worktree" : "shared";
     const requestedBaseRef = String(task.params?.base_ref || "").trim();
     let resolvedWorkspaceDir = "";
-    if (requestedWorkspace) {
+    if (this.isGrantControlled && grantGate?.workspaceRealPath) {
+      resolvedWorkspaceDir = grantGate.workspaceRealPath;
+    } else if (requestedWorkspace) {
       try {
         resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
           homeDir: this.homeDir,
@@ -3921,7 +4881,8 @@ export class DeviceDaemon {
       }
     }
 
-    const prevSess = this.sessionStore.get(task.context_id, worker.key);
+    const sessionCtxKey = this._sessionContextKey(task.context_id, grantGate?.grant || null);
+    const prevSess = this.sessionStore.get(sessionCtxKey, worker.key);
     const prevModel = String(prevSess?.model || "").trim();
     const prevWorkspace = String(prevSess?.workspace || "").trim();
     const prevWorkspaceDir = String(prevSess?.workspace_dir || "").trim();
@@ -4053,15 +5014,32 @@ export class DeviceDaemon {
       isRealRunner && builtinBinInfo?.resolvedBin && rawFallbackResumeCmd
         ? applyResolvedBuiltinBinary(rawFallbackResumeCmd, builtinBinInfo.resolvedBin, { platform: this.platform })
         : rawFallbackResumeCmd;
-    const effectiveResumeCmd = worker.resume_command || resolvedFallbackResumeCmd || "";
+    const effectiveResumeCmd = this.isGrantControlled
+      ? (worker.resume_command || "")
+      : (worker.resume_command || resolvedFallbackResumeCmd || "");
     const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
-    const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
+    const t3McpReady = Boolean(
+      isT3 &&
+      t3McpStatus?.ready &&
+      !this._t3McpForcedInvalid &&
+      (!this.isGrantControlled || grantGate?.mode === "trusted" || grantGate?.mode === "strict")
+    );
+    const allowTrustedNativeCodex = Boolean(
+      this.isGrantControlled &&
+      grantGate?.mode === "trusted" &&
+      this._envNativeCodexEnabled
+    );
+    const allowTrustedNativeClaude = Boolean(
+      this.isGrantControlled &&
+      grantGate?.mode === "trusted" &&
+      this._envNativeClaudeEnabled
+    );
     const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };
     let codexSupport = !isT3 && specKey === "codex"
-      ? this._evaluateCodexAppServerSupport(workerForRender, supportOpts)
+      ? this._evaluateCodexAppServerSupport(workerForRender, { ...supportOpts, allowNativeOverride: allowTrustedNativeCodex })
       : { ready: false, reason: "not_codex", policy: null, binPath: "", version: "" };
     let claudeSupport = !isT3 && specKey === "claude"
-      ? this._evaluateClaudeStreamSupport(workerForRender, supportOpts)
+      ? this._evaluateClaudeStreamSupport(workerForRender, { ...supportOpts, allowNativeOverride: allowTrustedNativeClaude })
       : { ready: false, reason: "not_claude", eligibility: null, binPath: "", version: "" };
     // 只在派单时补齐启动中或本机升级失效的版本，周期巡检不启动 CLI。
     const support = specKey === "codex" ? codexSupport : claudeSupport;
@@ -4069,8 +5047,8 @@ export class DeviceDaemon {
         (this.runner === runDetachedCommand || this._hasCustomProbeCliVersionFn) &&
         (this._running || this._cliVersionCache.has(support.binPath))) {
       await this._probeAndCacheCliVersion(support.binPath, { cliEnv, signal: this._taskAbort.signal });
-      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(workerForRender, supportOpts);
-      else claudeSupport = this._evaluateClaudeStreamSupport(workerForRender, supportOpts);
+      if (specKey === "codex") codexSupport = this._evaluateCodexAppServerSupport(workerForRender, { ...supportOpts, allowNativeOverride: allowTrustedNativeCodex });
+      else claudeSupport = this._evaluateClaudeStreamSupport(workerForRender, { ...supportOpts, allowNativeOverride: allowTrustedNativeClaude });
     }
     const codexAppServerReady = Boolean(codexSupport.ready);
     const claudeStreamReady = Boolean(claudeSupport.ready);
@@ -4455,12 +5433,31 @@ export class DeviceDaemon {
       baseSignal: this._taskAbort.signal,
       onSteers: (steers) => applySteers(steers, { flushAck: false }),
     });
+    let localAbortReason = "";
+    const reportLocalGrantAbortIfNeeded = async () => {
+      if (localAbortReason === "worker_grant_revoked" || localAbortReason === "grant_changed") {
+        await this.client.fail(task.id, {
+          error: "本机已撤销或变更该工具授权，已中止在途执行",
+          retryable: false,
+          data: {
+            worker_key: worker.key,
+            grant_error: localAbortReason,
+            ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
+          },
+          ...claimTokenOpt,
+        }).catch(() => {});
+      }
+    };
     const unregisterControlHook = () => {
       this._taskControlHooks.delete(task.id);
     };
     this._taskControlHooks.set(task.id, {
+      workerKey: worker.key,
+      workspace: requestedWorkspace,
+      grantFingerprint: grantGate?.grantFingerprint || "",
       deliverSteers: (steers) => applySteers(steers, { flushAck: true }),
       abortRemote: (reason) => {
+        localAbortReason = String(reason || "");
         unregisterControlHook();
         hb.abort(reason);
         void activeExec.interrupt(reason || "canceled");
@@ -4875,7 +5872,7 @@ export class DeviceDaemon {
           const safeActualSteerMode = liveProgress.actual_steer_mode
             ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
             : "";
-          const sentAt = Date.now();
+          const sentMono = performance.now();
           const res = await this.client.heartbeat(task.id, {
             claimToken,
             leaseSec: taskLivenessLeaseSec(),
@@ -4899,24 +5896,24 @@ export class DeviceDaemon {
             hb.abort(`防重放确认发现任务状态已变为 ${res.task.state}`);
             throw makeGuardBlockErr(`任务状态已变为 ${res.task.state}`, { code: "invalid_state", silent: true });
           }
-          // 严禁凭 progress 原样回显或错配任务/过期租约认定保护已生效。
+          // 严禁凭 progress 原样回显或错配任务/过期租约认定保护已生效，并复用权威 server_now + 单调时钟核验剩余租期。
+          const remainingMs = computeAuthoritativeLeaseRemainingMs(res, sentMono);
           const updatedAtValid =
             !(typeof res?.task?.updated_at === "number" && Number.isFinite(res.task.updated_at)) ||
-            res.task.lease_until > res.task.updated_at;
+            (res.task.lease_until > res.task.updated_at && res.server_now >= res.task.updated_at);
           const confirmed = Boolean(
             res?.ok === true &&
             sameTask &&
             res.task.state === "working" &&
-            typeof res.task.lease_until === "number" &&
-            Number.isFinite(res.task.lease_until) &&
-            res.task.lease_until > 0 &&
             typeof res?.replay_guard?.armed === "boolean" &&
             res.replay_guard.armed === true &&
             typeof res?.replay_guard?.armed_at === "number" &&
             Number.isFinite(res.replay_guard.armed_at) &&
             res.replay_guard.armed_at > 0 &&
+            Number.isFinite(remainingMs) &&
+            remainingMs > 0 &&
+            res.server_now >= res.replay_guard.armed_at &&
             res.task.lease_until > res.replay_guard.armed_at &&
-            res.task.lease_until > Date.now() &&
             updatedAtValid
           );
           if (!confirmed) {
@@ -4925,7 +5922,7 @@ export class DeviceDaemon {
             );
           }
           replayGuardArmed = true;
-          hb.trackLease(res.task, sentAt);
+          hb.trackLease(res.task, sentMono, res.server_now);
           if (!hb.checkLease()) {
             throw makeGuardBlockErr("lease_expired", { code: "lease_expired", silent: true });
           }
@@ -4978,6 +5975,17 @@ export class DeviceDaemon {
       if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || runSignal?.aborted) {
         return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
       }
+      // 执行前向 Hub 复核取消状态与当前认领轮次，并复核本机实时授权状态（覆盖冷启动、热复用、恢复、纠偏与格式修复）。
+      const preLaunch = await this._verifyTaskActiveBeforeLaunch(task, { claimToken, hb, grantGate });
+      if (!preLaunch.ok) {
+        if (preLaunch.localGrantDenied) {
+          localAbortReason = preLaunch.reason || "grant_changed";
+        }
+        return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      }
+      if (hb.isAborted() || hb.signal.aborted || this._taskAbort?.signal?.aborted || runSignal?.aborted) {
+        return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+      }
       // 在启动可能有业务钩子的进程或发送任何业务帧之前，必须先向新 Hub 取得认领轮次级确认；
       // 主动 restart 纠偏前再次幂等核验租约存活，租约失效时立刻阻止继续发指令。
       const needReplayGuardConfirm =
@@ -5009,8 +6017,9 @@ export class DeviceDaemon {
       ).trim();
       const bypassWarmForWorktree = requestedIsolation === "worktree" || Boolean(wtInfo);
       const bypassWarmForSchema = Boolean(rawReceiptSchema);
+      const bypassWarmForGrantSandbox = Boolean(this.isGrantControlled && grantGate?.mode !== "trusted");
       let guardCheckedInWarm = false;
-      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
+      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema && !bypassWarmForGrantSandbox) {
         const coldSteerMode = coldBaseSteerMode;
         const warmTracker = createRunStreamTracker({
           warmMode: warmProtocol === "claude-stream-json",
@@ -6130,6 +7139,13 @@ export class DeviceDaemon {
       else onAbortInterrupt();
 
       const runT3McpOnce = async ({ resume, resumeQuestion, sessId, prompt }) => {
+        const preLaunch = await this._verifyTaskActiveBeforeLaunch(task, { claimToken, hb, grantGate });
+        if (!preLaunch.ok) {
+          if (preLaunch.localGrantDenied) {
+            localAbortReason = preLaunch.reason || "grant_changed";
+          }
+          return { code: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "" };
+        }
         t3Transport = this.t3McpTransportFactory({
           configDir: this.configDir,
           homeDir: this.homeDir,
@@ -6405,8 +7421,8 @@ export class DeviceDaemon {
             this.logger.warn?.(
               `[device-daemon] 会话 ${effectivePrevSessionId} 已失效，清除旧会话并新建线程重试任务 ${task.id}`
             );
-            this.sessionStore.delete(task.context_id, worker.key);
-            this.warmPool?.evictByContext?.(worker.key, task.context_id, "stale_session");
+            this.sessionStore.delete(sessionCtxKey, worker.key);
+            this.warmPool?.evictByContext?.(worker.key, sessionCtxKey, "stale_session");
             effectivePrevSessionId = "";
             streamedSessionId = "";
             cliObservedRunIds.clear();
@@ -6486,6 +7502,7 @@ export class DeviceDaemon {
       if (hb.isAborted()) {
         unregisterControlHook();
         hb.settle();
+        await reportLocalGrantAbortIfNeeded();
         rememberReceipt();
         return;
       }
@@ -6522,7 +7539,7 @@ export class DeviceDaemon {
             if (h?.task_id) histIds.push(h.task_id);
           }
           const maxKnownSeq = Math.max(0, ...seqNums.filter((n) => Number.isFinite(n) && n > 0));
-          this.sessionStore.save(task.context_id, worker.key, {
+          this.sessionStore.save(sessionCtxKey, worker.key, {
             sessionId,
             taskId: task.id,
             model: requestedModel,
@@ -6562,6 +7579,7 @@ export class DeviceDaemon {
       if (hb.isAborted()) {
         unregisterControlHook();
         hb.settle();
+        await reportLocalGrantAbortIfNeeded();
         rememberReceipt();
         return;
       }
@@ -6663,11 +7681,32 @@ export class DeviceDaemon {
               `[device-daemon] 任务 ${task.id} 已启用断线防重放保护，禁止使用带业务权限或未经只读声明的格式修复命令重跑`
             );
           }
+          const blockRepairForGrantPolicy = Boolean(
+            this.isGrantControlled &&
+              grantGate &&
+              grantGate.mode !== "trusted" &&
+              repairCfg.mode !== "off" &&
+              (!repairCfg.template ||
+                !validateGrantCommandForMode(repairCfg.template, {
+                  mode: grantGate.mode,
+                  accessLevel: grantGate.accessLevel,
+                  specKey,
+                  sandboxRequired: grantGate.sandboxEnforced,
+                  platform: this.platform,
+                  isRendered: false,
+                }).ok)
+          );
+          if (blockRepairForGrantPolicy) {
+            this.logger.warn?.(
+              `[device-daemon] 任务 ${task.id} 处于受控 ${grantGate.mode}/${grantGate.accessLevel} 策略，已阻止不符合该策略的格式修复命令`
+            );
+          }
           const canRunRepair =
             !localCheck.valid &&
             !hb.isAborted() &&
             repairCfg.mode !== "off" &&
             !blockRepairForReplayGuard &&
+            !blockRepairForGrantPolicy &&
             !blockResumeReplayForOverflow &&
             (!repairCfg.requiresSession || Boolean(finalActiveSessionId));
           if (canRunRepair) {
@@ -6721,9 +7760,22 @@ export class DeviceDaemon {
                     platform: "win32",
                     fsImpl: this.fsImpl,
                   })?.options?.shell !== false));
-            if (blockRenderedRepairForReplayGuard) {
+            const blockRenderedRepairForGrantPolicy = Boolean(
+              this.isGrantControlled &&
+                grantGate &&
+                grantGate.mode !== "trusted" &&
+                !validateGrantCommandForMode(repairCmd, {
+                  mode: grantGate.mode,
+                  accessLevel: grantGate.accessLevel,
+                  specKey,
+                  sandboxRequired: grantGate.sandboxEnforced,
+                  platform: this.platform,
+                  isRendered: true,
+                }).ok
+            );
+            if (blockRenderedRepairForReplayGuard || blockRenderedRepairForGrantPolicy) {
               this.logger.warn?.(
-                `[device-daemon] 任务 ${task.id} 渲染后的格式修复命令未通过断线防重放只读零壳校验，已跳过执行`
+                `[device-daemon] 任务 ${task.id} 渲染后的格式修复命令未通过安全校验，已跳过执行`
               );
             } else {
               if (replayGuardArmed && repairCfg.mode === "repair_command") {
@@ -6793,6 +7845,7 @@ export class DeviceDaemon {
         unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
+          await reportLocalGrantAbortIfNeeded();
           rememberReceipt();
           return;
         }
@@ -7431,6 +8484,7 @@ export class DeviceDaemon {
       })
       .finally(() => {
         this._activeTasks.delete(task.id);
+        this._maybeStopActiveGrantWatcher();
         if (this._contextTail.get(lockKey) === p) {
           this._contextTail.delete(lockKey);
           this._activeContextKeys.delete(lockKey);
@@ -7440,16 +8494,23 @@ export class DeviceDaemon {
 
     this._contextTail.set(lockKey, p);
     this._activeTasks.set(task.id, p);
+    this._ensureActiveGrantWatcher();
   }
 
   async drainPendingTasks(candidates = []) {
+    if (this.isGrantControlled && this._inspectGrantControlState().status !== "active") {
+      return 0;
+    }
     const capacity = this.maxConcurrent - this._activeTasks.size;
     if (capacity <= 0) return 0;
 
-    const enabledAgentIds = this.workers
-      .filter((w) => w && w.enabled !== false)
-      .map((w) => `${this.deviceId}--${w.key}`);
+    const enabledAgentIds = this.isGrantControlled
+      ? this._getAuthorizedAgentIds()
+      : this.workers
+          .filter((w) => w && w.enabled !== false)
+          .map((w) => `${this.deviceId}--${w.key}`);
     if (enabledAgentIds.length === 0) return 0;
+    const enabledAgentSet = new Set(enabledAgentIds);
 
     const list = Array.isArray(candidates) ? candidates : [];
     if (list.length === 0) return 0;
@@ -7460,6 +8521,7 @@ export class DeviceDaemon {
     for (const candidate of list) {
       if (started >= capacity) break;
       if (!candidate?.id) continue;
+      if (this.isGrantControlled && candidate.to_agent_id && !enabledAgentSet.has(candidate.to_agent_id)) continue;
       if (this._activeTasks.has(candidate.id)) continue;
       // 同 (context_id, to_agent_id) 正在本地串行执行时，先不向 Hub 认领后续排队任务，避免提前消耗 120s 租约和并发槽位
       if (candidate.context_id && candidate.to_agent_id) {
@@ -7475,7 +8537,11 @@ export class DeviceDaemon {
           started += 1;
           this._enqueueExecution(r.task);
         }
-      } catch {
+      } catch (err) {
+        if (this.isGrantControlled && this._isHubRevocationError(err)) {
+          this._handleGrantRevokedByHub(err);
+          break;
+        }
         // 已被并发认领或状态已变化时跳过，继续尝试下一条候选任务
       }
     }
@@ -7636,8 +8702,12 @@ export class DeviceDaemon {
         return s.includes("@") ? s.toLowerCase() : s;
       };
       const localTargets = new Set(this.imessageWakeTargets.map(normalizeWakeTarget).filter(Boolean));
+      // 仅远端短码配对设备禁止唤醒通道；内嵌本机 Hub 与状态上报保持一致（仍受开关、白名单与前缀校验约束）。
+      const remotePaired = this.isGrantControlled && !this.embedded;
       let result;
-      if (isExpired) {
+      if (remotePaired) {
+        result = { ok: false, error_code: "grant_remote_control_forbidden", error: "配对受控模式禁止远端触发本机唤醒通道" };
+      } else if (isExpired) {
         result = { ok: false, error_code: "expired", error: "唤醒指令已过期" };
       } else if (channel !== "imessage") {
         result = { ok: false, error_code: "unsupported_channel", error: `不支持的设备唤醒通道: ${channel}` };
@@ -7692,48 +8762,78 @@ export class DeviceDaemon {
   }
 
   async runOnce() {
+    let confirmedStarted = 0;
+    if (this.isGrantControlled) {
+      const check = this._inspectGrantControlState();
+      if (check.status !== "active") {
+        return 0;
+      }
+      this._syncGrantFingerprintsAndAbort({ state: check.state, reason: "grant_changed" });
+      if (this._pausePollAbort.signal.aborted) {
+        this._pausePollAbort = new AbortController();
+      }
+      if (this._taskAbort.signal.aborted && this._activeTasks.size === 0) {
+        this._taskAbort = new AbortController();
+      }
+      confirmedStarted = await this._processDecidedLocalConfirmations();
+    }
     if (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged()) {
       this._markConfigSyncDirty({ force: true });
     }
     await this._flushLocalConfigChanges();
     const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();
     const pollStartedAt = Date.now();
-    const pollRes = await this.client.pollDevice(this.deviceId, {
-      since: this._seq,
-      timeout: this.pollTimeoutSec,
-      mode: "full",
-      activeTaskIds,
-      seenSteerIds,
-      imessageWake: this._reportImessageWake(),
-      signal: this._pollAbort.signal,
-    });
+    const pollSignal = this.isGrantControlled
+      ? AbortSignal.any([this._pollAbort.signal, this._pausePollAbort.signal])
+      : this._pollAbort.signal;
+    let pollRes;
+    try {
+      pollRes = await this.client.pollDevice(this.deviceId, {
+        since: this._seq,
+        timeout: confirmedStarted > 0 ? 0 : this.pollTimeoutSec,
+        mode: "full",
+        activeTaskIds,
+        seenSteerIds,
+        imessageWake: this._reportImessageWake(),
+        signal: pollSignal,
+      });
+    } catch (err) {
+      if (this.isGrantControlled && this._isHubRevocationError(err)) {
+        this._handleGrantRevokedByHub(err);
+        return confirmedStarted;
+      }
+      if (this.isGrantControlled && this._pausePollAbort.signal.aborted && !this._pollAbort.signal.aborted) {
+        return confirmedStarted;
+      }
+      throw err;
+    }
     const pollDurationMs = Date.now() - pollStartedAt;
     const applied = await this._applyControlSignals(pollRes);
     if (applied.syncFailed === true) {
       this._lastPollState = {
         paused: Boolean(pollRes?.paused),
         candidateCount: 0,
-        started: 0,
+        started: confirmedStarted,
         controlProgressed: applied.progressed,
         hadSignals: applied.hasSignals,
         syncFailed: true,
         pollDurationMs,
       };
-      return 0;
+      return confirmedStarted;
     }
     if (pollRes?.paused) {
       this._lastPollState = {
         paused: true,
         candidateCount: 0,
-        started: 0,
+        started: confirmedStarted,
         controlProgressed: applied.progressed,
         hadSignals: applied.hasSignals,
         pollDurationMs,
       };
-      return 0;
+      return confirmedStarted;
     }
     const candidates = Array.isArray(pollRes?.tasks) ? pollRes.tasks : [];
-    const started = await this.drainPendingTasks(candidates);
+    const started = confirmedStarted + (await this.drainPendingTasks(candidates));
     this._lastPollState = {
       paused: false,
       candidateCount: candidates.length,
@@ -7752,7 +8852,17 @@ export class DeviceDaemon {
 
   async start() {
     if (this._running) return;
+    if (this.isGrantControlled) {
+      const initialCheck = this._inspectGrantControlState();
+      if (initialCheck.status === "revoked" || initialCheck.status === "corrupted") {
+        this.logger.warn?.(
+          `[device-daemon] 受控设备 ${this.deviceId} 当前处于 ${initialCheck.status} 状态（${initialCheck.reason}），拒绝建立连接。`
+        );
+        return;
+      }
+    }
     if (this._pollAbort.signal.aborted) this._pollAbort = new AbortController();
+    if (this._pausePollAbort.signal.aborted) this._pausePollAbort = new AbortController();
     if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
     if (this._transcriptAbort.signal.aborted) this._transcriptAbort = new AbortController();
     this._running = true;
@@ -7761,11 +8871,22 @@ export class DeviceDaemon {
     let syncErrCount = 0;
     let initialSynced = false;
     while (this._running) {
+      if (this.isGrantControlled) {
+        const st = await this._waitWhileGrantDisabled();
+        if (st !== "active") break;
+      }
       try {
         await this.syncNow();
         initialSynced = true;
         break;
       } catch (err) {
+        if (this.isGrantControlled && this._isHubRevocationError(err)) {
+          this._handleGrantRevokedByHub(err);
+          break;
+        }
+        if (this.isGrantControlled && this._inspectGrantControlState().status === "disabled") {
+          continue;
+        }
         if (!this._running || this._pollAbort.signal.aborted) break;
         syncErrCount += 1;
         const waitMs = this._backoffWithJitterMs(syncErrCount);
@@ -7815,6 +8936,27 @@ export class DeviceDaemon {
     let skipStreak = 0;
     let idleControlStreak = 0;
     while (this._running) {
+      if (this.isGrantControlled) {
+        const beforeCheck = this._inspectGrantControlState();
+        if (beforeCheck.status === "revoked" || beforeCheck.status === "corrupted") break;
+        if (beforeCheck.status === "disabled") {
+          const resumed = await this._waitWhileGrantDisabled();
+          if (resumed !== "active") break;
+          hadPollDisconnect = true;
+          pollErrCount = Math.max(pollErrCount, 1);
+          try {
+            await this.syncNow();
+            hadPollDisconnect = false;
+            pollErrCount = 0;
+          } catch (syncErr) {
+            if (this._isHubRevocationError(syncErr)) {
+              this._handleGrantRevokedByHub(syncErr);
+              break;
+            }
+          }
+          continue;
+        }
+      }
       try {
         // 并发槽位已满时不重复领单，切换至 control_only 长轮询，兼顾毫秒级取消/纠偏触达与 slot 释放即时回切 full
         if (this._activeTasks.size >= this.maxConcurrent) {
@@ -7840,7 +8982,9 @@ export class DeviceDaemon {
               activeTaskIds,
               seenSteerIds,
               imessageWake: this._reportImessageWake(),
-              signal: AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
+              signal: this.isGrantControlled
+                ? AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal, this._pausePollAbort.signal])
+                : AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
             });
             pollErrCount = 0;
             if (hadPollDisconnect) {
@@ -7924,7 +9068,9 @@ export class DeviceDaemon {
                 activeTaskIds,
                 seenSteerIds,
                 imessageWake: this._reportImessageWake(),
-                signal: AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal]),
+                signal: this.isGrantControlled
+                  ? AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal, this._pausePollAbort.signal])
+                  : AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal]),
               });
               await this._applyControlSignals(controlRes);
               const remainingMs = waitMs - (Date.now() - partialStartAt);
@@ -7951,6 +9097,13 @@ export class DeviceDaemon {
           skipStreak = 0;
         }
       } catch (err) {
+        if (this.isGrantControlled && this._isHubRevocationError(err)) {
+          this._handleGrantRevokedByHub(err);
+          break;
+        }
+        if (this.isGrantControlled && this._pausePollAbort.signal.aborted && !this._pollAbort.signal.aborted) {
+          continue;
+        }
         if (!this._running || this._pollAbort.signal.aborted) break;
         hadPollDisconnect = true;
         pollErrCount += 1;
@@ -7964,6 +9117,18 @@ export class DeviceDaemon {
 
   async stop({ graceMs = 3000 } = {}) {
     this._running = false;
+    this._clearPendingConfirmHeartbeats();
+    if (this._activeGrantWatchTimer) {
+      clearInterval(this._activeGrantWatchTimer);
+      this._activeGrantWatchTimer = null;
+    }
+    if (typeof this._unsubscribeGrants === "function") {
+      try {
+        this._unsubscribeGrants();
+      } catch {}
+      this._unsubscribeGrants = null;
+    }
+    this._wakeGrantWaiters();
     if (this._maintenanceTimer) {
       clearInterval(this._maintenanceTimer);
       this._maintenanceTimer = null;

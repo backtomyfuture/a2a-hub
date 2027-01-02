@@ -1,3 +1,5 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -645,7 +647,7 @@ async function startTempHubAndDaemon({ tmpDir, worker, logFile, envExtra = {}, a
 
   const owner = new GatewayClient(rt.url, { token: "ah_owner_test_token_pr7" });
   const devId = "pr7-dev";
-  const devReg = await owner.post("/api/v1/devices", { id: devId, name: "PR7 Device", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: devId, name: "PR7 Device", max_concurrent: 2 });
   saveWorkersJson(devDir, [worker]);
   if (Object.keys(appEnv).length > 0) {
     patchNodeAppEnv(devDir, appEnv, { source: "local", processEnv: {} });
@@ -2286,9 +2288,11 @@ test("PR7.14 [P1-5 + P1-6 + P2-3] mock runner 门控、默认关闭摘录仍计�
       client: {
         syncDevice: async () => ({ ok: true, hub_capabilities: { replay_guard: true } }),
         heartbeat: async (tid, payload) => {
+          if (payload?.verifyOnly) return verifiedClaim(tid);
           const now = Date.now();
           return {
             ok: true,
+            server_now: now,
             task: { id: tid, state: "working", updated_at: now, lease_until: now + 120_000 },
             ...(payload?.replayGuardArm || payload?.replay_guard_arm
               ? { replay_guard: { armed: true, armed_at: now } }

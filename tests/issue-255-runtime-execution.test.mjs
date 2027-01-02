@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -695,7 +696,7 @@ test("PR6-A 7: AH_NATIVE_CODEX / AH_NATIVE_CLAUDE 热更新仅影响下一轮、
   });
 
   const owner = new GatewayClient(rt.url, { token: "pr6a_owner_tok" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-pr6a", name: "Dev PR6A", max_concurrent: 3 });
+  const devReg = await pairTestDevice(owner, { id: "dev-pr6a", name: "Dev PR6A", max_concurrent: 3 });
 
   // Hub 拒绝任务参数夹带新增传输控制键
   for (const badKey of ["native_transport", "transport_mode", "warm_protocol", "steer_mode", "warm_command", "native_steer"]) {

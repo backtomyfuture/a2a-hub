@@ -24,6 +24,7 @@ import {
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
 import { normalizeImessageWakeTargetsInput, patchNodeAppEnv } from "../core/node-config.mjs";
+import { initDeviceGrants } from "../core/device-grants.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -210,7 +211,9 @@ export async function runDeviceJoin({
   configDir,
   joinUrl,
   deviceId = "",
+  deviceName = "",
   token = "",
+  paired = false,
   force = false,
   skipSkill = false,
   maxConcurrent = undefined,
@@ -219,50 +222,90 @@ export async function runDeviceJoin({
   fetchFn = globalThis.fetch,
   io = console,
 } = {}) {
-  fs.mkdirSync(configDir, { recursive: true });
   const normExplicitLocale = normalizeLocale(locale);
-  const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
-  const parsed = parseJoinHubUrl(joinUrl, { locale: effectiveLocale });
-  const finalToken = String(token || parsed.token || "").trim();
-  const prevCfg = loadConfigJson(configDir);
-  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
-  const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
+  const parsed = parseJoinHubUrl(joinUrl, { locale: normExplicitLocale || resolveCliLocale({ env, configDir }) });
 
-  const nextCfg = {
-    ...prevCfg,
-    mode: "device",
-    version: DAEMON_VERSION,
-    deviceId: resolvedDeviceId,
-    deviceName: prevCfg.deviceName || os.hostname(),
-    hubUrl: parsed.baseUrl,
-    // 仅在显式传入 --max-concurrent 时覆写；未传则延续既有配置或默认 4
-    maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
-  };
-  delete nextCfg.hubPublicKey;
-  saveConfigJson(configDir, nextCfg);
-  const envPatch = {};
-  if (finalToken) envPatch.AH_API_TOKEN = finalToken;
-  if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
-  if (Object.keys(envPatch).length) {
+  if (paired) {
+    const effectiveLocale = normExplicitLocale || resolveCliLocale({ env, configDir });
+    const en = isEnLocale(effectiveLocale);
+    if (parsed.token) {
+      const err = new Error(
+        en
+          ? "Paired device mode forbids embedding long-lived tokens in the Hub URL"
+          : "短码配对模式禁止在 Hub 地址中嵌入长期凭据"
+      );
+      err.code = "paired_url_token_forbidden";
+      throw err;
+    }
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const finalToken = String(token || "").trim();
+    const prevCfg = loadConfigJson(configDir);
+    const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent, { locale: effectiveLocale });
+    const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
+    const resolvedDeviceName = String(deviceName || prevCfg.deviceName || resolvedDeviceId).trim().slice(0, 80) || resolvedDeviceId;
+
+    // 重新配对先保留原定义，再以零工具启动；备份不参与运行。
+    const workersPath = path.join(configDir, "workers.json");
+    if (fs.existsSync(workersPath)) {
+      const backupPath = path.join(configDir, `workers.pre-pair-${Date.now()}-${process.pid}.json`);
+      fs.copyFileSync(workersPath, backupPath, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(backupPath, 0o600);
+      io.log(en ? `Previous worker definitions backed up to ${backupPath}` : `原工具定义已备份至 ${backupPath}`);
+    }
+
+    const nextCfg = {
+      ...prevCfg,
+      mode: "device",
+      paired: true,
+      pairedAt: Date.now(),
+      autoEnableWorkers: false,
+      version: DAEMON_VERSION,
+      deviceId: resolvedDeviceId,
+      deviceName: resolvedDeviceName,
+      hubUrl: parsed.baseUrl,
+      maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
+    };
+    delete nextCfg.hubPublicKey;
+    delete nextCfg.deviceToken;
+    delete nextCfg.token;
+    saveConfigJson(configDir, nextCfg);
+
+    const envPatch = {
+      // A2 本机授权落地前，新配对电脑禁止远程设置自动修改或启用工具。
+      AH_REMOTE_DEVICE_SETTINGS: "0",
+    };
+    if (finalToken) envPatch.AH_API_TOKEN = finalToken;
+    if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
     writeLockedAppEnvVars(configDir, envPatch);
+
+    const workers = [];
+    saveWorkersJson(configDir, workers);
+    initDeviceGrants(configDir, {
+      hubUrl: parsed.baseUrl,
+      deviceId: resolvedDeviceId,
+      reset: true,
+      clearSessions: true,
+    });
+
+    const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
+    if (en) {
+      io.log(`✓ Configured paired device connection to Hub: ${parsed.baseUrl}`);
+      io.log(`  Isolated config dir: ${configDir}`);
+      io.log(`  Local device ID: ${resolvedDeviceId} (0 tools enabled by default; local CLIs are not auto-enabled)`);
+      if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
+    } else {
+      io.log(`✓ 已配置短码配对接入 Hub: ${parsed.baseUrl}`);
+      io.log(`  独立配置目录: ${configDir}`);
+      io.log(`  本机设备 ID: ${resolvedDeviceId}（默认零工具，未自动启用任何本机 CLI）`);
+      if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
+    }
+
+    return { configDir, config: nextCfg, token: finalToken, workers, paired: true };
   }
 
-  const workers = refreshWorkersOnSetup(configDir, { force });
-
-  const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
-  const en = isEnLocale(effectiveLocale);
-  const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
-  if (en) {
-    io.log(`✓ Configured device join to Hub: ${parsed.baseUrl}`);
-    io.log(`  Local device ID: ${resolvedDeviceId} (${workers.length} local CLI agents discovered${discoveredSummary})`);
-    if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
-  } else {
-    io.log(`✓ 已配置接入 Hub: ${parsed.baseUrl}`);
-    io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
-    if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
-  }
-
-  return { configDir, config: nextCfg, token: finalToken, workers };
+  throw new Error(isEnLocale(normExplicitLocale || resolveCliLocale({ env, configDir }))
+    ? "Manual device tokens are no longer supported. Re-pair with ah join <hub-url> --device <id>."
+    : "电脑已不支持手填 Token 接入，请使用 ah join <中台地址> --device <设备ID> 重新配对。");
 }
 
 export async function runAgentSetup({
@@ -467,11 +510,14 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
       });
     }
     if (mode === "device") {
-      return runDeviceJoin({
+      const { runDevicePairJoin } = await import("./pair.mjs");
+      return runDevicePairJoin({
         configDir,
+        explicitConfigDir: true,
         joinUrl: flags.join || flags.hub,
         deviceId: flags.device || flags.node || "",
         token: flags.token || "",
+        tokenFile: flags["token-file"] || "",
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent,
@@ -512,12 +558,14 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
     if (choice === "2") {
       const url = await askPrompt(
         rl,
-        en ? "Hub join URL (may include token, e.g. http://<token>@<ip>:8787)" : "请输入 Hub 挂载地址（可包含 token，如 http://<token>@<ip>:8787）",
+        en ? "Hub URL (without token)" : "请输入 Hub 地址（不要包含 Token）",
         ""
       );
       const devId = await askPrompt(rl, en ? "Device name / ID" : "本机设备名称/ID", sanitizeSlug(os.hostname()));
-      const joined = await runDeviceJoin({
+      const { runDevicePairJoin } = await import("./pair.mjs");
+      const joined = await runDevicePairJoin({
         configDir,
+        explicitConfigDir: true,
         joinUrl: url,
         deviceId: devId,
         maxConcurrent,

@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -129,7 +130,7 @@ test("远端设备端到端：默认关闭拒绝，开启后控制台设置经 p
   try {
     const owner = new GatewayClient(rt.url, { token: "ws_root_owner" });
     const makeDaemon = async (id, env) => {
-      const dev = await owner.post("/api/v1/devices", { id, name: id });
+      const dev = await pairTestDevice(owner, { id, name: id });
       const cfg = path.join(sb.tmp, `cfg-${id}`);
       fs.mkdirSync(cfg, { recursive: true });
       saveWorkersJson(cfg, [{ ...sb.worker, workspace_root: sb.docs }]);
@@ -204,7 +205,7 @@ test("远端设备端到端：默认关闭拒绝，开启后控制台设置经 p
   }
 });
 
-test("本机 Hub 设备默认开启：控制台设置由内嵌守护写入 workers.json", async () => {
+test("本机 Hub 未授权目录不公开，拒绝远程改写", async () => {
   const sb = makeSandbox();
   const hubDir = path.join(sb.tmp, "hub");
   fs.mkdirSync(hubDir, { recursive: true });
@@ -225,12 +226,10 @@ test("本机 Hub 设备默认开启：控制台设置由内嵌守护写入 worke
       }
       throw new Error(`超时未等到: ${what}`);
     };
-    await waitFor((a) => a.metadata?.workspace_edit?.remote_edit === true, "本机守护首次同步");
-    const accepted = await owner.post("/api/v1/devices/local-hub-ws/workers/claude/workspace-root", { mode: "custom", path: sb.icons });
-    const done = await waitFor((a) => a.metadata?.workspace_edit?.applied?.request_id === accepted.request_id, "落盘回执");
-    assert.equal(done.metadata.workspace_edit.applied.ok, true);
-    assert.deepEqual(done.workspaces, ["banner", "logo"]);
-    assert.equal(loadWorkersJson(hubDir)[0].workspace_root, sb.icons);
+    const worker = await waitFor((a) => a.metadata?.grant_controlled, "本机守护首次同步");
+    assert.deepEqual(worker.workspaces, []);
+    await assert.rejects(owner.post("/api/v1/devices/local-hub-ws/workers/claude/workspace-root", { mode: "custom", path: sb.icons }), { code: "remote_edit_disabled" });
+    assert.equal(loadWorkersJson(hubDir)[0].workspace_root, sb.docs);
   } finally {
     await rt.stop();
     fs.rmSync(sb.tmp, { recursive: true, force: true });

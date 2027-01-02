@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // M3 旁路微脉搏 + M2 六项修复的对抗测试。
 // 只观察、不修补：失败用例对应报告中的缺陷；通过用例是已核对的边界。
 import assert from "node:assert/strict";
@@ -89,7 +90,7 @@ function baseWorkers() {
 async function bootDaemon({ heartbeatIntervalMs = 30, t3PulseIntervalMs = 25, inspectT3ThreadFn, runner }) {
   const hub = await bootHub();
   const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-m3adv-dev-"));
-  const devReg = await hub.owner.post("/api/v1/devices", { id: "mac-qa", name: "Mac QA", max_concurrent: 4 });
+  const devReg = await pairTestDevice(hub.owner, { id: "mac-qa", name: "Mac QA", max_concurrent: 4 });
   const daemon = new DeviceDaemon({
     configDir: devDir,
     deviceId: "mac-qa",

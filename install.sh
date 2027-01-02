@@ -2,8 +2,8 @@
 # a2a-hub 一行安装与部署（无需事先 git clone / 安装 Node）：
 #   1) 全新 Mac / Linux 一键安装并启动独立 Hub：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --hub
-#   2) 全新电脑一键安装并接入已有 Hub（自动装 Node 24 + ah + 探测 27 种 CLI + 后台自启）：
-#      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "http://<token>@<hub-ip>:8787" --device mac-mini
+#   2) 全新电脑一键安装并接入已有 Hub（自动装 Node 24 + ah + 短码配对 + 后台自启）：
+#      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "http://<hub-ip>:8787" --device mac-mini
 #   3) 仅安装命令行工具（不立即配置）：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh
 # 布局：~/.a2a-hub/ 是配置目录（可用 AH_HOME 改），~/.a2a-hub/app/ 是程序本体，
@@ -273,7 +273,7 @@ cat <<EOF
   1) 本机启动独立中台 Hub（Mac mini / 常驻主机）：
      ah up --service
   2) 其他机器一行接入已有 Hub：
-     ah join http://[<token>@]<hub-ip>:8787 --service
+     ah join http://<hub-ip>:8787 --device <设备ID> --service
   3) 纯 HTTP Agent（如 Muse / Grok Bot）接入发现端点：
      GET http://<hub-ip>:8787/.well-known/agent.json
 配置目录：${HOME_DIR}（可用 AH_HOME 指定）。

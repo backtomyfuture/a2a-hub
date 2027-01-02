@@ -3,6 +3,7 @@
 
 import path from "node:path";
 import { validateWebhookUrl } from "./webhooks.mjs";
+import { isNonRetryableOutboundError } from "./outbound-policy.mjs";
 import { BROWSER_USER_AGENT, readEnvFileCached } from "./config.mjs";
 import { isBareWrapperErrorText, normalizeFailureClass } from "./failure-classify.mjs";
 import { isEnLocale, localizeHubEventTitle, localizeHubSystemText, resolveHubLocale } from "./i18n.mjs";
@@ -632,7 +633,7 @@ export class ExternalNotifier {
         if (evalRes.ok) return lastResult;
         retryable = evalRes.retryable;
       } catch (err) {
-        retryable = true;
+        retryable = !isNonRetryableOutboundError(err);
         lastResult = {
           channel,
           ok: false,

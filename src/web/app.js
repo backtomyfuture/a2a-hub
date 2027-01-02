@@ -1,9 +1,9 @@
 import { api } from "./api.js";
-import { clearPendingModalResets, consumeModalReset, getUiModule, requestModalReset, setState, store, subscribe } from "./state.js";
+import { clearPendingModalResets, consumeModalReset, getDevicePairingCapability, getUiModule, requestModalReset, setState, store, subscribe } from "./state.js";
 import { computeHomeBadgeInfo } from "./home-view-model.js";
 import { applyStaticShellTranslations, getLocale, initLocale, onLocaleChange, toggleLocale, tr } from "./i18n.js";
 import { uiIcon } from "./icons.js";
-import { applyInlineTaskProgressEvents, classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
+import { applyInlineTaskProgressEvents, classifySseRefresh, computeReconnectDelayMs, refreshLiveState } from "./live-sync.js";
 import { bindBackdropClose, showToast } from "./utils.js";
 import {
   clearHomeTransientState,
@@ -117,9 +117,15 @@ async function refreshState({ refreshThread = true, contextIds = null, onlyProgr
   const wasDisconnected = !store.pollConnected;
   // 在发起请求前清空已跳过标记，防止请求在途期间新跳过的视图事件在返回后被误清空
   staleTabs.clear();
-  let data;
+  let syncRes;
   try {
-    data = await api.state();
+    syncRes = await refreshLiveState({
+      fetchState: () => api.state(),
+      fetchSession: () => api.session(),
+      wasDisconnected,
+      reconnected,
+      currentSession: store.session,
+    });
   } catch (err) {
     // 仅在有效会话且非 401 时把待刷新上下文并回队列并直发一次独立线程通知，不启动自动重试定时器
     if (err?.status !== 401 && store.state && !(store.session?.auth_required && !store.session?.authenticated)) {
@@ -141,11 +147,19 @@ async function refreshState({ refreshThread = true, contextIds = null, onlyProgr
     }
     throw err;
   }
+  if (syncRes.unauthorized) {
+    if (syncRes.session) setState({ session: syncRes.session });
+    resetSessionUiState();
+    loginOverlay.classList.remove("hidden");
+    return;
+  }
+  const data = syncRes.state;
   pollSeq = Math.max(pollSeq, Number(data.seq || 0));
   if (wasDisconnected) resetHomePagingCache();
-  const effReconnected = Boolean(wasDisconnected || reconnected);
+  const effReconnected = syncRes.effReconnected;
   setState({
     state: data,
+    ...(syncRes.sessionRefreshed && syncRes.session ? { session: syncRes.session } : {}),
     hasSyncedOnce: true,
     lastSyncedAt: Date.now(),
     pollConnected: true,
@@ -464,8 +478,9 @@ function renderAll() {
     lazyModuleLoaded.get("drawer:agent")?.refreshAgentDrawerStatus?.(drawerRoot);
   }
 
+  const pairCap = getDevicePairingCapability(store.session);
   const nextModalKey = store.showAddModal
-    ? `add:${store.showAddModal}`
+    ? `add:${store.showAddModal}:${pairCap.status}:${pairCap.reason}`
     : store.showAddWorkerDeviceId
       ? `worker:${store.showAddWorkerDeviceId}`
       : store.showScheduleModal
@@ -591,10 +606,10 @@ async function startLongPollLoop(gen = liveSyncGen) {
         resetHomePagingCache();
         setState({ pollConnected: true });
       }
-      // 恢复连接后无条件重新核对一次状态（即便 seq 未变，在线态或审批状态也可能已过期）
+      // 恢复连接后无条件重新核对一次状态与会话能力（即便 seq 未变，在线态、审批状态或配对开关也可能已变化）
       if (wasDisconnected || res?.woke || Number(res?.seq || 0) > pollSeq) {
         pollSeq = Math.max(pollSeq, Number(res?.seq || 0));
-        await refreshState();
+        await refreshState({ reconnected: wasDisconnected });
       }
     } catch (err) {
       if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
@@ -647,10 +662,14 @@ function openEventStream() {
     onDelta: (payload) => {
       if (gen !== liveSyncGen) return;
       sseReconnectAttempt = 0;
-      if (!store.pollConnected) setState({ pollConnected: true });
+      const wasDisconnected = !store.pollConnected;
+      if (wasDisconnected) setState({ pollConnected: true });
       const nextSeq = Number(payload?.seq || 0);
       if (nextSeq > pollSeq) pollSeq = nextSeq;
       const events = Array.isArray(payload?.events) ? payload.events : [];
+      if (wasDisconnected) {
+        scheduleRefreshState({ refreshThread: true, reconnected: true });
+      }
       // 携带内联 progress 的纯 task.progress 事件直接原地合并并局部更新 DOM，不拉 /api/v1/state 也不打断输入焦点。
       const inlineProg = applyInlineTaskProgressEvents(store.state, events);
       if (inlineProg.handledAll) {
@@ -746,8 +765,9 @@ window.addEventListener("online", () => {
     sseReconnectTimer = null;
   }
   sseReconnectAttempt = 0;
+  const wasDisconnected = !store.pollConnected;
   if (!eventStreamHandle) openEventStream();
-  scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
+  scheduleRefreshState({ refreshThread: store.activeTab === "threads", reconnected: wasDisconnected });
 });
 
 document.addEventListener("visibilitychange", () => {

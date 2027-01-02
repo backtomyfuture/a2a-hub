@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #192 回归测试：工作动态三层脱敏兜底（L1 写入 / L2 唤醒与读回 / L3 本机代理前置）与正则补洞。
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -105,7 +106,7 @@ async function mcpCall(rt, token, name, args, id = 1) {
 }
 
 async function startCoordChainWithWorker(env, { devId = "dev-i192" } = {}) {
-  const devReg = await env.owner.post("/api/v1/devices", { id: devId, name: devId, max_concurrent: 4 });
+  const devReg = await pairTestDevice(env.owner, { id: devId, name: devId, max_concurrent: 4 });
   const leaderRes = env.rt.store.createAgent({ id: unique("leader"), name: "负责人", role: "leader" });
   const workerRes = env.rt.store.createAgent({ id: unique("worker"), name: "执行器", role: "worker", device_id: devId });
   const leader = { id: leaderRes.agent.id, token: leaderRes.token };

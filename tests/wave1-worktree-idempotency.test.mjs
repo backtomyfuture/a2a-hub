@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -137,7 +138,7 @@ test("Issue #152: isolation/base_ref 校验、REST/MCP 派单持久化与 Device
 
   try {
     const owner = new GatewayClient(rt.url, { token: "wt_owner_tok" });
-    const devCreated = await owner.post("/api/v1/devices", { id: "dev1", name: "Dev1", max_concurrent: 4 });
+    const devCreated = await pairTestDevice(owner, { id: "dev1", name: "Dev1", max_concurrent: 4 });
     const devClient = new GatewayClient(rt.url, { token: devCreated.token });
     await devClient.syncDevice("dev1", [
       { key: "coder", name: "Coder", summary: "写代码", cwd: repoDir },

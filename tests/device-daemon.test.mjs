@@ -1,3 +1,5 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -397,7 +399,7 @@ test("DeviceDaemon: 真并发多 Worker 执行、同上下文 Session 续接与 
 
   try {
     const owner = new GatewayClient(rt.url, { token: "dd_owner_tok" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mbp-test", name: "MBP", max_concurrent: 3 });
+    const devReg = await pairTestDevice(owner, { id: "mbp-test", name: "MBP", max_concurrent: 3 });
 
     saveWorkersJson(devDir, [
       {
@@ -609,7 +611,7 @@ test("DeviceDaemon: 扇出附件下载与 Prompt 显式注入、下载失败报�
       role: "leader",
     });
     const leaderClient = new GatewayClient(rt.url, { token: leader.token });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-mini", name: "Mac mini", max_concurrent: 4 });
+    const devReg = await pairTestDevice(owner, { id: "mac-mini", name: "Mac mini", max_concurrent: 4 });
 
     saveWorkersJson(devDir, [
       { key: "droid", name: "Droid", command: "mock-droid {prompt_file}" },
@@ -770,7 +772,7 @@ test("DeviceDaemon: approval_policy=risk 扫描追问补答与二次审批后新
 
   try {
     const owner = new GatewayClient(rt.url, { token: "dd_risk_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "risk-box", name: "Risk Box", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "risk-box", name: "Risk Box", max_concurrent: 2 });
     saveWorkersJson(devDir, [
       { key: "sh", name: "Shell", command: "mock-sh {prompt}", approval_policy: "risk" },
     ]);
@@ -868,7 +870,7 @@ test("DeviceDaemon: 心跳检测到服务端已取消/终态时立即中止本�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "dd_cancel_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "cancel-box", name: "Cancel Box", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "cancel-box", name: "Cancel Box", max_concurrent: 2 });
     saveWorkersJson(devDir, [
       {
         key: "sleeper",
@@ -919,7 +921,8 @@ test("DeviceDaemon: 心跳检测到服务端已取消/终态时立即中止本�
       token: "tok",
       heartbeatIntervalMs: 30,
       client: {
-        async heartbeat() {
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
           hbCount += 1;
           return hbCount >= 2 ? { ok: true, task: { id: "t_mock", state: "rejected" } } : { ok: true, task: { id: "t_mock", state: "working" } };
         },
@@ -944,6 +947,7 @@ test("DeviceDaemon: 心跳检测到服务端已取消/终态时立即中止本�
     });
     mockDaemon.workers = [{ key: "sleeper", name: "Sleeper", command: "mock", approval_policy: "never" }];
     await mockDaemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_mock",
       to_agent_id: "cancel-box--sleeper",
       context_id: "ctx_mock",
@@ -972,7 +976,8 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
       token: "tok",
       heartbeatIntervalMs: 20,
       client: {
-        async heartbeat() {
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
           return { ok: true, task: { id: "t_pause", state: "input-required" } };
         },
         async complete() {
@@ -990,6 +995,7 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
     });
     d1.workers = [{ key: "sh", name: "Shell", command: "mock", approval_policy: "never" }];
     await d1.executeTask({
+      claim_token: "clm_fixture",
       id: "t_pause",
       to_agent_id: "race-box--sh",
       context_id: "ctx_pause",
@@ -1010,7 +1016,8 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
       token: "tok",
       heartbeatIntervalMs: 5000,
       client: {
-        heartbeat() {
+        heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
           return new Promise((_resolve, reject) => {
             rejectLateHb = () => reject(Object.assign(new Error("conflict"), { status: 409, code: "invalid_state" }));
           });
@@ -1032,6 +1039,7 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
     });
     d2.workers = [{ key: "sh", name: "Shell", command: "mock", approval_policy: "never" }];
     await d2.executeTask({
+      claim_token: "clm_fixture",
       id: "t_race",
       to_agent_id: "race-box--sh",
       context_id: "ctx_race",
@@ -1840,7 +1848,7 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "t3_owner_tok" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-t3", name: "Mac T3", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "mac-t3", name: "Mac T3", max_concurrent: 2 });
     const t3Spec = findCliSpec("t3");
 
     saveWorkersJson(devDir, [
@@ -2011,7 +2019,10 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
       deviceId: "mac-t3",
       hubUrl: "http://127.0.0.1:9",
       client: {
-        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true, task: { state: "working" } };
+        },
         async complete() {},
         async fail(id, payload) { failPayloads.push({ id, payload }); },
       },
@@ -2043,6 +2054,7 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
       },
     ];
     await liteDaemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_lite_t3",
       to_agent_id: "mac-t3--t3",
       context_id: "ctx_lite_t3",
@@ -2057,6 +2069,7 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
 
     // 同一 tsk_lite_t3 无新回答再次被认领（模拟崩溃/租约回收重试）：不得重复投喂首条完整指令，且超时失败带 T3 停止提示与 session_id
     await liteDaemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_lite_t3",
       to_agent_id: "mac-t3--t3",
       context_id: "ctx_lite_t3",
@@ -2078,7 +2091,10 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
       deviceId: "mac-t3",
       hubUrl: "http://127.0.0.1:9",
       client: {
-        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true, task: { state: "working" } };
+        },
         async complete() {},
         async fail(id, payload) { nonT3Fails.push({ id, payload }); },
       },
@@ -2099,6 +2115,7 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
     ];
     nonT3Daemon.sessionStore.save("ctx_non_t3", "claude", { sessionId: "cl_keep", taskId: "tsk_prev" });
     await nonT3Daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_non_t3",
       to_agent_id: "mac-t3--claude",
       context_id: "ctx_non_t3",
@@ -2116,7 +2133,10 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
       deviceId: "mac-t3",
       hubUrl: "http://127.0.0.1:9",
       client: {
-        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true, task: { state: "working" } };
+        },
         async complete() { exit0Completes += 1; },
         async ask(id, payload) { exit0Asks.push({ id, payload }); },
         async fail() {},
@@ -2131,6 +2151,7 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
       { key: "t3", name: "T3 Code", platform: "t3", command: "mock-t3 -", approval_policy: "never" },
     ];
     await exit0Daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_zero_wait",
       to_agent_id: "mac-t3--t3",
       context_id: "ctx_zero_wait",
@@ -2219,7 +2240,10 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
       token: "tok",
       heartbeatIntervalMs: 5000,
       client: {
-        async heartbeat() { return { ok: true }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true };
+        },
         async complete() {},
         async fail() {},
       },
@@ -2255,6 +2279,7 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
 
     // 第 1 次：显式模型 gemini-4-neon-xhigh，无历史 session，应走 command 且 prompt.txt 保留 context_history
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_iso_1",
       to_agent_id: "iso-box--cli",
       context_id: ctxId,
@@ -2273,6 +2298,7 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
 
     // 第 2 次：同线程同模型 gemini-4-neon-xhigh，应触发 --resume sess_1 且 prompt.txt 跳过重复的 context_history
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_iso_2",
       to_agent_id: "iso-box--cli",
       context_id: ctxId,
@@ -2290,6 +2316,7 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
 
     // 第 3 次：同线程切换模型为 gemini-4-hydrogen-high，严禁复用 sess_1（不传 --resume），应开启新会话并更新 model
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_iso_3",
       to_agent_id: "iso-box--cli",
       context_id: ctxId,
@@ -2308,6 +2335,7 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
 
     // 第 4 次：从显式模型切回默认空模型 ""，同样不得复用 sess_3，且 SessionStore.model 应更新为 ""
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_iso_4",
       to_agent_id: "iso-box--cli",
       context_id: ctxId,
@@ -2397,7 +2425,7 @@ test("S3 T3 缓存保护：仅改子文件 .json mtime 触发重同步，且存�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "s3_t3_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "edge-t3-s3", name: "Edge T3 S3" });
+    const devReg = await pairTestDevice(owner, { id: "edge-t3-s3", name: "Edge T3 S3" });
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "edge-t3-s3",

@@ -101,6 +101,9 @@ export function assertTargetDispatchable(
       "controller_cannot_receive_tasks"
     );
   }
+  if (agent.metadata?.grant_unavailable === true) {
+    throw makeHttpError(`${stepPrefix}目标电脑授权不可用，请联系机主重新授权`, 409, "grant_unavailable", { agent_id: id, available_workspaces: [] });
+  }
   if (!agent.enabled) {
     throw makeHttpError(`${stepPrefix}目标 Agent 已暂停: ${agent.name || id}`, 409, "agent_paused");
   }
@@ -126,14 +129,14 @@ export function assertTargetDispatchable(
     thinkingLevel,
     overrideSource,
   });
-  assertAgentAcceptsDispatch(agent, {
+  const effectiveWorkspace = assertAgentAcceptsDispatch(agent, {
     model: resolved.effective_model,
     thinkingLevel: resolved.effective_thinking,
     workspace,
     stepLabel,
     modelSource: resolved.model_source,
   });
-  return { agent, resolved };
+  return { agent, resolved, workspace: effectiveWorkspace };
 }
 
 export function validateTargetsBatch(

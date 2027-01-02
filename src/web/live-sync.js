@@ -217,3 +217,61 @@ export function computeReconnectDelayMs(
   const jitter = (clampedR * 2 - 1) * (exp * ratio);
   return Math.max(100, Math.min(safeMax, Math.round(exp + jitter)));
 }
+
+// 重连恢复时按需同步 /api/v1/auth/session（刷新 capabilities 等能力字段）：
+// - 普通刷新（reconnected=false）绝不额外发请求；
+// - 断线或瞬态异常时保留上次有效 session，绝不覆盖为空或误改能力；
+// - 若服务端明确返回未登录或 401，则通过 unauthorized 标记通知调用方切回登录态。
+export async function syncSessionOnReconnect({
+  reconnected = false,
+  fetchSession,
+  currentSession = null,
+} = {}) {
+  if (!reconnected || typeof fetchSession !== "function") {
+    return { refreshed: false, session: currentSession, unauthorized: false, error: null };
+  }
+  try {
+    const nextSession = await fetchSession();
+    if (!nextSession || typeof nextSession !== "object") {
+      return { refreshed: false, session: currentSession, unauthorized: false, error: null };
+    }
+    if (nextSession.auth_required && !nextSession.authenticated) {
+      return { refreshed: true, session: nextSession, unauthorized: true, error: null };
+    }
+    return { refreshed: true, session: nextSession, unauthorized: false, error: null };
+  } catch (err) {
+    if (err?.status === 401) {
+      return { refreshed: false, session: currentSession, unauthorized: true, error: err };
+    }
+    return { refreshed: false, session: currentSession, unauthorized: false, error: err };
+  }
+}
+
+// 统一状态与重连能力刷新编排（供 app.js refreshState 与 Node 集成测试共用）：
+// 仅在断线重连（wasDisconnected || reconnected）时额外拉一次 api.session()；
+// state 拉取失败时不改动已有 session；session 拉取瞬断时保留上次有效 session 并继续提交最新 state。
+export async function refreshLiveState({
+  fetchState,
+  fetchSession,
+  wasDisconnected = false,
+  reconnected = false,
+  currentSession = null,
+} = {}) {
+  const effReconnected = Boolean(wasDisconnected || reconnected);
+  const state = await fetchState();
+  const sessionResult = effReconnected
+    ? await syncSessionOnReconnect({
+        reconnected: true,
+        fetchSession,
+        currentSession,
+      })
+    : { refreshed: false, session: currentSession, unauthorized: false, error: null };
+  return {
+    state,
+    effReconnected,
+    sessionRefreshed: sessionResult.refreshed,
+    session: sessionResult.session,
+    unauthorized: sessionResult.unauthorized,
+    sessionError: sessionResult.error,
+  };
+}

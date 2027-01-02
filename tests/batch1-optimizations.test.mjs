@@ -661,6 +661,8 @@ test("6. Web 首屏静态模块图守门（≤ 15 模块，gzip JS ≤ 160 KB，
     "components/schedule-modal.js",
     "components/settings-drawer.js",
     "components/local-node-panel.js",
+    "components/script-inputs.js",
+    "components/task-action-events.js",
     "components/workflow-actions.js",
   ];
   for (const f of forbiddenStatic) {

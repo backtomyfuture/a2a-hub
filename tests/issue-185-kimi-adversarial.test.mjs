@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -254,7 +255,7 @@ test("KIMI-ACL-1 MCP 旧实例在 ask→reply 重领后省略 token 不得上报
 test("KIMI-ACL-2 REST 与同进程设备通道始终拒绝空/伪造/错误类型/跨任务 token，ack 畸形不 crash", async () => {
   const env = await bootHub();
   try {
-    const devReg = await env.owner.post("/api/v1/devices", { id: "dev-acl", name: "dev-acl", max_concurrent: 4 });
+    const devReg = await pairTestDevice(env.owner, { id: "dev-acl", name: "dev-acl", max_concurrent: 4 });
     const workerA = env.rt.store.createAgent({ id: "worker-a", name: "A", role: "worker", device_id: "dev-acl" });
     const workerB = env.rt.store.createAgent({ id: "worker-b", name: "B", role: "worker", device_id: "dev-acl" });
     const a = (await env.owner.dispatchTask({ to: "worker-a", input_text: "A" })).tasks[0];
@@ -332,8 +333,8 @@ test("KIMI-ACL-2 REST 与同进程设备通道始终拒绝空/伪造/错误类�
 test("KIMI-ACL-3 全角色 instructions/steer/activities 与跨 Leader 父链矩阵", async () => {
   const env = await bootHub();
   try {
-    const devA = await env.owner.post("/api/v1/devices", { id: "dev-a", name: "dev-a" });
-    const devB = await env.owner.post("/api/v1/devices", { id: "dev-b", name: "dev-b" });
+    const devA = await pairTestDevice(env.owner, { id: "dev-a", name: "dev-a" });
+    const devB = await pairTestDevice(env.owner, { id: "dev-b", name: "dev-b" });
     const A = seedLeadersAndWorkers(env.rt);
     env.rt.store.db.prepare("UPDATE agents SET device_id = 'dev-a' WHERE id = 'worker-a'").run();
     env.rt.store.db.prepare("UPDATE agents SET device_id = 'dev-b' WHERE id = 'worker-b'").run();
@@ -416,7 +417,7 @@ test("KIMI-ACL-3 全角色 instructions/steer/activities 与跨 Leader 父链矩
 test("KIMI-ACL-4 non_destructive 非布尔类型必须 400，绝不能退化为破坏性 restart steer", async () => {
   const env = await bootHub();
   try {
-    await env.owner.post("/api/v1/devices", { id: "dev-restart", name: "dev-restart" });
+    await pairTestDevice(env.owner, { id: "dev-restart", name: "dev-restart" });
     const leader = env.rt.store.createAgent({ id: "leader-a", name: "leader-a", role: "leader" });
     const worker = env.rt.store.createAgent({
       id: "worker-restart",
@@ -700,7 +701,7 @@ test("KIMI-REDACT-2 ah report 端到端复用脱敏，不得把 PEM 写入共享
 async function bootDaemon({ inspectT3ThreadFn, runner, t3PulseIntervalMs = 20 }) {
   const env = await bootHub();
   const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-kimi-dev-"));
-  const devReg = await env.owner.post("/api/v1/devices", { id: "mac-kimi", name: "Mac Kimi", max_concurrent: 4 });
+  const devReg = await pairTestDevice(env.owner, { id: "mac-kimi", name: "Mac Kimi", max_concurrent: 4 });
   const daemon = new DeviceDaemon({
     configDir: devDir,
     deviceId: "mac-kimi",

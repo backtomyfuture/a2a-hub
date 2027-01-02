@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // M1 任务动态（task_activities）扩展测试：边界矩阵、鉴权矩阵、并发幂等、租约回收后的令牌失效、
 // 链视图分页、MCP 与 Loopback 代理对抗、`ah report` 客户端行为。
 import assert from "node:assert/strict";
@@ -703,7 +704,7 @@ test("M1x DeviceDaemon: 并发冷任务各持独立令牌、上报落到各自�
   let daemon = null;
   const cfgDir = tmp("ah-m1x-ddcfg-");
   try {
-    const devRes = await fx.owner.post("/api/v1/devices", { id: "dev-x", name: "Dev X" });
+    const devRes = await pairTestDevice(fx.owner, { id: "dev-x", name: "Dev X" });
     const devClient = new GatewayClient(fx.rt.url, { token: devRes.token });
     fs.writeFileSync(path.join(cfgDir, "workers.json"), JSON.stringify([{ key: "echo-cli", name: "Echo", command: "echo ok", kind: "cli", enabled: true }]));
 

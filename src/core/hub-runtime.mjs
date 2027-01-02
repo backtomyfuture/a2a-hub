@@ -1,3 +1,4 @@
+import { resolveOutboundPolicy, createOutboundFetch, createOutboundSender } from "./outbound-policy.mjs";
 // Hub 单进程运行时编排（v2.0）。
 // 在单进程内串联 HubStore + FileStore + LongPollBroker + TaskService + HTTP 网关 + 本机 DeviceDaemon。
 
@@ -12,6 +13,8 @@ import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
 import { pollDeviceState, resolveDeviceSyncWorkers } from "./device-sync.mjs";
 import { OAuthService } from "./oauth.mjs";
+import { deviceGrantsPath, initDeviceGrants } from "./device-grants.mjs";
+import { PairService } from "./pair.mjs";
 import {
   DAEMON_VERSION,
   inferCloudPublicUrl,
@@ -40,7 +43,7 @@ import { WebhookDispatcher } from "./webhooks.mjs";
 import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
 import { GatewayClient } from "../client/gateway-client.mjs";
-import { startHubHttpServer } from "../server/http-server.mjs";
+import { createHubRequestHandler, startHubHttpServer } from "../server/http-server.mjs";
 import { HubStore } from "../store/db.mjs";
 import { FileRetentionService, FileStore } from "../store/files.mjs";
 
@@ -242,6 +245,8 @@ export function createInProcessDeviceClient({
         steer_results,
         replayGuardArm,
         replay_guard_arm,
+        verifyOnly,
+        verify_only,
       } = {}
     ) {
       const existing = assertTaskOperable(taskId);
@@ -257,6 +262,7 @@ export function createInProcessDeviceClient({
           ackSteerIds: ackSteerIds ?? ack_steer_ids ?? [],
           steerResults: steerResults ?? steer_results ?? [],
           replayGuardArm: effReplayGuardArm,
+          verifyOnly: verify_only !== undefined ? verify_only : verifyOnly,
         })
       );
       const slimTask = {
@@ -270,7 +276,9 @@ export function createInProcessDeviceClient({
         ok: true,
         task: slimTask,
         pending_steers: task.pending_steers || [],
+        ...(Number.isFinite(task.server_now) ? { server_now: task.server_now } : {}),
         ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
+        ...(task.verify_only ? { verify_only: true } : {}),
       };
     },
 
@@ -544,14 +552,27 @@ export async function startHubRuntime({
   listen = "",
   env = process.env,
   withDeviceDaemon,
+  pairOptions = null,
+  httpListen = true,
   logger = console,
 } = {}) {
   fs.mkdirSync(configDir, { recursive: true });
   const cfg = loadConfigJsonCached(configDir);
   const appEnv = loadAppEnvCached(configDir, env);
+  const fileEnv = readEnvFileCached(path.join(configDir, "app.env"));
+  const rank = { default: 0, "public-https": 1, off: 2 };
+  const modes = [resolveOutboundPolicy(fileEnv.AH_OUTBOUND_POLICY), resolveOutboundPolicy(env?.AH_OUTBOUND_POLICY)];
+  const outboundMode = modes.reduce((a, b) => rank[a] >= rank[b] ? a : b);
+  const outboundFetch = createOutboundFetch(outboundMode, appEnv);
+  const quotas = [fileEnv.AH_FILE_QUOTA_BYTES, env?.AH_FILE_QUOTA_BYTES].filter(v => v !== undefined && v !== null && v !== "");
+  for (const value of quotas) {
+    if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) throw new Error("AH_FILE_QUOTA_BYTES 必须是正整数");
+  }
+  const quotaBytes = quotas.length ? Math.min(...quotas.map(Number)) : null;
   const enableDeviceDaemon = withDeviceDaemon !== undefined
     ? Boolean(withDeviceDaemon)
     : !resolveNoDeviceSetting({ env: appEnv, cfg });
+  if (!httpListen && enableDeviceDaemon) throw new Error("无监听实例必须关闭内嵌设备");
   const addr = resolveListenAddr(listen || cfg.listen, appEnv);
   const serverSecret = loadOrCreateServerSecret(configDir);
 
@@ -563,11 +584,21 @@ export async function startHubRuntime({
   }
 
   const dbPath = path.join(configDir, "hub.db");
+  const deviceId = sanitizeSlug(cfg.deviceId || os.hostname(), "hub-local");
   const store = new HubStore(dbPath);
+  try {
+    if (enableDeviceDaemon && !fs.existsSync(deviceGrantsPath(configDir))) {
+      initDeviceGrants(configDir, { deviceId, clearSessions: false });
+    }
+    store.upgradeDeviceBindings(enableDeviceDaemon ? deviceId : "");
+  } catch (err) {
+    store.close();
+    throw err;
+  }
   const telemetry = new CapabilityTelemetry();
   telemetry.warmup(store);
   store._telemetry = telemetry;
-  const fileStore = new FileStore(store, configDir);
+  const fileStore = new FileStore(store, configDir, { quotaBytes, env: appEnv });
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
   const controllerPresence = new ControllerPresence();
@@ -577,10 +608,10 @@ export async function startHubRuntime({
     serverSecret,
   });
 
-  let localUrl = addr.url;
+  let localUrl = httpListen ? addr.url : "";
   const resolvePublicUrl = () => {
     const latestCfg = loadConfigJsonCached(configDir);
-    const latestEnv = loadAppEnvCached(configDir);
+    const latestEnv = loadAppEnvCached(configDir, env);
     return (
       String(latestEnv.AH_PUBLIC_URL || "").replace(/\/+$/, "") ||
       String(latestCfg.publicUrl || "").replace(/\/+$/, "") ||
@@ -609,7 +640,7 @@ export async function startHubRuntime({
   taskService.addTransitionListener((ev, payload, ctx) =>
     runRuntime.handleTransitionAfterCommit(ev, payload, ctx)
   );
-  const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
+  const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl, fetchFn: outboundFetch });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => loadAppEnvCached(configDir, env);
   // 聊天类门铃（iMessage）与 Webhook 投递分路：Webhook 保持原样回调，互不接管。
@@ -622,6 +653,7 @@ export async function startHubRuntime({
     logger,
   });
   const mcpEvents = new McpEventService({
+    httpSender: createOutboundSender(outboundMode),
     store,
     serverSecret,
     hubUrlResolver: resolvePublicUrl,
@@ -639,6 +671,7 @@ export async function startHubRuntime({
     envResolver: resolveEnv,
   });
   const notifier = new ExternalNotifier(appEnv, {
+    fetchFn: outboundFetch,
     configDir,
     processEnv: env,
     hubUrlResolver: resolvePublicUrl,
@@ -677,14 +710,27 @@ export async function startHubRuntime({
     logger,
   });
   const feishuApproval = new FeishuApprovalChannel({
+    fetchFn: outboundFetch,
+    outboundMode,
     store,
     taskService,
     envResolver: resolveEnv,
     hubUrlResolver: resolvePublicUrl,
     logger,
   });
-  const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, serverSecret, logger });
+  const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, outboundMode, serverSecret, logger });
   const healthMonitor = new HubHealthMonitor({ store, broker, wakeChannels, envResolver: resolveEnv });
+  const pairService = new PairService({
+    hubDeviceId: enableDeviceDaemon ? deviceId : "",
+    store,
+    broker,
+    env: appEnv,
+    envResolver: resolveEnv,
+    ...(pairOptions && typeof pairOptions === "object" ? pairOptions : {}),
+  });
+
+  // 关闭配对后重新开启，也不应恢复旧的待兑换授权。
+  if (!pairService.isEnabled()) pairService.expireAllPending();
 
   store.setChangeHook((event) => {
     if (
@@ -737,7 +783,6 @@ export async function startHubRuntime({
     logger?.error?.(`[a2a-hub] mcp_events startup reconcile failed: ${err?.message || err}`);
   }
 
-  const deviceId = sanitizeSlug(cfg.deviceId || os.hostname(), "hub-local");
   if (enableDeviceDaemon) {
     store.upsertDevice({
       id: deviceId,
@@ -761,7 +806,7 @@ export async function startHubRuntime({
   }
 
   const getToken = () => resolveClientTokenCached(configDir, { env: appEnv, prefer: "owner" }) || initialOwnerToken;
-  const { server, issueLoopbackLoginCode } = startHubHttpServer({
+  const httpDeps = {
     configDir,
     hubDeviceId: enableDeviceDaemon ? deviceId : "",
     store,
@@ -771,6 +816,7 @@ export async function startHubRuntime({
     broker,
     controllerPresence,
     oauthService,
+    pairService,
     fileStore,
     webhooks,
     wakeChannels,
@@ -802,9 +848,11 @@ export async function startHubRuntime({
         }
       : null,
     logger,
-  });
+  };
+  const http = httpListen ? startHubHttpServer(httpDeps) : createHubRequestHandler(httpDeps);
+  const { server = null, handleRequest, dispose, issueLoopbackLoginCode } = http;
 
-  await new Promise((resolve, reject) => {
+  if (server) await new Promise((resolve, reject) => {
     const onErr = (err) => {
       server.off("listening", onListen);
       reject(err);
@@ -818,14 +866,14 @@ export async function startHubRuntime({
     server.listen(addr.port, addr.host);
   });
 
-  const bound = server.address();
-  const actualPort = typeof bound === "object" && bound ? bound.port : addr.port;
+  const bound = server?.address();
+  const actualPort = server ? (typeof bound === "object" && bound ? bound.port : addr.port) : null;
   const connectHost = addr.host === "0.0.0.0" || addr.host === "::" ? "127.0.0.1" : addr.host;
-  localUrl = `http://${connectHost}:${actualPort}`;
+  if (server) localUrl = `http://${connectHost}:${actualPort}`;
   const publicUrl = resolvePublicUrl();
 
   const runtimePath = path.join(configDir, "hub_runtime.json");
-  writeJsonAtomic(runtimePath, {
+  if (server) writeJsonAtomic(runtimePath, {
     pid: process.pid,
     version: DAEMON_VERSION,
     listen: `${addr.host}:${actualPort}`,
@@ -884,6 +932,11 @@ export async function startHubRuntime({
     } catch (err) {
       logger?.error?.(`[a2a-hub] mcp events tick failed: ${err?.message || err}`);
     }
+    try {
+      pairService.pruneExpired();
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] pair pruneExpired failed: ${err?.message || err}`);
+    }
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
@@ -925,6 +978,7 @@ export async function startHubRuntime({
       store.pruneIdempotency();
       store.pruneUnusedOAuthClients();
       schedules.pruneExpiredHookDedup?.();
+      pairService.pruneExpired();
       store.checkpointWal("TRUNCATE");
     } catch {}
     try {
@@ -966,8 +1020,8 @@ export async function startHubRuntime({
       maxConcurrent: Number(cfg.maxConcurrent || 4) || 4,
       // 由 HubRuntime 统一持有本机 configDir 的清理定时器并注入完整活跃任务/线程保护集，避免与内嵌 DeviceDaemon 重复清理。
       manageLocalRetention: false,
-      // 本机 Hub 设备默认允许控制台远程调整工作区/本机设置（可用 AH_REMOTE_DEVICE_SETTINGS=0 或旧键 AH_REMOTE_WORKSPACE_EDIT=0 关闭）；远端设备默认关闭。
-      allowRemoteWorkspaceEdit: true,
+      // 同机执行池使用本机授权，无需网络配对。
+      embedded: true,
       // 必须传入原始外部 env 而非 appEnv 快照，确保 DeviceDaemon 运行期可热加载磁盘 app.env 变更。
       env,
       logger,
@@ -977,7 +1031,9 @@ export async function startHubRuntime({
     });
   }
 
-  const stop = async () => {
+  let stopPromise = null;
+  const stop = () => stopPromise ||= (async () => {
+    dispose();
     clearTimeout(startupPruneTimer);
     clearInterval(scheduleTimer);
     clearInterval(staleTimer);
@@ -993,18 +1049,16 @@ export async function startHubRuntime({
     if (deviceDaemon) {
       await deviceDaemon.stop();
     }
-    await new Promise((resolve) => {
+    if (server) await new Promise((resolve) => {
       server.close(() => resolve());
-      if (typeof server.closeAllConnections === "function") {
-        server.closeAllConnections();
-      }
+      server.closeAllConnections?.();
     });
     // 等待已中止的长轮询请求完成回调清理，再关闭 SQLite 句柄避免竞态报错
     await new Promise((resolve) => setImmediate(resolve));
     try { store.flushPresence?.(); } catch {}
-    try { fs.unlinkSync(runtimePath); } catch {}
+    if (server) try { fs.unlinkSync(runtimePath); } catch {}
     store.close();
-  };
+  })();
 
   return {
     configDir,
@@ -1020,6 +1074,7 @@ export async function startHubRuntime({
     broker,
     controllerPresence,
     oauthService,
+    pairService,
     fileStore,
     webhooks,
     wakeChannels,
@@ -1031,10 +1086,16 @@ export async function startHubRuntime({
     approvalLinks,
     feishuApproval,
     server,
+    handleRequest,
     issueLoopbackLoginCode,
     deviceDaemon,
     deviceLoopPromise,
     pruneLocalArtifactsNow: pruneLocalArtifactsWithStore,
     stop,
   };
+}
+
+// 嵌入实例只拥有自身资源，HTTP 连接由调用方管理。
+export function createHubRuntime(options = {}) {
+  return startHubRuntime({ ...options, httpListen: false, withDeviceDaemon: false, env: options.env ?? {} });
 }

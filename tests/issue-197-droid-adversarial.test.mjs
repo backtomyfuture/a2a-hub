@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #197 Phase 1 + Phase 2 红队对抗测试（T3 原生 MCP 通道）。
 // 约定：真实缺陷按“应当满足的正确契约”断言，当前实现下会失败（用例名以 [BUG P0/P1/P2] 标注）；
 // 已通过的防线保留为绿测（用例名以 [OK] 标注）。零外部依赖，仅用 node:test。
@@ -1066,7 +1067,7 @@ async function bootDaemonEnv({ mock, runner, withSession = false } = {}) {
   writeT3McpCredential(devDir, { base_dir: path.join(homeDir, ".t3"), access_token: SECRET, expires_at: Date.now() + 86_400_000 });
   const rt = await startHubRuntime({ configDir: hubDir, listen: "127.0.0.1:0", env: { AH_API_TOKEN: OWNER_TOKEN }, withDeviceDaemon: false });
   const owner = new GatewayClient(rt.url, { token: OWNER_TOKEN });
-  const reg = await owner.post("/api/v1/devices", { id: "mac-adv", name: "Mac", max_concurrent: 2 });
+  const reg = await pairTestDevice(owner, { id: "mac-adv", name: "Mac", max_concurrent: 2 });
   const daemon = new DeviceDaemon({
     configDir: devDir,
     deviceId: "mac-adv",

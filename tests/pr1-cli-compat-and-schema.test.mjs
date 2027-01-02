@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // PR1 (#253) CLI 兼容、>16KB stdin 字节无损、原生 Schema 门控与模板安全升级测试集。
 
 import assert from "node:assert/strict";
@@ -112,7 +113,7 @@ if (args.includes("exec")) {
     assert.equal(inv0.bytes, complexBuf.length);
     assert.equal(inv0.sha, sha256(complexBuf));
 
-    const reg = await new GatewayClient(rt.url, { token: "neon_tok_1" }).post("/api/v1/devices", { id: "dev-n1", name: "Neon1" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "neon_tok_1" }), { id: "dev-n1", name: "Neon1" });
     saveWorkersJson(devDir, [
       {
         key: "claude",
@@ -430,7 +431,7 @@ process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "neon_b1a_tok" }).post("/api/v1/devices", { id: "dev-b1a", name: "B1a" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "neon_b1a_tok" }), { id: "dev-b1a", name: "B1a" });
     saveWorkersJson(devDir, [
       {
         key: "codex",
@@ -522,7 +523,7 @@ process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "neon_b1b_tok" }).post("/api/v1/devices", { id: "dev-b1b", name: "B1b" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "neon_b1b_tok" }), { id: "dev-b1b", name: "B1b" });
     const workers = [
       {
         key: "codex-interp",
@@ -712,7 +713,7 @@ process.exit(0);
   );
   const rt = await startHubRuntime({ configDir: hubDir, listen: "127.0.0.1:0", env: { AH_API_TOKEN: "tok_b4a" }, withDeviceDaemon: false });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "tok_b4a" }).post("/api/v1/devices", { id: "dev-b4a", name: "B4a" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "tok_b4a" }), { id: "dev-b4a", name: "B4a" });
     saveWorkersJson(devDir, [{ key: "claude", name: "Claude", platform: "claude-code", output_mode: "jsonl", command: `${shellQuote(process.execPath)} ${shellQuote(mock)}`, approval_policy: "never" }]);
     const daemon = new DeviceDaemon({
       configDir: devDir, deviceId: "dev-b4a", hubUrl: rt.url, client: new GatewayClient(rt.url, { token: reg.token }),
@@ -748,7 +749,7 @@ process.exit(0);
   );
   const rt = await startHubRuntime({ configDir: hubDir, listen: "127.0.0.1:0", env: { AH_API_TOKEN: "tok_b4b" }, withDeviceDaemon: false });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "tok_b4b" }).post("/api/v1/devices", { id: "dev-b4b", name: "B4b" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "tok_b4b" }), { id: "dev-b4b", name: "B4b" });
     saveWorkersJson(devDir, [{ key: "codex", name: "Codex", platform: "codex", output_mode: "jsonl", command: `${shellQuote(process.execPath)} ${shellQuote(mock)}`, approval_policy: "never" }]);
     const daemon = new DeviceDaemon({
       configDir: devDir, deviceId: "dev-b4b", hubUrl: rt.url, client: new GatewayClient(rt.url, { token: reg.token }),
@@ -1015,7 +1016,7 @@ process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tok
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "final_01_tok" }).post("/api/v1/devices", { id: "dev-f01", name: "F01" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "final_01_tok" }), { id: "dev-f01", name: "F01" });
     const clSpec = findCliSpec("claude");
     const cxSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
@@ -1128,7 +1129,7 @@ test("FINAL-02 [工具后不重跑]: 嵌套子代理工具后 503、大输出淘
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "final_02_tok" }).post("/api/v1/devices", { id: "dev-f02", name: "F02" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "final_02_tok" }), { id: "dev-f02", name: "F02" });
     const clSpec = findCliSpec("claude");
     const cxSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
@@ -1612,7 +1613,7 @@ process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3_f1_tok" }).post("/api/v1/devices", { id: "dev-r3-f1", name: "R3F1" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3_f1_tok" }), { id: "dev-r3-f1", name: "R3F1" });
     const claudeSpec = findCliSpec("claude");
     const codexSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
@@ -1716,7 +1717,7 @@ test("R3-F2 [P0]: 内置 Claude/Codex JSONL 零副作用瞬态 503/ECONNRESET �
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3_f2_tok" }).post("/api/v1/devices", { id: "dev-r3-f2", name: "R3F2" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3_f2_tok" }), { id: "dev-r3-f2", name: "R3F2" });
     const claudeSpec = findCliSpec("claude");
     const codexSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
@@ -1875,7 +1876,7 @@ test("R3-F3 [P0/P1]: 非零退出时非 JSON stdout（如启动横幅）不得�
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3_f3_tok" }).post("/api/v1/devices", { id: "dev-r3-f3", name: "R3F3" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3_f3_tok" }), { id: "dev-r3-f3", name: "R3F3" });
     const codexSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
       {
@@ -1974,7 +1975,7 @@ test("R3-F7 [P1]: 缺失终帧或 EPIPE 的 exit 0 失败任务不得污染覆�
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3_f7_tok" }).post("/api/v1/devices", { id: "dev-r3-f7", name: "R3F7" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3_f7_tok" }), { id: "dev-r3-f7", name: "R3F7" });
     const claudeSpec = findCliSpec("claude");
     saveWorkersJson(devDir, [
       {
@@ -2046,7 +2047,7 @@ test("R3-F8 [P1]: 历史 Claude output_mode=json 截断输出但 exit 0 不得�
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3_f8_tok" }).post("/api/v1/devices", { id: "dev-r3-f8", name: "R3F8" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3_f8_tok" }), { id: "dev-r3-f8", name: "R3F8" });
     saveWorkersJson(devDir, [
       {
         key: "claude-leg",
@@ -2102,7 +2103,7 @@ test("R3-F9 [P1]: 验证 tests/p2-warm-workers-telemetry.test.mjs 原夹具退�
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3_f9_tok" }).post("/api/v1/devices", { id: "dev-r3-f9", name: "R3F9" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3_f9_tok" }), { id: "dev-r3-f9", name: "R3F9" });
     const claudeSpec = findCliSpec("claude");
     saveWorkersJson(devDir, [
       {

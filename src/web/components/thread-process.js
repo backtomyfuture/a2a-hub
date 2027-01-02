@@ -31,6 +31,7 @@ import {
 } from "../utils.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "./task-actions.js";
 import { renderWorkflowActionControls } from "./workflow-actions.js";
+import { renderWorkspaceFieldContent, resolveWorkspaceFieldPolicy } from "./workspace-picker.js";
 
 function formatNodeTimingLabel(node) {
   if (!node) return "";
@@ -612,13 +613,30 @@ function renderContinueForm(vm, { continueOpen = false, continueDraft = "" } = {
 }
 
 // 简洁内联接力面板：基于最新有效终态任务调用真实 api.relayTask，完整保留原任务附件与服务端交接打包
-function renderRelayInlineBox(vm, { relaySourceTaskId = "", agents = [], agentMap = null, controllerMap = null } = {}) {
+function renderRelayInlineBox(vm, { relaySourceTaskId = "", relayDraft = null, agents = [], agentMap = null, controllerMap = null } = {}) {
   if (!relaySourceTaskId) return "";
   const sourceTask = (vm.rawTasks || []).find((t) => t.id === relaySourceTaskId) || null;
   if (!sourceTask) return "";
   const en = isEn();
   const candidates = sortAgentsForDisplay((agents || []).filter((a) => a && a.enabled && a.kind !== "controller"));
   const sourceAgentName = actorDisplayName(sourceTask.to_agent_id, agentMap, controllerMap);
+  const matchingDraft = relayDraft && relayDraft.taskId === relaySourceTaskId ? relayDraft : null;
+  const candidateIdSet = new Set(candidates.map((a) => a.id));
+  const selectedIds = [...new Set((matchingDraft?.toIds || []).filter((id) => candidateIdSet.has(id)))];
+  const selectedAgents = selectedIds.map((id) => candidates.find((a) => a.id === id)).filter(Boolean);
+  const rawWs = String(matchingDraft?.workspace || "").trim();
+  const wsPolicy = resolveWorkspaceFieldPolicy(selectedAgents, {
+    currentValue: rawWs,
+    hintContext: "relay",
+  });
+  const effectiveWs = wsPolicy.automatic || wsPolicy.mode === "hidden" ? "" : rawWs;
+  const wsField = renderWorkspaceFieldContent({
+    policy: wsPolicy,
+    value: effectiveWs,
+    selectId: "thread-relay-workspace-select",
+    name: "workspace",
+    extraAttrs: 'data-thread-relay-workspace="1"',
+  });
   return `
     <section class="tr-section">
       <form class="relay-inline-box stack-sm" data-thread-relay-form="${escapeHtml(relaySourceTaskId)}">
@@ -641,7 +659,7 @@ function renderRelayInlineBox(vm, { relaySourceTaskId = "", agents = [], agentMa
                   .map(
                     (ag) => `
                       <label class="step-agent-pill">
-                        <input type="checkbox" name="relay_to" value="${escapeHtml(ag.id)}" />
+                        <input type="checkbox" name="relay_to" value="${escapeHtml(ag.id)}" ${selectedIds.includes(ag.id) ? "checked" : ""} />
                         <span>${escapeHtml(agentDisplayName(ag, ag.id))}</span>
                       </label>
                     `
@@ -650,7 +668,10 @@ function renderRelayInlineBox(vm, { relaySourceTaskId = "", agents = [], agentMa
               </div>`
             : `<div class="muted" style="font-size:12px">${tr("暂无可用成员", "No available agents")}</div>`
         }
-        <textarea name="instruction" rows="2" placeholder="${escapeHtml(tr("给下一位成员的补充要求（可选）…", "Additional instructions for the next agent (optional)…"))}"></textarea>
+        <div class="field ${wsField.visible ? "" : "hidden"}" data-thread-relay-workspace-slot>
+          ${wsField.html}
+        </div>
+        <textarea name="instruction" rows="2" placeholder="${escapeHtml(tr("给下一位成员的补充要求（可选）…", "Additional instructions for the next agent (optional)…"))}">${escapeHtml(matchingDraft?.instruction || "")}</textarea>
         <div class="row" style="justify-content:flex-end;gap:8px">
           <button type="button" class="btn btn-ghost btn-sm" data-thread-relay-cancel>${tr("取消", "Cancel")}</button>
           <button type="submit" class="btn btn-primary btn-sm" ${candidates.length ? "" : "disabled"}>${tr("确认接力", "Confirm Relay")}</button>
@@ -1723,6 +1744,7 @@ export function renderThreadDetailView(vm, ctx = {}) {
     steerDraft = "",
     replyFilesMap = null,
     relaySourceTaskId = "",
+    relayDraft = null,
     agents = [],
     agentMap = null,
     controllerMap = null,
@@ -1733,7 +1755,7 @@ export function renderThreadDetailView(vm, ctx = {}) {
       ${renderHeader(vm, { rawLogMode, menuOpen })}
       ${renderActionZone(vm, { agentMap, controllerMap, replyFilesMap })}
       ${renderContinueForm(vm, { continueOpen, continueDraft })}
-      ${renderRelayInlineBox(vm, { relaySourceTaskId, agents, agentMap, controllerMap })}
+      ${renderRelayInlineBox(vm, { relaySourceTaskId, relayDraft, agents, agentMap, controllerMap })}
       ${
         rawLogMode
           ? renderRawExecutionLog(vm, ctx)

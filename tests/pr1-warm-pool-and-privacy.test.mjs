@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // PR1 (#253) 热池进程边界与严格流隐私（坏帧/矛盾终态驱逐、禁冷重放、进度净化、单回调）测试集。
 
 import assert from "node:assert/strict";
@@ -225,7 +226,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_err
     assert.equal(initProgresses[0]?.sessionId, "wm_main_init", "主 init 必须在 onProgress 前已捕获 sessionId");
 
     // 3) DeviceDaemon 冷 / 热两条路径实际心跳断言
-    const reg = await new GatewayClient(rt.url, { token: "r5_04_tok" }).post("/api/v1/devices", { id: "dev-r504", name: "R504" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r5_04_tok" }), { id: "dev-r504", name: "R504" });
     const clSpec = findCliSpec("claude");
     saveWorkersJson(devDir, [
       {

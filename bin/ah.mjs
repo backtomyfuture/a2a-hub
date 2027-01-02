@@ -138,11 +138,77 @@ async function parseDispatchOptions(flags, { locale = "zh-CN" } = {}) {
   return out;
 }
 
+async function parseSummarizeWorkspaceFlag(flags, { summarizeBy = "", locale = "zh-CN" } = {}) {
+  if (flags["summarize-workspace"] === undefined) return "";
+  const en = isEnLocale(locale);
+  if (flags["summarize-workspace"] === true) {
+    throw new Error(
+      en
+        ? "--summarize-workspace requires a workspace directory name"
+        : "--summarize-workspace 需要指定收尾汇总工作区目录名"
+    );
+  }
+  const { validateWorkspaceName } = await import("../src/core/workspace.mjs");
+  const ws = validateWorkspaceName(String(flags["summarize-workspace"]));
+  if (ws && !summarizeBy) {
+    throw new Error(
+      en
+        ? "--summarize-workspace requires --summarize-by <agent_id>"
+        : "--summarize-workspace 需要同时指定 --summarize-by <agent_id>"
+    );
+  }
+  return ws;
+}
+
+function enrichTaskWorkspaceError(err, { locale = "zh-CN", hasSummarizeBy = false } = {}) {
+  const code = String(err?.code || "").trim();
+  if (!["workspace_required", "invalid_workspace", "workspace_unavailable", "workspace_not_found", "grant_unavailable"].includes(code)) {
+    return err;
+  }
+  const en = isEnLocale(locale);
+  const rawMsg = String(err?.message || err);
+  const isSummaryTarget = hasSummarizeBy && /(收尾|汇总|summary)/i.test(rawMsg);
+  const flagName = isSummaryTarget ? "--summarize-workspace" : "--workspace";
+  const available = Array.isArray(err?.payload?.available_workspaces) ? err.payload.available_workspaces : [];
+  let hint = "";
+  if (code === "workspace_required") {
+    const preview = available.slice(0, 12).join(en ? ", " : "、");
+    const extra = available.length > 12 ? (en ? ` (+${available.length - 12} more)` : ` 等共 ${available.length} 个`) : "";
+    hint = preview
+      ? (en
+          ? `Pass ${flagName} <name>. Available folders: ${preview}${extra}`
+          : `请传入 ${flagName} <目录名>。可选授权目录：${preview}${extra}`)
+      : (en ? `Pass ${flagName} <name> to select an authorized folder.` : `请传入 ${flagName} <目录名> 指定授权目录。`);
+  } else if (code === "invalid_workspace") {
+    hint = available.length
+      ? (en
+          ? `Check ${flagName} <name>; available folders: ${available.slice(0, 12).join(", ")}${available.length > 12 ? ` (+${available.length - 12} more)` : ""}`
+          : `请检查 ${flagName} <目录名>；可选目录：${available.slice(0, 12).join("、")}${available.length > 12 ? ` 等共 ${available.length} 个` : ""}`)
+      : (en
+          ? `Pass a valid single-level folder name via ${flagName} <name>, or authorize/check workspaces on the target computer.`
+          : `请通过 ${flagName} <目录名> 传入合法的一级子目录名，或在目标电脑确认已开启/授权工作区。`);
+  } else if (code === "workspace_unavailable" || code === "workspace_not_found") {
+    hint = en
+      ? `Authorize or confirm the folder exists on the target computer, then retry with ${flagName} <name>.`
+      : `请先在目标电脑授权或确认该目录存在，再使用 ${flagName} <目录名> 重试。`;
+  } else if (code === "grant_unavailable") {
+    hint = en
+      ? "Re-authorize the workspace grant on the target computer before dispatching."
+      : "请先在目标电脑重新完成本机工作区授权后再派发任务。";
+  }
+  if (!hint) return err;
+  const wrapped = new Error(`${rawMsg}\n${en ? "Tip" : "提示"}: ${hint}`);
+  wrapped.code = err.code;
+  wrapped.status = err.status;
+  wrapped.payload = err.payload;
+  return wrapped;
+}
+
 const HELP_COMMANDS = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
-      将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
+  join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
+      通过短码配对接入已有 Hub，默认零工具
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--config <dir>]
@@ -162,11 +228,14 @@ const HELP_COMMANDS = {
   workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
       管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；upgrade 按单个助手预览（--dry-run）并安全升级 claude/codex 内置模板，跳过任何手改并保留个性化设置；auth t3 默认纯本机免浏览器一键配对 T3 MCP（失败自动回退浏览器），也支持查看/撤销`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；retry <task_id> [--confirm-replay]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
+      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；retry <task_id> [--confirm-replay]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
       显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号；retry <run_id> [--confirm-replay]）`,
   schedule: `  ah schedule <register <id> --name <名称> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  export: `  ah export --config <源目录> --out <archive.tar.gz>\n      停止中台后导出业务数据`,
+  restore: `  ah restore --config <新目录> --from <archive.tar.gz>\n      校验并恢复到空目录`,
+  "verify-export": `  ah verify-export --from <archive.tar.gz>\n      校验迁移归档`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       在任务执行中通过本机代理上报一条工作动态并确认收到的指示（仅在受控任务环境生效，失败不阻断主任务）`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
@@ -179,14 +248,16 @@ const DAILY_HELP_KEYS = ["up", "join", "update", "doctor", "service"];
 const HELP_GROUPS = [
   { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "任务与协作", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
-  { title: "定时与文件", keys: ["schedule", "file"] },
+  { title: "定时与文件", keys: ["schedule", "file", "export", "restore", "verify-export"] },
 ];
 
 const HELP_COMMANDS_ALL = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
+  join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      通过短码配对接入已有 Hub，默认零工具
+  ah join <http://host:port> [--pair] --device <id> [--name <名称>] [--no-daemon] [--config <dir>]
+      通过短码配对将当前电脑接入已有 Hub（独立配置目录、默认零工具，机主核对确认后单次兑换凭据）
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--config <dir>]
@@ -196,8 +267,8 @@ const HELP_COMMANDS_ALL = {
 const HELP_COMMANDS_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
-      Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
+  join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
+      Pair this computer with a short code; zero tools enabled by default
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--lang en|zh] [--config <dir>]
@@ -217,11 +288,14 @@ const HELP_COMMANDS_EN = {
   workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
       Manage local workers.json (upgrade previews/applies safe per-assistant claude/codex template upgrades while preserving custom settings; supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs; retry <task_id> [--confirm-replay])`,
+      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --summarize-by, --summarize-prompt, --summarize-workspace, --isolation, --coordinator, --inputs; retry <task_id> [--confirm-replay])`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
       Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based; retry <run_id> [--confirm-replay])`,
   schedule: `  ah schedule <register <id> --name <name> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  export: `  ah export --config <source-dir> --out <archive.tar.gz>\n      Export business data after stopping the Hub`,
+  restore: `  ah restore --config <new-dir> --from <archive.tar.gz>\n      Verify and restore into an empty directory`,
+  "verify-export": `  ah verify-export --from <archive.tar.gz>\n      Verify a migration archive`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       Report mid-run progress or key findings via the local proxy inside a managed task`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
@@ -232,14 +306,16 @@ const HELP_COMMANDS_EN = {
 const HELP_GROUPS_EN = [
   { title: "Operations", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "Tasks & Orchestration", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
-  { title: "Schedules & Files", keys: ["schedule", "file"] },
+  { title: "Schedules & Files", keys: ["schedule", "file", "export", "restore", "verify-export"] },
 ];
 
 const HELP_COMMANDS_ALL_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
+  join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      Pair this computer with a short code; zero tools enabled by default
+  ah join <http://host:port> [--pair] --device <id> [--name <label>] [--no-daemon] [--config <dir>]
+      Pair this computer with a short code (isolated config dir, zero tools by default, single-use exchange after owner confirmation)
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--lang en|zh] [--config <dir>]
@@ -256,7 +332,7 @@ Usage:`;
       return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS_EN[key]).join("\n")}
 
-Run \`ah --help --all\` to view all 18 commands (local UI, tasks, workflows, schedules, files).
+Run \`ah --help --all\` to view all commands (local UI, tasks, workflows, schedules, files, migration).
 `;
     }
     const groups = HELP_GROUPS_EN.map(
@@ -273,7 +349,7 @@ ${groups}
     return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 
-查看全部 18 个命令（含本机节点管理、任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
+查看全部命令（含本机节点管理、任务、协作流、定时、文件与迁移），请运行 \`ah --help --all\`。
 `;
   }
   const groups = HELP_GROUPS.map(
@@ -407,6 +483,9 @@ async function runDaemon({ configDir, flags = {} }) {
       await new Promise(() => {}); // 阻塞保活直到收到退出信号
     } else if (mode === "device") {
       const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
+      if (cfg.paired !== true) {
+        throw new Error(en ? "Re-pair this computer with ah join <hub-url> --device <id>." : "请运行 ah join <中台地址> --device <原设备ID> 重新配对这台电脑。");
+      }
       const { DeviceDaemon } = await import("../src/client/device-daemon.mjs");
       const daemon = new DeviceDaemon({
         configDir,
@@ -487,6 +566,27 @@ async function main() {
     return 0;
   }
 
+  if (["export", "restore", "verify-export"].includes(cmd)) {
+    const en = isEnLocale(cliLocale);
+    const required = (value, flag) => {
+      if (typeof value !== "string" || !value.trim()) throw new Error(en ? `Missing ${flag} path` : `缺少 ${flag} 路径`);
+      return value;
+    };
+    const { exportHubToArchive, restoreExportArchiveToDir, verifyExportArchive } = await import("../src/core/export.mjs");
+    let result;
+    if (cmd === "export") {
+      required(flags.config, "--config");
+      result = await exportHubToArchive({ configDir, outputPath: required(flags.out, "--out"), locale: cliLocale });
+    } else if (cmd === "restore") {
+      required(flags.config, "--config");
+      result = await restoreExportArchiveToDir(required(flags.from, "--from"), configDir, { locale: cliLocale });
+    } else {
+      result = await verifyExportArchive(required(flags.from, "--from"), { locale: cliLocale });
+    }
+    console.log(en ? `Completed: ${result.archivePath || result.targetDir}` : `完成：${result.archivePath || result.targetDir}`);
+    return 0;
+  }
+
   if (!OFFLINE_COMMANDS.has(cmd)) {
     await maybeReexecWithProxy({ cmd, flags, configDir });
   }
@@ -528,18 +628,44 @@ async function main() {
 
   if (cmd === "join") {
     const en = isEnLocale(cliLocale);
-    const { parseMaxConcurrent, runAgentSetup, runDeviceJoin } = await import("../src/cli/setup.mjs");
     const agentArgUrl = typeof flags.agent === "string" && /^https?:\/\//i.test(flags.agent) ? flags.agent : "";
-    const joinUrl = flags._[1] || flags.hub || agentArgUrl;
+    const pairArgUrl = typeof flags.pair === "string" && /^https?:\/\//i.test(flags.pair) ? flags.pair : "";
+    const joinUrl = flags._[1] || flags.hub || agentArgUrl || pairArgUrl;
     if (!joinUrl) {
       throw new Error(
         en
-          ? "Usage: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]"
-          : "用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]"
+          ? "Usage: ah join http://<hub-host>:8787 [--device <name>] [--service]  |  ah join http://<hub-host>:8787 --device <id>"
+          : "用法: ah join http://<hub-host>:8787 [--device <name>] [--service]  或  ah join http://<hub-host>:8787 --device <id>"
       );
     }
     const explicitLocale = flags.lang ? String(flags.lang) : "";
-    if (Boolean(flags.agent) || flags.kind === "agent") {
+    let effectiveConfigDir = configDir;
+    if (Boolean(flags.pair) || !(Boolean(flags.agent) || flags.kind === "agent")) {
+      if (Boolean(flags.agent) || flags.kind === "agent") {
+        throw new Error(
+          en
+            ? "--pair currently supports computer device pairing (--device <id>) only"
+            : "--pair 当前仅支持电脑设备（--device <id>）短码配对"
+        );
+      }
+      const { runDevicePairJoin } = await import("../src/cli/pair.mjs");
+      const explicitConfigDir = Boolean(flags.config || (process.env.AH_HOME && process.env.AH_HOME.trim()));
+      const pairRes = await runDevicePairJoin({
+        configDir,
+        explicitConfigDir,
+        joinUrl,
+        deviceId: flags.device || flags.node || "",
+        name: typeof flags.name === "string" ? flags.name : "",
+        summary: typeof flags.summary === "string" ? flags.summary : "",
+        token: flags.token || "",
+        tokenFile: flags["token-file"] || "",
+        skipSkill: Boolean(flags["skip-skill"]),
+        maxConcurrent: flags["max-concurrent"],
+        locale: explicitLocale,
+      });
+      effectiveConfigDir = pairRes.configDir;
+    } else {
+      const { runAgentSetup } = await import("../src/cli/setup.mjs");
       if (flags["max-concurrent"] !== undefined) {
         throw new Error(
           en
@@ -560,29 +686,17 @@ async function main() {
         skipSkill: Boolean(flags["skip-skill"]),
         locale: explicitLocale,
       });
-    } else {
-      const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: cliLocale });
-      await runDeviceJoin({
-        configDir,
-        joinUrl,
-        deviceId: flags.device || flags.node || "",
-        token: flags.token || "",
-        force: Boolean(flags.force),
-        skipSkill: Boolean(flags["skip-skill"]),
-        maxConcurrent,
-        locale: explicitLocale,
-      });
     }
     if (flags.service) {
       const { service } = await import("../src/cli/service.mjs");
       return await service(
-        configDir,
+        effectiveConfigDir,
         { scope: flags.system ? "system" : flags.user ? "user" : "auto" },
         appDir
       );
     }
     if (flags["no-daemon"] || flags["setup-only"]) return 0;
-    return await runDaemon({ configDir, flags });
+    return await runDaemon({ configDir: effectiveConfigDir, flags });
   }
 
   if (cmd === "setup") {
@@ -993,8 +1107,8 @@ async function main() {
       if (!targets.length || (!inputText && !hasInputsFlag)) {
         throw new Error(
           t(
-            "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]",
-            "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
+            "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]",
+            "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
           )
         );
       }
@@ -1079,24 +1193,32 @@ async function main() {
             .filter(Boolean);
         }
       }
+      const summarizeBy = flags["summarize-by"] && flags["summarize-by"] !== true ? String(flags["summarize-by"]).trim() : "";
+      const summarizeWorkspace = await parseSummarizeWorkspaceFlag(flags, { summarizeBy, locale: cliLocale });
       const parentTaskId = flags.parent && flags.parent !== true ? String(flags.parent).trim() : "";
       const attachments = await uploadLocalAttachments(client, flags.attach, { locale: cliLocale });
-      const r = await client.dispatchTask({
-        to: targets,
-        title: flags.title || "",
-        input_text: inputText,
-        ...(scriptInputs !== undefined ? { inputs: scriptInputs } : {}),
-        context_id: flags.context || "",
-        ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
-        ...(coordinator ? { coordinator } : {}),
-        ...(receiptSchema !== undefined ? { receipt_schema: receiptSchema } : {}),
-        model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
-        priority: flags.priority ? Number(flags.priority) : 5,
-        ...dispatchOpts,
-        ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
-        ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      }, idempotencyKey);
+      let r;
+      try {
+        r = await client.dispatchTask({
+          to: targets,
+          title: flags.title || "",
+          input_text: inputText,
+          ...(scriptInputs !== undefined ? { inputs: scriptInputs } : {}),
+          context_id: flags.context || "",
+          ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
+          ...(coordinator ? { coordinator } : {}),
+          ...(receiptSchema !== undefined ? { receipt_schema: receiptSchema } : {}),
+          model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
+          priority: flags.priority ? Number(flags.priority) : 5,
+          ...dispatchOpts,
+          ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
+          ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
+          ...(summarizeBy && summarizeWorkspace ? { summarize_workspace: summarizeWorkspace } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        }, idempotencyKey);
+      } catch (err) {
+        throw enrichTaskWorkspaceError(err, { locale: cliLocale, hasSummarizeBy: Boolean(summarizeBy) });
+      }
       console.log(JSON.stringify(r, null, 2));
       return 0;
     }
@@ -1107,23 +1229,31 @@ async function main() {
       if (!taskId || !targets.length) {
         throw new Error(
           t(
-            "用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]",
-            "Usage: ah task relay <task_id> --to <agent1[,agent2]> [--text <instruction>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]"
+            "用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--attach <file|hub://files/id>]",
+            "Usage: ah task relay <task_id> --to <agent1[,agent2]> [--text <instruction>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--attach <file|hub://files/id>]"
           )
         );
       }
       const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
+      const summarizeBy = flags["summarize-by"] && flags["summarize-by"] !== true ? String(flags["summarize-by"]).trim() : "";
+      const summarizeWorkspace = await parseSummarizeWorkspaceFlag(flags, { summarizeBy, locale: cliLocale });
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId, locale: cliLocale });
-      const r = await client.relayTask(taskId, {
-        to: targets,
-        title: flags.title || "",
-        instruction: flags.text || flags.prompt || flags.instruction || "",
-        ...(flags.model && flags.model !== true ? { model: String(flags.model).trim() } : {}),
-        ...dispatchOpts,
-        ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
-        ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      });
+      let r;
+      try {
+        r = await client.relayTask(taskId, {
+          to: targets,
+          title: flags.title || "",
+          instruction: flags.text || flags.prompt || flags.instruction || "",
+          ...(flags.model && flags.model !== true ? { model: String(flags.model).trim() } : {}),
+          ...dispatchOpts,
+          ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
+          ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
+          ...(summarizeBy && summarizeWorkspace ? { summarize_workspace: summarizeWorkspace } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        });
+      } catch (err) {
+        throw enrichTaskWorkspaceError(err, { locale: cliLocale, hasSummarizeBy: Boolean(summarizeBy) });
+      }
       console.log(JSON.stringify(r, null, 2));
       return 0;
     }

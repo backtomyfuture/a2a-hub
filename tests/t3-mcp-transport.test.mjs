@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
@@ -551,7 +552,7 @@ async function bootMcpDaemon({ mock, homeDir, runner, heartbeatIntervalMs = 30 }
     issued_at: Date.now(),
     expires_at: Date.now() + 86400_000,
   });
-  const devReg = await env.owner.post("/api/v1/devices", { id: "mac-t3", name: "Mac T3", max_concurrent: 2 });
+  const devReg = await pairTestDevice(env.owner, { id: "mac-t3", name: "Mac T3", max_concurrent: 2 });
   const daemon = new DeviceDaemon({
     configDir: devDir,
     deviceId: "mac-t3",
@@ -765,7 +766,7 @@ test("非流式本地 CLI 首轮无 session 的 restart 标记 cold_restart", as
   const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-cold-"));
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-cold-home-"));
   try {
-    const devReg = await env.owner.post("/api/v1/devices", { id: "mac-cold", name: "Cold", max_concurrent: 1 });
+    const devReg = await pairTestDevice(env.owner, { id: "mac-cold", name: "Cold", max_concurrent: 1 });
     let attempts = 0;
     const daemon = new DeviceDaemon({
       configDir: devDir,

@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -109,7 +110,7 @@ test("event hooks lifecycle, never missed, HTTP/MCP Leader read-only and owner-o
       role: "worker",
       platform: "generic-http",
     });
-    const devReg = await owner.post("/api/v1/devices", { id: "dev-evt", name: "Dev Evt" });
+    const devReg = await pairTestDevice(owner, { id: "dev-evt", name: "Dev Evt" });
 
     const muse = new GatewayClient(rt.url, { token: museReg.token });
     const worker = new GatewayClient(rt.url, { token: workerReg.token });
@@ -959,7 +960,7 @@ test("Step-level receipt_schema, compatibility checks, and real DeviceDaemon scr
     const owner = new GatewayClient(rt.url, { token: ownerToken });
     await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
     await owner.post("/api/v1/agents", { id: "indep-http", name: "Indep HTTP", role: "worker", platform: "generic-http" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-mini", name: "Mac mini" });
+    const devReg = await pairTestDevice(owner, { id: "mac-mini", name: "Mac mini" });
 
     // Create a real local Node script simulating wecom-checkin wrapper (reading $AH_RUN_DIR/input.json & outputting JSON with reserved key 'summary')
     const scriptPath = path.join(dir, "mock_checkin.mjs");

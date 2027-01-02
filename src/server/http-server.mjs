@@ -64,6 +64,8 @@ import { handleFileRoutes } from "./routes/files.mjs";
 import { createHookRouteHandler } from "./routes/hooks.mjs";
 import { handleOAuthRoutes } from "./routes/oauth.mjs";
 import { handleLocalNodeRoutes } from "./routes/local-node.mjs";
+import { handleOwnerPairRoutes, handlePairPageRequest, handlePublicPairRoutes } from "./routes/pair.mjs";
+import { PairService } from "../core/pair.mjs";
 import {
   LOOPBACK_LOGIN_QUERY,
   checkStrictLocalControlRequest,
@@ -99,7 +101,7 @@ function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false, agentI
   );
 }
 
-export function startHubHttpServer({
+export function createHubRequestHandler({
   configDir,
   hubDeviceId = "",
   store,
@@ -120,6 +122,7 @@ export function startHubHttpServer({
   hubUrlResolver = null,
   controllerPresence = null,
   oauthService = null,
+  pairService = null,
   telemetry = null,
   env = process.env,
   processEnv = process.env,
@@ -127,6 +130,7 @@ export function startHubHttpServer({
   refreshLocalCapabilities = null,
   localNodeOpts = null,
   logger = console,
+  listeningPort = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -135,13 +139,18 @@ export function startHubHttpServer({
     controllerPresence: presence,
     serverSecret,
   });
+  const activePairService = pairService || new PairService({
+    hubDeviceId,
+    store,
+    broker,
+    env: env || processEnv,
+    envResolver,
+  });
   const loopbackLogin = createLoopbackLoginIssuer();
   const handleHookRoutes = createHookRouteHandler();
   const getListeningPort = () => {
-    const addr = server.address();
-    if (typeof addr === "object" && addr && Number.isInteger(addr.port) && addr.port > 0) {
-      return addr.port;
-    }
+    const port = typeof listeningPort === "function" ? listeningPort() : listeningPort;
+    if (Number.isInteger(port) && port > 0) return port;
     const m = /:(\d+)$/.exec(String(listen || ""));
     return m ? Number(m[1]) : 8787;
   };
@@ -285,6 +294,7 @@ export function startHubHttpServer({
       formatAgentsPublicList,
       controllerPresence: presence,
       oauthService: oaService,
+      pairService: activePairService,
       env,
       processEnv,
       envResolver,
@@ -312,6 +322,10 @@ export function startHubHttpServer({
     }
 
     if (await handlePublicAuthRoutes(ctxBase)) return;
+    if (await handlePublicPairRoutes(ctxBase)) {
+      if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") invalidateStateCache();
+      return;
+    }
     if (await handleHookRoutes(ctxBase)) return;
 
     // ---- 2. 全局鉴权与防冒充校验 ----
@@ -673,6 +687,7 @@ export function startHubHttpServer({
     if (await handleControllerRoutes(ctx)) { finalize(); return; }
     if (await handleWorkflowRoutes(ctx)) { finalize(); return; }
     if (await handleScheduleRoutes(ctx)) { finalize(); return; }
+    if (await handleOwnerPairRoutes(ctx)) { finalize(); return; }
     if (await handleDeviceRoutes(ctx)) { finalize(); return; }
     if (await handleAgentRoutes(ctx)) { finalize(); return; }
     if (await handleTaskRoutes(ctx)) { finalize(); return; }
@@ -681,7 +696,12 @@ export function startHubHttpServer({
     return sendError(res, 404, `未知接口: ${method} ${pathname}`, "not_found");
   }
 
-  const server = http.createServer(async (req, res) => {
+  // 嵌入模式共享 HTTP 监听器，实例关闭只能结束自己持有的响应。
+  const inFlight = new Set();
+  const handleRequest = async (req, res) => {
+    if (disposed) return sendError(res, 503, "中台实例已关闭", "instance_closed");
+    inFlight.add(res);
+    res.once("close", () => inFlight.delete(res));
     res._acceptEncoding = String(req.headers["accept-encoding"] || "");
     try {
       const rawUrl = req.url || "/";
@@ -720,6 +740,28 @@ export function startHubHttpServer({
           return;
         }
         return serveStaticFile(res, WEB_ROOT, "index.html", req);
+      }
+
+      // 电脑短码配对机主核对页（GET /pair）
+      if ((req.method || "GET") === "GET" && (pathname === "/pair" || pathname === "/pair/")) {
+        const curOwnerToken = getOwnerToken();
+        if (await handlePairPageRequest({
+          req,
+          res,
+          url,
+          method: req.method || "GET",
+          pathname,
+          store,
+          pairService: activePairService,
+          serverSecret,
+          curOwnerToken,
+          getHubUrl,
+          configDir,
+          env,
+          processEnv,
+        })) {
+          return;
+        }
       }
 
       // 一次性审批链接：令牌本身就是凭据，不走机主鉴权
@@ -777,18 +819,34 @@ export function startHubHttpServer({
       const code = err?.code || "internal_error";
       sendError(res, status, err?.message || "服务器内部错误", code, err);
     }
-  });
+  };
 
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const res of inFlight) {
+      if (res.destroyed || res.writableEnded) continue;
+      if (!res.headersSent) sendError(res, 503, "中台实例已关闭", "instance_closed");
+      else res.end();
+    }
+    inFlight.clear();
+    unsubStateBroker();
+    unsubStateCommit();
+    stateCacheEntry = null;
+  };
+  return { handleRequest, dispose, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService, pairService: activePairService };
+}
+
+export function startHubHttpServer(deps = {}) {
+  let server;
+  const handler = createHubRequestHandler({ ...deps, listeningPort: () => server?.address()?.port });
+  server = http.createServer(handler.handleRequest);
   // 长轮询hold最高 40s，Node HTTP requestTimeout 设充裕但不过长。
   server.requestTimeout = 90_000;
   server.keepAliveTimeout = 65_000;
   // headersTimeout 须严格大于 keepAliveTimeout，避免与 Railway/Envoy 等上游代理长连接复用竞态触发 502。
   server.headersTimeout = 66_000;
-  server.once("close", () => {
-    unsubStateBroker();
-    unsubStateCommit();
-    stateCacheEntry = null;
-  });
-
-  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService };
+  server.once("close", handler.dispose);
+  return { ...handler, server };
 }

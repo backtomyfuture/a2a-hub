@@ -1,3 +1,5 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -386,7 +388,7 @@ test("workspace: v4 -> v5 数据库迁移、Hub 派单/扇出/协作流/定时�
     });
     try {
       const owner = new GatewayClient(rt.url, { token: "ws_owner_tok" });
-      await owner.post("/api/v1/devices", { id: "mac", name: "Mac" });
+      await pairTestDevice(owner, { id: "mac", name: "Mac" });
       await owner.post("/api/v1/devices/mac/sync", {
         workers: [
           {
@@ -678,7 +680,7 @@ test("workspace: DeviceDaemon 同步、cwd/{cwd} 注入、T3 project add、会�
     });
     try {
       const owner = new GatewayClient(rt.url, { token: "daemon_owner_tok" });
-      const devRes = await owner.post("/api/v1/devices", { id: "devbox", name: "DevBox" });
+      const devRes = await pairTestDevice(owner, { id: "devbox", name: "DevBox" });
       const devCfgDir = path.join(tmpDir, "devcfg");
       fs.mkdirSync(devCfgDir, { recursive: true });
       fs.writeFileSync(
@@ -888,7 +890,7 @@ test("workspace: CLI ah task create --workspace 与 Web dispatch-modal 下拉框
     });
     try {
       const owner = new GatewayClient(rt.url, { token: "cli_ws_tok" });
-      await owner.post("/api/v1/devices", { id: "box", name: "Box" });
+      await pairTestDevice(owner, { id: "box", name: "Box" });
       await owner.post("/api/v1/devices/box/sync", {
         workers: [{ key: "t3", name: "T3", platform: "t3", workspaces: ["agent-skills"], enabled: true }],
       });
@@ -1010,6 +1012,14 @@ test("workspace: CLI ah task create --workspace 与 Web dispatch-modal 下拉框
     renderDispatchModal(withoutWsRoot, async () => {});
     assert.equal(withoutWsRoot.innerHTML.includes('id="dispatch-workspace-select"'), false);
     assert.ok(withoutWsRoot.innerHTML.includes('id="dispatch-workspace-box" class="field hidden"'));
+    resetDispatchModalState();
+    const pair = ["home", "office"].map((id) => ({
+      ...agents[0], id, name: id, workspace_required: true, workspaces: [id + "-files"],
+    }));
+    setState({ dispatchPreselect: pair.map((a) => a.id), state: { agents: pair, devices: [], tasks: [], threads: [] } });
+    const fanout = makeContainer();
+    renderDispatchModal(fanout, async () => {});
+    assert.match(fanout.innerHTML, /每台电脑将使用各自唯一的授权目录|Each computer will use its own authorized folder/);
   } finally {
     resetDispatchModalState();
     setState({ showDispatchModal: false, dispatchPreselect: [], state: null });
@@ -1119,7 +1129,7 @@ test("T02: 跨父目录 + 自定义别名加载、忽略未知扩展字段、~/D
     });
     try {
       const owner = new GatewayClient(rt.url, { token: "t02_tok" });
-      const devRes = await owner.post("/api/v1/devices", { id: "t02box", name: "T02Box" });
+      const devRes = await pairTestDevice(owner, { id: "t02box", name: "T02Box" });
       saveWorkersJson(devCfgDir, [
         {
           key: "t3",
@@ -1277,7 +1287,7 @@ test("T03 & T04: 显式空清单关闭暴露不回退 vs 文件不存在平滑�
     });
     try {
       const owner = new GatewayClient(rt.url, { token: "t03_tok" });
-      await owner.post("/api/v1/devices", { id: "d3", name: "D3" });
+      await pairTestDevice(owner, { id: "d3", name: "D3" });
       await owner.post("/api/v1/devices/d3/sync", {
         workers: [{ key: "t3", name: "T3", platform: "t3", workspaces: [], enabled: true }],
       });
@@ -1352,7 +1362,8 @@ test("T05: D6 优先级覆盖 workspace_root（含空串与本机 Hub POST /sync
         workers: [{ key: "t3", workspaces: ["forged-ws"] }],
       });
       const t3Agent = syncRes.agents.find((a) => a.worker_key === "t3");
-      assert.deepEqual(t3Agent.workspaces, ["alpha-trusted"]);
+      assert.deepEqual(t3Agent.workspaces, [], "T3 可信清单不能替代本机授权");
+      assert.equal(t3Agent.enabled, false);
     } finally {
       await rt.stop();
     }
@@ -1837,7 +1848,10 @@ test("T14 & T15 & T16: 热监听与日志去重、200 上限截断、同别名�
           syncedPayloads.push(payload);
           return { ok: true };
         },
-        async heartbeat() { return { ok: true }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true };
+        },
         async complete() {},
         async fail() {},
       },
@@ -1948,7 +1962,10 @@ test("T14 & T15 & T16: 热监听与日志去重、200 上限截断、同别名�
       platform: "darwin",
       client: {
         async syncDevice() { return { ok: true }; },
-        async heartbeat() { return { ok: true }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true };
+        },
         async complete(id, body) { t16Completes.push({ id, body }); },
         async fail() {},
       },
@@ -1964,6 +1981,7 @@ test("T14 & T15 & T16: 热监听与日志去重、200 上限截断、同别名�
     });
     await t16Daemon._loadWorkersIfChanged();
     await t16Daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_16_1",
       context_id: "ctx_16",
       to_agent_id: "dev16--t3",
@@ -1978,6 +1996,7 @@ test("T14 & T15 & T16: 热监听与日志去重、200 上限截断、同别名�
     // 将同一别名 "proj" 重指向 dirB
     fs.writeFileSync(t16Tf, JSON.stringify({ version: 1, folders: [{ name: "proj", path: dirB }] }), "utf8");
     await t16Daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_16_2",
       context_id: "ctx_16",
       to_agent_id: "dev16--t3",
@@ -2037,7 +2056,7 @@ test("T17 & T18: 非 T3 CLI 零影响与 EXEC_CONTROL_KEYS 400 回归 + ah docto
     });
     try {
       const owner = new GatewayClient(rt.url, { token: "t17_tok" });
-      await owner.post("/api/v1/devices", { id: "d17", name: "D17" });
+      await pairTestDevice(owner, { id: "d17", name: "D17" });
       await owner.post("/api/v1/devices/d17/sync", {
         workers: [{ key: "t3", name: "T3", platform: "t3", workspaces: ["t3-alias"], enabled: true }],
       });

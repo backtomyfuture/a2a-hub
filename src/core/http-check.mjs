@@ -539,13 +539,20 @@ export async function runHttpCheck(
     allowFakeIp = null,
     allowLoopback = false,
     tlsOptions = null,
+    outboundMode = "default",
   } = {}
 ) {
   const secretValues = collectSecretValues(rawCheck, params);
   try {
+    if (outboundMode === "off") {
+      return { ok: false, error: "出站请求已被 AH_OUTBOUND_POLICY=off 禁用" };
+    }
     const check = normalizeHttpCheckConfig(rawCheck, params);
     const renderedUrl = renderTemplateString(check.url, params, { urlEncode: true });
-    const staticTarget = assertStaticSafeHttpsUrl(renderedUrl, { allowLoopback });
+    const strictOptions = outboundMode === "public-https"
+      ? { allowedPorts: new Set([443]), forbidFragment: true }
+      : {};
+    const staticTarget = assertStaticSafeHttpsUrl(renderedUrl, { allowLoopback, ...strictOptions });
     const skipProxyCheck = (typeof fetchFn === "function" && fetchFn !== globalThis.fetch) || allowLoopback;
     const proxyInfo = skipProxyCheck
       ? { state: "none", proxyUrl: null, reason: "" }
@@ -562,8 +569,9 @@ export async function runHttpCheck(
     const target = await resolvePublicHttpsTarget(renderedUrl, {
       lookupFn,
       env,
-      allowFakeIp: proxyUrl ? true : allowFakeIp,
+      allowFakeIp: outboundMode === "public-https" ? false : (proxyUrl ? true : allowFakeIp),
       allowLoopback,
+      ...strictOptions,
     });
 
     const headers = {};

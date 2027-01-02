@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #192 红队对抗回归测试：独立于 tests/issue-192-activity-redaction.test.mjs。
 // 覆盖红队 8 维对抗（含修复收敛的 BUG-1..BUG-11 回归防线、20 万次幂等 fuzz、36 类 50 KiB ReDoS 压测、
 // 围栏+凭据组合截断、存量脏库读回/唤醒/幂等、多入口一致性与终态高保真边界）。
@@ -100,7 +101,7 @@ async function mcpCall(rt, token, name, args, id = 1) {
 }
 
 async function startChain(env, { devId = "dev-i192adv" } = {}) {
-  const devReg = await env.owner.post("/api/v1/devices", { id: devId, name: devId, max_concurrent: 4 });
+  const devReg = await pairTestDevice(env.owner, { id: devId, name: devId, max_concurrent: 4 });
   const leaderRes = env.rt.store.createAgent({ id: unique("leader"), name: "负责人", role: "leader" });
   const workerRes = env.rt.store.createAgent({ id: unique("worker"), name: "执行器", role: "worker", device_id: devId });
   const leader = { id: leaderRes.agent.id, token: leaderRes.token };

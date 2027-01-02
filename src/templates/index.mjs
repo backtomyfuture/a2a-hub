@@ -27,7 +27,6 @@ import * as xiaodou from "./platforms/xiaodou.mjs";
 import {
   buildAgentMcpOnboarding as buildMcpOnboardingBase,
   buildAgentMcpPrompt as buildMcpPromptBase,
-  buildDeviceJoinCommands,
   buildGenericHttpPrompt,
   defaultHttpIntro,
   fillPromptPlaceholders,
@@ -248,5 +247,3 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
 
   return buildGenericHttpPrompt({ baseUrl, agent, token, tpl, pollMin, intro, transport });
 }
-
-export { buildDeviceJoinCommands };

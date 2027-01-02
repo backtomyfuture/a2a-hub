@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -72,7 +73,7 @@ test("能力卡：T3 与 Grok 只接受卡上的原词，失败探测不覆盖�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "card_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "edge-card", name: "Card" });
+    const devReg = await pairTestDevice(owner, { id: "edge-card", name: "Card" });
     let grokModels = ["grok-4.7"];
     const daemon = new DeviceDaemon({
       configDir: devDir,
@@ -274,7 +275,7 @@ test("M4 & S3: 本机 add-worker 校验失败零副作用、默认清理告警�
     assert.equal(created.default_thinking, "high");
 
     // 4) S3: 空卡 <-> 非空卡切换与缩小新卡触发 console.warn 清理日志
-    await owner.post("/api/v1/devices", { id: "edge-s3", name: "Edge S3" });
+    await pairTestDevice(owner, { id: "edge-s3", name: "Edge S3" });
     rt.store.syncDeviceWorkers("edge-s3", [
       {
         key: "grok",

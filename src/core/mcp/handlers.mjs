@@ -109,6 +109,7 @@ const SCHEDULE_TEMPLATE_KEYS = [
   "summarize_prompt",
   "summarize_model",
   "summarize_thinking_level",
+  "summarize_workspace",
   "coordinator",
   "model",
   "thinking_level",
@@ -674,6 +675,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         summarizePrompt: args.summarize_prompt || "",
         summarizeModel: args.summarize_model || "",
         summarizeThinkingLevel: args.summarize_thinking_level ?? "",
+        summarizeWorkspace: args.summarize_workspace ?? "",
         attachments: Array.isArray(args.attachments) ? args.attachments : [],
         priority: args.priority ?? null,
         model: args.model || "",
@@ -695,6 +697,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           summarizePrompt: args.summarize_prompt || "",
           summarizeModel: args.summarize_model || "",
           summarizeThinkingLevel: args.summarize_thinking_level ?? "",
+          summarizeWorkspace: args.summarize_workspace ?? "",
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
           priority: args.priority,
@@ -742,6 +745,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           summarizePrompt: args.summarize_prompt || "",
           summarizeModel: args.summarize_model || "",
           summarizeThinkingLevel: args.summarize_thinking_level ?? "",
+          summarizeWorkspace: args.summarize_workspace ?? "",
           title: args.title || "",
           inputText: args.input_text ?? args.prompt ?? "",
           params: dispatchParams,
@@ -1707,6 +1711,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.summarize_prompt !== undefined ||
       args.summarize_model !== undefined ||
       args.summarize_thinking_level !== undefined ||
+      args.summarize_workspace !== undefined ||
       args.coordinator !== undefined ||
       args.trigger !== undefined ||
       args.notify_mode !== undefined ||
@@ -1865,7 +1870,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           } else {
             baseTpl.inputs = args[k];
           }
-        } else if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model" || k === "workspace") {
+        } else if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "summarize_workspace" || k === "model" || k === "workspace") {
           baseTpl[k] = String(args[k] ?? "").trim();
         } else {
           baseTpl[k] = args[k];

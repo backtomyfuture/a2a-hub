@@ -1,3 +1,5 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 // 混沌并发、故障注入与事件循环稳定性测试集：
 // 覆盖同上下文串行队列与租约压测、工作区读写锁与并发 Git Worktree 隔离、
 // 陈旧 claim_token 围栏、热 Worker 强杀冷回退、饱和零自旋及高并发下事件循环延迟监控。
@@ -122,7 +124,7 @@ test("1. 同 (context_id, worker_key) 串行队列与租约压测：maxConcurren
   let loopP = null;
   try {
     const owner = new GatewayClient(rt.url, { token: "chaos_serial_tok" });
-    const devRes = await owner.post("/api/v1/devices", {
+    const devRes = await pairTestDevice(owner, {
       id: "chaos-dev",
       name: "Chaos Dev",
       max_concurrent: 4,
@@ -422,7 +424,10 @@ test("4. 热 Worker 执行中 SIGKILL 崩溃自愈与透明回退冷执行，零
     heartbeatIntervalMs: 5000,
     client: {
       async syncDevice() { return { ok: true }; },
-      async heartbeat() { return { ok: true, task: { state: "working" } }; },
+      async heartbeat(id, opts) {
+        if (opts?.verifyOnly) return verifiedClaim(id);
+        return { ok: true, task: { state: "working" } };
+      },
       async complete(id, body) { completed.push({ id, text: body.text }); return { ok: true }; },
       async fail(id, body) { failed.push({ id, error: body.error }); return { ok: true }; },
     },
@@ -431,6 +436,7 @@ test("4. 热 Worker 执行中 SIGKILL 崩溃自愈与透明回退冷执行，零
   try {
     daemon._loadWorkersIfChanged();
     const execPromise = daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_warm_sigkill",
       context_id: "ctx_warm_sigkill",
       to_agent_id: "chaos-warm-dev--warm-kill",
@@ -520,7 +526,10 @@ test("5. 饱和 DeviceDaemon 零自旋：maxConcurrent=1 执行 350ms 任务期�
           },
         };
       },
-      async heartbeat() { return { ok: true, task: { state: "working" } }; },
+      async heartbeat(id, opts) {
+        if (opts?.verifyOnly) return verifiedClaim(id);
+        return { ok: true, task: { state: "working" } };
+      },
       async complete() { completedCount += 1; return { ok: true }; },
       async fail() { return { ok: true }; },
     },

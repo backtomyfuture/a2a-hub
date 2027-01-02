@@ -36,7 +36,7 @@ const THINKING_LEVEL_PROP = {
 
 const WORKSPACE_PROP = {
   type: "string",
-  description: "工作区名",
+  description: "工作区名(唯一自动,多个必选)",
 };
 
 const ATTACHMENT_SCHEMA_PROP = {
@@ -250,6 +250,7 @@ const LEADER_TOOLS = [
         summarize_prompt: { type: "string", description: "汇总指令" },
         summarize_model: { type: "string", description: "汇总模型" },
         summarize_thinking_level: THINKING_LEVEL_PROP,
+        summarize_workspace: { type: "string", description: "汇总工作区" },
         wait_sec: { type: "number", description: "等待秒(<=25/SSE<=300)" },
       },
       required: ["to"],
@@ -447,7 +448,7 @@ const LEADER_TOOLS = [
         agent_id: { type: "string", description: "Agent" },
         schedule_id: { type: "string", description: "定时ID" },
         name: { type: "string", description: "名称" },
-        driver: { type: "string", enum: ["hub", "edge"], description: "hub|edge" },
+        driver: { type: "string", enum: ["hub", "edge"] },
         cron_expr: { type: "string", description: "Cron" },
         every: { type: "string", description: "周期" },
         interval_min: { type: "number", description: "分钟" },
@@ -462,7 +463,6 @@ const LEADER_TOOLS = [
           type: "array",
           minItems: 1,
           maxItems: 6,
-          description: "1~6步",
           items: {
             type: "object",
             properties: {
@@ -492,6 +492,7 @@ const LEADER_TOOLS = [
         summarize_prompt: { type: "string", description: "汇总指令" },
         summarize_model: { type: "string", description: "汇总模型" },
         summarize_thinking_level: THINKING_LEVEL_PROP,
+        summarize_workspace: { type: "string", description: "汇总工作区" },
         summarize_receipt_schema: {
           type: ["object", "null"],
           description: "汇总回执Schema",

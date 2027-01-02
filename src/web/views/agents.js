@@ -5,6 +5,7 @@ import {
   resolveDeviceConnectionStatus,
 } from "../agent-view-model.js";
 import { api } from "../api.js";
+import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
 import { renderAgentCard } from "../components/agent-card.js";
 import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
@@ -53,43 +54,94 @@ function matchesDeviceQuery(dev, qLower) {
   return parts.filter(Boolean).join(" ").toLowerCase().includes(qLower);
 }
 
-function deviceEmptyNote(allDevWorkers, devConn, filterId) {
-  const pausedCount = allDevWorkers.filter((worker) => worker.enabled === false).length;
-  if (filterId === "paused") return tr("这台电脑已暂停接活。需要时点右上角「更多 → 恢复电脑」。", "This device is paused. Open More → Resume device in the top right to re-enable it.");
+function deviceEmptyNote(allDevWorkers, devConn, filterId, device = null) {
+  const isGrantUnavail = (w) => Boolean(w?.grant_unavailable === true || w?.metadata?.grant_unavailable === true);
+  const isManuallyPaused = (w) =>
+    w?.manually_paused === true || (w?.manually_paused === undefined && w?.enabled === false && !isGrantUnavail(w));
+  const pausedCount = allDevWorkers.filter(isManuallyPaused).length;
+  const ungrantedCount = allDevWorkers.filter((w) => isGrantUnavail(w) && !isManuallyPaused(w)).length;
+  if (filterId === "paused") {
+    return devConn.paused
+      ? tr("这台电脑已暂停接活。需要时点右上角「更多 → 恢复电脑」。", "This device is paused. Open More → Resume device in the top right to re-enable it.")
+      : tr("这台电脑上没有已暂停的工具。", "No paused tools on this device.");
+  }
   if (allDevWorkers.length > 0 && pausedCount === allDevWorkers.length) {
     return tr("这台电脑上的工具都已暂停，到「暂停」里可以恢复。", "All tools on this device are paused. Open the Paused tab to resume them.");
   }
+  if (allDevWorkers.length > 0 && ungrantedCount === allDevWorkers.length) {
+    return isGrantControlledDevice(device)
+      ? ""
+      : tr("这台电脑上的工具需要本机授权，请在该电脑打开本机管理授权。", "Tools on this device require local authorization. Open local settings on that computer to authorize.");
+  }
   if (devConn.needsOnboarding) return "";
+  if (isGrantControlledDevice(device) && allDevWorkers.length === 0) {
+    return "";
+  }
   if (filterId === "available" && allDevWorkers.length > 0) {
-    return devConn.code === "offline"
-      ? tr("这台电脑暂时离线，上线后上面的工具会自动恢复可用。", "This device is currently offline. Its tools will become available automatically when it reconnects.")
-      : tr("这台电脑上暂无可用工具，请查看「全部」或「暂停」。", "No available tools on this device. Check All or Paused.");
+    if (devConn.code === "offline") {
+      return tr("这台电脑暂时离线，上线后上面的工具会自动恢复可用。", "This device is currently offline. Its tools will become available automatically when it reconnects.");
+    }
+    if (ungrantedCount > 0 && pausedCount === 0) {
+      return tr("这台电脑上的工具需要本机授权，请查看「全部」并在该电脑完成授权。", "Tools on this device require local authorization. Check All and authorize them on that computer.");
+    }
+    if (ungrantedCount > 0 && pausedCount > 0) {
+      return tr("这台电脑上部分工具需要本机授权，部分工具已暂停；请分别在「全部」和「暂停」中查看。", "Some tools on this device require local authorization and some are paused. Check All and Paused respectively.");
+    }
+    return tr("这台电脑上暂无可用工具，请查看「全部」或「暂停」。", "No available tools on this device. Check All or Paused.");
   }
   return tr("这台电脑还没有添加工具，可在右上角「更多」里扫描或添加。", "No tools added on this device yet. Open More in the top right to scan or add one.");
 }
 
 function renderDeviceGuide(d, devConn, allDevWorkers, filterId) {
   if (filterId === "paused" || filterId === "running") return "";
+  const hubUrl = resolveHubUrlForOnboarding(store.state);
+  const grantControlled = isGrantControlledDevice(d);
   if (devConn.needsOnboarding) {
     return `
       <div class="device-connect-guide is-first-connect" data-device-first-connect="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
           <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("这台电脑还没有连上中台", "This device hasn't connected yet")}</span></div>
-          <div class="muted" style="font-size:12px">${tr("在目标电脑终端运行接入命令后，会自动上线并扫描本机 AI 工具。", "Run the join command in the target computer's terminal to connect and auto-discover local AI tools.")}</div>
+          <div class="muted" style="font-size:12px">${tr("请在目标电脑运行接入命令，确认短码后再选择工具与目录。", "Run the join command on this computer, confirm its code, then choose tools and folders.")}</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm btn-primary" data-dev-rotate="${escapeHtml(d.id)}" title="${tr("重新生成并复制该电脑的连接命令", "Generate and copy a join command for this device")}">${uiIcon("link", 12)} ${tr("获取连接命令", "Get join command")}</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
+        </div>
+      </div>
+    `;
+  }
+  if (grantControlled && allDevWorkers.every((w) => w.grant_unavailable || w.metadata?.grant_unavailable)) {
+    if (d.is_local) {
+      return `<div class="device-connect-guide is-zero-workers" data-device-grant-guide="1">
+        <div class="device-connect-guide-text">${tr("本机无需配对。在中台所在电脑打开本机管理，选择工具和允许访问的目录。", "On the Hub computer, open local settings to choose tools and folders. No pairing is needed.")}</div>
+        <a class="btn btn-sm btn-primary" href="#local-node">${tr("本机管理", "Local settings")}</a>
+      </div>`;
+    }
+    const uiCmd = buildDeviceUiCommand(d, { hubUrl });
+    return `
+      <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}" data-device-grant-guide="1">
+        <div class="device-connect-guide-text" style="flex:1;min-width:0">
+          <div class="device-connect-guide-title">${uiIcon("settings", 13)} <span>${tr("已配对，尚未在本机授权任何工具", "Paired — no local tools authorized yet")}</span></div>
+          <div class="muted" style="font-size:12px;margin-bottom:6px">${tr("新配对电脑默认零工具，不会自动开放本机 CLI 或目录。请在该电脑终端运行下方命令（带正确的独立配置目录），在本地浏览器授权工具与目录：", "Newly paired computers start with zero enabled tools and do not expose local CLIs or folders automatically. Run this command (with the isolated config directory) on that computer to authorize tools and directories locally:")}</div>
+          <div class="code-box" style="font-size:12px" data-device-ui-cmd-box="${escapeHtml(d.id)}">${escapeHtml(uiCmd)}</div>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-sm btn-primary" data-copy-device-ui-cmd="${escapeHtml(d.id)}" data-ui-cmd="${escapeHtml(uiCmd)}">${tr("复制授权命令", "Copy command")}</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
         </div>
       </div>
     `;
   }
   if (devConn.code === "online" && allDevWorkers.length === 0) {
+    const uiCmd = buildDeviceUiCommand(d, { hubUrl });
     return `
       <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
           <div class="device-connect-guide-title">${uiIcon("scan", 13)} <span>${tr("已连接，尚未发现本机工具", "Connected — no local tools found yet")}</span></div>
-          <div class="muted" style="font-size:12px">${tr("可以先扫描本机已安装的 CLI 工具，或手动添加工具与快捷命令。", "Scan for installed CLI tools on this computer, or add a local tool or script shortcut manually.")}</div>
+          <div class="muted" style="font-size:12px">${
+            isEn()
+              ? `Scan for installed CLI tools on this computer, add one manually, or run <span class="mono">${escapeHtml(uiCmd)}</span> locally on that computer.`
+              : `可以先扫描本机已安装的 CLI 工具、手动添加工具与快捷命令，或在该电脑运行 <span class="mono">${escapeHtml(uiCmd)}</span> 打开本机管理。`
+          }</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-sm btn-primary" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 12)} ${tr("扫描本机工具", "Scan local tools")}</button>
@@ -131,8 +183,11 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         : `最近活跃 ${formatRelativeTime(d.last_seen_at)}`,
     d.summary || "",
   ].filter(Boolean);
+  const hubUrl = resolveHubUrlForOnboarding(store.state);
+  const grantControlled = isGrantControlledDevice(d);
+  const uiCmd = buildDeviceUiCommand(d, { hubUrl });
   const guideHtml = renderDeviceGuide(d, devConn, allDevWorkers, filterId);
-  const emptyText = deviceEmptyNote(allDevWorkers, devConn, filterId);
+  const emptyText = deviceEmptyNote(allDevWorkers, devConn, filterId, d);
 
   return `
     <section class="device-node-card ${isFocused ? "is-focused" : ""} ${devConn.needsOnboarding ? "is-first-connect" : ""}" data-device-card="${escapeHtml(d.id)}" data-device-status="${escapeHtml(devConn.code)}">
@@ -150,6 +205,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
             <div class="row" style="flex-wrap:wrap;gap:8px">
               <strong class="device-name">${escapeHtml(d.name || d.id)}</strong>
               ${d.is_local ? `<span class="pill pill-primary">${tr("这台电脑", "This computer")}</span>` : ""}
+              ${grantControlled ? `<span class="pill" data-device-grant-pill>${tr("本机授权受控", "Local grants")}</span>` : ""}
               <span class="pill ${statusPillTone}" data-device-status-pill>${escapeHtml(devConn.label)}</span>
               ${onlineLabel && devConn.code !== "paused" ? `<span class="pill">${escapeHtml(onlineLabel)}</span>` : ""}
               ${capBadge}
@@ -171,11 +227,14 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
           <details class="device-more-menu" data-device-menu="${escapeHtml(d.id)}">
             <summary class="btn btn-sm btn-secondary device-more-trigger" aria-label="${escapeHtml(en ? `More actions (${d.name || d.id})` : `更多操作（${d.name || d.id}）`)}">${uiIcon("more-horizontal", 13)}<span>${tr("更多", "More")}</span></summary>
             <div class="device-more-popover" role="menu">
-              <button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 13)} <span>${tr("添加本地工具", "Add local tool")}</span></button>
+              ${
+                grantControlled
+                  ? `<button type="button" class="device-menu-item" role="menuitem" data-copy-device-ui-cmd="${escapeHtml(d.id)}" data-ui-cmd="${escapeHtml(uiCmd)}">${uiIcon("settings", 13)} <span>${tr("复制本机授权命令 (ah ui)", "Copy local auth command (ah ui)")}</span></button>`
+                  : `<button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 13)} <span>${tr("添加本地工具", "Add local tool")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="script">${uiIcon("plus", 13)} <span>${tr("添加快捷命令", "Add script shortcut")}</span></button>
-              <button type="button" class="device-menu-item" role="menuitem" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 13)} <span>${tr("扫描本机工具", "Scan local tools")}</span></button>
+              <button type="button" class="device-menu-item" role="menuitem" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 13)} <span>${tr("扫描本机工具", "Scan local tools")}</span></button>`
+              }
               <button type="button" class="device-menu-item" role="menuitem" data-dev-refresh-models="${escapeHtml(d.id)}" title="${tr("刷新该电脑上各工具的可用模型与默认配置", "Refresh available models and default settings on this device")}">${uiIcon("retry", 13)} <span>${tr("刷新模型", "Refresh models")}</span></button>
-              <button type="button" class="device-menu-item" role="menuitem" data-dev-rotate="${escapeHtml(d.id)}" title="${tr("重置连接密码并复制新的电脑接入命令", "Reset device token and copy a new join command")}">${uiIcon("link", 13)} <span>${tr("获取连接命令", "Get join command")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-toggle="${escapeHtml(d.id)}" data-dev-enabled="${d.enabled ? "1" : "0"}">
                 ${d.enabled ? `${uiIcon("pause", 13)} <span>${tr("暂停电脑", "Pause device")}</span>` : `${uiIcon("play", 13)} <span>${tr("恢复电脑", "Resume device")}</span>`}
               </button>
@@ -346,7 +405,10 @@ function renderAgentsListBody(view) {
       showEmptyGlobal
         ? `<div class="empty-box">
             <div style="margin-bottom:10px">${tr("还没有接入任何助手或电脑。", "No agents or devices connected yet.")}</div>
-            <button type="button" class="btn btn-primary btn-sm" id="agents-empty-onboard-btn">${tr("+ 接入第一个助手或电脑", "+ Add your first agent or device")}</button>
+            <div class="row" style="gap:8px;justify-content:center;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-sm" id="agents-empty-onboard-btn">${tr("+ 接入第一个助手或电脑", "+ Add your first agent or device")}</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="agents-empty-add-device-btn" data-open-add-device="1">${tr("+ 连接一台电脑", "+ Connect a computer")}</button>
+            </div>
           </div>`
         : ""
     }
@@ -367,6 +429,7 @@ function renderAgentsListBody(view) {
         ? `<section>
             <div class="section-header" style="margin-top:${showCloudSection ? "6px" : "8px"}">
               <h2 class="section-title">${en ? `My Computers (${deviceEntries.length})` : `我的电脑 (${deviceEntries.length})`}</h2>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-agents-add-device" data-open-add-device="1">${uiIcon("plus", 12)} ${devices.length > 0 ? tr("连接另一台电脑", "Connect another computer") : tr("连接电脑", "Connect computer")}</button>
             </div>
             <div class="stack-md">
               ${deviceEntries
@@ -407,6 +470,24 @@ function bindAgentListEvents(listRoot, refreshFn) {
   listRoot.querySelector("#agents-empty-onboard-btn")?.addEventListener("click", () => {
     resetAddModalState("agent");
     setState({ showAddModal: "agent" });
+  });
+
+  listRoot.querySelectorAll("[data-open-add-device]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeClosestMenu(btn);
+      resetAddModalState("device");
+      setState({ showAddModal: "device" });
+    });
+  });
+
+  listRoot.querySelectorAll("[data-copy-device-ui-cmd]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeClosestMenu(btn);
+      const cmd = btn.getAttribute("data-ui-cmd") || "";
+      if (cmd) void copyText(cmd, tr("已复制本机授权命令", "Copied local authorization command"));
+    });
   });
 
   // 同时只展开一个设备菜单，点击菜单项后收起，键盘 Esc 收起。
@@ -548,31 +629,6 @@ function bindAgentListEvents(listRoot, refreshFn) {
       try {
         await api.updateDevice(id, { enabled: !cur });
         showToast(cur ? tr("已暂停这台电脑接活", "Device paused") : tr("已恢复这台电脑接活", "Device resumed"));
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  listRoot.querySelectorAll("[data-dev-rotate]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      closeClosestMenu(btn);
-      const id = btn.getAttribute("data-dev-rotate");
-      if (
-        typeof globalThis.confirm === "function" &&
-        !globalThis.confirm(
-          isEn()
-            ? `Generate a new join command for device "${id}"? This immediately invalidates its current connection token and requires re-joining with the new command.`
-            : `确定重新生成电脑「${id}」的连接命令吗？这会立即作废该电脑当前正在使用的旧连接凭据，需要用新命令重新接入。`
-        )
-      ) {
-        return;
-      }
-      try {
-        const res = await api.rotateDeviceToken(id);
-        await copyText(res.join_command, tr("已生成新的电脑连接密码并复制命令", "Generated a new device token and copied the join command"));
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);
