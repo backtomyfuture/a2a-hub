@@ -347,6 +347,8 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
       "安全说明：新配对电脑采用独立配置且默认零工具，不会覆盖已有配置，也不会自动启用本机 CLI。",
       "Security note: Newly paired computers use an isolated config with zero enabled tools by default; existing configs are untouched and no local CLI is auto-enabled."
     ),
+    replaceNote: t("此设备 ID 已存在。确认重新绑定将使旧凭据失效，请仔细核对设备。", "This device ID already exists. Confirming will replace its credential; check the device carefully."),
+    replaceConfirm: t("确认重新绑定此设备并使旧凭据失效？", "Replace the existing device credential?"),
     errGeneric: t("操作失败，请核对短码或刷新后重试。", "Action failed. Check the code or refresh and try again."),
   });
 
@@ -468,7 +470,9 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
       const capParts = [caps.cli_version ? "CLI v" + caps.cli_version : "", caps.platform || "", caps.arch || ""].filter(Boolean);
       if (capParts.length) addRow(T.labelCaps, capParts.join(" · "), true);
       if (pair.expires_at) addRow(T.labelExpiry, new Date(pair.expires_at).toLocaleTimeString(), true);
-      noteEl.textContent = T.zeroToolsNote;
+      noteEl.textContent = pair.existing_device
+        ? T.replaceNote
+        : T.zeroToolsNote;
       detailsEl.classList.add("show");
     }
 
@@ -500,6 +504,7 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
     async function doDecide(endpoint, isReject) {
       if (!currentPair) return;
       clearMsg();
+      if (!isReject && currentPair.existing_device && !window.confirm(T.replaceConfirm)) return;
       confirmBtn.disabled = true;
       rejectBtn.disabled = true;
       try {
@@ -514,7 +519,8 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
           body: JSON.stringify({
             user_code: currentPair.user_code,
             pair_id: currentPair.pair_id,
-            expected_device_id: currentPair.device_id
+            expected_device_id: currentPair.device_id,
+            ...(!isReject && currentPair.existing_device ? { replace_existing: true } : {})
           })
         });
         const data = await resp.json().catch(() => ({}));
@@ -706,6 +712,7 @@ export async function handleOwnerPairRoutes(ctx) {
     user_code: body.user_code ?? body.code ?? "",
     pair_id: body.pair_id ?? "",
     expected_device_id: body.expected_device_id,
+    replace_existing: body.replace_existing,
     decidedBy: actor.id || "owner",
     ip,
     locale,

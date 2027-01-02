@@ -1,7 +1,7 @@
 // 免鉴权探针、会话查询与登录/登出。
 
 import { DAEMON_VERSION } from "../../core/config.mjs";
-import { resolveConfiguredHubLocale } from "../../core/i18n.mjs";
+import { isEnLocale, resolveConfiguredHubLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import {
   buildSetSessionCookieHeader,
   createSessionCookieValue,
@@ -12,8 +12,8 @@ import { readJsonBody, sendError, sendJson } from "./helpers.mjs";
 
 export async function handlePublicAuthRoutes(ctx) {
   const {
-    req, res, method, pathname,
-    store, broker, serverSecret, curOwnerToken, configDir, env, processEnv,
+    req, res, url, method, pathname,
+    store, broker, pairService, serverSecret, curOwnerToken, configDir, env, processEnv,
   } = ctx;
   if (method === "GET" && pathname === "/api/v1/health") {
     return sendJson(res, 200, {
@@ -39,12 +39,33 @@ export async function handlePublicAuthRoutes(ctx) {
       store,
       serverSecret,
     });
+    const isOwner = Boolean(actor.authenticated && actor.kind === "owner");
+    const reqLocale = resolveRequestLocale(req, { url, env, configDir, processEnv });
+    let capabilities = undefined;
+    if (isOwner) {
+      const pairingStatus =
+        pairService && typeof pairService.getCapabilityStatus === "function"
+          ? pairService.getCapabilityStatus({ locale: reqLocale })
+          : {
+              device_pairing: Boolean(pairService?.isEnabled?.()),
+              device_pairing_reason: pairService?.isEnabled?.()
+                ? ""
+                : isEnLocale(reqLocale)
+                  ? "Device pairing is not enabled on this hub."
+                  : "当前中台未启用设备短码配对。",
+            };
+      capabilities = {
+        device_pairing: Boolean(pairingStatus.device_pairing),
+        device_pairing_reason: String(pairingStatus.device_pairing_reason || ""),
+      };
+    }
     return sendJson(res, 200, {
       ok: true,
-      authenticated: actor.authenticated && actor.kind === "owner",
+      authenticated: isOwner,
       auth_required: true,
       actor_kind: actor.kind,
       locale: resolveConfiguredHubLocale({ env, configDir, processEnv }),
+      ...(capabilities ? { capabilities } : {}),
     });
   }
 

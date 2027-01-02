@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #75 A0 基线回归测试（仅测试，零业务代码修改）：
 // 在完全隔离的临时目录中启动真实 Hub + 两个真实设备客户端（旧版 token 接入）+ 跨平台可执行替身 Worker：
 // 1. 两台电脑同名 Worker 区分（Agent ID、在线态、工作区隔离与防错派）
@@ -284,8 +285,8 @@ test("A0-1: 双机同名 Worker 区分、跨机交接每步精确一次、审批
     const owner = new GatewayClient(rt.url, { token: ownerToken });
 
     // 旧版接入方式：机主注册两台设备并签发 device token
-    const regHome = await owner.post("/api/v1/devices", { id: "home-mac", name: "家里 Mac", max_concurrent: 3 });
-    const regOffice = await owner.post("/api/v1/devices", { id: "office-mac", name: "办公室 Mac", max_concurrent: 3 });
+    const regHome = await pairTestDevice(owner, { id: "home-mac", name: "家里 Mac", max_concurrent: 3 });
+    const regOffice = await pairTestDevice(owner, { id: "office-mac", name: "办公室 Mac", max_concurrent: 3 });
     assert.ok(regHome.token && regOffice.token, "旧版设备接入应分别签发独立 token");
 
     saveConfigJson(devHomeDir, { deviceId: "home-mac", deviceName: "家里 Mac", hubUrl: rt.url, maxConcurrent: 3 });
@@ -669,7 +670,7 @@ test("A0-2: 旧版自部署配置兼容基线 — 加载、同步、执行与重
       withDeviceDaemon: false,
     });
     const owner = new GatewayClient(rt.url, { token: ownerToken });
-    const reg = await owner.post("/api/v1/devices", { id: "legacy-box", name: "Legacy Box", max_concurrent: 3 });
+    const reg = await pairTestDevice(owner, { id: "legacy-box", name: "Legacy Box", max_concurrent: 3 });
 
     // 手工构造典型旧版自部署配置文件（刻意保留注释、空行、旧别名与自定义排版，不用 save* 改写）
     const configPath = path.join(devDir, "config.json");

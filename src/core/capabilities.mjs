@@ -277,12 +277,38 @@ export function validateAgentModelDispatch(agent, { model = "", thinkingLevel = 
   }
 }
 
+export function publicAgentWorkspaceCapabilities(agent) {
+  const meta = agent?.metadata || {};
+  const fields = {};
+  for (const key of ["workspace_required", "grant_controlled", "sandbox_enforced", "grant_unavailable"]) {
+    if (typeof meta[key] === "boolean") fields[key] = meta[key];
+  }
+  if (meta.grant_controlled === true) fields.workspace_required = true;
+  if (["strict", "restricted", "trusted"].includes(meta.grant_mode)) fields.grant_mode = meta.grant_mode;
+  if (["read-only", "workspace-write"].includes(meta.grant_access_level)) fields.grant_access_level = meta.grant_access_level;
+  return fields;
+}
+
+export function safeAgentWorkspaces(agent) {
+  return [...new Set((Array.isArray(agent?.workspaces) ? agent.workspaces : []).filter((w) => {
+    try { return typeof w === "string" && !!validateWorkspaceName(w); } catch { return false; }
+  }))];
+}
+
 export function validateAgentWorkspaceDispatch(agent, { workspace = "", stepLabel = "" } = {}) {
   const normWorkspace = validateWorkspaceName(workspace);
-  if (!normWorkspace || !agent) return;
-  const available = Array.isArray(agent.workspaces)
-    ? [...new Set(agent.workspaces.map((w) => String(w || "").trim()).filter(Boolean))]
-    : [];
+  if (!agent) return normWorkspace;
+  const available = safeAgentWorkspaces(agent);
+  const required = agent.metadata?.workspace_required === true || agent.metadata?.grant_controlled === true;
+  if (agent.metadata?.grant_unavailable === true) {
+    throw makeHttpError("目标电脑授权不可用，请联系机主重新授权", 409, "grant_unavailable", { agent_id: agent.id, available_workspaces: [] });
+  }
+  if (!normWorkspace && required) {
+    if (available.length === 1) return available[0];
+    if (!available.length) throw makeHttpError("目标电脑没有可用的授权工作区，请联系机主", 400, "workspace_unavailable", { agent_id: agent.id, available_workspaces: [] });
+    throw makeHttpError("目标电脑需要指定工作区", 400, "workspace_required", { agent_id: agent.id, available_workspaces: available });
+  }
+  if (!normWorkspace) return "";
   const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
   const agentLabel = `Agent「${agent.name || agent.id}」(${agent.id})`;
   if (available.length === 0) {
@@ -309,6 +335,7 @@ export function validateAgentWorkspaceDispatch(agent, { workspace = "", stepLabe
       { agent_id: agent.id, requested_workspace: normWorkspace, available_workspaces: available }
     );
   }
+  return normWorkspace;
 }
 
 export function assertAgentAcceptsDispatch(
@@ -330,7 +357,7 @@ export function assertAgentAcceptsDispatch(
   }
 
   validateAgentModelDispatch(agent, { model, thinkingLevel, stepLabel, modelSource });
-  validateAgentWorkspaceDispatch(agent, { workspace, stepLabel });
+  return validateAgentWorkspaceDispatch(agent, { workspace, stepLabel });
 }
 
 // 设备同步带来能力卡（含显式空建议卡）时，替换目录并核对机主默认值。

@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // PR1 (#253) 流边界（256KiB 软阈值 / 4MiB 硬单行 / 1MiB 终稿）、截断恢复、禁重试与局部修复测试集。
 
 import assert from "node:assert/strict";
@@ -103,7 +104,7 @@ test("R3-FIX-F1: 内置新旧 Claude/Codex 禁用全权限 resume_opt_in；保�
     withDeviceDaemon: false,
   });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3fix_f1_tok" }).post("/api/v1/devices", { id: "dev-r3fix-f1", name: "R3FixF1" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3fix_f1_tok" }), { id: "dev-r3fix-f1", name: "R3FixF1" });
     saveWorkersJson(devDir, [
       {
         key: "claude",
@@ -182,7 +183,7 @@ test("R3-FIX-F2: 负向护栏 — 工具/阶段/工作区改动或不确定/损�
     withDeviceDaemon: false,
   });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3fix_f2_tok" }).post("/api/v1/devices", { id: "dev-r3fix-f2", name: "R3FixF2" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3fix_f2_tok" }), { id: "dev-r3fix-f2", name: "R3FixF2" });
     const codexSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
       {
@@ -317,7 +318,7 @@ test("R3-FIX-F3: 横幅不掩盖 401/429/503 本地分类；Device/Agent 严格�
     withDeviceDaemon: false,
   });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3fix_f3_tok" }).post("/api/v1/devices", { id: "dev-r3fix-f3", name: "R3FixF3" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3fix_f3_tok" }), { id: "dev-r3fix-f3", name: "R3FixF3" });
     const codexSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
       {
@@ -465,7 +466,7 @@ test("R3-FIX-F7/F8: stdinError 与缺终帧保留早捕获检查点但不污染�
     withDeviceDaemon: false,
   });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r3fix_f7_tok" }).post("/api/v1/devices", { id: "dev-r3fix-f7", name: "R3FixF7" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r3fix_f7_tok" }), { id: "dev-r3fix-f7", name: "R3FixF7" });
     const claudeSpec = findCliSpec("claude");
     saveWorkersJson(devDir, [
       {
@@ -732,7 +733,7 @@ if (mode.includes("BIG_OK")) {
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r5_02b_tok" }).post("/api/v1/devices", { id: "dev-r502", name: "R502" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r5_02b_tok" }), { id: "dev-r502", name: "R502" });
     const clSpec = findCliSpec("claude");
     const cxSpec = findCliSpec("codex");
     saveWorkersJson(devDir, [
@@ -1242,7 +1243,7 @@ if (mode.includes("BIG_FINAL_350K")) {
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r6_02_tok" }).post("/api/v1/devices", { id: "dev-r602", name: "R602" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r6_02_tok" }), { id: "dev-r602", name: "R602" });
     const cxSpec = findCliSpec("codex");
     const clSpec = findCliSpec("claude");
     saveWorkersJson(devDir, [
@@ -1544,7 +1545,7 @@ if (input.includes("CASE_bad-end")) process.stdout.write('{"type":"error","messa
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "r6_03_tok" }).post("/api/v1/devices", { id: "dev-r603", name: "R603" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "r6_03_tok" }), { id: "dev-r603", name: "R603" });
     saveWorkersJson(devDir, [
       ...["claude", "codex"].map((key) => ({
         key,

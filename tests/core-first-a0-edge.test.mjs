@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // #75 A0 基线：审批、取消、重启续接与旧配置的异常场景。全部走临时目录、本地回环 Hub 和替身 runner。
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -66,7 +67,7 @@ async function setup(t, { workersText = JSON.stringify(WORKERS), files = {} } = 
   ctx.rt = await startHub("127.0.0.1:0");
   ctx.owner = new GatewayClient(ctx.rt.url, { token: OWNER_TOKEN });
   const listen = new URL(ctx.rt.url).host;
-  const reg = await ctx.owner.post("/api/v1/devices", { id: DEVICE_ID, name: "A0", max_concurrent: 2 });
+  const reg = await pairTestDevice(ctx.owner, { id: DEVICE_ID, name: "A0", max_concurrent: 2 });
   ctx.deviceToken = reg.token;
 
   ctx.stopHub = async () => {

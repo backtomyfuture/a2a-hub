@@ -1,7 +1,7 @@
 // Issue #75 A1 正向集成与 CLI 测试：
 // 1. 通用单 Hub 电脑短码配对完整生命周期：start -> 202 pending -> GET /pair 核对页 -> lookup -> confirm -> exchange -> DeviceDaemon 零工具接入 -> 单机撤销
 // 2. SQLite meta 持久化跨 Hub 重启恢复
-// 3. 拒绝、10 分钟默认过期与清理、并发单次兑换、同名冲突、限流、机主独占与回退开关（保留旧 token 接入）
+// 3. 拒绝、10 分钟默认过期与清理、并发单次兑换、同名冲突、限流、机主独占与配对开关（关闭后禁止手动令牌接入）
 // 4. 真实 `ah join URL --pair --device ID` CLI 子进程配对、独立配置目录零工具落盘、不覆盖旧配置、断线重试不重复注册
 
 import assert from "node:assert/strict";
@@ -99,17 +99,7 @@ test("A1 集成：完整配对生命周期、/pair 机主双语核对页、零�
   });
 
   try {
-    // 保留旧版 token 接入设备，验证新配对与旧设备并存互不影响
-    const oldDevResp = await fetch(`${rt.url}/api/v1/devices`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ownerToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ id: "legacy-box", name: "Legacy Box" }),
-    });
-    assert.equal(oldDevResp.status, 201);
-    const oldDev = await oldDevResp.json();
+    const oldDev = rt.store.upsertDevice({ id: "legacy-box", name: "Legacy Box" });
     assert.ok(oldDev.token.startsWith("ah_dev_"));
 
     // 1. 未登录访问 /pair：浏览器拿到登录页（不含敏感信息），JSON 客户端拿到 401
@@ -420,8 +410,13 @@ test("A1 确定性保障：拒绝、到期清理、并发单次兑换、同名�
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device_id: "race-mac", name: "Hijack Mac", secret_hash: dupSec.secretHash }),
     });
-    assert.equal(dupResp.status, 409);
-    assert.equal((await dupResp.json()).error, "device_already_exists");
+    assert.equal(dupResp.status, 201);
+    const dupPair = await dupResp.json();
+    const withoutConfirm = await fetch(`${rt.url}/api/v1/pair/confirm`, {
+      method: "POST", headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_id: dupPair.pair_id }),
+    });
+    assert.equal(withoutConfirm.status, 409);
     const winnerClient = new GatewayClient(rt.url, { token: winnerToken });
     assert.equal((await winnerClient.syncDevice("race-mac", [])).ok, true);
 
@@ -514,7 +509,7 @@ test("A1 确定性保障：拒绝、到期清理、并发单次兑换、同名�
   }
 });
 
-test("A1 回退开关：AH_DEVICE_PAIRING=0 关闭配对入口，旧 token 接入仍可用", async () => {
+test("A1 回退开关：AH_DEVICE_PAIRING=0 关闭配对入口，不允许退回手动 Token", async () => {
   const tmp = mkTmp("ah-a1-disabled-");
   const hubDir = path.join(tmp, "hub");
   const ownerToken = "ah_owner_a1_disabled";
@@ -538,13 +533,13 @@ test("A1 回退开关：AH_DEVICE_PAIRING=0 关闭配对入口，旧 token 接�
     const pageResp = await fetch(`${rt.url}/pair`, { headers: { Accept: "text/html" } });
     assert.equal(pageResp.status, 403);
 
-    // 旧版 POST /api/v1/devices 仍正常工作
+    // 关闭配对不能回退到手动令牌
     const legacyResp = await fetch(`${rt.url}/api/v1/devices`, {
       method: "POST",
       headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ id: "old-token-pc", name: "Old Token PC" }),
     });
-    assert.equal(legacyResp.status, 201);
+    assert.equal(legacyResp.status, 410);
   } finally {
     await rt.stop();
     rmTmp(tmp);
@@ -743,14 +738,8 @@ test("A1 CLI：真实 `ah join URL --pair --device ID` 独立目录零工具、�
     assert.equal(rt.store.listDevices().filter((d) => d.id === "flaky-net-pc").length, 1);
     assert.equal(/ah_dev_/.test(ioCap.logs.join("\n")), false, "CLI 日志不得泄露设备令牌");
 
-    // 3. 验证旧版 token 接入 CLI 仍保持可用
-    const oldJoinDevResp = await fetch(`${rt.url}/api/v1/devices`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "classic-token-pc", name: "Classic Token PC" }),
-    });
-    assert.equal(oldJoinDevResp.status, 201);
-    const oldJoinDev = await oldJoinDevResp.json();
+    // 旧版含凭据地址必须被拒绝
+    const oldJoinDev = { token: "unused_device_fixture" };
     const classicDir = path.join(tmp, "classic-dir");
     const parsedUrl = new URL(rt.url);
     const tokenJoinUrl = `${parsedUrl.protocol}//${encodeURIComponent(oldJoinDev.token)}@${parsedUrl.host}`;
@@ -763,12 +752,8 @@ test("A1 CLI：真实 `ah join URL --pair --device ID` 独立目录零工具、�
       p.once("error", reject);
       p.once("exit", resolve);
     });
-    assert.equal(classicExit, 0);
-    const classicCfg = loadConfigJson(classicDir);
-    assert.equal(classicCfg.mode, "device");
-    assert.equal(classicCfg.deviceId, "classic-token-pc");
-    assert.equal(classicCfg.paired, undefined);
-    assert.equal(readEnvFile(path.join(classicDir, "app.env")).AH_API_TOKEN, oldJoinDev.token);
+    assert.notEqual(classicExit, 0);
+    assert.equal(fs.existsSync(path.join(classicDir, "config.json")), false);
   } finally {
     if (daemon) await daemon.stop().catch(() => {});
     await rt.stop();

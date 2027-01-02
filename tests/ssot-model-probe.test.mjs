@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -248,7 +249,7 @@ test("SSOT 执行边界：DeviceDaemon.executeTask 绝不回退 worker.default_m
 
   try {
     const owner = new GatewayClient(rt.url, { token: "ssot_exec_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "ssot-box", name: "SSOT Box" });
+    const devReg = await pairTestDevice(owner, { id: "ssot-box", name: "SSOT Box" });
 
     saveWorkersJson(devDir, [
       {
@@ -324,7 +325,7 @@ test("四重无感模型更新：启动异步探测、周期巡检、配置文�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "four_x_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "edge-4x", name: "Edge 4X" });
+    const devReg = await pairTestDevice(owner, { id: "edge-4x", name: "Edge 4X" });
 
     fs.mkdirSync(path.join(homeDir, ".factory"), { recursive: true });
     const droidCfgPath = path.join(homeDir, ".factory", "settings.json");
@@ -488,14 +489,16 @@ test("setup.mjs: ah up --force / ah join --force 使用 mergeDiscoveredWorkers �
     ]);
     await runDeviceJoin({
       configDir: joinDir,
-      joinUrl: "http://tok@127.0.0.1:8787",
+      joinUrl: "http://127.0.0.1:8787", paired: true, token: "tok",
       deviceId: "dev-force",
       force: true,
       skipSkill: true,
       io: silentIo,
     });
     const afterJoin = JSON.parse(fs.readFileSync(path.join(joinDir, "workers.json"), "utf8"));
-    assert.ok(afterJoin.some((w) => w.key === "custom-deploy"), "runDeviceJoin --force 应保留已有自定义 Worker");
+    assert.deepEqual(afterJoin, [], "重新配对后须重新授权");
+    const backup = fs.readdirSync(joinDir).find((file) => file.startsWith("workers.pre-pair-"));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(joinDir, backup), "utf8"))[0].key, "custom-deploy");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -515,7 +518,7 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "rev_owner" });
-    const devReg = await owner.post("/api/v1/devices", { id: "edge-rev", name: "Edge Review" });
+    const devReg = await pairTestDevice(owner, { id: "edge-rev", name: "Edge Review" });
 
     // P1-1 & P2-6：先同步权威目录并保留自定义 metadata 键
     rt.store.syncDeviceWorkers("edge-rev", [

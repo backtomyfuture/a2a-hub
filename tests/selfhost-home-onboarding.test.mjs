@@ -387,3 +387,44 @@ test("自托管首单响应体丢失时保留幂等键，重试不重复创建�
     setState({ session: previous.session });
   }
 });
+
+test("受控助手首单：工作区为空时阻止派发，唯一工作区自动发送，多工作区必须选择且幂等键随选择变化", async () => {
+  const oldDoc = globalThis.document, oldFetch = globalThis.fetch;
+  const oldSession = globalThis.sessionStorage, oldLocal = globalThis.localStorage;
+  globalThis.document = makeToastDoc().doc;
+  globalThis.sessionStorage = makeMemoryStorage();
+  globalThis.localStorage = makeMemoryStorage();
+  const sent = [];
+  globalThis.fetch = async (_url, opts) => {
+    sent.push(JSON.parse(opts.body));
+    throw new Error("模拟网络失败");
+  };
+  try {
+    clearHomeTransientState();
+    const form = makeControl(), target = makeControl({}, { value: "worker" }), prompt = makeControl({}, { value: "测试" });
+    const ws = makeControl({}, { value: "" });
+    const root = makeMockContainer({ "#home-onboarding-form": form, "#home-onboarding-target": target, "#home-onboarding-prompt": prompt, "#home-onboarding-workspace": ws, "#home-onboarding-send": makeControl() });
+    const render = (workspaces) => {
+      setState({ session: { authenticated: true }, pollConnected: true, hasSyncedOnce: true, state: { agents: [{ id: "worker", name: "Worker", role: "worker", online: true, workspace_required: true, workspaces }], devices: [], tasks: [], threads: [], schedules: [] } });
+      renderHomeView(root, async () => {});
+    };
+    render([]);
+    assert.match(root.innerHTML, /请先在目标电脑本机授权工作区/);
+    await form.fire("submit");
+    assert.equal(sent.length, 0);
+    render(["one"]);
+    await form.fire("submit");
+    assert.equal(sent[0].workspace, "one");
+    render(["one", "two"]);
+    await form.fire("submit");
+    assert.equal(sent.length, 1);
+    ws.value = "two";
+    await form.fire("submit");
+    assert.equal(sent[1].workspace, "two");
+    assert.notEqual(sent[0].idempotency_key, sent[1].idempotency_key);
+  } finally {
+    clearHomeTransientState();
+    globalThis.document = oldDoc; globalThis.fetch = oldFetch;
+    globalThis.sessionStorage = oldSession; globalThis.localStorage = oldLocal;
+  }
+});

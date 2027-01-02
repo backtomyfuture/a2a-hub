@@ -126,7 +126,7 @@ test("CLI Setup & Doctor: ah up / ah join 配置生成与只读健康巡检", as
     const joinDir = path.join(dir, "remote-dev");
     const devRes = await runDeviceJoin({
       configDir: joinDir,
-      joinUrl: "http://dev_tok@127.0.0.1:8787",
+      joinUrl: "http://127.0.0.1:8787", paired: true, token: "dev_tok",
       deviceId: "edge-1",
       skipSkill: true,
       io: silentIo,

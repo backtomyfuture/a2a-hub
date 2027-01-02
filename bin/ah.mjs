@@ -141,8 +141,8 @@ async function parseDispatchOptions(flags, { locale = "zh-CN" } = {}) {
 const HELP_COMMANDS = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
-      将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
+  join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
+      通过短码配对接入已有 Hub，默认零工具
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
   setup: `  ah setup [--mode hub|device|agent] [--config <dir>]
@@ -167,6 +167,9 @@ const HELP_COMMANDS = {
       显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号；retry <run_id> [--confirm-replay]）`,
   schedule: `  ah schedule <register <id> --name <名称> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  export: `  ah export --config <源目录> --out <archive.tar.gz>\n      停止中台后导出业务数据`,
+  restore: `  ah restore --config <新目录> --from <archive.tar.gz>\n      校验并恢复到空目录`,
+  "verify-export": `  ah verify-export --from <archive.tar.gz>\n      校验迁移归档`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       在任务执行中通过本机代理上报一条工作动态并确认收到的指示（仅在受控任务环境生效，失败不阻断主任务）`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
@@ -179,15 +182,15 @@ const DAILY_HELP_KEYS = ["up", "join", "update", "doctor", "service"];
 const HELP_GROUPS = [
   { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "任务与协作", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
-  { title: "定时与文件", keys: ["schedule", "file"] },
+  { title: "定时与文件", keys: ["schedule", "file", "export", "restore", "verify-export"] },
 ];
 
 const HELP_COMMANDS_ALL = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
-  ah join <http://host:port> --pair --device <id> [--name <名称>] [--no-daemon] [--config <dir>]
+  join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      通过短码配对接入已有 Hub，默认零工具
+  ah join <http://host:port> [--pair] --device <id> [--name <名称>] [--no-daemon] [--config <dir>]
       通过短码配对将当前电脑接入已有 Hub（独立配置目录、默认零工具，机主核对确认后单次兑换凭据）
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
@@ -198,8 +201,8 @@ const HELP_COMMANDS_ALL = {
 const HELP_COMMANDS_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
-      Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
+  join: `  ah join <http://host:port> [--device <name>] [--service] [--config <dir>]
+      Pair this computer with a short code; zero tools enabled by default
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
   setup: `  ah setup [--mode hub|device|agent] [--lang en|zh] [--config <dir>]
@@ -224,6 +227,9 @@ const HELP_COMMANDS_EN = {
       Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based; retry <run_id> [--confirm-replay])`,
   schedule: `  ah schedule <register <id> --name <name> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  export: `  ah export --config <source-dir> --out <archive.tar.gz>\n      Export business data after stopping the Hub`,
+  restore: `  ah restore --config <new-dir> --from <archive.tar.gz>\n      Verify and restore into an empty directory`,
+  "verify-export": `  ah verify-export --from <archive.tar.gz>\n      Verify a migration archive`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       Report mid-run progress or key findings via the local proxy inside a managed task`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
@@ -234,15 +240,15 @@ const HELP_COMMANDS_EN = {
 const HELP_GROUPS_EN = [
   { title: "Operations", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "Tasks & Orchestration", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
-  { title: "Schedules & Files", keys: ["schedule", "file"] },
+  { title: "Schedules & Files", keys: ["schedule", "file", "export", "restore", "verify-export"] },
 ];
 
 const HELP_COMMANDS_ALL_EN = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
       Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
-  join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
-      Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
-  ah join <http://host:port> --pair --device <id> [--name <label>] [--no-daemon] [--config <dir>]
+  join: `  ah join <http://host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      Pair this computer with a short code; zero tools enabled by default
+  ah join <http://host:port> [--pair] --device <id> [--name <label>] [--no-daemon] [--config <dir>]
       Pair this computer with a short code (isolated config dir, zero tools by default, single-use exchange after owner confirmation)
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
       Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
@@ -260,7 +266,7 @@ Usage:`;
       return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS_EN[key]).join("\n")}
 
-Run \`ah --help --all\` to view all 18 commands (local UI, tasks, workflows, schedules, files).
+Run \`ah --help --all\` to view all commands (local UI, tasks, workflows, schedules, files, migration).
 `;
     }
     const groups = HELP_GROUPS_EN.map(
@@ -277,7 +283,7 @@ ${groups}
     return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 
-查看全部 18 个命令（含本机节点管理、任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
+查看全部命令（含本机节点管理、任务、协作流、定时、文件与迁移），请运行 \`ah --help --all\`。
 `;
   }
   const groups = HELP_GROUPS.map(
@@ -411,6 +417,9 @@ async function runDaemon({ configDir, flags = {} }) {
       await new Promise(() => {}); // 阻塞保活直到收到退出信号
     } else if (mode === "device") {
       const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
+      if (cfg.paired !== true) {
+        throw new Error(en ? "Re-pair this computer with ah join <hub-url> --device <id>." : "请运行 ah join <中台地址> --device <原设备ID> 重新配对这台电脑。");
+      }
       const { DeviceDaemon } = await import("../src/client/device-daemon.mjs");
       const daemon = new DeviceDaemon({
         configDir,
@@ -491,6 +500,27 @@ async function main() {
     return 0;
   }
 
+  if (["export", "restore", "verify-export"].includes(cmd)) {
+    const en = isEnLocale(cliLocale);
+    const required = (value, flag) => {
+      if (typeof value !== "string" || !value.trim()) throw new Error(en ? `Missing ${flag} path` : `缺少 ${flag} 路径`);
+      return value;
+    };
+    const { exportHubToArchive, restoreExportArchiveToDir, verifyExportArchive } = await import("../src/core/export.mjs");
+    let result;
+    if (cmd === "export") {
+      required(flags.config, "--config");
+      result = await exportHubToArchive({ configDir, outputPath: required(flags.out, "--out"), locale: cliLocale });
+    } else if (cmd === "restore") {
+      required(flags.config, "--config");
+      result = await restoreExportArchiveToDir(required(flags.from, "--from"), configDir, { locale: cliLocale });
+    } else {
+      result = await verifyExportArchive(required(flags.from, "--from"), { locale: cliLocale });
+    }
+    console.log(en ? `Completed: ${result.archivePath || result.targetDir}` : `完成：${result.archivePath || result.targetDir}`);
+    return 0;
+  }
+
   if (!OFFLINE_COMMANDS.has(cmd)) {
     await maybeReexecWithProxy({ cmd, flags, configDir });
   }
@@ -538,13 +568,13 @@ async function main() {
     if (!joinUrl) {
       throw new Error(
         en
-          ? "Usage: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]  |  ah join http://<hub-host>:8787 --pair --device <id>"
-          : "用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]  或  ah join http://<hub-host>:8787 --pair --device <id>"
+          ? "Usage: ah join http://<hub-host>:8787 [--device <name>] [--service]  |  ah join http://<hub-host>:8787 --device <id>"
+          : "用法: ah join http://<hub-host>:8787 [--device <name>] [--service]  或  ah join http://<hub-host>:8787 --device <id>"
       );
     }
     const explicitLocale = flags.lang ? String(flags.lang) : "";
     let effectiveConfigDir = configDir;
-    if (Boolean(flags.pair)) {
+    if (Boolean(flags.pair) || !(Boolean(flags.agent) || flags.kind === "agent")) {
       if (Boolean(flags.agent) || flags.kind === "agent") {
         throw new Error(
           en
@@ -569,41 +599,27 @@ async function main() {
       });
       effectiveConfigDir = pairRes.configDir;
     } else {
-      const { parseMaxConcurrent, runAgentSetup, runDeviceJoin } = await import("../src/cli/setup.mjs");
-      if (Boolean(flags.agent) || flags.kind === "agent") {
-        if (flags["max-concurrent"] !== undefined) {
-          throw new Error(
-            en
-              ? "--max-concurrent is only supported for device mode, not standalone agent mode"
-              : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
-          );
-        }
-        const explicitAgentId =
-          typeof flags.agent === "string" && !/^https?:\/\//i.test(flags.agent) ? flags.agent : "";
-        await runAgentSetup({
-          configDir,
-          joinUrl,
-          agentId: explicitAgentId || flags.node || flags.device || "",
-          token: flags.token || "",
-          tokenFile: flags["token-file"] || "",
-          agentRole: flags["agent-role"] || "worker",
-          command: flags.command || "",
-          skipSkill: Boolean(flags["skip-skill"]),
-          locale: explicitLocale,
-        });
-      } else {
-        const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: cliLocale });
-        await runDeviceJoin({
-          configDir,
-          joinUrl,
-          deviceId: flags.device || flags.node || "",
-          token: flags.token || "",
-          force: Boolean(flags.force),
-          skipSkill: Boolean(flags["skip-skill"]),
-          maxConcurrent,
-          locale: explicitLocale,
-        });
+      const { runAgentSetup } = await import("../src/cli/setup.mjs");
+      if (flags["max-concurrent"] !== undefined) {
+        throw new Error(
+          en
+            ? "--max-concurrent is only supported for device mode, not standalone agent mode"
+            : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
+        );
       }
+      const explicitAgentId =
+        typeof flags.agent === "string" && !/^https?:\/\//i.test(flags.agent) ? flags.agent : "";
+      await runAgentSetup({
+        configDir,
+        joinUrl,
+        agentId: explicitAgentId || flags.node || flags.device || "",
+        token: flags.token || "",
+        tokenFile: flags["token-file"] || "",
+        agentRole: flags["agent-role"] || "worker",
+        command: flags.command || "",
+        skipSkill: Boolean(flags["skip-skill"]),
+        locale: explicitLocale,
+      });
     }
     if (flags.service) {
       const { service } = await import("../src/cli/service.mjs");

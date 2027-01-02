@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -170,7 +171,7 @@ test("2. 守护进程 120s 存活租约保持不变：timeout_sec=900 时 Device
     // A) DeviceDaemon：通过真实 drainPendingTasks + executeTask 校验内部 taskLivenessLeaseSec()=120s
     const devDir = path.join(dir, "dev");
     fs.mkdirSync(devDir, { recursive: true });
-    const devCreated = await owner.post("/api/v1/devices", { id: "mac-a", name: "Mac A" });
+    const devCreated = await pairTestDevice(owner, { id: "mac-a", name: "Mac A" });
     const devClient = new GatewayClient(rt.url, { token: devCreated.token });
     await devClient.syncDevice("mac-a", [{ key: "cli", name: "CLI", command: "echo ok", timeout_sec: 900 }]);
 

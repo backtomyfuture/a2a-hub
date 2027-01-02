@@ -1,3 +1,4 @@
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -427,6 +428,7 @@ test("DeviceDaemon: T3 项目登记缓存（3 次仅调 1 次、异常自愈）�
     client: {
       async syncDevice() { return { ok: true }; },
       async heartbeat(taskId, body) {
+        if (body?.verifyOnly) return verifiedClaim(taskId);
         heartbeats.push({ taskId, progress: body.progress });
         return { ok: true };
       },
@@ -456,6 +458,7 @@ test("DeviceDaemon: T3 项目登记缓存（3 次仅调 1 次、异常自愈）�
     // 3 个不同 context_id 的首次任务同指向 workspace="my-repo"
     for (let i = 1; i <= 3; i++) {
       await daemon.executeTask({
+        claim_token: "clm_fixture",
         id: `tsk_${i}`,
         context_id: `ctx_${i}`,
         to_agent_id: "mac--t3",
@@ -678,7 +681,10 @@ test("WarmWorkerPool (claude-stream-json) & DeviceDaemon 热池端到端与异�
     homeDir: tmpDir,
     client: {
       async syncDevice() { return { ok: true }; },
-      async heartbeat() { return { ok: true }; },
+      async heartbeat(id, opts) {
+        if (opts?.verifyOnly) return verifiedClaim(id);
+        return { ok: true };
+      },
       async complete(id, body) { completed.push({ id, text: body.text }); },
       async fail(id, body) { completed.push({ id, error: body.error }); },
     },
@@ -686,6 +692,7 @@ test("WarmWorkerPool (claude-stream-json) & DeviceDaemon 热池端到端与异�
   try {
     daemon._loadWorkersIfChanged();
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_dd_1",
       context_id: "ctx_dd",
       to_agent_id: "mac-warm--warm-dd",
@@ -693,6 +700,7 @@ test("WarmWorkerPool (claude-stream-json) & DeviceDaemon 热池端到端与异�
       messages: [],
     });
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_dd_2",
       context_id: "ctx_dd",
       to_agent_id: "mac-warm--warm-dd",
@@ -700,6 +708,7 @@ test("WarmWorkerPool (claude-stream-json) & DeviceDaemon 热池端到端与异�
       messages: [],
     });
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_dd_3",
       context_id: "ctx_dd",
       to_agent_id: "mac-warm--warm-dd",

@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -246,7 +247,7 @@ test("端到端: 豆包(poll 云端节点)排队中任务取消后进入 cancele
     assert.equal(getAgentQueueDepthMap(rt.store).get("doubao") || 0, 0);
 
     // 3) 运行中本地设备任务取消仍完整走原有链路（canceled_task_ids 控制信号 + 拒绝迟到心跳与回执）
-    const devCreated = await owner.post("/api/v1/devices", { id: "mba-test", name: "MBA", max_concurrent: 2 });
+    const devCreated = await pairTestDevice(owner, { id: "mba-test", name: "MBA", max_concurrent: 2 });
     const devClient = new GatewayClient(rt.url, { token: devCreated.token });
     await devClient.syncDevice("mba-test", [{ key: "codex", name: "Codex", summary: "本地执行" }]);
     const d3 = await owner.dispatchTask({
@@ -289,7 +290,7 @@ test("端到端: POST /api/v1/threads/:contextId/cancel 原子取消扇出/协�
     const a2 = await owner.post("/api/v1/agents", { id: "qwen", platform: "qwen", name: "千问", role: "worker" });
     const l1 = await owner.post("/api/v1/agents", { id: "leader-a", platform: "muse", name: "总管A", role: "leader" });
     const l2 = await owner.post("/api/v1/agents", { id: "leader-b", platform: "muse", name: "总管B", role: "leader" });
-    const devCreated = await owner.post("/api/v1/devices", { id: "mac-1", name: "Mac", max_concurrent: 2 });
+    const devCreated = await pairTestDevice(owner, { id: "mac-1", name: "Mac", max_concurrent: 2 });
 
     const leaderA = new GatewayClient(rt.url, { token: l1.token });
     const leaderB = new GatewayClient(rt.url, { token: l2.token });

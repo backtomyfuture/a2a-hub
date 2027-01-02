@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -193,7 +194,7 @@ test("DeviceDaemon (独立 Edge): 通过 Hub 保护远端非终态任务与会�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "edge_owner_tok" });
-    const devRes = await owner.post("/api/v1/devices", { id: "remote-mac", name: "Remote Mac" });
+    const devRes = await pairTestDevice(owner, { id: "remote-mac", name: "Remote Mac" });
     const devClient = new GatewayClient(rt.url, { token: devRes.token });
     await devClient.syncDevice("remote-mac", [
       { key: "claude", name: "Claude CLI", platform: "claude-code", role: "worker", enabled: true },

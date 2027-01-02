@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #270 & #271 对抗回归测试（真实 DeviceDaemon + 默认 runner + 隔离 HOME + 最小替身，兼容 POSIX/Win32）。
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -225,7 +226,7 @@ async function startHarness({ tmp, workers, appEnv = {}, envExtra = {}, devId = 
   for (const d of [hubDir, devDir, homeDir]) fs.mkdirSync(d, { recursive: true });
   const rt = await startHubRuntime({ configDir: hubDir, listen: "127.0.0.1:0", env: { AH_API_TOKEN: "ah_tok_adv" }, withDeviceDaemon: false });
   const owner = new GatewayClient(rt.url, { token: "ah_tok_adv" });
-  const reg = await owner.post("/api/v1/devices", { id: devId, name: "AdvDev", max_concurrent: 2 });
+  const reg = await pairTestDevice(owner, { id: devId, name: "AdvDev", max_concurrent: 2 });
   saveWorkersJson(devDir, workers);
   if (Object.keys(appEnv).length) patchNodeAppEnv(devDir, appEnv, { source: "local", processEnv: {} });
 

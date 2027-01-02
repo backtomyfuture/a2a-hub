@@ -1275,6 +1275,7 @@ export class DeviceDaemon {
     fsImpl = fs,
     execFileSyncFn = undefined,
     manageLocalRetention = true,
+    embedded = false,
     allowRemoteWorkspaceEdit = undefined,
     imessageWakeEnabled = undefined,
     imessageSenderFn = sendMacImessage,
@@ -1297,6 +1298,7 @@ export class DeviceDaemon {
     this.fsImpl = fsImpl;
     this.execFileSyncFn = execFileSyncFn;
     const cfg = loadConfigJson(configDir);
+    this.embedded = embedded;
     this.isGrantControlled = isPairedGrantDevice(configDir, { cfg, fsImpl: this.fsImpl });
     this._grantRevoked = false;
     this._grantRevokedReason = "";
@@ -1374,9 +1376,9 @@ export class DeviceDaemon {
     this.logger = logger;
     // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
     // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
-    // 配对受控模式强制关闭远程设置、工作区编辑与 iMessage 唤醒。
+    // 受控模式关闭远程设置和工作区编辑，内嵌中台可沿用机主在本机配置的 iMessage。
     this._allowRemoteWorkspaceEditDefault = this.isGrantControlled ? false : allowRemoteWorkspaceEdit === true;
-    this._imessageWakeEnabledOverride = this.isGrantControlled ? false : imessageWakeEnabled;
+    this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
     this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
     // 未显式注入时，仅真实 runner 默认执行内置 CLI 登录探测，避免单测误调本机真实 CLI。
@@ -1964,18 +1966,22 @@ export class DeviceDaemon {
           timeoutMs: safeTimeoutMs,
           signal: checkSignal,
         });
-        if (!res || typeof res !== "object" || res.ok === false) {
-          hb?.abort?.("启动前核验收到无效响应，已阻止启动业务进程");
-          return { ok: false, reason: "verify_invalid_response", transient: true };
+        if (!res || res.ok !== true || res.verify_only !== true) {
+          this.logger?.warn?.("中台未确认只读核验，已阻止执行，请升级中台");
+          hb?.abort?.("中台不支持启动前认领核验，请升级中台");
+          return { ok: false, reason: "upgrade_required", message: "中台不支持启动前认领核验，请升级中台" };
         }
-        if (res.task?.id !== undefined && res.task?.id !== null && String(res.task.id) !== String(task.id)) {
-          hb?.abort?.("启动前核验返回的任务 ID 不匹配，已阻止启动业务进程");
-          return { ok: false, reason: "verify_task_mismatch", transient: false };
+        if (String(res.task?.id || "") !== String(task.id)) {
+          hb?.abort?.("启动前核验返回的任务 ID 不匹配");
+          return { ok: false, reason: "verify_task_mismatch" };
         }
-        const remoteState = res?.task?.state;
-        if (remoteState && remoteState !== "working") {
-          hb?.abort?.(`任务已在服务端变为 ${remoteState}`);
-          return { ok: false, reason: `remote_${remoteState}` };
+        if (res.task?.state !== "working") {
+          hb?.abort?.("任务不处于执行状态");
+          return { ok: false, reason: "verify_task_not_working" };
+        }
+        if (!Number.isFinite(Number(res.task.lease_until)) || Number(res.task.lease_until) <= Date.now()) {
+          hb?.abort?.("任务租约无效或已过期");
+          return { ok: false, reason: "verify_lease_invalid" };
         }
         if (hb?.isAborted?.() || hb?.signal?.aborted || this._taskAbort?.signal?.aborted) {
           return { ok: false, reason: "aborted" };
@@ -2004,50 +2010,9 @@ export class DeviceDaemon {
           message: String(err?.message || err),
         };
       }
-    } else if (!claimToken && typeof this.client?.getTask === "function") {
-      try {
-        const res = await this.client.getTask(task.id, {
-          timeoutMs: safeTimeoutMs,
-          signal: checkSignal,
-        });
-        if (!res || typeof res !== "object" || res.ok === false) {
-          hb?.abort?.("启动前核验收到无效响应，已阻止启动业务进程");
-          return { ok: false, reason: "verify_invalid_response", transient: true };
-        }
-        const remoteState = res?.task?.state;
-        if (remoteState && ["canceled", "rejected", "failed", "completed"].includes(remoteState)) {
-          hb?.abort?.(`任务已在服务端变为 ${remoteState}`);
-          return { ok: false, reason: `remote_${remoteState}` };
-        }
-        if (hb?.isAborted?.() || hb?.signal?.aborted || this._taskAbort?.signal?.aborted) {
-          return { ok: false, reason: "aborted" };
-        }
-        return { ok: true };
-      } catch (err) {
-        if (this.isGrantControlled && this._isHubRevocationError(err)) {
-          this._handleGrantRevokedByHub(err);
-          hb?.abort?.("device_revoked");
-          return { ok: false, reason: "device_revoked" };
-        }
-        if (err?.status === 404 || err?.code === "task_not_found") {
-          hb?.abort?.("任务不存在");
-          return { ok: false, reason: "task_not_found" };
-        }
-        const transient =
-          isTransientGatewayError(err, baseSignal) || err?.name === "AbortError" || err?.name === "TimeoutError";
-        this.logger.warn?.(
-          `[device-daemon] 任务 ${task.id} 启动前核验失败（无法确认服务端状态），已阻止启动业务进程: ${err?.message || err}`
-        );
-        hb?.abort?.(`启动前核验失败: ${err?.code || err?.name || "network_error"}`);
-        return {
-          ok: false,
-          reason: transient ? "verify_network_error" : (err?.code || "verify_failed"),
-          transient,
-          message: String(err?.message || err),
-        };
-      }
     }
-    return { ok: true };
+    hb?.abort?.("缺少认领令牌或核验接口，请升级中台");
+    return { ok: false, reason: "upgrade_required", message: "缺少认领令牌或核验接口，请升级中台" };
   }
 
   async _processDecidedLocalConfirmations() {
@@ -3016,7 +2981,8 @@ export class DeviceDaemon {
   }
 
   _buildSyncPayload() {
-    if (this.isGrantControlled) {
+    // 同机中台在接收端按磁盘授权裁剪，保留本机模型目录。
+    if (this.isGrantControlled && !this.embedded) {
       // 配对受控模式：仅上报本机显式授权、通过安全命令校验且至少绑定一个实时有效隔离目录的 Worker；
       // 未授权工具、脚本或目录已失效的工具绝不上报中台。
       const state = loadDeviceGrants(this.configDir, { fsImpl: this.fsImpl });
@@ -3080,6 +3046,7 @@ export class DeviceDaemon {
         entry.metadata = {
           ...(entry.metadata || {}),
           grant_controlled: true,
+          workspace_required: true,
           grant_mode: resolved.mode,
           grant_access_level: resolved.accessLevel,
           sandbox_enforced: Boolean(resolved.sandboxEnforced),
@@ -3573,20 +3540,21 @@ export class DeviceDaemon {
     this._envNativeClaudeEnabled = resolveNativeClaudeEnabled(mergedEnv, true);
     this.nativeCodexEnabled = this.isGrantControlled ? false : this._envNativeCodexEnabled;
     this.nativeClaudeEnabled = this.isGrantControlled ? false : this._envNativeClaudeEnabled;
-    this.imessageOverriddenByEnv = this.isGrantControlled
+    const remotePaired = this.isGrantControlled && !this.embedded;
+    this.imessageOverriddenByEnv = remotePaired
       ? []
       : (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
           (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
         );
-    this.imessageWakeEnabled = this.isGrantControlled
+    this.imessageWakeEnabled = remotePaired
       ? false
       : this._imessageWakeEnabledOverride !== undefined
         ? Boolean(this._imessageWakeEnabledOverride)
         : resolveImessageWakeEnabled(mergedEnv, false);
-    this.imessageWakeTargets = this.isGrantControlled ? [] : parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
+    this.imessageWakeTargets = remotePaired ? [] : parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
     // 开启开关但白名单为空时视为未就绪，防止远程任意号码触发本机 Messages。
     this.imessageWakeReady = Boolean(
-      !this.isGrantControlled && this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
+      !remotePaired && this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
     );
 
     const nextTargetsSig = this.imessageWakeTargets.join(",");
@@ -3712,6 +3680,19 @@ export class DeviceDaemon {
       if (live) this._t3McpForcedInvalid = false;
     }
     const payload = this._buildSyncPayload();
+    const pairedConfigDir = (() => {
+      if (!this.isGrantControlled || !this.configDir) return "";
+      const home = this.homeDir || os.homedir();
+      if (!home) return "";
+      const rel = path.relative(path.resolve(home), path.resolve(this.configDir));
+      const parts = rel.split(/[\\/]+/).filter(Boolean);
+      if (parts.length === 2 && parts[0] === ".a2a-hub-paired" && /^[A-Za-z0-9._-]{1,120}$/.test(parts[1])) {
+        return this.platform === "win32"
+          ? `%USERPROFILE%\\.a2a-hub-paired\\${parts[1]}`
+          : `~/.a2a-hub-paired/${parts[1]}`;
+      }
+      return "";
+    })();
     const deviceMeta = {
       platform: os.platform(),
       os_info: `${os.type()} ${os.release()} (${os.arch()})`,
@@ -3720,12 +3701,13 @@ export class DeviceDaemon {
       capabilities: {
         // 上方刚执行过 _refreshAppEnvState()，直接读取最新结果避免重复读取 app.env。
         ...(this.isGrantControlled ? { grant_controlled: true } : {}),
-        imessage_wake_enabled: this.isGrantControlled ? false : Boolean(this.imessageWakeReady),
+        ...(pairedConfigDir ? { paired_config_dir: pairedConfigDir } : {}),
+        imessage_wake_enabled: Boolean(this.imessageWakeReady),
         remote_settings_enabled: this.isGrantControlled ? false : Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.isGrantControlled ? "grant_locked" : (this.remoteSettingsSource || "default"),
         supports_worker_transcript_toggle: this.isGrantControlled ? false : true,
         transcript_excerpts_sources: this.isGrantControlled ? [] : [...TRANSCRIPT_EXCERPTS_SOURCES],
-        imessage_config: this.isGrantControlled
+        imessage_config: this.isGrantControlled && !this.embedded
           ? { supported: false, enabled: false, ready: false, targets: [], overridden_by_env: [] }
           : {
               supported: this.platform === "darwin",
@@ -4660,11 +4642,10 @@ export class DeviceDaemon {
       mode,
       accessLevel,
       sandboxEnforced,
-      legacyA2Compat,
     } = resolved;
 
     const requestedIsolation = String(task?.params?.isolation || "").trim().toLowerCase();
-    if (requestedIsolation === "worktree" && (mode !== "trusted" || legacyA2Compat)) {
+    if (requestedIsolation === "worktree" && mode !== "trusted") {
       return await failGate("grant_worktree_forbidden", "配对受控模式禁止创建隔离目录之外的 git worktree");
     }
 
@@ -4690,8 +4671,7 @@ export class DeviceDaemon {
         mode,
         accessLevel,
         sandboxEnforced: false,
-        legacyA2Compat,
-        workspaceName: wsRes.name,
+          workspaceName: wsRes.name,
         workspacePath: wsRes.path,
         workspaceRealPath: wsRes.realPath,
         grantFingerprint,
@@ -4758,7 +4738,6 @@ export class DeviceDaemon {
         mode,
         accessLevel,
         sandboxEnforced,
-        legacyA2Compat: false,
         workspaceName: wsRes.name,
         workspacePath: wsRes.path,
         workspaceRealPath: wsRes.realPath,
@@ -4835,7 +4814,6 @@ export class DeviceDaemon {
         mode,
         accessLevel,
         sandboxEnforced,
-        legacyA2Compat: false,
         workspaceName: wsRes.name,
         workspacePath: wsRes.path,
         workspaceRealPath: wsRes.realPath,
@@ -5139,13 +5117,11 @@ export class DeviceDaemon {
     const allowTrustedNativeCodex = Boolean(
       this.isGrantControlled &&
       grantGate?.mode === "trusted" &&
-      !grantGate?.legacyA2Compat &&
       this._envNativeCodexEnabled
     );
     const allowTrustedNativeClaude = Boolean(
       this.isGrantControlled &&
       grantGate?.mode === "trusted" &&
-      !grantGate?.legacyA2Compat &&
       this._envNativeClaudeEnabled
     );
     const supportOpts = { cliSpec, cliEnv, activeTpl: worker.command };

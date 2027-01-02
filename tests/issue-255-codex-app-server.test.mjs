@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -709,7 +710,7 @@ test("PR6-B 2: 握手/新建/续聊、model/effort/outputSchema、worktree 隔�
   });
 
   const owner = new GatewayClient(rt.url, { token: "owner_p6b2" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b2", name: "DevP6B2", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b2", name: "DevP6B2", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
   const daemon = new DeviceDaemon({
     configDir: devDir,
@@ -888,7 +889,7 @@ test("PR6-B 3: turn/steer 三态（steered / too_late 不补发 / unknown）、�
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b3" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b3", name: "DevP6B3", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b3", name: "DevP6B3", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
   const daemon = new DeviceDaemon({
     configDir: devDir,
@@ -1105,7 +1106,7 @@ test("PR6-B 5: 严格 threadId/turnId 隔离、commentary/reasoning 过滤、乱
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b5" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b5", name: "DevP6B5", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b5", name: "DevP6B5", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
   const makeDaemon = () => new DeviceDaemon({
@@ -1230,7 +1231,7 @@ test("PR6-B 6: 发送前降级冷执行（含排队纠偏 fallback_to_cold）vs 
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b6" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b6", name: "DevP6B6", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b6", name: "DevP6B6", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
   const daemon = new DeviceDaemon({
     configDir: devDir,
@@ -1346,7 +1347,7 @@ test("PR6-B 7: model/list 分页/隐藏过滤/账户切换/失败回退缓存/�
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b7" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b7", name: "DevP6B7" });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b7", name: "DevP6B7" });
   const daemon = new DeviceDaemon({
     configDir: devDir,
     deviceId: "dev-p6b7",
@@ -1450,7 +1451,7 @@ test("PR6-B 8: AH_NATIVE_CODEX=0 热关仅影响下一轮、旧 Hub/低版本降
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b8" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b8", name: "DevP6B8", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b8", name: "DevP6B8", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
   const daemon = new DeviceDaemon({
     configDir: devDir,
@@ -1593,7 +1594,7 @@ test("PR6-B 9: 单队列纠偏竞态修复（5ms 极速 preSendFallback 与 init
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b9" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b9", name: "DevP6B9", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b9", name: "DevP6B9", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
   try {
@@ -1769,7 +1770,7 @@ test("PR6-B 10: actual_steer_mode 诚实上报、Hub 白名单校验与热关后
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b10" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b10", name: "DevP6B10", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b10", name: "DevP6B10", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
   try {
@@ -2002,7 +2003,7 @@ test("PR6-B 12: P2 加固（低版本跳过 model/list、AH_NATIVE_CODEX 0->1 �
     withDeviceDaemon: false,
   });
   const owner = new GatewayClient(rt.url, { token: "owner_p6b12" });
-  const devReg = await owner.post("/api/v1/devices", { id: "dev-p6b12", name: "DevP6B12", max_concurrent: 2 });
+  const devReg = await pairTestDevice(owner, { id: "dev-p6b12", name: "DevP6B12", max_concurrent: 2 });
   const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
   try {

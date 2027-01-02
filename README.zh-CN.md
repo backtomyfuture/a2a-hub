@@ -56,7 +56,7 @@
 
 <div align="center">
   <img src="docs/images/demo-connect-zh.gif" alt="a2a-hub 零代码接入演示：选择云端预设生成接入说明，一行命令连接电脑" width="100%" />
-  <p><sub>选好平台预设直接生成专属 MCP 地址与提示词；连接电脑直接生成一行免环境安装命令，自动扫描本机 28+ 种 AI 工具</sub></p>
+  <p><sub>选择平台预设生成专属接入说明。电脑通过短码配对，工具和目录由你在本机选择。</sub></p>
 </div>
 
 ---
@@ -130,7 +130,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install
 $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 ```
 
-启动完成后，终端会打印控制台网址与专属访问口令，在浏览器打开即可进入 Web 控制台，并且本机已安装的 Claude Code、Codex、Cursor、Gemini 等工具会自动上线。
+终端会打印控制台网址和一次性登录链接。中台所在电脑无需配对，打开「本机管理」或运行 `ah ui`，选择允许使用的工具和目录。发现工具不会自动授权。
 
 #### 方式 B：7×24 云端长期在线（推荐 Docker 或 Railway）
 
@@ -157,11 +157,12 @@ docker run -d --name a2a-hub -p 8787:8787 \
   ```
 
 </details>
+> **升级提醒**  先停机备份配置目录。旧电脑凭据将失效。请用原设备 ID 重新配对，核对后确认重新绑定，再授权工具和目录。已暂停的设备仍保持暂停。回退时需停机并恢复完整备份。
 
 ### 第二步：把你常用的 AI 助手和电脑接进来
 
-1. **接入云端助手（推荐先接一个总管，如 Muse 或 AutoClaw）**：点击控制台右上角 **「+ 接入助手 / 电脑」** → 选择对应平台预设 → 点 **「创建并生成接入说明」**，把生成的专属地址或提示词直接发给助手即可。
-2. **连接其他电脑（家里的 Mac、公司 PC、Linux 主机）**：在弹窗切换到 **「连接一台电脑」**，复制生成的一行命令到目标电脑运行，自动完成安装并发现本机全部 AI 工具。
+1. **选择总管**。点击「接入助手 / 电脑」，按向导接入你喜欢的助手，如 Dot、Grok Bots 或 Muse。将负责派单的助手设为总管（Leader）。能否派单由角色和连接方式决定。
+2. **连接其他电脑**。在「连接一台电脑」复制命令，到目标电脑运行。在已登录的中台核对短码。配对完成后，另开终端运行提示的 `ah ui --config …` 命令，扫描工具并选择允许访问的目录。
 3. **让本机 Claude Code / Cursor 直接指挥中台（可选）**：
    ```sh
    claude mcp add --transport http a2a-hub "https://<你的中台地址>/api/v1/mcp"
@@ -217,6 +218,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`、`workers.json`、工作区白名单与 `app.env` 通知配置 |
 | [`docs/standard.md`](docs/standard.md) | 权威规范：A2A 八态状态机、只追加消息日志与 REST API 总览 |
 | [`docs/workflow-upgrade.md`](docs/workflow-upgrade.md) | 旧版协作模板与步骤确认升级迁移指南 |
+| [`docs/data-migration.md`](docs/data-migration.md) | 停机导出、校验、恢复与回退指南 |
 | [`SECURITY.md`](SECURITY.md) | 信任模型、指令数据分离与机主审批放行边界 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进记录（v1 历史见 [`HISTORY.md`](HISTORY.md)） |
 
@@ -235,6 +237,12 @@ docker run -d --name a2a-hub -p 8787:8787 \
 ```sh
 node scripts/check-docs.mjs && npm test
 ```
+
+## 服务资源边界
+
+可在 `app.env` 或启动环境设置 `AH_FILE_QUOTA_BYTES` 为正整数，限制附件总字节；未设置时不改变原行为，单文件大小限制仍然生效。删除或清理过期附件后空间可复用。每个数据库只运行一个写入中台。重启仅清理有标记、未提交且确认写入方已停止的附件。启动环境与配置文件同时设置时，配额和出站策略分别取更严格的值。
+
+`AH_OUTBOUND_POLICY` 支持 `default`（默认，沿用原有行为）、`off`（关闭服务出站）和 `public-https`（仅允许通过校验的公网 HTTPS 443 端口，禁止重定向和 URL 片段）。受限模式下飞书审批 WebSocket 长连接不可用；策略覆盖中台通知、Webhook、MCP Events 和定时任务的 HTTP 前置检查（含手动运行）。电脑上工具的联网与 Mac 本地 iMessage 提醒由设备控制。受本机授权管理的新配对电脑禁用 iMessage 提醒。修改后需重启。
 
 ## License
 

@@ -36,7 +36,7 @@ const THINKING_LEVEL_PROP = {
 
 const WORKSPACE_PROP = {
   type: "string",
-  description: "工作区名",
+  description: "工作区名；受控电脑仅一个时自动选择，多个时必须指定",
 };
 
 const ATTACHMENT_SCHEMA_PROP = {

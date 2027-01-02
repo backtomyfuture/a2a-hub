@@ -152,11 +152,9 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
       body: JSON.stringify({ id: "office-mac", name: "Office Mac" }),
     });
     const devJson = await devResp.json();
-    assert.equal(devJson.ok, true);
-    assert.ok(devJson.join_command.includes("install.sh") && devJson.join_command.includes("--join") && devJson.join_command.includes("--device office-mac"));
-    assert.ok(devJson.join_commands?.unix.includes("install.sh"));
-    assert.ok(devJson.join_commands?.windows.includes("install.ps1") && devJson.join_commands?.windows.includes("AH_JOIN"));
-    assert.ok(devJson.join_commands?.cli.startsWith("ah join "));
+    assert.equal(devResp.status, 410);
+    assert.equal(devJson.error, "device_pairing_required");
+    assert.equal(devJson.token, undefined);
 
     const stateResp = await fetch(`${rt.url}/api/v1/state`, { headers: { Cookie: cookie } });
     const state = await stateResp.json();
@@ -3017,7 +3015,7 @@ test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊�
 
   // 1) 「连接一台电脑」弹窗：不含 max_concurrent / 同时最多处理几个任务，英文代号收进折叠高级区，提交不传 max_concurrent
   resetAddModalState("device");
-  setState({ showAddModal: "device", templates: [], state: { agents: [], devices: [], tasks: [], playbooks: [] } });
+  setState({ showAddModal: "device", session: { capabilities: { device_pairing: true } }, templates: [], state: { agents: [], devices: [], tasks: [], playbooks: [] } });
   let deviceSubmitHandler = null;
   const addRoot = {
     innerHTML: "",
@@ -3036,42 +3034,9 @@ test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊�
   renderAddModal(addRoot, async () => {});
   assert.equal(addRoot.innerHTML.includes('name="max_concurrent"'), false, "连接电脑表单不应含 max_concurrent 输入框");
   assert.equal(addRoot.innerHTML.includes("同时最多处理几个任务"), false, "连接电脑表单不应出现并发数文案");
-  assert.ok(/<input[^>]*name="name"[^>]*required/.test(addRoot.innerHTML));
-  assert.ok(/<input[^>]*name="summary"/.test(addRoot.innerHTML));
-  assert.equal(addRoot.innerHTML.includes('<details class="adv-details" open>'), false, "电脑高级设置默认应折叠");
-  const devAdv = sliceBetween(addRoot.innerHTML, "高级设置（一般不用改）", "</details>");
-  assert.ok(devAdv.includes('name="id"'), "英文代号应位于高级设置折叠区内");
-  assert.ok(addRoot.innerHTML.includes("下一步会生成一行安装命令，复制到目标电脑运行即可。"));
-  assert.ok(typeof deviceSubmitHandler === "function");
-
-  const origCreateDevice = api.createDevice;
-  const origFormData = globalThis.FormData;
-  const origDoc = globalThis.document;
-  const sentPayloads = [];
-  api.createDevice = async (payload) => {
-    sentPayloads.push(payload);
-    return {
-      device: { id: payload.id || "device", name: payload.name },
-      token: "ah_dev_test",
-      join_command: "ah join http://127.0.0.1:8787",
-      join_commands: { unix: "sh", windows: "ps1", cli: "ah join" },
-    };
-  };
-  globalThis.document = { getElementById: () => null };
-  globalThis.FormData = class {
-    get(k) {
-      return { name: "家里电脑", id: "", summary: "平时写代码" }[k] ?? "";
-    }
-  };
-  try {
-    await deviceSubmitHandler({ preventDefault() {}, target: {} });
-  } finally {
-    api.createDevice = origCreateDevice;
-    globalThis.FormData = origFormData;
-    globalThis.document = origDoc;
-  }
-  assert.deepEqual(sentPayloads, [{ name: "家里电脑", id: undefined, summary: "平时写代码" }]);
-  assert.equal("max_concurrent" in sentPayloads[0], false);
+  assert.match(addRoot.innerHTML, /data-pair-code-input/);
+  assert.match(addRoot.innerHTML, /data-pair-lookup-btn/);
+  assert.equal(deviceSubmitHandler, null, "不再创建可复制长期凭据的设备");
 
   // 2) 电脑卡片：空闲不显示「同时最多」，忙碌显示「处理中 N 个」不含分母
   const busyDevices = [
@@ -3629,7 +3594,7 @@ test("Web Console Issue #90: schedule-form 条件门禁开关、schedule-drawer 
   }
 });
 
-test("Web Console Wave 0 回归: rotateDeviceToken 二次确认、搜索不销毁 input、settings 统一表单保留 refreshFn、无个人硬编码", async () => {
+test("Web Console Wave 0 回归: 移除手动设备令牌、搜索不销毁 input、settings 统一表单保留 refreshFn、无个人硬编码", async () => {
   const { setState } = await import("../src/web/state.js");
   const { renderAgentsView } = await import("../src/web/views/agents.js");
   const { renderSettingsDrawer, resetSettingsCache } = await import("../src/web/components/settings-drawer.js");
@@ -3638,7 +3603,6 @@ test("Web Console Wave 0 回归: rotateDeviceToken 二次确认、搜索不销�
 
   const origConfirm = globalThis.confirm;
   const origDoc = globalThis.document;
-  const origRotateDeviceToken = api.rotateDeviceToken;
   const origGetSettings = api.getSettings;
   const origListControllers = api.listControllers;
   const origSaveSettings = api.saveSettings;
@@ -3710,25 +3674,9 @@ test("Web Console Wave 0 回归: rotateDeviceToken 二次确认、搜索不销�
     assert.ok(listRegionEl.innerHTML.includes("云端写作"));
     assert.equal(listRegionEl.innerHTML.includes("dev-1--claude"), false);
 
-    // 清空搜索词恢复设备列表后测 [data-dev-rotate] 确认拦截
     await listeners.get("search:input")({ target: { value: "" } });
-    const rotateCalls = [];
-    api.rotateDeviceToken = async (id) => {
-      rotateCalls.push(id);
-      return { ok: true, join_command: "ah join http://new" };
-    };
-    globalThis.confirm = () => false;
-    await listeners.get("rotate:dev-1:click")({ stopPropagation() {} });
-    assert.deepEqual(rotateCalls, [], "取消 confirm 时不得调用 rotateDeviceToken 作废旧 Token");
-
-    let refreshedOnRotate = 0;
-    const origNav = globalThis.navigator;
-    renderAgentsView(agentsRoot, async () => { refreshedOnRotate += 1; });
-    globalThis.confirm = () => true;
-    await listeners.get("rotate:dev-1:click")({ stopPropagation() {} });
-    assert.deepEqual(rotateCalls, ["dev-1"], "确认后才轮换设备 Token");
-    assert.equal(refreshedOnRotate, 1);
-    void origNav;
+    assert.doesNotMatch(listRegionEl.innerHTML, /data-dev-rotate/);
+    assert.equal(listeners.has("rotate:dev-1:click"), false);
 
     // 2) settings-drawer.js: 统一表单保存两块配置且保留 refreshFn
     resetSettingsCache();
@@ -3885,7 +3833,6 @@ test("Web Console Wave 0 回归: rotateDeviceToken 二次确认、搜索不销�
   } finally {
     globalThis.confirm = origConfirm;
     globalThis.document = origDoc;
-    api.rotateDeviceToken = origRotateDeviceToken;
     api.getSettings = origGetSettings;
     api.listControllers = origListControllers;
     api.saveSettings = origSaveSettings;

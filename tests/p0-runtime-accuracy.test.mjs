@@ -1,3 +1,4 @@
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -272,7 +273,10 @@ test("3. DeviceDaemon paused/saturated 不自旋、同上下文串行延后认�
           const task = queueTasks.find((t) => t.id === id);
           return { task: { ...task, claim_token: `clm_${id}` } };
         },
-        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true, task: { state: "working" } };
+        },
         async complete(id, body) {
           completedPayloads.push({ id, claimToken: body.claimToken ?? body.claim_token });
           return { ok: true };
@@ -319,7 +323,10 @@ test("3. DeviceDaemon paused/saturated 不自旋、同上下文串行延后认�
         async claimTask(id) {
           return { task: { id, context_id: "ctx_s", to_agent_id: "box-sat--claude", input_text: id, claim_token: `c_${id}` } };
         },
-        async heartbeat() { return { ok: true }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true };
+        },
         async complete() { return { ok: true }; },
       },
       runner: async () => {
@@ -361,7 +368,10 @@ test("4. 跨 Agent 续聊增量注入 (Claude -> Codex -> Claude)、失败不覆
       token: "tok",
       heartbeatIntervalMs: 5000,
       client: {
-        async heartbeat() { return { ok: true }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true };
+        },
         async complete() { return { ok: true }; },
         async fail() { return { ok: true }; },
       },
@@ -413,6 +423,7 @@ test("4. 跨 Agent 续聊增量注入 (Claude -> Codex -> Claude)、失败不覆
 
     // T1: 显式派单 timeout_sec=120（_timeout_explicit=true）应覆盖默认 worker.timeout_sec=900
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_cl_1",
       context_id: "ctx_cross",
       to_agent_id: "box--claude",
@@ -446,6 +457,7 @@ test("4. 跨 Agent 续聊增量注入 (Claude -> Codex -> Claude)、失败不覆
       };
     };
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_cl_1b",
       context_id: "ctx_cross",
       to_agent_id: "box--claude",
@@ -475,6 +487,7 @@ test("4. 跨 Agent 续聊增量注入 (Claude -> Codex -> Claude)、失败不覆
 
     // T2: 失败不得覆盖健康会话 cl_sess_good
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_cl_fail",
       context_id: "ctx_cross",
       to_agent_id: "box--claude",
@@ -492,6 +505,7 @@ test("4. 跨 Agent 续聊增量注入 (Claude -> Codex -> Claude)、失败不覆
 
     // T3: 期间 Codex 完成了任务 t_codex_2（changed_seq=20），Claude 续聊 T3 时必须收到 Codex 增量进展；且遇失效会话自动重跑
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "t_cl_3",
       context_id: "ctx_cross",
       to_agent_id: "box--claude",

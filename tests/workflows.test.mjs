@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -977,7 +978,7 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
 
   try {
     const owner = new GatewayClient(rt.url, { token: "sec_owner_tok" });
-    const devCreated = await owner.post("/api/v1/devices", { id: "dev-box", name: "测试电脑" });
+    const devCreated = await pairTestDevice(owner, { id: "dev-box", name: "测试电脑" });
     const devClient = new GatewayClient(rt.url, { token: devCreated.token });
 
     const cLead = await owner.post("/api/v1/agents", { id: "lead-sec", name: "Muse", role: "leader", platform: "muse", summary: "总管" });
@@ -1897,7 +1898,7 @@ test("Issue #243 PR2 契约: 交付绑定 review_ref、并发竞争、任务替�
     const owner = new GatewayClient(rt.url, { token: "pr2_owner_tok" });
     const cA = await owner.post("/api/v1/agents", { id: "writer-a", name: "助手甲", platform: "generic-http", summary: "起草" });
     const cB = await owner.post("/api/v1/agents", { id: "editor-b", name: "助手乙", platform: "generic-http", summary: "排版" });
-    const devScript = await owner.post("/api/v1/devices", { id: "script-box", name: "脚本宿主机" });
+    const devScript = await pairTestDevice(owner, { id: "script-box", name: "脚本宿主机" });
     rt.store.createAgent({
       id: "script-c",
       name: "脚本丙",

@@ -1230,7 +1230,7 @@ test("Web views & components: zero Chinese character leaks in English mode", () 
 test("CLI: ah --help / --all / mcp / setup respect --lang en and AH_LOCALE=en", async () => {
   const shortEn = execFileSync(process.execPath, [AH_BIN, "--help", "--lang", "en"], { encoding: "utf8" });
   assert.match(shortEn, /Personal Multi-Agent Orchestration Hub CLI/);
-  assert.match(shortEn, /Run `ah --help --all` to view all 18 commands/);
+  assert.match(shortEn, /Run `ah --help --all` to view all commands/);
   assertNoHan(shortEn, "ah --help --lang en");
 
   const fullEn = execFileSync(process.execPath, [AH_BIN, "--help", "--all"], {
@@ -1339,6 +1339,7 @@ test("CLI: ah --help / --all / mcp / setup respect --lang en and AH_LOCALE=en", 
     // runDeviceJoin & runAgentSetup 尊重 locale: "en"
     const joinLogs = [];
     await runDeviceJoin({
+      paired: true, token: "device_test",
       configDir: joinDir,
       joinUrl: "http://127.0.0.1:8787",
       skipSkill: true,

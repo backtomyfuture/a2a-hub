@@ -1,3 +1,5 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -279,7 +281,7 @@ process.stdout.write(JSON.stringify({ checked: true, shift, checkin_time: "08:15
   const failed = [];
   const authReq = [];
   const mockClient = {
-    heartbeat: async () => ({ ok: true }),
+    heartbeat: async (id, opts) => opts?.verifyOnly ? verifiedClaim(id) : ({ ok: true }),
     complete: async (id, payload) => { completed.push({ id, payload }); return { ok: true }; },
     fail: async (id, payload) => { failed.push({ id, payload }); return { ok: true }; },
     requestAuth: async (id, payload) => { authReq.push({ id, payload }); return { ok: true }; },
@@ -303,6 +305,7 @@ process.stdout.write(JSON.stringify({ checked: true, shift, checkin_time: "08:15
 
     // 1) approval_policy="never" 直接执行，不对白名单 inputs 值误触审批
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_ok",
       context_id: "ctx_1",
       to_agent_id: "mba--wecom-checkin",
@@ -318,6 +321,7 @@ process.stdout.write(JSON.stringify({ checked: true, shift, checkin_time: "08:15
 
     // 2) 历史存量 approval_policy="risk" 统一收紧为 always（未批准绝不静默执行，并附带脱敏 inputs 预览）
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_legacy_risk",
       context_id: "ctx_risk",
       to_agent_id: "mba--legacy-risk-script",
@@ -332,6 +336,7 @@ process.stdout.write(JSON.stringify({ checked: true, shift, checkin_time: "08:15
     assert.deepEqual(authReq[0].payload.data.inputs, { shift: "evening", note: "部署到生产" });
 
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_fail",
       context_id: "ctx_2",
       to_agent_id: "mba--wecom-checkin",
@@ -368,9 +373,9 @@ test("Hub integration: P0-1 metadata cleanup, remote guard, batch inputs guard, 
       return { status: res.status, json: await res.json() };
     };
 
-    const devRes = await req("POST", "/api/v1/devices", { id: "mba", name: "MacBook Air" });
-    assert.equal(devRes.status, 201);
-    const devToken = devRes.json.device_token;
+    const devRes = await pairTestDevice({ post: async (path, body) => (await req("POST", path, body)).json }, { id: "mba", name: "MacBook Air" });
+    assert.ok(devRes.token);
+    const devToken = devRes.token;
 
     // 远端设备添加快捷命令明确提示改本机 workers.json（避免跨平台误校验）
     const remoteScriptAdd = await req("POST", "/api/v1/devices/mba/workers", {
@@ -663,8 +668,8 @@ test("approval convergence: binary never|always, legacy risk tightening, inputs 
     assert.equal(rejectPatch.json.error, "invalid_approval_policy");
 
     // 4. 远端同步存量 risk 在 Hub 落库与预检均收紧为 always，并附带真实 inputs 预览
-    const remoteRes = await req("POST", "/api/v1/devices", { id: "edge-mac", name: "Edge Mac" });
-    assert.equal(remoteRes.status, 201);
+    const remoteRes = await pairTestDevice({ post: async (path, body) => (await req("POST", path, body)).json }, { id: "edge-mac", name: "Edge Mac" });
+    assert.ok(remoteRes.token);
     const syncRes = await req(
       "POST",
       "/api/v1/devices/edge-mac/sync",
@@ -686,7 +691,7 @@ test("approval convergence: binary never|always, legacy risk tightening, inputs 
           }),
         ],
       },
-      remoteRes.json.token
+      remoteRes.token
     );
     assert.equal(syncRes.status, 200);
     const syncedAgent = rt.store.getAgent("edge-mac--write-cmd");
@@ -766,8 +771,8 @@ test("Public views slimming, MCP/HTTP/CLI inputs plumbing & script_input_text_ig
     // MCP 工具总数保持 20
     assert.equal(MCP_TOOL_REGISTRY.length, 20);
 
-    const devRes = await req("POST", "/api/v1/devices", { id: "mac-studio", name: "Mac Studio" });
-    assert.equal(devRes.status, 201);
+    const devRes = await pairTestDevice({ post: async (path, body) => (await req("POST", path, body)).json }, { id: "mac-studio", name: "Mac Studio" });
+    assert.ok(devRes.token);
     const syncStudioRes = await req(
       "POST",
       "/api/v1/devices/mac-studio/sync",
@@ -811,7 +816,7 @@ test("Public views slimming, MCP/HTTP/CLI inputs plumbing & script_input_text_ig
           ),
         ],
       },
-      devRes.json.token
+      devRes.token
     );
     assert.equal(syncStudioRes.status, 200);
 
@@ -1152,13 +1157,7 @@ console.log(JSON.stringify({ greeting: "hi " + n, summary: "greet " + n, error: 
     env: { AH_API_TOKEN: ownerToken },
   });
   try {
-    const devResp = await fetch(`${rt.url}/api/v1/devices`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ id: "cli-dev", name: "CLI Dev" }),
-    });
-    assert.equal(devResp.status, 201);
-    const devRes = await devResp.json();
+    const devRes = rt.store.upsertDevice({ id: "cli-dev", name: "CLI Dev" });
     const syncResp = await fetch(`${rt.url}/api/v1/devices/cli-dev/sync`, {
       method: "POST",
       headers: { Authorization: `Bearer ${devRes.token}`, "Content-Type": "application/json" },
@@ -1527,9 +1526,9 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
       return { status: res.status, json: await res.json().catch(() => ({})) };
     };
     try {
-      const reg = await apiReq("POST", "/api/v1/devices", { id: "qa-dev", name: "QA Dev" });
-      assert.equal(reg.status, 201);
-      const devToken = reg.json.device_token;
+      const reg = await pairTestDevice({ post: async (path, body) => (await apiReq("POST", path, body)).json }, { id: "qa-dev", name: "QA Dev" });
+    assert.ok(reg.token);
+      const devToken = reg.token;
 
       // 数组 approval_policy 在 POST /devices/:localHubId/workers 上应返回 400 invalid_approval_policy
       const badArrApproval = await apiReq("POST", `/api/v1/devices/${encodeURIComponent(localDevId)}/workers`, {

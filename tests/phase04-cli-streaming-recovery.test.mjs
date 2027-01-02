@@ -1,3 +1,5 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -310,7 +312,10 @@ test("Phase 4.2: 原生 --json-schema / --output-schema 参数注入（含位置
         return { threadId: "thr_x", link: "https://t3.local/x", actualModel: "x/y", status: "idle" };
       },
       client: {
-        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async heartbeat(id, opts) {
+          if (opts?.verifyOnly) return verifiedClaim(id);
+          return { ok: true, task: { state: "working" } };
+        },
         async complete(id, payload) { completes.push({ id, payload }); },
         async fail() { throw new Error("unexpected fail"); },
       },
@@ -347,6 +352,7 @@ test("Phase 4.2: 原生 --json-schema / --output-schema 参数注入（含位置
     ];
 
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_agy_schema",
       context_id: "ctx_agy_s",
       to_agent_id: "box-p4--agy",
@@ -364,6 +370,7 @@ test("Phase 4.2: 原生 --json-schema / --output-schema 参数注入（含位置
     assert.deepEqual(completes[0].payload.data, { verdict: "pass" });
 
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_t3_fast",
       context_id: "ctx_t3_f",
       to_agent_id: "box-p4--t3",
@@ -405,7 +412,7 @@ test("Phase 4.3: 结构化 recovery_checkpoint 超时保底（回填 stdout.log�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p4_cp_owner" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-cp", name: "Checkpoint Box" });
+    const reg = await pairTestDevice(owner, { id: "box-cp", name: "Checkpoint Box" });
     const devClient = new GatewayClient(rt.url, { token: reg.token });
 
     saveWorkersJson(devDir, [
@@ -892,7 +899,7 @@ test("Phase 4.6: 对抗审查回归（副作用止损禁重试、win32 inline sc
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p4_reg_owner" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-reg", name: "Reg Box" });
+    const reg = await pairTestDevice(owner, { id: "box-reg", name: "Reg Box" });
     const devClient = new GatewayClient(rt.url, { token: reg.token });
     rt.store.upsertDevice({ id: "box-other", name: "Other", issueToken: false });
     rt.store.syncDeviceWorkers("box-other", [{ key: "claude", name: "Other Claude", role: "worker", enabled: true }]);

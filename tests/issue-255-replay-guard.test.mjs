@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -272,13 +273,13 @@ test("#255 PR5 协议与服务端保护：能力标识、严格校验、幂等�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_255" });
-    const devReg = await owner.post("/api/v1/devices", { id: "dev-p", name: "DevP", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "dev-p", name: "DevP", max_concurrent: 2 });
     const devClient = new GatewayClient(rt.url, { token: devReg.token });
     const devSync = await devClient.syncDevice("dev-p", [{ key: "claude", name: "Claude", platform: "claude-code" }]);
     assert.equal(devSync.hub_capabilities?.replay_guard, true);
     assert.equal(devSync.hub_capabilities?.catalog_mode, true);
 
-    const otherDevReg = await owner.post("/api/v1/devices", { id: "dev-other", name: "Other", max_concurrent: 1 });
+    const otherDevReg = await pairTestDevice(owner, { id: "dev-other", name: "Other", max_concurrent: 1 });
     const otherDev = new GatewayClient(rt.url, { token: otherDevReg.token });
     await otherDev.syncDevice("dev-other", [{ key: "claude", name: "OtherClaude", platform: "claude-code" }]);
 
@@ -447,7 +448,7 @@ test("#255 PR5 端到端断线矩阵：确认丢包、写后丢响应、伪回�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_e2e" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-r", name: "MacR", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "mac-r", name: "MacR", max_concurrent: 2 });
     const workers = [makeBuiltinClaudeWorker(claudeBin)];
     saveWorkersJson(devDir, workers);
 
@@ -774,7 +775,7 @@ test("#255 PR5 设备端禁重放矩阵：stale_session、热池异常回退、�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_dg" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-dg", name: "MacDG", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "mac-dg", name: "MacDG", max_concurrent: 2 });
     const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
     // 1) stale_session 禁止自动清除重建
@@ -971,7 +972,7 @@ test("#255 PR5 合法审批、补充输入、主动纠偏、新旧混跑与普�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_c" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-c", name: "MacC", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "mac-c", name: "MacC", max_concurrent: 2 });
     const devClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
     // 1) 合法机主审批（approval_policy: always）+ 补充输入（ask -> reply -> 新 claim_token）
@@ -1111,7 +1112,7 @@ test("#255 PR5 合法审批、补充输入、主动纠偏、新旧混跑与普�
         messages: [],
       });
       assert.equal(sawArmFlag, false);
-      assert.equal(readCounter(counter), 1);
+      assert.equal(readCounter(counter), 0, "旧中台未确认只读核验，禁止执行");
       assert.equal(warns.filter((w) => w.includes("hub_capabilities.replay_guard")).length, 1);
       await daemon.stop({ graceMs: 100 });
       cleanupDirs([devDir]);
@@ -1180,7 +1181,7 @@ test("#255 PR5 审查修复：sync_requested 502、未同步直调 executeTask�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_fix" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-fix", name: "MacFix", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "mac-fix", name: "MacFix", max_concurrent: 2 });
     const realClient = new GatewayClient(rt.url, { token: devReg.token, heartbeatRetryDelaysMs: [5] });
 
     // 1) [P0-1] 旧 Hub 升级到新 Hub：poll 返回 sync_requested=true 且补同步遇 502 时，
@@ -1378,8 +1379,8 @@ test("#255 PR5 审查修复：sync_requested 502、未同步直调 executeTask�
         messages: [],
       });
       assert.equal(oldArmCalls, 0);
-      assert.equal(readCounter(counter), 1);
-      assert.equal(oldWarns.filter((w) => w.includes("hub_capabilities.replay_guard")).length, 1);
+      assert.equal(readCounter(counter), 0, "旧中台未确认只读核验，禁止执行");
+      assert.equal(oldWarns.filter((w) => w.includes("请升级中台")).length, 1);
       await daemonOld.stop({ graceMs: 100 });
       cleanupDirs([devDir]);
     }

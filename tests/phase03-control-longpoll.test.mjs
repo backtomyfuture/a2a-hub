@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -65,7 +66,7 @@ test("1. 满载并发下毫秒级 cancel 触达（0 漏取消、不因排队 sub
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_cancel" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-cancel", name: "Box Cancel", max_concurrent: 2 });
+    const reg = await pairTestDevice(owner, { id: "box-cancel", name: "Box Cancel", max_concurrent: 2 });
     const rawDevClient = new GatewayClient(rt.url, { token: reg.token });
     const { client: countingClient, polls } = wrapCountingClient(rawDevClient);
 
@@ -198,7 +199,7 @@ test("2. 满载并发下毫秒级 steer 触达（restart 分档 + 幂等去重 +
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_steer" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-steer", name: "Box Steer", max_concurrent: 2 });
+    const reg = await pairTestDevice(owner, { id: "box-steer", name: "Box Steer", max_concurrent: 2 });
     const rawDevClient = new GatewayClient(rt.url, { token: reg.token });
     const { client: countingClient, polls, heartbeats } = wrapCountingClient(rawDevClient);
 
@@ -356,7 +357,7 @@ test("3. 满载期间 refresh_capabilities(带 refresh_worker_key + forceSync) �
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_ctrl" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-ctrl", name: "Box Ctrl", max_concurrent: 1 });
+    const reg = await pairTestDevice(owner, { id: "box-ctrl", name: "Box Ctrl", max_concurrent: 1 });
     const rawDevClient = new GatewayClient(rt.url, { token: reg.token });
     const { client: countingClient, polls } = wrapCountingClient(rawDevClient);
 
@@ -489,8 +490,8 @@ test("4. 越权与防空转边界：跨设备任务不泄露、InProcess control
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_sec" });
-    const regA = await owner.post("/api/v1/devices", { id: "dev-a", name: "Dev A" });
-    const regB = await owner.post("/api/v1/devices", { id: "dev-b", name: "Dev B" });
+    const regA = await pairTestDevice(owner, { id: "dev-a", name: "Dev A" });
+    const regB = await pairTestDevice(owner, { id: "dev-b", name: "Dev B" });
     const devA = new GatewayClient(rt.url, { token: regA.token });
     const devB = new GatewayClient(rt.url, { token: regB.token });
 
@@ -646,7 +647,7 @@ test("5. Stale-session 重建支持 cancel/steer + 晚到 steer 持久化新 ses
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_edge" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-edge", name: "Box Edge", max_concurrent: 2 });
+    const reg = await pairTestDevice(owner, { id: "box-edge", name: "Box Edge", max_concurrent: 2 });
     const devClient = new GatewayClient(rt.url, { token: reg.token });
 
     saveWorkersJson(devDir, [
@@ -813,7 +814,7 @@ test("6. 部分占用（同上下文串行锁退避窗口）与非满载 mode=fu
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_partial" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-partial", name: "Box Partial", max_concurrent: 2 });
+    const reg = await pairTestDevice(owner, { id: "box-partial", name: "Box Partial", max_concurrent: 2 });
     const rawDevClient = new GatewayClient(rt.url, { token: reg.token });
     const { client: countingClient, polls } = wrapCountingClient(rawDevClient);
 
@@ -919,7 +920,7 @@ test("7. 防空转对抗回归：孤儿 working+steer、第 6 条超限 steer、
 
   try {
     const owner = new GatewayClient(rt.url, { token: "p3_owner_spin" });
-    const reg = await owner.post("/api/v1/devices", { id: "box-spin", name: "Box Spin", max_concurrent: 3 });
+    const reg = await pairTestDevice(owner, { id: "box-spin", name: "Box Spin", max_concurrent: 3 });
     const rawDevClient = new GatewayClient(rt.url, { token: reg.token });
 
     const workersCfg = [

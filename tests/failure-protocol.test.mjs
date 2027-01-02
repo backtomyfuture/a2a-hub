@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -346,7 +347,7 @@ test("3. 重试拦截、遥测双口径豁免（实时与冷启动）与 compute
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_fail_tel" });
-    const devRes = await owner.post("/api/v1/devices", { id: "dev-tel", name: "DevTel" });
+    const devRes = await pairTestDevice(owner, { id: "dev-tel", name: "DevTel" });
     const agentRes = await owner.post("/api/v1/agents", {
       id: "dev-tel--codex",
       name: "Codex",
@@ -454,7 +455,7 @@ test("4. (agent_id, provider) 冷却视图、多模型精准隔离、到期清�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_cd" });
-    await owner.post("/api/v1/devices", { id: "mba", name: "MBA" });
+    await pairTestDevice(owner, { id: "mba", name: "MBA" });
     const leaderRes = await owner.post("/api/v1/agents", { id: "leader", name: "Leader", role: "leader", platform: "generic-http" });
     const t3Res = await owner.post("/api/v1/agents", {
       id: "mba--t3",
@@ -584,7 +585,7 @@ test("5. DeviceDaemon T3 基础路径补拉 + 全链路读面/MCP/线程计红/�
     const leaderRes = await owner.post("/api/v1/agents", { id: "leader", name: "Leader", role: "leader", platform: "generic-http" });
     const leaderClient = new GatewayClient(rt.url, { token: leaderRes.token });
     const leaderMcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "leader" }) });
-    const devReg = await owner.post("/api/v1/devices", { id: "mbp-e2e", name: "MBP" });
+    const devReg = await pairTestDevice(owner, { id: "mbp-e2e", name: "MBP" });
     saveWorkersJson(devDir, [
       {
         key: "t3",
@@ -857,7 +858,7 @@ test("6. T3 MCP 真实契约：messages 无 error 时按需补读 activity 尾�
   ]);
 
   const owner = new GatewayClient(rt.url, { token: "owner_tok_t3act" });
-  const devReg = await owner.post("/api/v1/devices", { id: "mbp-t3act", name: "MBP-T3" });
+  const devReg = await pairTestDevice(owner, { id: "mbp-t3act", name: "MBP-T3" });
   const realHome = fs.realpathSync(homeDir);
   const futureResetIso = new Date(Math.ceil((Date.now() + 3 * 3600_000) / 3600_000) * 3600_000).toISOString();
 

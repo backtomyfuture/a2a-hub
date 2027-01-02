@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -87,7 +88,7 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
       name: "Claude",
       role: "leader",
     });
-    const deviceCreated = await owner.post("/api/v1/devices", { id: "mac-mini", name: "Mac mini" });
+    const deviceCreated = await pairTestDevice(owner, { id: "mac-mini", name: "Mac mini" });
     const ctlRes = rt.store.createController({ name: "MCP Controller" });
 
     const leader = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "muse" }) });

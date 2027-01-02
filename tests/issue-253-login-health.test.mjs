@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -750,7 +751,7 @@ test("PR3 双语与双重脱敏: Hub /doctor-report 强制覆盖 category=login 
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_pr3_sec" });
-    const dev = await owner.post("/api/v1/devices", { id: "dev-pr3", name: "Dev PR3" });
+    const dev = await pairTestDevice(owner, { id: "dev-pr3", name: "Dev PR3" });
     const devClient = new GatewayClient(rt.url, { token: dev.token });
 
     // 对抗：篡改或异常设备试图在 category=login 中夹带邮箱、路径、组织、令牌及非法 cli/code
@@ -943,7 +944,7 @@ test("PR3 DeviceDaemon: mock runner 绝不误调真实 CLI；显式 probeLoginFn
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok_pr3_dd" });
-    const dev = await owner.post("/api/v1/devices", { id: "dd-pr3", name: "DD PR3" });
+    const dev = await pairTestDevice(owner, { id: "dd-pr3", name: "DD PR3" });
 
     // 1) mock runner 未注入 probeLoginFn -> 跳过登录探测，零真实 CLI 执行
     const safeDaemon = new DeviceDaemon({

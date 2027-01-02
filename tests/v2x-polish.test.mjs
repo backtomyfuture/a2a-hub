@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -849,7 +850,7 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
     const w1 = await owner.post("/api/v1/agents", { id: "rev-w1", name: "审查助手1", role: "worker", platform: "generic-http" });
     const w2 = await owner.post("/api/v1/agents", { id: "rev-w2", name: "审查助手2", role: "worker", platform: "generic-http" });
     const l1 = await owner.post("/api/v1/agents", { id: "rev-leader", name: "审查总管", role: "leader", platform: "muse" });
-    const dev = await owner.post("/api/v1/devices", { id: "rev-dev", name: "测试电脑" });
+    const dev = await pairTestDevice(owner, { id: "rev-dev", name: "测试电脑" });
     const w1Client = new GatewayClient(rt.url, { token: w1.token });
     const w2Client = new GatewayClient(rt.url, { token: w2.token });
     const l1Client = new GatewayClient(rt.url, { token: l1.token });

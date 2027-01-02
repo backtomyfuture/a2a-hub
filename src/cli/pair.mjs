@@ -44,7 +44,7 @@ export function validatePairJoinUrl(rawUrl, { locale = "" } = {}) {
     throw new Error(
       en
         ? "--pair cannot be combined with an embedded URL token"
-        : "--pair 不能与 URL 内嵌令牌同时使用，请移除网址中的 token@"
+        : "电脑不再支持旧版 Token 接入，请移除网址中的 token@ 并重新配对"
     );
   }
   if (u.search || u.hash) {
@@ -130,7 +130,6 @@ export function assertSafePairConfigDir(
   const normBase = String(baseUrl || "").replace(/\/+$/, "");
   const existingHub = String(existing.hubUrl || "").replace(/\/+$/, "");
   const samePairedTarget =
-    existing.paired === true &&
     existing.mode === "device" &&
     existingHub === normBase &&
     (!deviceId || !existing.deviceId || existing.deviceId === deviceId);
@@ -174,7 +173,7 @@ export async function runDevicePairJoin({
   if (String(token || "").trim() || String(tokenFile || "").trim()) {
     throw new Error(
       t(
-        "--pair 与 --token / --token-file 互斥，配对模式无需手动传入长期口令",
+        "电脑不再支持手填 Token，请移除 --token / --token-file 并重新配对",
         "--pair cannot be combined with --token or --token-file"
       )
     );
@@ -358,6 +357,7 @@ export async function runDevicePairJoin({
     throw new Error(t("兑换成功但未收到有效凭据", "Exchange succeeded but returned no credential"));
   }
 
+  assertSafePairConfigDir(targetConfigDir, { baseUrl, deviceId: resolvedDeviceId, locale: effectiveLocale });
   const setupResult = await runDeviceJoin({
     configDir: targetConfigDir,
     joinUrl: finalHubUrl,
@@ -375,12 +375,14 @@ export async function runDevicePairJoin({
   });
 
   const finalCfg = loadConfigJson(targetConfigDir);
+  const uiCommand = `ah ui --config "${targetConfigDir}"`;
   if (en) {
     io.log(`✓ Pairing complete. Saved private credentials in isolated directory ${targetConfigDir} (0 enabled tools).`);
   } else {
     io.log(`✓ 配对成功，私有凭据已安全写入独立目录 ${targetConfigDir}（默认零工具）。`);
   }
 
+  io.log(en ? `In a second terminal, choose tools and folders: ${uiCommand}` : `请在这台电脑另开终端，运行 ${uiCommand} 选择工具和目录。`);
   return {
     configDir: targetConfigDir,
     config: finalCfg,

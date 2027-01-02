@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -439,7 +440,7 @@ test("PR1-A: 仅明确不支持 auto 模式时兼容回退（steer→queue、ste
 
 test("PR1-C: Hub steer_results 事务校验（枚举/陌生ID/幂等/旧claim拒绝/保留前缀/delivery_hint/SSE/双路径）", async () => {
   const env = await bootHub({ withDevice: false });
-  const devReg = await env.owner.post("/api/v1/devices", { id: "dev-sr", name: "Dev SR", max_concurrent: 2 });
+  const devReg = await pairTestDevice(env.owner, { id: "dev-sr", name: "Dev SR", max_concurrent: 2 });
   const devClient = new GatewayClient(env.rt.url, { token: devReg.token });
   const sseEvents = [];
   const prevPublish = env.rt.broker.publish.bind(env.rt.broker);
@@ -660,7 +661,7 @@ test("PR1-C: DeviceDaemon.drainNativeSteers 日志脱敏且终态前尽力 flush
       issued_at: Date.now(),
       expires_at: Date.now() + 86400_000,
     });
-    const devReg = await env.owner.post("/api/v1/devices", { id: "dev-dd", name: "Dev DD", max_concurrent: 2 });
+    const devReg = await pairTestDevice(env.owner, { id: "dev-dd", name: "Dev DD", max_concurrent: 2 });
     const fakeTransport = () => {
       const waitGate = deferred();
       return {
@@ -917,7 +918,7 @@ test("PR1-P1-1: 在途纠偏心跳延迟时终态等待其落定（不抢先误�
       issued_at: Date.now(),
       expires_at: Date.now() + 86400_000,
     });
-    const devReg = await env.owner.post("/api/v1/devices", { id: "dev-p11", name: "Dev P11", max_concurrent: 2 });
+    const devReg = await pairTestDevice(env.owner, { id: "dev-p11", name: "Dev P11", max_concurrent: 2 });
     const waitGate = deferred();
     const daemon = new DeviceDaemon({
       configDir: devDir,
@@ -990,7 +991,7 @@ test("PR1-P1-1: 在途纠偏心跳延迟时终态等待其落定（不抢先误�
 
 test("PR1-P1-2 & P2-2: 首次认领携带非空 steer_results 缺 claim_token 必返 409；非字符串字段不 500", async () => {
   const env = await bootHub({ withDevice: false });
-  const devReg = await env.owner.post("/api/v1/devices", { id: "dev-p12", name: "Dev P12", max_concurrent: 2 });
+  const devReg = await pairTestDevice(env.owner, { id: "dev-p12", name: "Dev P12", max_concurrent: 2 });
   const devClient = new GatewayClient(env.rt.url, { token: devReg.token });
   try {
     await devClient.syncDevice(

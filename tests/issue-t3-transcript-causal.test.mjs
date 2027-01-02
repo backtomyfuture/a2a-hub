@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // PR 2 专项测试：T3 多轮过程留痕、正向因果链防串轮、双层结构化里程碑与三层预算。
 
 import assert from "node:assert/strict";
@@ -75,8 +76,8 @@ async function setupHub({ saveTranscript = true } = {}) {
   });
   const baseUrl = rt.url;
   const owner = new GatewayClient(baseUrl, { token: "ah_owner_causal" });
-  const devRec = await owner.post("/api/v1/devices", { id: "mac-causal", name: "Mac Causal" });
-  const otherRec = await owner.post("/api/v1/devices", { id: "mac-other", name: "Other" });
+  const devRec = await pairTestDevice(owner, { id: "mac-causal", name: "Mac Causal" });
+  const otherRec = await pairTestDevice(owner, { id: "mac-other", name: "Other" });
   const deviceClient = new GatewayClient(baseUrl, { token: devRec.token });
   const otherClient = new GatewayClient(baseUrl, { token: otherRec.token });
   await deviceClient.syncDevice("mac-causal", [

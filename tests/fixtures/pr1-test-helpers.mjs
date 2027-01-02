@@ -1,3 +1,4 @@
+import { pairTestDevice } from "../pair-fixture.mjs";
 // PR1 (#253) 测试共享夹具与临时运行环境辅助（全部隔离在临时目录，不触碰真实配置、CLI 或账号）。
 
 import assert from "node:assert/strict";
@@ -108,7 +109,7 @@ export async function withHubAndDaemon(prefix, workers, daemonOpts = {}, fn) {
   });
   const pool = daemonOpts.warmPool || null;
   try {
-    const reg = await new GatewayClient(rt.url, { token }).post("/api/v1/devices", {
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token }), {
       id: deviceId,
       name: "PR1 Test Device",
     });

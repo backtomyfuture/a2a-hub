@@ -1,3 +1,4 @@
+import { publicAgentWorkspaceCapabilities, safeAgentWorkspaces } from "../core/capabilities.mjs";
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
 import {
@@ -1272,11 +1273,12 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const isScript = isScriptWorker(a);
     if (isScript) {
       const cmdErr = actor.kind === "owner" ? rawCommandError : publicCommandError;
-      const scriptWorkspaces = Array.isArray(a.workspaces) ? a.workspaces.filter(Boolean) : [];
+      const scriptWorkspaces = safeAgentWorkspaces(a);
       const scriptEntry = {
         id: a.id,
         kind: a.kind,
         ...scriptMetaFields,
+        ...publicAgentWorkspaceCapabilities(a),
         device_id: a.device_id,
         device_name: dev?.name || "",
         worker_key: a.worker_key,
@@ -1317,6 +1319,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       id: a.id,
       kind: a.kind,
       ...scriptMetaFields,
+      ...publicAgentWorkspaceCapabilities(a),
       device_id: a.device_id,
       device_name: dev?.name || "",
       worker_key: a.worker_key,
@@ -1343,7 +1346,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       device_load,
       telemetry: agentTelemetry,
       provider_cooldowns: providerCooldowns,
-      workspaces: Array.isArray(a.workspaces) ? a.workspaces : [],
+      workspaces: safeAgentWorkspaces(a),
       transport: a.transport,
       enabled: a.enabled,
       online,
@@ -1358,6 +1361,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     if (actor.kind === "owner") {
       return {
         ...a,
+        workspaces: safeAgentWorkspaces(a),
+        ...publicAgentWorkspaceCapabilities(a),
         ...scriptMetaFields,
         ...modelMeta,
         active_task_id: activeTaskId,

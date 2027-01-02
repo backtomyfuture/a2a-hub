@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -102,7 +103,7 @@ test("M3 DeviceDaemon T3 旁路微脉搏: 续接采样、stdout 捕获、零写 
 
   try {
     const owner = new GatewayClient(rt.url, { token: "m3_owner_tok" });
-    const devReg = await owner.post("/api/v1/devices", { id: "mac-m3", name: "Mac M3", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "mac-m3", name: "Mac M3", max_concurrent: 2 });
 
     const t3Worker = {
       key: "t3",

@@ -827,6 +827,33 @@ export class HubStore {
 
   // ---- Devices ----
 
+  // 启动时在接受请求前收回旧凭据。只迁移尚未配对的设备，保留设备/工具 ID 和机主设置。
+  upgradeDeviceBindings(embeddedId) {
+    const stale = this.stmt(`
+      SELECT d.id FROM devices d LEFT JOIN meta m ON m.key = 'device_paired:' || d.id
+      WHERE coalesce(d.token_hash, '') <> '' AND (d.id = ? OR coalesce(m.value, '') <> d.token_hash)
+    `).all(embeddedId);
+    if (stale.length && this.dbPath !== ":memory:") {
+      const backup = `${this.dbPath}.bak-pre-pair-${Date.now()}`;
+      this.db.prepare("VACUUM INTO ?").run(backup);
+      fs.chmodSync(backup, 0o600);
+    }
+    this.transaction(() => {
+      for (const { id } of stale) {
+        this.stmt("UPDATE devices SET token_hash = NULL, token_prefix = '', last_seen_at = NULL WHERE id = ?").run(id);
+        this.deleteMeta(`device_paired:${id}`);
+        this.suspendDeviceWorkers(id);
+      }
+      if (embeddedId) this.suspendDeviceWorkers(embeddedId);
+      this._invalidateAuthCache();
+    });
+  }
+
+  suspendDeviceWorkers(deviceId) {
+    this.stmt(`UPDATE agents SET metadata_json = json_set(metadata_json, '$.grant_unavailable', json('true')),
+      workspaces_json = '[]', updated_at = ? WHERE device_id = ? AND kind = 'device-worker'`).run(Date.now(), deviceId);
+  }
+
   upsertDevice(input) {
     return this.transaction(() => {
       const now = Date.now();
@@ -965,6 +992,7 @@ export class HubStore {
       ).run(deviceId);
       const res = this.stmt("DELETE FROM devices WHERE id = ?").run(deviceId);
       if (res.changes > 0) {
+        this.deleteMeta(`device_paired:${deviceId}`);
         this._dirtyDevices.delete(deviceId);
         this._seenDeviceCache.delete(deviceId);
         for (const aid of childIds) {
@@ -1110,14 +1138,11 @@ export class HubStore {
       clauses.push("role = ?");
       args.push(String(filter.role));
     }
-    if (filter.enabled !== undefined) {
-      clauses.push("enabled = ?");
-      args.push(sqlBool(filter.enabled));
-    }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const order = filter.kind === "controller" ? "ORDER BY created_at DESC" : "ORDER BY created_at ASC";
     const rows = this.stmt(`SELECT * FROM agents ${where} ${order}`).all(...args);
-    return rows.map((r) => serializeAgent(r, this._agentSeenExtra(r)));
+    const agents = rows.map((r) => serializeAgent(r, this._agentSeenExtra(r)));
+    return filter.enabled === undefined ? agents : agents.filter((a) => a.enabled === Boolean(filter.enabled));
   }
 
   updateAgent(id, patch) {
@@ -1345,6 +1370,9 @@ export class HubStore {
         // I4/I5 安全边界：设备同步载荷严禁写入或篡改仅机主可配的 metadata.wake
         delete incomingMeta.wake;
         const meta = hasIncomingMeta ? { ...prevMeta, ...incomingMeta } : { ...prevMeta };
+        // 有效授权由设备重新上报；暂停开关仍归机主，重连不代替机主开启。
+        if (incomingMeta.grant_unavailable !== true) delete meta.grant_unavailable;
+        if (meta.grant_controlled === true) meta.workspace_required = true;
         if (prevMeta.wake !== undefined) {
           meta.wake = prevMeta.wake;
         } else {
@@ -1563,14 +1591,15 @@ export class HubStore {
         }
       }
 
+      // 空快照也可能是刚配对、撤权或目录暂时离线。只有显式删除才清理工具和 Edge 打卡。
       for (const prev of existingRows) {
-        if (!keepIds.has(prev.id)) {
-          workersChanged = true;
-          this.stmt("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(prev.id);
-          this.stmt("DELETE FROM agents WHERE id = ?").run(prev.id);
-          this._dirtyAgents.delete(prev.id);
-          this._seenAgentCache.delete(prev.id);
-        }
+        if (keepIds.has(prev.id)) continue;
+        const meta = parseJson(prev.metadata_json, {});
+        if (meta.grant_unavailable === true) continue;
+        workersChanged = true;
+        meta.grant_unavailable = true;
+        this.stmt("UPDATE agents SET metadata_json = ?, workspaces_json = '[]', updated_at = ? WHERE id = ?")
+          .run(JSON.stringify(meta), now, prev.id);
       }
 
       if (devMetaChanged || workersChanged) {

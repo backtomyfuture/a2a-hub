@@ -181,7 +181,7 @@ export function mountLocalNodePanel(container, {
           <div class="ln-actions">
             ${!gv.revoked && !gv.disabled ? `<button type="button" id="ln-grant-disable" class="btn" ${dis}>${tr("离线暂停", "Pause Offline")}</button>` : ""}
             ${!gv.revoked && gv.disabled ? `<button type="button" id="ln-grant-enable" class="btn primary" ${dis}>${tr("恢复启用", "Resume Local Device")}</button>` : ""}
-            <button type="button" id="ln-grant-revoke" class="btn danger" ${dis}>${tr("永久撤权并清除凭据与会话", "Revoke Permanently (Wipe Credentials & Sessions)")}</button>
+            ${c.mode === "hub" ? "" : `<button type="button" id="ln-grant-revoke" class="btn danger" ${dis}>${tr("永久撤权并清除凭据与会话", "Revoke Permanently (Wipe Credentials & Sessions)")}</button>`}
           </div>
         </div>
       `;
@@ -353,7 +353,7 @@ export function mountLocalNodePanel(container, {
                       <div>
                         <strong>${esc(wk)}</strong>
                         <span class="ln-badge">${esc(modeLabel(entry.mode || "restricted"))}</span>
-                        <span class="ln-badge">${esc(accessLabel(entry.access_level || "read-only"))}</span>
+                        <span class="ln-badge">${esc(entry.mode === "trusted" ? tr("沿用工具原有权限", "Original tool permissions") : accessLabel(entry.access_level || "read-only"))}</span>
                         ${entry.sandbox_enforced ? `<span class="ln-badge">${tr("沙箱已生效", "Sandbox enforced")}</span>` : ""}
                       </div>
                       <button type="button" class="btn danger ln-revoke-grant-worker" data-key="${esc(wk)}" ${dis}>${tr("撤销全部目录", "Revoke All")}</button>
@@ -402,16 +402,20 @@ export function mountLocalNodePanel(container, {
           <h4>${tr("新增 / 更新本机工具授权与模式", "Grant / Update Tool Mode & Isolated Directory")}</h4>
           <form id="ln-grant-form" class="ln-form">
             <div class="ln-row">
-              <label>${tr("工具 Key", "Tool Key")}
-                <input name="worker_key" type="text" required placeholder="${tr("例如 codex / claude / t3", "e.g. codex / claude / t3")}" ${grantDisabled}>
+              <label>${tr("本机工具", "Local tool")}
+                <select name="worker_key" required ${grantDisabled}>
+                  <option value="">${tr("请选择工具", "Choose a tool")}</option>
+                  ${state.workers.map((w) => `<option value="${esc(w.key)}">${esc(w.key)}</option>`).join("")}
+                </select>
               </label>
               <label>${tr("工作区别名", "Workspace Name")}
-                <input name="workspace_name" type="text" required placeholder="${tr("例如 my-repo", "e.g. my-repo")}" ${grantDisabled}>
+                <input name="workspace_name" type="text" placeholder="${tr("例如 my-repo", "e.g. my-repo")}" ${grantDisabled}>
               </label>
             </div>
             <div class="ln-row">
               <label>${tr("授权模式（每工具独立）", "Grant Mode (Per Tool)")}
-                <select name="mode" ${grantDisabled}>
+                <select name="mode" required ${grantDisabled}>
+                  <option value="">${tr("请选择模式", "Choose a mode")}</option>
                   <option value="restricted">${tr("受限（restricted，推荐：普通只读自动、写入/高危机主审批）", "Restricted (recommended: auto read-only, owner approval for write/risk)")}</option>
                   <option value="strict">${tr("严格（strict：每轮本机确认，写入/高危另加机主审批）", "Strict (local confirmation every round + owner approval when needed)")}</option>
                   <option value="trusted">${tr("信任（trusted：沿用本机模板与原审批/脚本规则）", "Trusted (keep local template & original approval/script rules)")}</option>
@@ -875,13 +879,37 @@ export function mountLocalNodePanel(container, {
 
     const grantForm = container.querySelector("#ln-grant-form");
     if (grantForm) {
+      const workerSelect = grantForm.elements.worker_key;
+      const modeSelect = grantForm.elements.mode;
+      const accessSelect = grantForm.elements.access_level;
+      const refreshGrantChoices = () => {
+        const worker = state.workers.find((w) => w.key === workerSelect.value);
+        const caps = worker?.grant_capabilities || {};
+        const modes = caps.supported_modes || [];
+        for (const option of modeSelect.options) {
+          if (option.value) option.hidden = option.disabled = !modes.includes(option.value);
+        }
+        if (!modes.includes(modeSelect.value)) modeSelect.value = "";
+        const levels = modeSelect.value === "trusted" || (modeSelect.value === "strict" && !caps.sandbox_supported)
+          ? ["workspace-write"] : (caps.supported_access_levels || []);
+        for (const option of accessSelect.options) option.hidden = option.disabled = !levels.includes(option.value);
+        if (!levels.includes(accessSelect.value)) accessSelect.value = levels[0] || "";
+        const writeOption = [...accessSelect.options].find((option) => option.value === "workspace-write");
+        if (writeOption) writeOption.textContent = modeSelect.value === "trusted"
+          ? tr("沿用工具原有权限（不保证目录隔离）", "Original tool permissions (no directory sandbox guarantee)")
+          : tr("目录写入（受限/严格须机主审批）", "Workspace write (owner approval required)");
+        accessSelect.disabled = !modeSelect.value || levels.length === 0;
+      };
+      workerSelect.addEventListener("change", refreshGrantChoices);
+      modeSelect.addEventListener("change", refreshGrantChoices);
+      refreshGrantChoices();
       grantForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         if (effectiveReadOnly) return;
         const fd = new FormData(grantForm);
         const workerKey = String(fd.get("worker_key") || "").trim();
-        const workspaceName = String(fd.get("workspace_name") || "").trim();
         const rawPath = String(fd.get("path") || "").trim();
+        const workspaceName = String(fd.get("workspace_name") || "").trim() || rawPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
         const mode = String(fd.get("mode") || "").trim();
         const accessLevel = String(fd.get("access_level") || "").trim();
         try {

@@ -468,17 +468,3 @@ export function buildAgentMcpOnboarding({ hubUrl, agent, template, mcpPrompt = "
     mcp_prompt: mcpPrompt || buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl }),
   };
 }
-
-export function buildDeviceJoinCommands({ hubUrl, deviceToken, deviceId }) {
-  const parsed = new URL(String(hubUrl || "http://127.0.0.1:8787"));
-  const authUrl = deviceToken
-    ? `${parsed.protocol}//${encodeURIComponent(deviceToken)}@${parsed.host}${parsed.pathname.replace(/\/$/, "")}`
-    : String(hubUrl).replace(/\/$/, "");
-  const nameFlag = deviceId ? ` --device ${deviceId}` : "";
-  const winDevicePrefix = deviceId ? `$env:AH_DEVICE="${deviceId}"; ` : "";
-  return {
-    unix: `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "${authUrl}"${nameFlag}`,
-    windows: `${winDevicePrefix}$env:AH_JOIN="${authUrl}"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex`,
-    cli: `ah join "${authUrl}"${nameFlag} --service`,
-  };
-}

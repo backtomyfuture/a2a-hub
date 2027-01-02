@@ -3,7 +3,7 @@
 // 安全红线：
 // 1. 仅持久化客户端私有随机值的 SHA-256 hex 摘要，绝不落盘明文 secret 或长期设备令牌；
 // 2. 兑换在单笔 SQLite BEGIN IMMEDIATE 事务内完成状态抢占、冲突复核、幂等登记与设备凭据签发；
-// 3. 已有同名设备 / Agent / 控制端一律返回 409 冲突，绝不静默覆盖或吊销既有凭据；
+// 3. 仅在机主核对并确认同 ID 重新绑定后轮换凭据，保留暂停和备注；
 // 4. 所有配对状态限定在当前 Hub 实例的 meta 表，支持重启恢复、到期标记与定期清理。
 
 import crypto from "node:crypto";
@@ -184,13 +184,7 @@ export function createPairRateLimiter({
 export function inspectDeviceConflict(store, deviceId) {
   if (!store || !deviceId) return null;
   const existingDev = typeof store.getDevice === "function" ? store.getDevice(deviceId) : null;
-  if (existingDev) {
-    return {
-      code: "device_already_exists",
-      msgZh: `电脑代号「${deviceId}」已存在，请换一个设备 ID；如需重新配对，请先撤销旧设备`,
-      msgEn: `Device ID "${deviceId}" already exists; choose another device ID or revoke the existing device first`,
-    };
-  }
+  if (existingDev) return null;
   const existingCtl = typeof store.getController === "function" ? store.getController(deviceId) : null;
   const existingAg = typeof store.getAgent === "function" ? store.getAgent(deviceId) : null;
   if (existingCtl || existingAg) {
@@ -201,6 +195,11 @@ export function inspectDeviceConflict(store, deviceId) {
     };
   }
   return null;
+}
+
+function deviceBindingSnapshot(store, id) {
+  const row = store.stmt("SELECT token_hash, created_at FROM devices WHERE id = ?").get(id);
+  return row ? sha256Hex(JSON.stringify([row.token_hash, row.created_at])) : "";
 }
 
 function serializePairPublic(session) {
@@ -214,6 +213,7 @@ function serializePairPublic(session) {
     summary: session.summary || "",
     capabilities: session.capabilities || {},
     status: session.status,
+    existing_device: Boolean(session.lookup_binding),
     created_at: session.created_at,
     expires_at: session.expires_at,
     ...(session.decided_at ? { decided_at: session.decided_at } : {}),
@@ -225,6 +225,7 @@ export class PairService {
   constructor({
     store,
     broker = null,
+    hubDeviceId = "",
     env = process.env,
     envResolver = null,
     now = () => Date.now(),
@@ -238,6 +239,7 @@ export class PairService {
     if (!store) throw new Error("PairService requires a HubStore instance");
     this.store = store;
     this.broker = broker;
+    this.hubDeviceId = hubDeviceId;
     this._env = env;
     this._envResolver = typeof envResolver === "function" ? envResolver : null;
     this.now = typeof now === "function" ? now : () => Date.now();
@@ -255,6 +257,20 @@ export class PairService {
 
   isEnabled() {
     return resolveDevicePairingEnabled(this._activeEnv());
+  }
+
+  getCapabilityStatus({ locale = "zh-CN" } = {}) {
+    const enabled = this.isEnabled();
+    return {
+      device_pairing: enabled,
+      device_pairing_reason: enabled
+        ? ""
+        : tMsg(
+            locale,
+            "当前中台已关闭设备短码配对（AH_DEVICE_PAIRING=0）。请移除关闭项并重启中台后重新配对。",
+            "Device pairing is disabled on this hub (AH_DEVICE_PAIRING=0). Re-enable pairing and restart the hub."
+          ),
+    };
   }
 
   _ttlMs() {
@@ -449,6 +465,7 @@ export class PairService {
     return this.store.transaction(() => {
       this._pruneLocked(ts);
 
+      if (deviceId === this.hubDeviceId) return failResult(409, "id_conflict", tMsg(locale, "Hub 本机无需配对，请使用其他设备 ID", "The embedded device cannot be paired"));
       const conflict = inspectDeviceConflict(this.store, deviceId);
       if (conflict) {
         return failResult(409, conflict.code, tMsg(locale, conflict.msgZh, conflict.msgEn));
@@ -605,6 +622,9 @@ export class PairService {
       if (conflict) {
         return failResult(409, conflict.code, tMsg(locale, conflict.msgZh, conflict.msgEn));
       }
+      session.lookup_binding = deviceBindingSnapshot(this.store, session.device_id);
+      session.lookup_done = true;
+      this._saveSession(session);
       return {
         ok: true,
         statusCode: 200,
@@ -616,7 +636,7 @@ export class PairService {
     });
   }
 
-  _decide({ action, user_code = "", pair_id = "", expected_device_id = "", decidedBy = "owner", ip = "unknown", locale = "zh-CN" } = {}) {
+  _decide({ action, user_code = "", pair_id = "", expected_device_id = "", replace_existing = false, decidedBy = "owner", ip = "unknown", locale = "zh-CN" } = {}) {
     if (!this.isEnabled()) {
       return failResult(
         403,
@@ -735,6 +755,14 @@ export class PairService {
         return failResult(409, conflict.code, tMsg(locale, conflict.msgZh, conflict.msgEn));
       }
 
+      const binding = deviceBindingSnapshot(this.store, session.device_id);
+      if (session.lookup_done && binding !== session.lookup_binding) {
+        return failResult(409, "device_changed", tMsg(locale, "设备状态已变化，请重新核对", "Device changed; look it up again"));
+      }
+      if (binding && (!session.lookup_done || replace_existing !== true)) {
+        return failResult(409, "replace_confirmation_required", tMsg(locale, "该设备已存在，请核对后明确确认重新绑定", "Device already exists; explicitly confirm rebinding after lookup"));
+      }
+      session.confirmed_binding = binding;
       session.status = "confirmed";
       session.decided_at = ts;
       session.decided_by = String(decidedBy || "owner");
@@ -894,6 +922,9 @@ export class PairService {
         return failResult(409, conflict.code, tMsg(locale, conflict.msgZh, conflict.msgEn));
       }
 
+      if (session.device_id === this.hubDeviceId || deviceBindingSnapshot(this.store, session.device_id) !== (session.confirmed_binding || "")) {
+        return failResult(409, "device_changed", tMsg(locale, "设备状态已变化，请重新发起配对", "Device changed; start pairing again"));
+      }
       const upserted = this.store.upsertDevice({
         id: session.device_id,
         name: session.name || session.device_id,
@@ -901,10 +932,16 @@ export class PairService {
         os_info: session.os_info || "",
         transport: "longpoll",
         summary: session.summary || "",
-        enabled: true,
+        enabled: session.confirmed_binding ? undefined : true,
         issueToken: true,
       });
 
+      if (session.confirmed_binding) {
+        this.store.suspendDeviceWorkers(session.device_id);
+        const agentIds = this.store.listAgents({ device_id: session.device_id }).map((agent) => agent.id);
+        this.store.afterCommit(() => this.broker?.deleteDeviceCapabilities?.(session.device_id, { agentIds }));
+      }
+      this.store.setMeta(`device_paired:${session.device_id}`, sha256Hex(upserted.token));
       this.store.saveIdempotency(
         PAIR_IDEMPOTENCY_SCOPE,
         pairId,

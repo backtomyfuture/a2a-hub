@@ -1,3 +1,4 @@
+import { publicAgentWorkspaceCapabilities, safeAgentWorkspaces, validateAgentWorkspaceDispatch } from "./capabilities.mjs";
 // 负责人异步协作内核（CoordinatorService）。
 // 由独立常驻 role=leader Agent 担任「负责人」：每轮自行拆解并经由中台派发子任务后即可提交回执休眠，
 // 中台在全部子任务终态后于单事务内自动汇总结果与合法附件，通过 TaskService 统一落库路径生成下一轮唤醒任务直至闭环。
@@ -946,7 +947,7 @@ export class CoordinatorService {
         const thinkingLevels = (Array.isArray(a.thinking_levels) ? a.thinking_levels : [])
           .map((lv) => sanitizeSingleLine(lv, 24))
           .filter(Boolean);
-        const workspaces = (Array.isArray(a.workspaces) ? a.workspaces : [])
+        const workspaces = safeAgentWorkspaces(a)
           .map((w) => sanitizeSingleLine(w, 128))
           .filter(Boolean);
         const platformKey = a.platform || a.worker_key || "";
@@ -1007,6 +1008,7 @@ export class CoordinatorService {
           default_thinking: sanitizeSingleLine(a.default_thinking || "", 24),
           thinking_levels: thinkingLevels,
           workspaces,
+          ...publicAgentWorkspaceCapabilities(a),
           tools,
           blocking_constraints: blockingConstraints,
           supports_resume: supportsResume,
@@ -1413,6 +1415,7 @@ export class CoordinatorService {
             capParts.push(`思考: ${[defThink, lvStr].filter(Boolean).join(", ")}`);
           }
         }
+        if (a.workspace_required) capParts.push("必须使用授权工作区：唯一时自动选择，多个时需指定");
         if (a.workspaces?.length) {
           const shownWs = a.workspaces.slice(0, 8).join(", ");
           const moreWs = a.workspaces.length > 8 ? ` 等共 ${a.workspaces.length} 个` : "";
@@ -2431,6 +2434,7 @@ export class CoordinatorService {
       {
         model: freshRoot.model || "",
         thinkingLevel: normalizeThinkingLevel(freshRoot.thinking_level || "", { strict: false }),
+        workspace: freshRoot.workspace || "",
         overrideSource: "dispatch",
         fromNode: freshRoot.from_node || "owner",
       }
@@ -2997,6 +3001,7 @@ export class CoordinatorService {
       fileIds: [...trustedIds],
       model: resolvedDispatch.effective_model,
       thinkingLevel: resolvedDispatch.effective_thinking,
+      workspace: validateAgentWorkspaceDispatch(leaderAgent, { workspace: freshRoot.workspace || "" }),
       priority: Number(freshRoot.priority || 5),
       source: COORDINATOR_WAKEUP_SOURCE,
       scheduleId: freshRoot.schedule_id ? String(freshRoot.schedule_id) : null,

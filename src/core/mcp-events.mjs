@@ -169,6 +169,7 @@ function computeRefreshBeforeIso(now, expiresAt) {
 function classifyOutboundError(err) {
   const code = String(err?.code || "").trim();
   if (code === "CANCELLED_BY_CALLER" || err?.cancelledByCaller) return "cancelled";
+  if (code === "outbound_disabled") return "outbound_disabled";
   if (code === "invalid_proxy_config") return "invalid_proxy_config";
   if (code === "response_body_too_large") return "response_body_too_large";
   if (code === "ssrf_fake_ip_blocked") return "ssrf_fake_ip_blocked";

@@ -963,13 +963,14 @@ export function computeEdgeNextCronRunMs(parsedCron, now, timezone, { maxLeadMs 
 }
 
 export class ScheduleService {
-  constructor(store, taskService, { workflowService = null, envResolver = null, fetchFn = null, lookupFn = null, serverSecret = "", logger = console } = {}) {
+  constructor(store, taskService, { workflowService = null, envResolver = null, fetchFn = null, lookupFn = null, outboundMode = "default", serverSecret = "", logger = console } = {}) {
     this.store = store;
     this.taskService = taskService;
     this.workflowService = workflowService;
     this.envResolver = envResolver;
     this.fetchFn = fetchFn;
     this.lookupFn = lookupFn;
+    this.outboundMode = outboundMode;
     this.serverSecret = String(serverSecret || "");
     this.logger = logger;
     this._inFlightChecks = new Set();
@@ -2355,9 +2356,7 @@ export class ScheduleService {
           stepLabel,
           modelSource: resolved.model_source,
         });
-        if (stepWorkspace) {
-          validateAgentWorkspaceDispatch(ag, { workspace: stepWorkspace, stepLabel });
-        }
+        validateAgentWorkspaceDispatch(ag, { workspace: stepWorkspace, stepLabel });
       }
     };
     for (let i = 0; i < canonicalSteps.length; i++) {
@@ -3921,6 +3920,7 @@ export class ScheduleService {
       const checkRes = await runHttpCheck(tpl.check, tpl.params || {}, {
         fetchFn: opts.fetchFn || this.fetchFn,
         lookupFn: opts.lookupFn ?? this.lookupFn,
+        outboundMode: this.outboundMode,
         signal: ac.signal,
         env,
       });
@@ -5080,6 +5080,7 @@ export class ScheduleService {
             const checkRes = await runHttpCheck(tpl.check, tpl.params || {}, {
               fetchFn: fetchFn || this.fetchFn,
               lookupFn: lookupFn ?? this.lookupFn,
+              outboundMode: this.outboundMode,
               signal: ac.signal,
               env,
             });

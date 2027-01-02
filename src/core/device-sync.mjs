@@ -14,6 +14,7 @@ import {
 import { resolveCodexAppServerPolicy } from "./codex-app-server-transport.mjs";
 import { resolveClaudeStreamEligibility } from "./claude-stream-transport.mjs";
 import { readNodeAppEnvState, resolveNativeClaudeEnabled, resolveNativeCodexEnabled } from "./node-config.mjs";
+import { isPairedGrantDevice, loadDeviceGrants, resolveEffectiveGrantedWorker, listGrantedWorkspacesForWorker } from "./device-grants.mjs";
 import { inspectT3McpStatus } from "./t3-mcp-auth.mjs";
 
 // 解析设备 sync 应落库的 Worker 列表；本机 Hub 设备严格只信磁盘 workers.json，远端设备直接采用上报清单。
@@ -40,7 +41,7 @@ export function resolveDeviceSyncWorkers({
   const localNativeCodexEnabled = resolveNativeCodexEnabled(localAppEnv, true);
   const localNativeClaudeEnabled = resolveNativeClaudeEnabled(localAppEnv, true);
 
-  return diskWorkers.map((diskW) => {
+  const entries = diskWorkers.map((diskW) => {
     const inc = incomingByKey.get(String(diskW?.key || "").trim());
     const incomingErr = inc?.metadata?.command_error;
     const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
@@ -107,6 +108,29 @@ export function resolveDeviceSyncWorkers({
       });
     }
     return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, ...codexOpt, ...claudeOpt, omitCapabilityCard: true });
+  });
+  return applyEmbeddedGrants(configDir, entries, diskWorkers);
+}
+
+// 本机仍展示已发现工具及模型目录。能否派单、可用目录只由本机授权决定。
+export function applyEmbeddedGrants(configDir, entries, workers = loadWorkersJsonCached(configDir)) {
+  if (!isPairedGrantDevice(configDir)) return entries;
+  const state = loadDeviceGrants(configDir);
+  const byKey = new Map(workers.map((w) => [w.key, w]));
+  return entries.map((entry) => {
+    const worker = byKey.get(entry.key);
+    const workspaces = listGrantedWorkspacesForWorker(state, entry.key, { configDir });
+    const resolved = worker && workspaces.length ? resolveEffectiveGrantedWorker(worker, state.grants[entry.key]) : null;
+    const allowed = Boolean(resolved?.ok);
+    const metadata = {
+      ...entry.metadata, grant_controlled: true, workspace_required: true, grant_unavailable: !allowed,
+      grant_mode: allowed ? resolved.mode : "", grant_access_level: allowed ? resolved.accessLevel : "",
+      sandbox_enforced: Boolean(resolved?.sandboxEnforced), remote_settings_forbidden: true,
+      workspace_edit: { remote_edit: false }, transcript_excerpts_supported: false, save_transcript_excerpts: false,
+    };
+    delete metadata.workspace_state;
+    return { ...entry, enabled: worker?.grant_managed || entry.enabled !== false, metadata,
+      workspaces: allowed ? workspaces : [], workspace_state: { root_mode: "grant_allowlist", root_path: "", suggestions: [] } };
   });
 }
 

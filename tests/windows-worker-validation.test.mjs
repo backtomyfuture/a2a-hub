@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -196,7 +197,7 @@ test("DeviceDaemon -> Hub: 命令不可执行时名录标异常、派单拦截�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "cmderr_owner_tok" });
-    const devReg = await owner.post("/api/v1/devices", { id: "nuc", name: "NUC" });
+    const devReg = await pairTestDevice(owner, { id: "nuc", name: "NUC" });
     saveWorkersJson(devDir, [
       {
         key: "pi",

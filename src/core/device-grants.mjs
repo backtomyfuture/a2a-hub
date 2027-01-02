@@ -1038,27 +1038,15 @@ export function resolveEffectiveGrantedWorker(worker, grant, { platform = proces
   if (!grant || typeof grant !== "object" || grant.enabled === false) {
     return { ok: false, code: "worker_not_authorized", message: `Worker「${worker.key || ""}」尚未在本机显式授权` };
   }
-  const mode = GRANT_MODES.includes(grant.mode) ? grant.mode : DEFAULT_GRANT_MODE;
-  const legacyA2Compat = Boolean(grant.legacy_a2_compat);
+  if (!GRANT_MODES.includes(grant.mode) || grant.legacy_a2_compat) return { ok: false, code: "grant_upgrade_required", message: "旧授权不可用，请重新配对并显式授权" };
+  const mode = grant.mode;
   const caps = evaluateToolGrantCapabilities(worker);
   const accessLevel = GRANT_ACCESS_LEVELS.includes(grant.access_level)
     ? grant.access_level
     : (mode === "trusted" ? "workspace-write" : (caps.defaultAccessLevel || DEFAULT_GRANT_ACCESS_LEVEL));
 
   if (mode === "trusted") {
-    if (legacyA2Compat) {
-      const a2Check = validateGrantWorkerCommand(worker, { mode: "strict", sandboxRequired: false, platform });
-      if (!a2Check.ok) return a2Check;
-      return {
-        ok: true,
-        mode,
-        accessLevel,
-        sandboxEnforced: false,
-        legacyA2Compat: true,
-        caps,
-        worker: { ...worker, enabled: true },
-      };
-    }
+    if (accessLevel !== "workspace-write") return { ok: false, code: "access_level_unsupported", message: "信任模式无法保证只读" };
     const localCmd = String(worker.local_command || worker.command || "").trim();
     const localResume = worker.local_resume_command !== undefined
       ? String(worker.local_resume_command || "")
@@ -1069,14 +1057,11 @@ export function resolveEffectiveGrantedWorker(worker, grant, { platform = proces
       resume_command: localResume,
       enabled: true,
     };
-    const check = validateGrantWorkerCommand(effective, { mode: "trusted", accessLevel, sandboxRequired: false, platform });
-    if (!check.ok) return check;
     return {
       ok: true,
       mode,
       accessLevel,
       sandboxEnforced: false,
-      legacyA2Compat: false,
       caps,
       worker: effective,
     };
@@ -1149,7 +1134,6 @@ export function resolveEffectiveGrantedWorker(worker, grant, { platform = proces
       mode,
       accessLevel,
       sandboxEnforced: true,
-      legacyA2Compat: false,
       caps,
       worker: effective,
     };
@@ -1175,7 +1159,6 @@ export function resolveEffectiveGrantedWorker(worker, grant, { platform = proces
     mode,
     accessLevel,
     sandboxEnforced: false,
-    legacyA2Compat: false,
     caps,
     worker: {
       ...worker,
@@ -1425,7 +1408,8 @@ function normalizeLoadedGrantsMap(rawGrants) {
     const workspaceNames = Object.keys(cleanWs).sort();
     if (workspaceNames.length === 0) continue;
 
-    // 兼容 A2 已落盘但无 mode/access_level/grant_id 的旧记录
+    // 旧授权不再推测模式，必须重新配对授权。
+    if (!entry.mode || !entry.access_level || entry.legacy_a2_compat) return null;
     let mode = DEFAULT_GRANT_MODE;
     if (entry.mode !== undefined && entry.mode !== null && String(entry.mode).trim() !== "") {
       const m = String(entry.mode).trim().toLowerCase();
@@ -1622,6 +1606,7 @@ export function clearWorkerSessionsDir(configDir, workerKey, { workspaceName = "
 }
 
 function wipeDeviceCredentials(configDir, { fsImpl = fs } = {}) {
+  if (loadConfigJson(configDir).mode !== "device") return;
   try {
     writeLockedAppEnvVars(configDir, { AH_API_TOKEN: null }, { fsImpl });
   } catch {}
@@ -1833,7 +1818,7 @@ function purgeWorkerConfirmations(state, workerKey, { workspaceName = "" } = {})
 }
 
 // 本机显式授权单个工具访问指定隔离目录，并指定三档模式（strict / restricted / trusted）与权限级别（read-only / workspace-write）。
-// 缺省不传 mode / accessLevel 时保持 A2 向后兼容。
+// 未明确指定模式时，仅沙箱能力已知的工具默认使用受限模式。
 export function grantDeviceWorker(
   configDir,
   {
@@ -1919,25 +1904,14 @@ export function grantDeviceWorker(
   const prevGrant = state.grants?.[key] || null;
 
   let resolvedMode;
-  let legacyA2Compat = false;
   if (hasExplicitMode) {
     resolvedMode = explicitMode;
-    legacyA2Compat = false;
   } else if (prevGrant) {
-    resolvedMode = prevGrant.mode || DEFAULT_GRANT_MODE;
-    legacyA2Compat = Boolean(prevGrant.legacy_a2_compat);
+    resolvedMode = prevGrant.mode;
   } else if (caps.sandboxSupported) {
     resolvedMode = "restricted";
-    legacyA2Compat = false;
-  } else if (caps.isScript) {
-    throw makeGrantError("受限模式不开放脚本 Worker（如需运行请显式选择 trusted 模式）", "script_worker_forbidden", 403);
-  } else if (hasExplicitAccess) {
-    resolvedMode = "restricted";
-    legacyA2Compat = false;
   } else {
-    // 缺省兼容 A2：未指定 mode 与 accessLevel 的非沙箱化自定义替身仍沿用 A2 校验与免本机确认行为。
-    resolvedMode = "trusted";
-    legacyA2Compat = true;
+    throw makeGrantError("该工具无法验证受限沙箱，请在本机显式选择严格或信任模式", "grant_mode_required", 400);
   }
 
   let resolvedAccessLevel;
@@ -2043,28 +2017,13 @@ export function grantDeviceWorker(
     }
   } else {
     // trusted 模式
-    if (legacyA2Compat) {
-      const cmdCheck = validateGrantWorkerCommand(existingWorker, {
-        mode: "strict",
-        sandboxRequired: false,
-        platform,
-      });
-      if (!cmdCheck.ok) {
-        throw makeGrantError(cmdCheck.message, cmdCheck.code, cmdCheck.code === "script_worker_forbidden" ? 403 : 400);
-      }
-    } else {
-      const restoreCmd = nextLocalCommand || String(existingWorker.command || "");
-      const restoreResume = nextLocalResume;
-      const cmdCheck = validateGrantWorkerCommand(
-        { ...existingWorker, command: restoreCmd, resume_command: restoreResume },
-        { mode: "trusted", accessLevel: resolvedAccessLevel, sandboxRequired: false, platform }
-      );
-      if (!cmdCheck.ok) {
-        throw makeGrantError(cmdCheck.message, cmdCheck.code, 400);
-      }
-      nextDiskCommand = restoreCmd;
-      nextDiskResume = restoreResume;
+    if (resolvedAccessLevel !== "workspace-write") {
+      throw makeGrantError("信任模式沿用原有工具权限，不能承诺只读", "access_level_unsupported", 400);
     }
+    const restoreCmd = nextLocalCommand || String(existingWorker.command || "");
+    const restoreResume = nextLocalResume;
+    nextDiskCommand = restoreCmd;
+    nextDiskResume = restoreResume;
     sandboxEnforced = false;
   }
 
@@ -2109,7 +2068,6 @@ export function grantDeviceWorker(
     prevGrant &&
       (prevGrant.mode !== resolvedMode ||
         prevGrant.access_level !== resolvedAccessLevel ||
-        Boolean(prevGrant.legacy_a2_compat) !== legacyA2Compat ||
         (prevWs && prevWs.real_path !== pathCheck.realPath))
   );
   const grantId = prevGrant?.grant_id || `grt_${crypto.randomBytes(8).toString("hex")}`;
@@ -2135,7 +2093,6 @@ export function grantDeviceWorker(
       access_level: resolvedAccessLevel,
       grant_id: grantId,
       grant_generation: grantGeneration,
-      legacy_a2_compat: legacyA2Compat,
       sandbox_enforced: sandboxEnforced,
       workspaces: nextWorkspaces,
       workspace_names: Object.keys(nextWorkspaces).sort(),
@@ -2688,6 +2645,9 @@ export function revokeDeviceLocal(
   const state = loadDeviceGrants(configDir, { fsImpl });
   const binding = resolveBindingFromConfig(configDir);
   const now = Date.now();
+  if (loadConfigJson(configDir).mode === "hub") {
+    throw makeGrantError("本机中台可暂停或逐项撤销工具授权，无需解除配对", "embedded_device", 409);
+  }
   const cleanReason = String(reason || "revoked_locally").slice(0, 120);
 
   const base = state.corrupted

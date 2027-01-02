@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Script Worker 通知链路修复与 receipt.notify 回归套件（含红队对抗回归）
 
 import assert from "node:assert/strict";
@@ -163,7 +164,7 @@ test("P0/P1 E2E: workflows/runs 定时可见隔离、hub:event actor、receipt.n
       issueToken: true,
     });
 
-    await apiCall("POST", "/api/v1/devices", { id: "dev-1", name: "Test Device" });
+    await pairTestDevice({ post: async (path, body) => (await apiCall("POST", path, body)).json }, { id: "dev-1", name: "Test Device" });
     rt.store.createAgent({
       id: "dev-1--checkin",
       name: "打卡脚本",

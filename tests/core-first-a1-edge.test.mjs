@@ -75,9 +75,7 @@ async function setup(t) {
 
   ctx.devices = () => ctx.rt.store.listDevices();
   ctx.addLegacyDevice = async (id, name = id) => {
-    const res = await ctx.post("/api/v1/devices", { id, name }, OWNER_TOKEN);
-    assert.equal(res.status, 201, res.text);
-    return res.data.token;
+    return ctx.rt.store.upsertDevice({ id, name }).token;
   };
   ctx.assertTokenWorks = async (deviceId, token) => {
     const client = new GatewayClient(ctx.rt.url, { token });
@@ -261,18 +259,10 @@ test("同名冲突：确认后代号被旧方式占用，兑换不得覆盖", as
   const ctx = await setup(t);
   const p = await ctx.startOk("office", { name: "配对方" });
   assert.equal((await ctx.confirm(p)).status, 200);
-  const res = await ctx.post("/api/v1/devices", { id: "office", name: "旧方式" }, OWNER_TOKEN);
-
-  if (res.status === 201) {
-    assertRefused(await ctx.exchange(p), "代号已被占用后兑换");
-    await ctx.assertTokenWorks("office", res.data.token);
-    assert.equal(ctx.devices()[0].name, "旧方式");
-  } else {
-    // 实现也可以选择让已确认的配对预留代号
-    assert.equal(res.status, 409, res.text);
-    assertExchanged(await ctx.exchange(p), "office");
-  }
-  assert.equal(ctx.devices().length, 1);
+  const token = await ctx.addLegacyDevice("office", "旧方式");
+  assertRefused(await ctx.exchange(p), "代号已被占用后兑换");
+  await ctx.assertTokenWorks("office", token);
+  assert.equal(ctx.devices()[0].name, "旧方式");
 });
 
 test("同名冲突：两个待处理配对用同一代号，最多一个拿到凭据", async (t) => {
@@ -357,4 +347,38 @@ test("关闭配对并重启后，重新启用也不会恢复旧短码或已确�
   assertRefused(await ctx.exchange(approved), "旧授权");
   assert.equal(ctx.devices().length, 0);
   await ctx.startOk("enabled-box");
+});
+
+test("重绑须机主核对并显式确认，轮换凭据且拒绝核对后的并发变化", async (t) => {
+  const ctx = await setup(t);
+  const oldToken = await ctx.addLegacyDevice("rebind-pc");
+  const p = await ctx.startOk("rebind-pc");
+  const lookup = async () => {
+    const res = await fetch(`${ctx.rt.url}/api/v1/pair/lookup?code=${p.user_code}`, {
+      headers: { authorization: `Bearer ${OWNER_TOKEN}` },
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  assert.equal((await lookup()).pair.existing_device, true);
+  assert.equal((await ctx.confirm(p)).data.error, "replace_confirmation_required");
+  const payload = { pair_id: p.pair_id, user_code: p.user_code, expected_device_id: "rebind-pc", replace_existing: true };
+  ctx.rt.store.rotateDeviceToken("rebind-pc");
+  assert.equal((await ctx.post("/api/v1/pair/confirm", payload, OWNER_TOKEN)).data.error, "device_changed");
+  await lookup();
+  assert.equal((await ctx.post("/api/v1/pair/confirm", payload, OWNER_TOKEN)).status, 200);
+  const result = await ctx.exchange(p);
+  assertExchanged(result, "rebind-pc");
+  assert.notEqual(result.data.token, oldToken);
+  assert.equal(ctx.rt.store.getMeta("device_paired:rebind-pc"), crypto.createHash("sha256").update(result.data.token).digest("hex"));
+  assert.equal(ctx.rt.store.authenticateToken(oldToken), null);
+  assert.equal(ctx.devices().filter((d) => d.id === "rebind-pc").length, 1);
+
+  // 兑换成功后丢失响应，再次配对同一 ID 仍须重新核对并确认。
+  const recovery = await ctx.startOk("rebind-pc");
+  assert.equal((await ctx.confirm(recovery)).data.error, "replace_confirmation_required");
+  const res = await fetch(`${ctx.rt.url}/api/v1/pair/lookup?code=${recovery.user_code}`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } });
+  assert.equal((await res.json()).pair.existing_device, true);
+  assert.equal((await ctx.post("/api/v1/pair/confirm", { pair_id: recovery.pair_id, replace_existing: true }, OWNER_TOKEN)).status, 200);
+  assertExchanged(await ctx.exchange(recovery), "rebind-pc");
 });

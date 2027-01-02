@@ -1396,7 +1396,7 @@ export class TaskService {
       }
       const created = [];
       for (const targetId of targets) {
-        const { agent, resolved } = assertTargetDispatchable(this.store, targetId, {
+        const { agent, resolved, workspace: effectiveWorkspace } = assertTargetDispatchable(this.store, targetId, {
           model,
           thinkingLevel: normThinking,
           workspace: normWorkspace,
@@ -1489,7 +1489,7 @@ export class TaskService {
               title: taskTitle,
               input_text: finalInputText,
               params: finalParams,
-              workspace: normWorkspace,
+              workspace: effectiveWorkspace,
             }),
             now,
           });
@@ -1513,7 +1513,7 @@ export class TaskService {
           fileIds,
           model: chosenModel,
           thinkingLevel: chosenThinking,
-          workspace: normWorkspace,
+          workspace: effectiveWorkspace,
           priority: safePriority,
           source: effectiveSource,
           scheduleId: effectiveScheduleId,

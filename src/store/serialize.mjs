@@ -102,6 +102,7 @@ export function serializeDevice(row, extra = {}) {
 
 export function serializeAgent(row, extra = {}) {
   if (!row) return null;
+  const metadata = parseJson(row.metadata_json, {});
   return {
     id: row.id,
     kind: row.kind,
@@ -134,8 +135,8 @@ export function serializeAgent(row, extra = {}) {
     webhook_secret_masked: row.webhook_secret ? maskSecret(row.webhook_secret) : "",
     has_token: Boolean(row.token_hash),
     token_prefix: row.token_prefix || "",
-    metadata: parseJson(row.metadata_json, {}),
-    enabled: Boolean(row.enabled),
+    metadata,
+    enabled: Boolean(row.enabled) && metadata?.grant_unavailable !== true,
     last_seen_at: row.last_seen_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,

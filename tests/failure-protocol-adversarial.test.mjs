@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // Issue #218 统一失败协议的对抗性测试：每个用例断言「正确行为」，失败即表示实现存在缺陷。
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -67,7 +68,7 @@ async function runTask(owner, client, to, outcome, payload = {}, dispatchExtra =
 async function runViaDaemon({ rt, owner, worker, runner, inspect, dispatch = {} }) {
   const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-adv-dev-"));
   try {
-    const devReg = await owner.post("/api/v1/devices", { id: "advbox", name: "advbox" });
+    const devReg = await pairTestDevice(owner, { id: "advbox", name: "advbox" });
     saveWorkersJson(devDir, [{ name: worker.key, summary: "w", approval_policy: "never", ...worker }]);
     const daemon = new DeviceDaemon({
       configDir: devDir,
@@ -462,7 +463,7 @@ test("[P0] 6.1 T3 默认模型任务（task.model 为空）成功后应清除 co
     let fail = true;
     const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-adv-dev-"));
     try {
-      const devReg = await owner.post("/api/v1/devices", { id: "heal", name: "heal" });
+      const devReg = await pairTestDevice(owner, { id: "heal", name: "heal" });
       saveWorkersJson(devDir, [{ key: "t3", name: "T3", summary: "w", approval_policy: "never", command: "mock-t3 thread start {prompt}" }]);
       const base = { threadLink: "https://t3.local/t/3", actualModel: "codex/gpt-5", threadId: "thr_3" };
       const daemon = new DeviceDaemon({

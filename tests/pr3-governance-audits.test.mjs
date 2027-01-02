@@ -1,3 +1,4 @@
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -173,7 +174,7 @@ test("PR3-Audit-2: 终态回执遭遇持续 502 重试耗尽时不误标 failed�
       }
       if (req.method === "POST" && urlPath === `/api/v1/tasks/${taskPayload.id}/heartbeat`) {
         res.statusCode = 200;
-        res.end(JSON.stringify({ ok: true, state: "working" }));
+        res.end(JSON.stringify(verifiedClaim(taskPayload.id)));
         return;
       }
       if (req.method === "POST" && urlPath === `/api/v1/tasks/${taskPayload.id}/complete`) {

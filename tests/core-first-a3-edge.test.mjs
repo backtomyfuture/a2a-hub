@@ -155,7 +155,7 @@ async function setup(t) {
 for (const mode of ["restricted", "trusted"]) {
   test(`认领后取消（${mode}）：启动次数为 0，任务保持 canceled`, LIMIT, async (t) => {
     const ctx = await setup(t);
-    ctx.grant("codex", { mode, accessLevel: "read-only" });
+    ctx.grant("codex", { mode, accessLevel: mode === "trusted" ? "workspace-write" : "read-only" });
     const daemon = await ctx.newDaemon();
     const task = await ctx.dispatch("codex");
     const claimed = (await daemon.client.claimTask(task.id)).task;
@@ -387,7 +387,7 @@ test("已批准但启动前撤销工具授权：启动次数为 0", LIMIT, async
 
 for (const [label, change] of [
   ["不变（对照组）", null],
-  ["权限档位变化", (ctx) => ctx.grant("claude", { mode: "trusted", accessLevel: "read-only" })],
+  ["模式变化", (ctx) => ctx.grant("claude", { mode: "strict", accessLevel: "workspace-write" })],
   [
     "撤销后重新授权",
     (ctx) => {
@@ -412,7 +412,7 @@ for (const [label, change] of [
     // 变更后允许冷启动或明确拒绝（只读无法约束该 CLI），但绝不能续接旧会话。
     if (!change) {
       assert.equal(ctx.calls.length, 2);
-      assert.match(ctx.calls[1].command, /--resume\s+'?sess_a3/);
+      assert.match(ctx.calls[1].command, /--resume\s+(?:'sess_a3'|"sess_a3"|sess_a3)(?=\s|$)/);
       assert.equal((await ctx.task(second.id)).state, "completed");
     } else {
       assert.ok(ctx.calls.length <= 2);
@@ -448,4 +448,31 @@ test("执行中撤销该工具授权：中止在途进程，不记为成功", LI
   assert.equal(ctx.calls.length, 1);
   assert.equal(aborted, true, "撤权应中止在途执行");
   assert.notEqual((await ctx.task(task.id)).state, "completed");
+});
+
+
+test("启动前核验必须证明只读核验、任务、状态和有效租约", async () => {
+  const task = { id: "task-test" };
+  const valid = { ok: true, verify_only: true, task: { id: task.id, state: "working", lease_until: Date.now() + 60_000 } };
+  for (const [reply, expected] of [
+    [{ ok: true, task: valid.task }, "upgrade_required"],
+    [{ ...valid, task: { ...valid.task, id: "other" } }, "verify_task_mismatch"],
+    [{ ...valid, task: { ...valid.task, state: "submitted" } }, "verify_task_not_working"],
+    [{ ...valid, task: { ...valid.task, lease_until: 0 } }, "verify_lease_invalid"],
+    [valid, undefined],
+  ]) {
+    const daemon = { isGrantControlled: false, client: { heartbeat: async () => reply }, prelaunchVerifyTimeoutMs: 1000 };
+    const result = await DeviceDaemon.prototype._verifyTaskActiveBeforeLaunch.call(daemon, task, { claimToken: "claim" });
+    assert.equal(result.ok, !expected);
+    if (expected) assert.equal(result.reason, expected);
+  }
+  const noClaim = await DeviceDaemon.prototype._verifyTaskActiveBeforeLaunch.call({ isGrantControlled: false, client: {} }, task);
+  assert.equal(noClaim.reason, "upgrade_required");
+});
+
+test("无沙箱工具必须显式选择模式且信任模式不承诺只读", LIMIT, async (t) => {
+  const ctx = await setup(t);
+  assert.throws(() => ctx.grant("claude"), { code: "grant_mode_required" });
+  assert.throws(() => ctx.grant("claude", { mode: "trusted", accessLevel: "read-only" }), { code: "access_level_unsupported" });
+  assert.equal(Object.keys(getDeviceGrants(ctx.devDir).grants).length, 0);
 });

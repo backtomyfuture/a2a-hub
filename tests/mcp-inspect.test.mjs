@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -56,7 +57,7 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "generic-http" });
     const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader", platform: "generic-http" });
     const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
-    const devRes = await owner.post("/api/v1/devices", { id: "mac-inspect", name: "Mac" });
+    const devRes = await pairTestDevice(owner, { id: "mac-inspect", name: "Mac" });
     const museRest = new GatewayClient(rt.url, { token: museRes.token });
     const worker = new GatewayClient(rt.url, { token: workerRes.token });
     const muse = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "muse" }) });

@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // PR 3 专项测试：
 // - 设备侧 T3 过程留痕默认开启、显式 false 关闭、非法非布尔值 fail-closed false，Hub 侧严格 === true 不放宽；
 // - local-node PUT /workers/:key 新增/编辑不传字段不物化 false、显式 false 保留、非法类型 400；
@@ -60,7 +61,7 @@ async function bootHub({ ownerToken = "ah_owner_pr3_test" } = {}) {
   });
   const baseUrl = rt.url;
   const owner = new GatewayClient(baseUrl, { token: ownerToken });
-  const deviceRec = await owner.post("/api/v1/devices", { name: "mac-pr3", id: "mac-pr3" });
+  const deviceRec = await pairTestDevice(owner, { name: "mac-pr3", id: "mac-pr3" });
   const leaderARec = await owner.post("/api/v1/agents", { id: "leader-a", name: "Leader A", role: "leader", platform: "generic-http" });
   const leaderBRec = await owner.post("/api/v1/agents", { id: "leader-b", name: "Leader B", role: "leader", platform: "generic-http" });
   const workerRec = await owner.post("/api/v1/agents", { id: "worker-x", name: "Worker X", role: "worker", platform: "generic-http" });
@@ -395,7 +396,7 @@ test("PR3-B2 远端设备开关端到端：默认关闭拒绝、开启后改写 
     assert.equal(hub.rt.store.getAgent("mac-pr3--claude")?.metadata?.save_transcript_excerpts, true);
 
     // 4) Hub 路由层对未声明 supports_worker_transcript_toggle 的老设备返回 409 device_upgrade_required，且绝不排队下发
-    const oldDevRec = await hub.owner.post("/api/v1/devices", { name: "old-mac", id: "old-mac" });
+    const oldDevRec = await pairTestDevice(hub.owner, { name: "old-mac", id: "old-mac" });
     const oldDevClient = new GatewayClient(hub.baseUrl, { token: oldDevRec.token });
     await oldDevClient.syncDevice(
       "old-mac",

@@ -1,3 +1,4 @@
+import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -67,7 +68,10 @@ test("DeviceDaemon: 执行时记下任务 pid，回执提交后留下标记，�
     heartbeatIntervalMs: 25,
     logger: { log() {}, warn() {}, error() {} },
     client: {
-      async heartbeat(id, body) { heartbeats.push({ id, body }); },
+      async heartbeat(id, body) {
+        if (body?.verifyOnly) return verifiedClaim(id);
+        heartbeats.push({ id, body });
+      },
       async complete() {},
       async fail() { throw new Error("不应失败"); },
     },
@@ -80,6 +84,7 @@ test("DeviceDaemon: 执行时记下任务 pid，回执提交后留下标记，�
   daemon.workers = [{ key: "grok", name: "Grok", command: "grok -p {prompt}", approval_policy: "never", timeout_sec: 900 }];
   try {
     await daemon.executeTask({
+      claim_token: "clm_fixture",
       id: "tsk_mac",
       to_agent_id: "mba--grok",
       context_id: "ctx_1",

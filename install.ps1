@@ -4,7 +4,7 @@
 #   2) 安装并一键启动独立 Hub：
 #      $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 #   3) 安装并一键挂载当前电脑到已有 Hub：
-#      $env:AH_DEVICE="win-pc"; $env:AH_JOIN="http://<token>@<hub-ip>:8787"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
+#      $env:AH_DEVICE="win-pc"; $env:AH_JOIN="http://<hub-ip>:8787"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 # 布局：%USERPROFILE%\.a2a-hub\ 是配置目录（可用 AH_HOME 改），其下 app\ 是程序本体，
 #       bin\ah.cmd 是命令入口（加入当前用户 PATH）。
 #       ah.cmd 优先使用 PATH 中版本 >= 24 的 node，不满足时回退到 %USERPROFILE%\.local\node-v24\node.exe。
@@ -405,7 +405,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   Write-Host ""
   Write-Host "安装完成（零外部依赖）。接下来只需一条命令："
   Write-Host "  1) 本机启动独立中台 Hub：         ah up --service"
-  Write-Host "  2) 接入已有 Hub：                 ah join http://[<token>@]<hub-ip>:8787 --service"
+  Write-Host "  2) 接入已有 Hub：                 ah join http://<hub-ip>:8787 --device <设备ID> --service"
   Write-Host "  3) 自定义交互配置向导：           ah setup"
   Write-Host "命令入口：$binDir"
   Write-Host "配置目录：$configHome（可用 AH_HOME 指定）。"

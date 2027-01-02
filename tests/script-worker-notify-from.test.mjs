@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -560,9 +561,9 @@ console.log(JSON.stringify({
     // MCP 工具总数保持 20（含 a2a_report 与 a2a_schedule_checkin）
     assert.equal(MCP_TOOL_REGISTRY.length, 20);
 
-    const devRes = await apiCall("POST", "/api/v1/devices", { id: "mba", name: "MacBook Air" });
-    assert.equal(devRes.status, 201);
-    const devToken = devRes.json.token;
+    const devRes = await pairTestDevice({ post: async (path, body) => (await apiCall("POST", path, body)).json }, { id: "mba", name: "MacBook Air" });
+    assert.ok(devRes.token);
+    const devToken = devRes.token;
     const devClient = new GatewayClient(rt.url, { token: devToken });
 
     saveWorkersJson(dir, [

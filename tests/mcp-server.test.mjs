@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -747,7 +748,7 @@ test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水�
     const leaderRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
     const workerRes = await owner.post("/api/v1/agents", { id: "w1", name: "W1", role: "worker", platform: "generic-http" });
     await owner.post("/api/v1/agents", { id: "paused-w", name: "Paused", role: "worker", enabled: false });
-    const devRes = await owner.post("/api/v1/devices", { id: "mac-sec", name: "Mac Sec" });
+    const devRes = await pairTestDevice(owner, { id: "mac-sec", name: "Mac Sec" });
 
     const leaderClient = new GatewayClient(rt.url, { token: leaderRes.token });
     const leaderMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "muse" }) });
@@ -884,7 +885,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
     const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
     const workerBRes = await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker", platform: "generic-http" });
-    const devRes = await owner.post("/api/v1/devices", { id: "mac-leaders", name: "Mac" });
+    const devRes = await pairTestDevice(owner, { id: "mac-leaders", name: "Mac" });
 
     const claudeRest = new GatewayClient(rt.url, { token: claudeRes.token });
     const museRest = new GatewayClient(rt.url, { token: museRes.token });
@@ -1275,7 +1276,7 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
     await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
     const alphaRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic-http" });
     await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic" });
-    const devRes = await owner.post("/api/v1/devices", { id: "mac-a", name: "Mac A" });
+    const devRes = await pairTestDevice(owner, { id: "mac-a", name: "Mac A" });
 
     const muse = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "muse" }) });
     const alpha = new GatewayClient(rt.url, { token: alphaRes.token });

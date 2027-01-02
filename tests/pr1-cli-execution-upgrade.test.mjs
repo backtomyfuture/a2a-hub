@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 // PR 1 综合回归测试：模板升级、stdin 背压/EOF/EPIPE、共享流式事件语义、Codex 原生 Schema 子集、两步流程与本机面板/CLI 安全迁移。
 
 import assert from "node:assert/strict";
@@ -495,7 +496,7 @@ process.exit(0);
     assert.ok(epipeRes.stdinError, "子进程提前退出未读完 stdin 必须上报 stdinError 且不崩溃");
 
     // 2) DeviceDaemon 端到端：Codex 新建(>16KB) -> 续聊(带兼容 Schema 且在 session 前) -> 两步工作流只传终稿 -> 环缓冲淘汰工具迹检查点
-    const reg = await new GatewayClient(rt.url, { token: "pr1_owner_tok" }).post("/api/v1/devices", { id: "dev-pr1", name: "PR1 Box" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "pr1_owner_tok" }), { id: "dev-pr1", name: "PR1 Box" });
     const devClient = new GatewayClient(rt.url, { token: reg.token });
 
     const codexSpec = findCliSpec("codex");
@@ -801,7 +802,7 @@ test("PR1-6: DeviceDaemon 原生 Codex Schema 兼容/旧版跳过/续聊位置/�
   });
 
   try {
-    const reg = await new GatewayClient(rt.url, { token: "pr1_s_owner" }).post("/api/v1/devices", { id: "dev-s", name: "Schema Box" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "pr1_s_owner" }), { id: "dev-s", name: "Schema Box" });
     const devClient = new GatewayClient(rt.url, { token: reg.token });
 
     const codexSpec = findCliSpec("codex");
@@ -1027,7 +1028,7 @@ test("PR1-6: DeviceDaemon 原生 Codex Schema 兼容/旧版跳过/续聊位置/�
       },
     ]);
     const oldCmds = [];
-    const regOld = await new GatewayClient(rt.url, { token: "pr1_s_owner" }).post("/api/v1/devices", { id: "dev-old", name: "Old Box" });
+    const regOld = await pairTestDevice(new GatewayClient(rt.url, { token: "pr1_s_owner" }), { id: "dev-old", name: "Old Box" });
     const daemonOld = new DeviceDaemon({
       configDir: devDirOld,
       deviceId: "dev-old",
@@ -1217,7 +1218,7 @@ rl.on("line", (line) => {
     withDeviceDaemon: false,
   });
   try {
-    const reg = await new GatewayClient(rt.url, { token: "pr1_r2_owner" }).post("/api/v1/devices", { id: "dev-r2", name: "R2" });
+    const reg = await pairTestDevice(new GatewayClient(rt.url, { token: "pr1_r2_owner" }), { id: "dev-r2", name: "R2" });
     saveWorkersJson(devDir, ["claude", "codex"].map((key) => {
       const spec = findCliSpec(key);
       return {

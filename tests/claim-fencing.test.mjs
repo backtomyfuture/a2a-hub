@@ -1,3 +1,4 @@
+import { pairTestDevice } from "./pair-fixture.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -179,7 +180,7 @@ test("#99 HTTP / MCP 与 DeviceDaemon / AgentDaemon Fencing 集成", async () =>
     const wHttpReg = await owner.post("/api/v1/agents", { id: "w-http", name: "WH", role: "worker", platform: "muse" });
     await owner.post("/api/v1/agents", { id: "w-mcp", name: "WM", role: "worker", platform: "gemini" });
     const wAgReg = await owner.post("/api/v1/agents", { id: "w-ag", name: "WA", role: "worker", platform: "muse" });
-    const devReg = await owner.post("/api/v1/devices", { id: "dev-f", name: "DevF", max_concurrent: 2 });
+    const devReg = await pairTestDevice(owner, { id: "dev-f", name: "DevF", max_concurrent: 2 });
 
     // A. HTTP 全动作校验
     const wHttp = new GatewayClient(rt.url, { token: wHttpReg.token });
@@ -304,8 +305,8 @@ test("#100 上层身份绑定集成测试（HTTP + MCP）: 禁止自报 agent_id
     const agAReg = await owner.post("/api/v1/agents", { id: "agent-a", name: "Agent A", role: "worker", platform: "muse" });
     await owner.post("/api/v1/agents", { id: "agent-b", name: "Agent B", role: "worker" });
     await owner.post("/api/v1/agents", { id: "cloud-w", name: "Cloud", role: "worker" });
-    const devAReg = await owner.post("/api/v1/devices", { id: "dev-a", name: "Dev A", max_concurrent: 2 });
-    const devBReg = await owner.post("/api/v1/devices", { id: "dev-b", name: "Dev B", max_concurrent: 2 });
+    const devAReg = await pairTestDevice(owner, { id: "dev-a", name: "Dev A", max_concurrent: 2 });
+    const devBReg = await pairTestDevice(owner, { id: "dev-b", name: "Dev B", max_concurrent: 2 });
     const devAC = new GatewayClient(rt.url, { token: devAReg.token });
     await devAC.syncDevice("dev-a", [{ key: "cli", name: "A" }]);
     await new GatewayClient(rt.url, { token: devBReg.token }).syncDevice("dev-b", [{ key: "cli", name: "B" }]);

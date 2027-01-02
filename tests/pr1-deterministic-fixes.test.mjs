@@ -368,7 +368,7 @@ test("bin/ah.mjs daemon: 带 ISO 时间戳与 pid 前缀、启动前不虚假报
 
     fs.writeFileSync(
       path.join(dir, "config.json"),
-      JSON.stringify({ mode: "device", deviceId: "dev-cli-test", hubUrl: `http://127.0.0.1:${failPort}` }, null, 2)
+      JSON.stringify({ mode: "device", paired: true, deviceId: "dev-cli-test", hubUrl: `http://127.0.0.1:${failPort}` }, null, 2)
     );
     const child = spawn(process.execPath, [ahBin, "daemon", "--config", dir], {
       env: cleanEnv,

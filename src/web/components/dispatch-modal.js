@@ -165,21 +165,31 @@ function resolveSelectedWorkspaces(agents, selectedTargets) {
   return common;
 }
 
-function renderQuickWorkspaceField(agents, selectedTargets) {
+function quickWorkspacePolicy(agents, selectedTargets) {
   const workspaces = resolveSelectedWorkspaces(agents, selectedTargets);
+  const requiredTargets = agents.filter((a) => selectedTargets.has(a.id) && a.workspace_required === true);
+  // 每台电脑都只有一个授权目录时，让 Hub 按目标分别选择，不要求不同电脑的目录同名。
+  const automatic = requiredTargets.length > 0 && requiredTargets.every((a) => a.workspaces?.length === 1);
+  return { workspaces, required: requiredTargets.length > 0 && !automatic, automatic };
+}
+
+function renderQuickWorkspaceField(agents, selectedTargets) {
+  const { workspaces, required, automatic } = quickWorkspacePolicy(agents, new Set(selectedTargets));
   if (!workspaces.length) {
     draftWorkspace = "";
-    return { visible: false, html: "" };
+    if (automatic) return { visible: true, html: `<div class="muted">${tr("每台电脑将使用各自唯一的授权目录。", "Each computer will use its own authorized folder.")}</div>` };
+    return required ? { visible: true, html: `<div class="muted">${tr("没有共同的可用工作区，请先在目标电脑授权工作区。", "No common workspace is available. Authorize a workspace on the target computer first.")}</div>` } : { visible: false, html: "" };
   }
+  if (automatic && workspaces.length === 1) draftWorkspace = workspaces[0];
   if (draftWorkspace && !workspaces.includes(draftWorkspace)) {
     draftWorkspace = "";
   }
   return {
     visible: true,
     html: `
-      <label for="dispatch-workspace-select" style="font-weight:550;color:var(--muted);font-size:12px">${tr("工作区（可选）", "Workspace (optional)")}</label>
+      <label for="dispatch-workspace-select" style="font-weight:550;color:var(--muted);font-size:12px">${required ? tr("工作区（必选）", "Workspace (required)") : tr("工作区（可选）", "Workspace (optional)")}</label>
       <select name="workspace" id="dispatch-workspace-select">
-        <option value="" ${!draftWorkspace ? "selected" : ""}>${tr("默认工作区（不指定）", "Default workspace (unspecified)")}</option>
+        <option value="" ${!draftWorkspace ? "selected" : ""}>${required ? tr("请选择工作区", "Select a workspace") : tr("默认工作区（不指定）", "Default workspace (unspecified)")}</option>
         ${workspaces.map((ws) => `<option value="${escapeHtml(ws)}" ${draftWorkspace === ws ? "selected" : ""}>${escapeHtml(ws)}</option>`).join("")}
       </select>
     `,
@@ -1103,6 +1113,12 @@ export function renderDispatchModal(root, refreshFn) {
             ? quickThinkingSel.value
             : "";
         const workspaceVal = String(fd.get("workspace") || "").trim();
+        const { required: requiresWorkspace, workspaces: allowedWorkspaces } = quickWorkspacePolicy(agents, new Set(targets));
+        if (requiresWorkspace && !allowedWorkspaces.includes(workspaceVal)) {
+          showToast(allowedWorkspaces.length ? tr("请选择工作区", "Select a workspace") : tr("请先在目标电脑授权共同工作区", "Authorize a common workspace on the target computer first"), true);
+          if (submitBtn) submitBtn.disabled = false;
+          return;
+        }
         let scriptInputsPayload = undefined;
         if (isSingleScript && singleTarget.args_schema && typeof singleTarget.args_schema === "object") {
           const parsedInputs = {};

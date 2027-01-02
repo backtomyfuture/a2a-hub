@@ -164,8 +164,10 @@ export class FeishuApprovalChannel {
     hubUrlResolver = null,
     fetchFn = globalThis.fetch,
     WebSocketImpl = globalThis.WebSocket,
+    outboundMode = "default",
     logger = console,
   } = {}) {
+    this.outboundMode = outboundMode;
     this.store = store;
     this.taskService = taskService;
     this.envResolver = envResolver;
@@ -197,6 +199,11 @@ export class FeishuApprovalChannel {
     this._resolved = new Map();
     this._lastSend = null;
     if (!this.cfg.configured) return;
+    if (this.outboundMode !== "default") {
+      this._lastSend = { ok: false, error: "当前出站策略不支持飞书 WebSocket 长连接" };
+      this.logger?.warn?.("[feishu] 当前出站策略不支持飞书 WebSocket 长连接");
+      return;
+    }
     this.conn = new FeishuLongConnection({
       appId: this.cfg.appId,
       appSecret: this.cfg.appSecret,
