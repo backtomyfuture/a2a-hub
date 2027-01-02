@@ -107,6 +107,13 @@ function checkCookieWriteCsrf(req, getHubUrl) {
       try {
         allowedOrigins.add(new URL(`${proto}://${host}`).origin.toLowerCase());
       } catch {}
+      // 反代终止 TLS 但未透传 X-Forwarded-Proto 时，浏览器同源写请求会带 Sec-Fetch-Site: same-origin
+      // 且 Origin 为 https://<Host>；该头为浏览器禁止脚本伪造头，仅允许精确 Host 匹配。
+      if (rawSecFetchSite === "same-origin" && parsedOrigin.protocol === "https:") {
+        try {
+          allowedOrigins.add(new URL(`https://${host}`).origin.toLowerCase());
+        } catch {}
+      }
     }
     const hubUrl = typeof getHubUrl === "function" ? String(getHubUrl() || "").trim() : "";
     if (hubUrl) {

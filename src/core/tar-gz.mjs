@@ -239,7 +239,13 @@ export async function writeTarGzArchive(
   let compressedBytes = 0;
 
   const pipeDone = new Promise((resolve, reject) => {
-    const onErr = (err) => reject(err);
+    let settled = false;
+    let outFinished = false;
+    const onErr = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     gzip.on("error", onErr);
     out.on("error", onErr);
     gzip.on("data", (chunk) => {
@@ -253,7 +259,16 @@ export async function writeTarGzArchive(
     gzip.on("end", () => {
       out.end();
     });
-    out.on("finish", resolve);
+    out.once("finish", () => {
+      outFinished = true;
+    });
+    // 等待 close 而非仅 finish，确保 Windows 上底层文件句柄彻底关闭后再做 link/rename/unlink。
+    out.once("close", () => {
+      if (settled) return;
+      settled = true;
+      if (outFinished) resolve();
+      else reject(new Error("归档输出流提前关闭"));
+    });
   });
   // 防止提前中断时 pipeDone 触发未处理 Rejection
   pipeDone.catch(() => {});
@@ -369,7 +384,12 @@ export async function writeTarGzArchive(
     };
   } catch (err) {
     try { gzip.destroy(); } catch {}
-    try { out.destroy(); } catch {}
+    if (!out.closed) {
+      await new Promise((resolve) => {
+        out.once("close", resolve);
+        try { out.destroy(); } catch { resolve(); }
+      });
+    }
     try { fs.unlinkSync(tmpPath); } catch {}
     throw err;
   }
@@ -469,26 +489,42 @@ export async function extractTarGzArchive(
   const closeCurrentWs = () =>
     new Promise((resolve, reject) => {
       if (!currentWs) return resolve();
-      if (currentWsErr) {
-        const err = currentWsErr;
-        currentWs = null;
-        currentWsErr = null;
-        return reject(err);
-      }
       const ws = currentWs;
       currentWs = null;
-      const onErr = (e) => reject(e);
-      ws.once("error", onErr);
-      ws.end(() => {
-        ws.off("error", onErr);
-        if (currentWsErr) {
-          const err = currentWsErr;
-          currentWsErr = null;
-          reject(err);
-        } else {
-          resolve();
+      if (currentWsErr) {
+        const err = currentWsErr;
+        currentWsErr = null;
+        if (!ws.closed) {
+          ws.once("close", () => reject(err));
+          try { ws.destroy(); } catch { reject(err); }
+          return;
         }
-      });
+        return reject(err);
+      }
+      if (ws.closed) return resolve();
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        ws.off("error", onErr);
+        ws.off("close", onClose);
+        const finalErr = err || currentWsErr;
+        currentWsErr = null;
+        if (finalErr) reject(finalErr);
+        else resolve();
+      };
+      const onErr = (e) => {
+        if (ws.closed) done(e);
+        else {
+          currentWsErr = currentWsErr || e;
+          try { ws.destroy(); } catch { done(e); }
+        }
+      };
+      const onClose = () => done(null);
+      // 等待 close 而非 ws.end() 的 finish 回调，确保 Windows 上解包文件 FD 完全释放后再重命名目录。
+      ws.once("error", onErr);
+      ws.once("close", onClose);
+      ws.end();
     });
 
   try {

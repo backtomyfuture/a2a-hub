@@ -539,10 +539,31 @@ export function createInProcessDeviceClient({
   };
 }
 
+const WIN_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WIN_SYNC_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
+let _winSleepArr = null;
+
+function renameSyncWithWinRetry(srcPath, destPath) {
+  const retryable = process.platform === "win32";
+  const maxAttempts = retryable ? WIN_SYNC_RENAME_RETRY_DELAYS_MS.length + 1 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      if (!retryable || !WIN_TRANSIENT_RENAME_CODES.has(err?.code) || attempt >= WIN_SYNC_RENAME_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      if (!_winSleepArr) _winSleepArr = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(_winSleepArr, 0, 0, WIN_SYNC_RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
 function moveFileSync(srcPath, destPath) {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   try {
-    fs.renameSync(srcPath, destPath);
+    renameSyncWithWinRetry(srcPath, destPath);
   } catch (err) {
     if (err?.code !== "EXDEV") throw err;
     fs.copyFileSync(srcPath, destPath);
@@ -554,18 +575,18 @@ function moveFileSync(srcPath, destPath) {
 function moveDirSync(srcDir, destDir) {
   fs.mkdirSync(path.dirname(destDir), { recursive: true });
   try {
-    fs.renameSync(srcDir, destDir);
+    renameSyncWithWinRetry(srcDir, destDir);
   } catch (err) {
     if (err?.code !== "EXDEV") throw err;
     fs.cpSync(srcDir, destDir, { recursive: true });
-    fs.rmSync(srcDir, { recursive: true, force: true });
+    fs.rmSync(srcDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
 function removePathSafe(targetPath) {
   if (!targetPath) return;
   try {
-    fs.rmSync(targetPath, { recursive: true, force: true });
+    fs.rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch {}
 }
 
