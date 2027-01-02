@@ -24,7 +24,6 @@ import {
   parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
   renderModelPicker,
-  renderScriptInputsFields,
   renderThinkingSelect,
   resolveThinkingControlState,
   resolveThinkingSelectionState,
@@ -33,6 +32,7 @@ import {
   sortAgentsForDisplay,
   uploadFilesToAttachments,
 } from "../utils.js";
+import { renderScriptInputsFields } from "./script-inputs.js";
 import { groupAgentsByDevice, renderAgentPills } from "./agent-picker.js";
 import { appendPendingFiles, bindPendingFileList } from "./file-upload-list.js";
 

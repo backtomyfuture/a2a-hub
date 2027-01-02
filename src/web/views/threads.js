@@ -3,7 +3,7 @@
 
 import { api } from "../api.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
-import { bindTaskActionEvents } from "../components/task-actions.js";
+import { bindTaskActionEvents } from "../components/task-action-events.js";
 import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
 import { bindWorkflowActionEvents, updateWorkflowActionDisabledState } from "../components/workflow-actions.js";

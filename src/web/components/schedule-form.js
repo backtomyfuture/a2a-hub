@@ -17,12 +17,12 @@ import {
   isScriptAgent,
   parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
-  renderScriptInputsFields,
   resolveThinkingControlState,
   SAVED_THINKING_CONFLICT_VALUE,
   showToast,
   sortAgentsForDisplay,
 } from "../utils.js";
+import { renderScriptInputsFields } from "./script-inputs.js";
 import { renderAgentPills } from "./agent-picker.js";
 
 export const MAX_HUB_SCHEDULE_STEPS = 6;

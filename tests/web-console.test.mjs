@@ -70,6 +70,8 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
       "/components/schedule-modal.js",
       "/components/settings-drawer.js",
       "/components/task-actions.js",
+      "/components/script-inputs.js",
+      "/components/task-action-events.js",
       "/cron-human.js",
       "/views/home.js",
       "/views/agents.js",
