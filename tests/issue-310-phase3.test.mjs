@@ -47,9 +47,26 @@ const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) {
+    list = [];
+    cleanups.set(t, list);
+    t.after(async () => {
+      let firstErr = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        try { await list[i](); } catch (err) { if (!firstErr) firstErr = err; }
+      }
+      if (firstErr) throw firstErr;
+    });
+  }
+  list.push(fn);
+}
+
 function mkTmp(t, tag = "p3") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ah-${tag}-`));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -65,7 +82,7 @@ async function startHub(t, { token = "p3_owner_tok", appEnv = {}, withDeviceDaem
     withDeviceDaemon,
     logger: silent,
   });
-  t.after(async () => {
+  defer(t, async () => {
     await rt.stop();
   });
   return rt;
@@ -201,7 +218,7 @@ async function invokeInProcess(rt, { method = "GET", url = "/", headers = {}, bo
 test("FileStore exportHold：引用计数阻塞 sweepExpired，延迟 delete 物理删盘并在归零后复核删除", (t) => {
   const dir = mkTmp(t, "hold");
   const store = new HubStore(path.join(dir, "hub.db"));
-  t.after(() => store.close());
+  defer(t, () => store.close());
   const fileStore = new FileStore(store, dir);
 
   const expired = fileStore.put({ buffer: Buffer.from("expired-blob"), name: "old.txt", ttlMs: 1 });
@@ -315,7 +332,7 @@ test("在线导出 + 鉴权边界 + 单飞互斥 + 在线导入端到端（含 P
     logger: silent,
   });
   await oldDevDaemon.syncNow();
-  t.after(() => oldDevDaemon.stop({ graceMs: 0 }));
+  defer(t, () => oldDevDaemon.stop({ graceMs: 0 }));
 
   // 写入已完成任务、在途任务、附件、独立助手、OAuth 授权、join code、定时（含剥离密钥的 HTTP 检查与无频率 Edge）
   const to = "work-mac--claude";
@@ -599,7 +616,7 @@ test("在线导出 + 鉴权边界 + 单飞互斥 + 在线导入端到端（含 P
     logger: silent,
   });
   await newDevDaemon.syncNow();
-  t.after(() => newDevDaemon.stop({ graceMs: 0 }));
+  defer(t, () => newDevDaemon.stop({ graceMs: 0 }));
 
   const stateAfterRecon = await (await fetch(`${newRt.url}/api/v1/state`, { headers: { Cookie: cookieHeader } })).json();
   const reconnectedDev = stateAfterRecon.devices.find((d) => d.id === "work-mac");
@@ -637,7 +654,7 @@ test("自托管 withDeviceDaemon: true 空库可导入，且同名本机 hubDevi
     withDeviceDaemon: true,
     logger: silent,
   });
-  t.after(() => srcRt.stop());
+  defer(t, () => srcRt.stop());
 
   // 再接入一台远端电脑制造一条业务任务
   const srcOwner = new GatewayClient(srcRt.url, { token: "self_src_tok" });
@@ -663,7 +680,7 @@ test("自托管 withDeviceDaemon: true 空库可导入，且同名本机 hubDevi
     withDeviceDaemon: true,
     logger: silent,
   });
-  t.after(() => dstRt.stop());
+  defer(t, () => dstRt.stop());
 
   const statusRes = await (await fetch(`${dstRt.url}/api/v1/migration/status`, {
     headers: { Authorization: "Bearer self_dst_tok" },
@@ -696,7 +713,7 @@ test("多实例同进程隔离（createHubRuntime）：导入热重载 Tenant A 
   const rtSrc = await createHubRuntime({ configDir: dirSrc, env: { AH_API_TOKEN: "tok_src" }, logger: silent });
   const rtA = await createHubRuntime({ configDir: dirA, env: { AH_API_TOKEN: "tok_a" }, logger: silent });
   const rtB = await createHubRuntime({ configDir: dirB, env: { AH_API_TOKEN: "tok_b" }, logger: silent });
-  t.after(async () => {
+  defer(t, async () => {
     await rtSrc.stop();
     await rtA.stop();
     await rtB.stop();

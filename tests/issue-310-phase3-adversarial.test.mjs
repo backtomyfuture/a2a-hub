@@ -23,9 +23,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const OWNER = "adv_owner_token";
 const ownerAuth = { Authorization: `Bearer ${OWNER}` };
 
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) {
+    list = [];
+    cleanups.set(t, list);
+    t.after(async () => {
+      let firstErr = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        try { await list[i](); } catch (err) { if (!firstErr) firstErr = err; }
+      }
+      if (firstErr) throw firstErr;
+    });
+  }
+  list.push(fn);
+}
+
 function mkTmp(t, tag = "adv") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ah-${tag}-`));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -40,7 +57,7 @@ async function startHub(t, { appEnv = {}, withDeviceDaemon = false, deviceId = "
     withDeviceDaemon,
     logger: silent,
   });
-  t.after(() => rt.stop());
+  defer(t, () => rt.stop());
   return rt;
 }
 
@@ -415,7 +432,7 @@ test("stop() 与热重载并发：停止后不得复活新的内层运行时", a
   const stopping = rt.stop();
   await Promise.allSettled([swap, stopping]);
   const revived = rt.store;
-  t.after(() => {
+  defer(t, () => {
     try { revived?.close(); } catch {}
   });
   assert.equal(revived, undefined, "stop() 之后仍持有打开的 HubStore 与后台定时器");
@@ -428,7 +445,7 @@ test("多租户：A 导入热重载不影响 B，A.stop() 关闭重载后的新�
   const mk = () => createHubRuntime({ configDir: mkTmp(t, "tenant"), env: { AH_API_TOKEN: OWNER, AH_NOTIFY_ON: "off" }, logger: silent });
   const a = await mk();
   const b = await mk();
-  t.after(() => Promise.all([a.stop(), b.stop()]));
+  defer(t, () => Promise.all([a.stop(), b.stop()]));
   const bStore = b.store;
   await a.swapDatabaseAndReload();
   const reloaded = a.store;

@@ -249,7 +249,7 @@ test("Suite A-4: CSRF 与同源对抗 — 写接口缺/错 Origin、Sec-Fetch-Si
     });
     assert.equal(badCsrf.status, 403);
 
-    // 5. 完整合法写请求放行（改打 /local-api/v1/imessage，旧 POST /connection 已移除返回 404）
+    // 5. 完整合法写请求放行（旧 POST /connection 已移除返回 404；改打跨平台 POST /connection/disconnect 验证同源与 CSRF 放行）
     const removedConn = await rawHttpRequest({
       port: rt.port,
       method: "POST",
@@ -266,15 +266,15 @@ test("Suite A-4: CSRF 与同源对抗 — 写接口缺/错 Origin、Sec-Fetch-Si
 
     const okRes = await rawHttpRequest({
       port: rt.port,
-      method: "PUT",
-      path: "/local-api/v1/imessage",
+      method: "POST",
+      path: "/local-api/v1/connection/disconnect",
       headers: {
         ...baseHeaders,
         Origin: `http://127.0.0.1:${rt.port}`,
         "Sec-Fetch-Site": "same-origin",
         "X-AH-Local-CSRF": csrfToken,
       },
-      body: { enabled: false, targets: [] },
+      body: {},
     });
     assert.equal(okRes.status, 200);
     assert.equal(okRes.json?.ok, true);
@@ -446,7 +446,7 @@ test("Suite B-6: Hub 宿主机在线时 ah ui 同机合流直达 /#local-node，
     const hubConnWrite = await rawHttpRequest({
       port: hubPort,
       method: "PUT",
-      path: "/api/v1/local-node/imessage",
+      path: "/api/v1/local-node/workers/csrf-ok",
       headers: {
         Host: `127.0.0.1:${hubPort}`,
         Cookie: hubCookie,
@@ -455,7 +455,7 @@ test("Suite B-6: Hub 宿主机在线时 ah ui 同机合流直达 /#local-node，
         "X-AH-Local-CSRF": hubSes.json.csrf_token,
         "Content-Type": "application/json",
       },
-      body: { enabled: false, targets: [] },
+      body: { name: "CSRF OK", kind: "script", command: "echo ok", approval_policy: "never" },
     });
     assert.equal(hubConnWrite.status, 200);
     assert.equal(typeof hubConnWrite.json?.ok, "boolean");

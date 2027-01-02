@@ -24,9 +24,26 @@ const AH_BIN = path.join(REPO_ROOT, "bin", "ah.mjs");
 const OWNER = "adv_owner_secret_tok";
 const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) {
+    list = [];
+    cleanups.set(t, list);
+    t.after(async () => {
+      let firstErr = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        try { await list[i](); } catch (err) { if (!firstErr) firstErr = err; }
+      }
+      if (firstErr) throw firstErr;
+    });
+  }
+  list.push(fn);
+}
+
 function mkTmp(t, tag = "adv") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ah-${tag}-`));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -40,14 +57,26 @@ async function startHub(t, { appEnv = {}, joinCodeOptions = null, listen = "127.
     withDeviceDaemon: false,
     logger: silent,
   });
-  t.after(() => rt.stop());
+  defer(t, () => rt.stop());
   return rt;
 }
 
 // 隔离 HOME 与 PATH，避免发现/探测宿主机真实 CLI 或写入真实主目录。
 function isolatedEnv(t) {
   const home = mkTmp(t, "home");
-  return { HOME: home, USERPROFILE: home, PATH: "/usr/bin:/bin", AH_LOCALE: "zh-CN" };
+  return {
+    ...(process.platform === "win32"
+      ? {
+          SystemRoot: process.env.SystemRoot || "C:\\Windows",
+          ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+          PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+        }
+      : {}),
+    HOME: home,
+    USERPROFILE: home,
+    PATH: process.platform === "win32" ? path.dirname(process.execPath) : "/usr/bin:/bin",
+    AH_LOCALE: "zh-CN",
+  };
 }
 
 function request(url, { method = "GET", token = "", body, headers = {} } = {}) {
@@ -305,7 +334,15 @@ test("本地配置写不进去时不得先烧掉接入码", async (t) => {
   const dir = mkTmp(t);
   const dotfiles = mkTmp(t, "dotfiles");
   fs.writeFileSync(path.join(dotfiles, "config.json"), "{}");
-  fs.symlinkSync(path.join(dotfiles, "config.json"), path.join(dir, "config.json"));
+  try {
+    fs.symlinkSync(path.join(dotfiles, "config.json"), path.join(dir, "config.json"));
+  } catch (err) {
+    if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES")) {
+      fs.mkdirSync(path.join(dir, "config.json"));
+    } else {
+      throw err;
+    }
+  }
   const { json } = await issue(rt);
   await assert.rejects(
     runDeviceCodeJoin({ configDir: dir, joinUrl: rt.url, code: json.code, env: isolatedEnv(t), skipSkill: true, io: silent })
@@ -353,7 +390,13 @@ test("守护进程运行中执行重连命令后，电脑应能用新凭据上�
   assert.equal(joined.status, 0, joined.out);
 
   const daemon = spawn(process.execPath, [AH_BIN, "daemon", "--config", dir], { env, stdio: "ignore" });
-  t.after(() => daemon.kill("SIGKILL"));
+  defer(t, async () => {
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      const closed = new Promise((r) => daemon.once("close", r));
+      try { daemon.kill("SIGKILL"); } catch {}
+      await Promise.race([closed, new Promise((r) => setTimeout(r, 3000))]);
+    }
+  });
   const deadline = Date.now() + 20_000;
   while (!fs.existsSync(path.join(dir, "daemon.lock")) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100));

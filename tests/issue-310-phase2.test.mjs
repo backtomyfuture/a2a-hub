@@ -35,9 +35,26 @@ const AH_BIN = path.join(REPO_ROOT, "bin", "ah.mjs");
 const OWNER_TOKEN = "p2_owner_secret_tok";
 const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) {
+    list = [];
+    cleanups.set(t, list);
+    t.after(async () => {
+      let firstErr = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        try { await list[i](); } catch (err) { if (!firstErr) firstErr = err; }
+      }
+      if (firstErr) throw firstErr;
+    });
+  }
+  list.push(fn);
+}
+
 function mkTmp(t, tag = "p2") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ah-${tag}-`));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -54,7 +71,7 @@ async function startHub(t, { appEnv = {}, joinCodeOptions = null, withDeviceDaem
     withDeviceDaemon,
     logger: silent,
   });
-  t.after(async () => {
+  defer(t, async () => {
     await rt.stop();
   });
   return rt;
@@ -581,30 +598,32 @@ test("同源托管 GET /install.sh 与 /install.ps1、Cloud 子路径、install.
     `$env:AH_JOIN="${cloudPublicUrl}"; $env:AH_CODE="${issued.code}"; irm "${cloudPublicUrl}/install.ps1" | iex`
   );
 
-  // 验证 install.sh --join --code 透传（AH_INSTALL_SKIP_FETCH=1 + 桩 ah.mjs）
-  const fakeHome = mkTmp(t, "inst-home");
-  const appDir = path.join(fakeHome, ".a2a-hub", "app");
-  fs.mkdirSync(path.join(appDir, "bin"), { recursive: true });
-  const argsFile = path.join(fakeHome, "captured-args.json");
-  fs.writeFileSync(
-    path.join(appDir, "bin", "ah.mjs"),
-    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));\n`
-  );
-  const shRun = spawnSync(
-    "sh",
-    [path.join(REPO_ROOT, "install.sh"), "--join", rt.url, "--code", "ah_join_test_1234", "--no-service", "--skip-skill"],
-    {
-      env: { ...process.env, HOME: fakeHome, AH_HOME: path.join(fakeHome, ".a2a-hub"), AH_INSTALL_SKIP_FETCH: "1" },
-      encoding: "utf8",
-      timeout: 15_000,
-    }
-  );
-  assert.equal(shRun.status, 0, `stderr=${shRun.stderr}`);
-  const captured = JSON.parse(fs.readFileSync(argsFile, "utf8"));
-  assert.equal(captured[0], "join");
-  assert.equal(captured[1], rt.url);
-  assert.ok(captured.includes("--code") && captured[captured.indexOf("--code") + 1] === "ah_join_test_1234");
-  assert.equal(captured.includes("--service"), false);
+  // 验证 install.sh --join --code 透传（AH_INSTALL_SKIP_FETCH=1 + 桩 ah.mjs；POSIX 平台）
+  if (process.platform !== "win32") {
+    const fakeHome = mkTmp(t, "inst-home");
+    const appDir = path.join(fakeHome, ".a2a-hub", "app");
+    fs.mkdirSync(path.join(appDir, "bin"), { recursive: true });
+    const argsFile = path.join(fakeHome, "captured-args.json");
+    fs.writeFileSync(
+      path.join(appDir, "bin", "ah.mjs"),
+      `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));\n`
+    );
+    const shRun = spawnSync(
+      "sh",
+      [path.join(REPO_ROOT, "install.sh"), "--join", rt.url, "--code", "ah_join_test_1234", "--no-service", "--skip-skill"],
+      {
+        env: { ...process.env, HOME: fakeHome, AH_HOME: path.join(fakeHome, ".a2a-hub"), AH_INSTALL_SKIP_FETCH: "1" },
+        encoding: "utf8",
+        timeout: 15_000,
+      }
+    );
+    assert.equal(shRun.status, 0, `stderr=${shRun.stderr}`);
+    const captured = JSON.parse(fs.readFileSync(argsFile, "utf8"));
+    assert.equal(captured[0], "join");
+    assert.equal(captured[1], rt.url);
+    assert.ok(captured.includes("--code") && captured[captured.indexOf("--code") + 1] === "ah_join_test_1234");
+    assert.equal(captured.includes("--service"), false);
+  }
 
   // sanitizeExportDatabase 清除 join:code:* 条目
   const rawDb = path.join(rt.configDir, "hub.db");

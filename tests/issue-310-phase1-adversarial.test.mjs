@@ -19,9 +19,26 @@ import { pairTestDevice } from "./join-fixture.mjs";
 const SILENT = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 const OWNER = "adv_owner_tok";
 
+const cleanups = new WeakMap();
+function defer(t, fn) {
+  let list = cleanups.get(t);
+  if (!list) {
+    list = [];
+    cleanups.set(t, list);
+    t.after(async () => {
+      let firstErr = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        try { await list[i](); } catch (err) { if (!firstErr) firstErr = err; }
+      }
+      if (firstErr) throw firstErr;
+    });
+  }
+  list.push(fn);
+}
+
 function mkTmp(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ah-adv-310-")));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  defer(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -38,7 +55,7 @@ async function startHub(t, workers) {
     withDeviceDaemon: false,
     logger: SILENT,
   });
-  t.after(() => rt.stop());
+  defer(t, () => rt.stop());
   const owner = new GatewayClient(rt.url, { token: OWNER });
   const dev = await pairTestDevice(owner, { id: "adv-dev", name: "Adv" });
   saveWorkersJson(devDir, workers);
@@ -203,8 +220,9 @@ test("工作区根目录路径攻击全部拒绝且不写盘", (t) => {
   fs.mkdirSync(real, { recursive: true });
   fs.mkdirSync(cfgDir);
   saveWorkersJson(cfgDir, [worker()]);
-  fs.symlinkSync(real, path.join(home, "link"));
-  fs.symlinkSync(home, path.join(root, "home-link"));
+  const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+  fs.symlinkSync(real, path.join(home, "link"), dirLinkType);
+  fs.symlinkSync(home, path.join(root, "home-link"), dirLinkType);
   fs.writeFileSync(path.join(home, "file"), "x");
   const bad = [
     "", "relative/x", "~", "~other/x", "/", "//", home, `${home}/`, "~/", `${home}/.`,
@@ -298,7 +316,7 @@ test("独立本机面板的启停/断开写接口拒绝缺失 CSRF 与跨站 Ori
       return { ok: true };
     },
   });
-  t.after(() => local.close());
+  defer(t, () => local.close());
   const login = await fetch(local.loginUrl, { redirect: "manual" });
   const cookie = login.headers.get("set-cookie").split(";")[0];
   const session = await (await fetch(`${local.url}/local-api/v1/session`, { headers: { Cookie: cookie } })).json();

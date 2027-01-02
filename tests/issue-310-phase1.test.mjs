@@ -52,7 +52,7 @@ test("Phase1: Hub SSOT enabled（离线可切、enable-all、DeviceDaemon 跳过
   });
   t.after(async () => {
     await rt.stop();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const owner = new GatewayClient(rt.url, { token: "p1_owner_tok" });
@@ -133,7 +133,7 @@ test("Phase1: Hub SSOT 二元 approval_policy（拒 risk、本机 Hub 不写回 
   });
   t.after(async () => {
     await rt.stop();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const owner = new GatewayClient(rt.url, { token: "ap_owner_tok" });
@@ -247,9 +247,11 @@ test("Phase1: 云端宿主机隔离（has_local_device=false 隐藏 /#local-node
     withDeviceDaemon: false,
     logger: SILENT,
   });
+  let localRt = null;
   t.after(async () => {
+    if (localRt) await localRt.close();
     await rt.stop();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const owner = new GatewayClient(rt.url, { token: "cloud_owner_tok" });
@@ -273,7 +275,7 @@ test("Phase1: 云端宿主机隔离（has_local_device=false 隐藏 /#local-node
   writeLockedAppEnvVars(nodeDir, { AH_API_TOKEN: "ah_dev_secret_tok" });
   saveWorkersJson(nodeDir, [{ key: "keep-worker", name: "Keep", command: "node -v", enabled: true }]);
   const svcCalls = [];
-  const localRt = await startLocalControlServer({
+  localRt = await startLocalControlServer({
     configDir: nodeDir,
     port: 0,
     localNodeOpts: {
@@ -283,7 +285,6 @@ test("Phase1: 云端宿主机隔离（has_local_device=false 隐藏 /#local-node
       },
     },
   });
-  t.after(async () => localRt.close());
 
   const loginResp = await fetch(localRt.loginUrl, { redirect: "manual" });
   const cookie = loginResp.headers.get("set-cookie")?.split(";")[0] || "";
