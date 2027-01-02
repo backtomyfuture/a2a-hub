@@ -101,8 +101,8 @@ export function renderWorkspaceRootSection(agent) {
         !remoteEdit
           ? `<div class="muted" style="font-size:12px;margin-bottom:8px">${
               en
-                ? `To edit this here, add <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span> (or legacy <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>) to app.env in that device's config directory. No restart needed (enabled by default on the local Hub device).`
-                : `要在这里修改，请在该电脑配置目录的 app.env 里加入 <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span>（兼容旧键 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>），保存后无需重启（本机 Hub 设备默认已开启）。`
+                ? `On legacy devices without local grant locking, add <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span> (or legacy <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>) to app.env in that device's config directory (no restart needed; enabled by default for legacy unlocked local Hub devices). Grant-locked devices manage folders locally via <span class="mono">ah ui</span>.`
+                : `仅未启用本机授权锁定的传统设备支持在该电脑配置目录的 app.env 里加入 <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span>（兼容旧键 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>），保存后无需重启（未锁定的传统本机 Hub 设备默认开启）；启用本机授权锁定的设备请在本地 <span class="mono">ah ui</span> 管理。`
             }</div>`
           : ""
       }

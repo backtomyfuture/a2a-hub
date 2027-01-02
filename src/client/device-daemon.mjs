@@ -169,6 +169,7 @@ import {
   markDeviceRevokedByHub,
   normalizeGrantHubUrl,
   onDeviceGrantsChanged,
+  parseStrictWindowsCommand,
   removeDevicePendingConfirmation,
   resolveEffectiveGrantedWorker,
   resolveGrantedWorkspaceDir,
@@ -211,6 +212,7 @@ import { GatewayClient, isTransientGatewayError } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
   collectAnswersSinceLastQuestion,
+  computeAuthoritativeLeaseRemainingMs,
   isClaimConflictError,
   prepareTaskRunDir,
   saveTaskRunLogs,
@@ -302,13 +304,6 @@ const NODE_RUNTIME_NO_VALUE_OPTS = new Set([
   "--no-warnings",
   "--no-deprecation",
 ]);
-const WIN_UNQUOTED_META_RE = /[|&;><$`*?(){}\[\]\n\r#~!%^]/;
-const WIN_DQUOTE_META_RE = /[$`!\n\r%^]/;
-const WIN_SQUOTE_META_RE = /[|&;><%^\n\r]/;
-const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:$/;
-const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
-const WIN_POSIX_ABS_PATH_RE = /^\/(?!\/)[A-Za-z0-9._/+-]+$/;
-const WIN_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
 const REPAIR_PLACEHOLDER_TOKEN_RE = /(^|[\s='"])\{(bin|session|prompt_file|prompt|model|cwd)\}(?=$|[\s'"])/g;
 const FORBIDDEN_CODEX_CONFIG_RE = /(?:sandbox_mode|sandbox|approval_policy|ask_for_approval)/i;
 
@@ -329,102 +324,10 @@ function makeUniqueRepairSentinel(raw, label) {
   return token;
 }
 
-// Windows 单遍严格词法分词器：与 splitCommandLine/CommandLineToArgvW 保持零失步。
-// 单引号按字面保留（拒绝 cmd.exe 元字符及 \'、\"、\\ 转义失步）；双引号拒绝 $/`/!/%/^/换行、\" 与 \\；
-// 引号外拒绝非 ASCII 空白、壳元字符、裸 VAR=VAL、壳内建与非盘符路径的反斜杠（含 UNC \\）。
-function parseStrictWindowsCommand(command) {
-  const raw = String(command || "").trim();
-  if (!raw) return null;
-
-  const parts = [];
-  let current = "";
-  let hasToken = false;
-  let inQuotes = false;
-  let quoteChar = "";
-  let tokenInWinPath = false;
-
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (!inQuotes) {
-      if (ch === " " || ch === "\t") {
-        if (hasToken || current.length > 0) {
-          parts.push(current);
-          current = "";
-          hasToken = false;
-        }
-        tokenInWinPath = false;
-        continue;
-      }
-      if (/\s/.test(ch)) return null;
-      if (ch === "'" || ch === '"') {
-        inQuotes = true;
-        quoteChar = ch;
-        hasToken = true;
-        continue;
-      }
-      if (ch === "\\") {
-        const next = i + 1 < raw.length ? raw[i + 1] : "";
-        if (!next || /\s/.test(next) || next === "'" || next === '"') return null;
-        if (tokenInWinPath) {
-          if (next === "\\") return null;
-          current += ch;
-          hasToken = true;
-          continue;
-        }
-        const seg = current.slice(current.lastIndexOf("=") + 1);
-        if (WIN_DRIVE_PREFIX_RE.test(seg)) {
-          if (next === "\\") return null;
-          tokenInWinPath = true;
-          current += ch;
-          hasToken = true;
-          continue;
-        }
-        return null;
-      }
-      if (WIN_UNQUOTED_META_RE.test(ch)) return null;
-      if (ch === "=") tokenInWinPath = false;
-      current += ch;
-      hasToken = true;
-    } else if (quoteChar === "'") {
-      if (ch === "'") {
-        inQuotes = false;
-        quoteChar = "";
-        continue;
-      }
-      if (WIN_SQUOTE_META_RE.test(ch)) return null;
-      if (ch === "\\") {
-        const next = i + 1 < raw.length ? raw[i + 1] : "";
-        if (next === "'" || next === '"' || next === "\\") return null;
-      }
-      current += ch;
-    } else {
-      if (ch === '"') {
-        inQuotes = false;
-        quoteChar = "";
-        continue;
-      }
-      if (WIN_DQUOTE_META_RE.test(ch)) return null;
-      if (ch === "\\") {
-        const next = i + 1 < raw.length ? raw[i + 1] : "";
-        if (next === '"' || next === "\\") return null;
-      }
-      current += ch;
-    }
-  }
-  if (inQuotes) return null;
-  if (hasToken || current.length > 0) parts.push(current);
-  if (!parts.length) return null;
-
-  const bin = parts[0];
-  if (!bin || bin.startsWith("~") || ENV_ASSIGN_RE.test(bin)) return null;
-  if (REPAIR_SHELL_BUILTINS.has(bin.toLowerCase())) return null;
-  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_POSIX_ABS_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
-  return { file: bin, args: parts.slice(1) };
-}
-
 // 受保护轮次下的 repair_command 严格参数校验：
 // POSIX 复用 runDetachedCommand 唯一权威的 parseDirectPosixCommand 零壳分词器，彻底消除校验与执行词法分叉；
-// Windows 使用等价严格单遍分词器；渲染态禁止占位符替换，保证与实际直跑 argv 100% 一致。
+// Windows 复用 device-grants.mjs 的 parseStrictWindowsCommand 并额外拦截壳内建；
+// 渲染态禁止占位符替换，保证与实际直跑 argv 100% 一致。
 export function isSafeReplayGuardedRepairCommand(
   command,
   { specKey = "", platform = process.platform, isRendered = false } = {}
@@ -447,6 +350,7 @@ export function isSafeReplayGuardedRepairCommand(
     ? parseStrictWindowsCommand(parseInput)
     : parseDirectPosixCommand(parseInput);
   if (!parsed) return false;
+  if (platform === "win32" && REPAIR_SHELL_BUILTINS.has(String(parsed.file || "").toLowerCase())) return false;
 
   const exeTok = String(parsed.file || "");
   const args = parsed.args;
@@ -1958,6 +1862,7 @@ export class DeviceDaemon {
       try {
         // 只读核验任务状态、认领轮次与租约存活：不传 progress（避免丢失历史心跳进度或污染模式遥测）、
         // 不延长 lease_until、不抢先消费 pending_steers；断线/超时在有限时间内 fail-closed 阻断启动。
+        const verifyStartMono = performance.now();
         const res = await this.client.heartbeat(task.id, {
           claimToken,
           leaseSec: taskLivenessLeaseSec(),
@@ -1979,7 +1884,12 @@ export class DeviceDaemon {
           hb?.abort?.("任务不处于执行状态");
           return { ok: false, reason: "verify_task_not_working" };
         }
-        if (!Number.isFinite(Number(res.task.lease_until)) || Number(res.task.lease_until) <= Date.now()) {
+        // 统一以 Hub 同刻 server_now 与 task.lease_until 配合单调时钟扣除请求耗时，避免跨机时钟偏差误拒合法任务。
+        const remainingMs = computeAuthoritativeLeaseRemainingMs(res, verifyStartMono);
+        if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+          if (res.server_now == null) {
+            this.logger?.warn?.("中台未返回服务器时间，已阻止执行。请先升级并重启中台。");
+          }
           hb?.abort?.("任务租约无效或已过期");
           return { ok: false, reason: "verify_lease_invalid" };
         }
@@ -5962,7 +5872,7 @@ export class DeviceDaemon {
           const safeActualSteerMode = liveProgress.actual_steer_mode
             ? normalizeActualSteerMode(liveProgress.actual_steer_mode, "none")
             : "";
-          const sentAt = Date.now();
+          const sentMono = performance.now();
           const res = await this.client.heartbeat(task.id, {
             claimToken,
             leaseSec: taskLivenessLeaseSec(),
@@ -5986,24 +5896,24 @@ export class DeviceDaemon {
             hb.abort(`防重放确认发现任务状态已变为 ${res.task.state}`);
             throw makeGuardBlockErr(`任务状态已变为 ${res.task.state}`, { code: "invalid_state", silent: true });
           }
-          // 严禁凭 progress 原样回显或错配任务/过期租约认定保护已生效。
+          // 严禁凭 progress 原样回显或错配任务/过期租约认定保护已生效，并复用权威 server_now + 单调时钟核验剩余租期。
+          const remainingMs = computeAuthoritativeLeaseRemainingMs(res, sentMono);
           const updatedAtValid =
             !(typeof res?.task?.updated_at === "number" && Number.isFinite(res.task.updated_at)) ||
-            res.task.lease_until > res.task.updated_at;
+            (res.task.lease_until > res.task.updated_at && res.server_now >= res.task.updated_at);
           const confirmed = Boolean(
             res?.ok === true &&
             sameTask &&
             res.task.state === "working" &&
-            typeof res.task.lease_until === "number" &&
-            Number.isFinite(res.task.lease_until) &&
-            res.task.lease_until > 0 &&
             typeof res?.replay_guard?.armed === "boolean" &&
             res.replay_guard.armed === true &&
             typeof res?.replay_guard?.armed_at === "number" &&
             Number.isFinite(res.replay_guard.armed_at) &&
             res.replay_guard.armed_at > 0 &&
+            Number.isFinite(remainingMs) &&
+            remainingMs > 0 &&
+            res.server_now >= res.replay_guard.armed_at &&
             res.task.lease_until > res.replay_guard.armed_at &&
-            res.task.lease_until > Date.now() &&
             updatedAtValid
           );
           if (!confirmed) {
@@ -6012,7 +5922,7 @@ export class DeviceDaemon {
             );
           }
           replayGuardArmed = true;
-          hb.trackLease(res.task, sentAt);
+          hb.trackLease(res.task, sentMono, res.server_now);
           if (!hb.checkLease()) {
             throw makeGuardBlockErr("lease_expired", { code: "lease_expired", silent: true });
           }
@@ -8792,8 +8702,10 @@ export class DeviceDaemon {
         return s.includes("@") ? s.toLowerCase() : s;
       };
       const localTargets = new Set(this.imessageWakeTargets.map(normalizeWakeTarget).filter(Boolean));
+      // 仅远端短码配对设备禁止唤醒通道；内嵌本机 Hub 与状态上报保持一致（仍受开关、白名单与前缀校验约束）。
+      const remotePaired = this.isGrantControlled && !this.embedded;
       let result;
-      if (this.isGrantControlled) {
+      if (remotePaired) {
         result = { ok: false, error_code: "grant_remote_control_forbidden", error: "配对受控模式禁止远端触发本机唤醒通道" };
       } else if (isExpired) {
         result = { ok: false, error_code: "expired", error: "唤醒指令已过期" };

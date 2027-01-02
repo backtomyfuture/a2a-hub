@@ -453,7 +453,13 @@ test("执行中撤销该工具授权：中止在途进程，不记为成功", LI
 
 test("启动前核验必须证明只读核验、任务、状态和有效租约", async () => {
   const task = { id: "task-test" };
-  const valid = { ok: true, verify_only: true, task: { id: task.id, state: "working", lease_until: Date.now() + 60_000 } };
+  const serverNow = Date.now();
+  const valid = {
+    ok: true,
+    verify_only: true,
+    server_now: serverNow,
+    task: { id: task.id, state: "working", lease_until: serverNow + 60_000 },
+  };
   for (const [reply, expected] of [
     [{ ok: true, task: valid.task }, "upgrade_required"],
     [{ ...valid, task: { ...valid.task, id: "other" } }, "verify_task_mismatch"],

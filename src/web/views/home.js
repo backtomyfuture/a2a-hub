@@ -15,7 +15,7 @@ import {
   ONBOARDING_QUEUED_TIMEOUT_MS,
   ONBOARDING_WORKING_TIMEOUT_MS,
 } from "../home-view-model.js";
-import { isEn, localizeHubSystemText, tr } from "../i18n.js";
+import { isEn, localizeHubSystemText, taskRetryWorkspaceHint, tr } from "../i18n.js";
 import { normalizeScheduleFilter } from "../schedule-filter.js";
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
@@ -1663,7 +1663,10 @@ async function runHomeLockedTaskAction(container, lockKey, fn, reloadFn) {
   try {
     await fn();
   } catch (err) {
-    if (isStaleOrConflictError(err)) {
+    const hint = lockKey.startsWith("retry:") && taskRetryWorkspaceHint(err);
+    if (hint) {
+      showToast(hint, true);
+    } else if (isStaleOrConflictError(err)) {
       const idx = lockKey.indexOf(":");
       const taskId = idx >= 0 ? lockKey.slice(idx + 1) : "";
       if (taskId) {

@@ -24,6 +24,11 @@ import {
 } from "../utils.js";
 import { renderScriptInputsFields } from "./script-inputs.js";
 import { renderAgentPills } from "./agent-picker.js";
+import {
+  renderWorkspaceFieldContent,
+  resolveWorkspaceFieldPolicy,
+  validateWorkspacePolicyValue,
+} from "./workspace-picker.js";
 
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
@@ -925,6 +930,9 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     summarizeThinkingLevel: coordinator.enabled
       ? ""
       : (existing ? String(tpl.summarize_thinking_level || "") : String(prefill?.summarize_thinking_level || "")),
+    summarizeWorkspace: coordinator.enabled
+      ? ""
+      : (existing ? String(tpl.summarize_workspace || "") : String(prefill?.summarize_workspace || "")),
     summarizeReceiptSchemaText: coordinator.enabled ? "" : summarizeReceiptSchemaText,
     notifyMode,
     notifyRule,
@@ -1107,6 +1115,79 @@ export function areAllStepsPureScript(draft, agentMap) {
     const ag = agentMap instanceof Map ? agentMap.get(ags[0]) : null;
     return isScriptAgent(ag);
   });
+}
+
+function resolveStepWorkspacePolicy(st, agentMap) {
+  const stepAgents = Array.isArray(st?.agents) ? st.agents.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  const validAgents = stepAgents.map((id) => agentMap.get(id)).filter(Boolean);
+  const missingAgentIds = stepAgents.filter((id) => !agentMap.has(id));
+  return resolveWorkspaceFieldPolicy(validAgents, {
+    currentValue: st?.workspace || "",
+    missingAgentIds,
+    hintContext: "step",
+  });
+}
+
+function renderStepWorkspaceHtml(idx, st, agentMap) {
+  const policy = resolveStepWorkspacePolicy(st, agentMap);
+  const rendered = renderWorkspaceFieldContent({
+    policy,
+    value: st?.workspace || "",
+    selectId: `sch-step-${idx}-workspace`,
+    name: `step_${idx}_workspace`,
+    extraAttrs: `data-sch-step-workspace="${idx}"`,
+  });
+  return rendered.visible ? rendered.html : "";
+}
+
+function resolveSummarizeWorkspacePolicy(draft, agentMap) {
+  const sumBy = String(draft?.summarizeBy || "").trim();
+  if (!sumBy) {
+    return resolveWorkspaceFieldPolicy([], { hintContext: "summarize" });
+  }
+  const sumAgent = agentMap.get(sumBy) || null;
+  return resolveWorkspaceFieldPolicy(sumAgent ? [sumAgent] : [], {
+    currentValue: draft?.summarizeWorkspace || "",
+    missingAgentIds: sumAgent ? [] : [sumBy],
+    hintContext: "summarize",
+  });
+}
+
+function renderSummarizeWorkspaceHtml(draft, agentMap) {
+  const policy = resolveSummarizeWorkspacePolicy(draft, agentMap);
+  const rendered = renderWorkspaceFieldContent({
+    policy,
+    value: draft?.summarizeWorkspace || "",
+    selectId: "sch-summarize-workspace",
+    name: "summarize_workspace",
+    extraAttrs: 'data-sch-summarize-workspace="1"',
+    label: policy.required
+      ? tr("收尾工作区（必选）", "Summary workspace (required)")
+      : tr("收尾工作区（可选）", "Summary workspace (optional)"),
+  });
+  return rendered.visible ? rendered.html : "";
+}
+
+function findFirstWorkspaceIssue(draft, agentMap) {
+  const steps = Array.isArray(draft?.steps) ? draft.steps : [];
+  const en = isEn();
+  for (let idx = 0; idx < steps.length; idx++) {
+    const st = steps[idx];
+    const policy = resolveStepWorkspacePolicy(st, agentMap);
+    const err = validateWorkspacePolicyValue(policy, st?.workspace || "", {
+      stepLabel: en ? `Step ${idx + 1}` : `第 ${idx + 1} 步`,
+    });
+    if (err) return { section: "steps", message: err };
+  }
+  const coordOn = Boolean(draft?.coordinator?.enabled);
+  if (!coordOn && String(draft?.summarizeBy || "").trim()) {
+    const sumPolicy = resolveSummarizeWorkspacePolicy(draft, agentMap);
+    const err = validateWorkspacePolicyValue(sumPolicy, draft?.summarizeWorkspace || "", {
+      stepLabel: tr("收尾汇总", "Summary step"),
+    });
+    if (err) return { section: "summarize", message: err };
+  }
+  return null;
 }
 
 function renderStepScriptInputsHtml(idx, st, agentMap) {
@@ -1358,6 +1439,10 @@ export function renderHubStepsEditor(draft, agents, _devices) {
                   emptyHtml: `<div class="error-banner">${tr("暂无可用的 Agent，请先接入或恢复 Agent。", "No agents available. Add or resume an agent first.")}</div>`,
                 })}
 
+                <div data-sch-step-workspace-slot="${idx}">
+                  ${renderStepWorkspaceHtml(idx, st, agentMap)}
+                </div>
+
                 <div data-sch-step-model-slot="${idx}">
                   ${renderStepModelThinkingHtml(idx, st, agentMap)}
                 </div>
@@ -1605,6 +1690,9 @@ export function renderHubSummarizeSection(draft, agents) {
           />
         </label>
       </div>
+      <div class="sch-summarize-workspace-slot ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-workspace-slot>
+        ${renderSummarizeWorkspaceHtml(draft, allAgentsMap)}
+      </div>
       <div class="sch-summarize-model-slot ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-model-slot>
         ${renderSummarizeModelSlotHtml(draft, agentMap)}
       </div>
@@ -1651,6 +1739,9 @@ export function summarizeHubAdvancedConfig(draft, agents = []) {
   if (coordOn) items.push(tr("负责人协作", "Leader mode"));
   if (draft?.triggerMode !== "event" && draft?.check?.enabled) items.push(tr("数据源检查", "Pre-check"));
   if (!coordOn && String(draft?.summarizeBy || "").trim()) items.push(tr("收尾汇总", "Summary step"));
+  if (!coordOn && String(draft?.summarizeBy || "").trim() && String(draft?.summarizeWorkspace || "").trim()) {
+    items.push(tr("收尾工作区", "Summary workspace"));
+  }
   if (!coordOn && String(draft?.summarizeBy || "").trim() && String(draft?.summarizeReceiptSchemaText || "").trim()) {
     items.push(tr("汇总格式校验", "Summary schema"));
   }
@@ -1694,19 +1785,30 @@ export function renderHubWhoSection(draft, agents = [], _devices = []) {
     });
     const sumBy = !draft?.coordinator?.enabled ? String(draft?.summarizeBy || "").trim() : "";
     if (sumBy) names.push(`${agentDisplayName(agentMap.get(sumBy) || { id: sumBy }, sumBy)}${tr("(收尾)", " (Summary)")}`);
+    const wsIssue = findFirstWorkspaceIssue(draft, agentMap);
     return `
       <div class="auto-who-summary" data-sch-who-multi>
         <div style="min-width:0;flex:1">
           <strong>${en ? `${steps.length} steps configured` : `当前已配置 ${steps.length} 个步骤`}</strong>
           <div class="muted" style="font-size:12px;margin-top:2px;overflow-wrap:anywhere">${escapeHtml(names.join(" → "))}</div>
+          ${wsIssue ? `<div class="agent-limit-note is-warning" style="font-size:11px;margin-top:4px" data-sch-who-ws-warn>${escapeHtml(wsIssue.message)}</div>` : ""}
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="steps">${tr("调整步骤", "Edit Steps")}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="${wsIssue?.section === "summarize" ? "summarize" : "steps"}">${wsIssue?.section === "summarize" ? tr("去选收尾目录", "Select Summary Folder") : tr("调整步骤", "Edit Steps")}</button>
       </div>
     `;
   }
 
   const st = steps[0];
   const selectedIds = Array.isArray(st?.agents) ? st.agents : [];
+  const sumWsIssue = (() => {
+    const coordOn = Boolean(draft?.coordinator?.enabled);
+    if (coordOn || !String(draft?.summarizeBy || "").trim()) return null;
+    const sumPolicy = resolveSummarizeWorkspacePolicy(draft, agentMap);
+    const err = validateWorkspacePolicyValue(sumPolicy, draft?.summarizeWorkspace || "", {
+      stepLabel: tr("收尾汇总", "Summary step"),
+    });
+    return err ? { section: "summarize", message: err } : null;
+  })();
   return `
     <div class="stack-sm" data-sch-who-single>
       ${renderAgentPills({
@@ -1722,6 +1824,17 @@ export function renderHubWhoSection(draft, agents = [], _devices = []) {
       <div class="tag-subtle ${selectedIds.length > 1 ? "" : "hidden"}" data-sch-step-parallel-hint="0" style="align-self:flex-start">
         ${tr("自动并行 ×", "Parallel ×")}${selectedIds.length}
       </div>
+      <div data-sch-step-workspace-slot="0">
+        ${renderStepWorkspaceHtml(0, st, agentMap)}
+      </div>
+      ${
+        sumWsIssue
+          ? `<div class="row-between" style="gap:8px;flex-wrap:wrap" data-sch-who-sum-ws-warn>
+              <div class="agent-limit-note is-warning" style="font-size:11px;flex:1;min-width:180px">${escapeHtml(sumWsIssue.message)}</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="summarize">${tr("去选收尾目录", "Select Summary Folder")}</button>
+            </div>`
+          : ""
+      }
       <div data-sch-step-inputs-slot="0">
         ${renderStepScriptInputsHtml(0, st, agentMap)}
       </div>
@@ -2133,6 +2246,21 @@ export function locateHubFormError(rawErr, draft = null) {
       ? { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: '[data-sch-step-agent="0"]' }
       : openSec("steps", [], `[data-sch-step-agent="${idx}"]`);
   }
+  const sumWsM =
+    /(收尾汇总|收尾助手).*(工作区|授权目录|授权不可用)/.test(msg) ||
+    /Summary step.*(workspace|authorized folder|Authorization)/i.test(msg);
+  if (sumWsM) {
+    return openSec("summarize", [], "[data-sch-summarize-workspace]");
+  }
+  const stepWsM =
+    /第\s*(\d+)\s*步.*(工作区|授权目录|没有共同的可用目录名|无法共享同一目录|授权不可用)/.exec(msg) ||
+    /Step\s*(\d+).*(workspace|authorized folder|folder name in common|separate steps|Authorization)/i.exec(msg);
+  if (stepWsM) {
+    const idx = Math.max(0, Number(stepWsM[1]) - 1);
+    return idx === 0 && stepsCount <= 1
+      ? { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: '[data-sch-step-workspace="0"]' }
+      : openSec("steps", [], `[data-sch-step-workspace="${idx}"]`);
+  }
   if (msg.includes("执行步骤") || msg.includes("execution step")) {
     return openSec("steps", [], "[data-sch-add-step]");
   }
@@ -2228,6 +2356,13 @@ export function revealHubFormValidationError(root, draft, rawErr) {
   }
   if (!target && loc.fieldSelector === "[data-sch-coord-allowed]") {
     target = root?.querySelector?.("[data-sch-coord-max-rounds]");
+  }
+  if (!target && loc.fieldSelector === "[data-sch-summarize-workspace]") {
+    target = root?.querySelector?.("[data-sch-summarize-by]");
+  }
+  if (!target && /^\[data-sch-step-workspace="(\d+)"\]$/.test(loc.fieldSelector)) {
+    const idx = /^\[data-sch-step-workspace="(\d+)"\]$/.exec(loc.fieldSelector)[1];
+    target = root?.querySelector?.(`[data-sch-step-agent="${idx}"]`);
   }
   target?.focus?.();
   return true;
@@ -2541,6 +2676,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
         const nextThinking = String(tEl.value || "").trim();
         if (nextThinking !== SAVED_THINKING_CONFLICT_VALUE) st.thinking_level = nextThinking;
       }
+      const wsEl = root.querySelector(`[data-sch-step-workspace="${idx}"]`);
+      if (wsEl) st.workspace = String(wsEl.value || "").trim();
       syncStepInputsFromDom(idx);
     });
   };
@@ -2599,6 +2736,29 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
           bindOneStepInputsEvents(idx);
         }
       });
+    });
+  };
+
+  const syncWhoMultiWarning = () => {
+    const whoSlot = root.querySelector("[data-sch-who-slot]");
+    if (!whoSlot || (draft.steps || []).length <= 1) return;
+    whoSlot.innerHTML = renderHubWhoSection(draft, effectiveAgents, devices);
+    bindOpenAdvButtons(whoSlot);
+  };
+
+  const bindOneStepWorkspaceEvents = (idx) => {
+    root.querySelector(`[data-sch-step-workspace="${idx}"]`)?.addEventListener("change", (e) => {
+      if (draft.steps[idx]) draft.steps[idx].workspace = String(e.target.value || "").trim();
+      syncWhoMultiWarning();
+      syncAdvSummary();
+    });
+  };
+
+  const bindSummarizeWorkspaceEvents = () => {
+    root.querySelector("[data-sch-summarize-workspace]")?.addEventListener("change", (e) => {
+      draft.summarizeWorkspace = String(e.target.value || "").trim();
+      syncWhoMultiWarning();
+      syncAdvSummary();
     });
   };
 
@@ -2749,6 +2909,17 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
           st.model = "";
           st.thinking_level = "";
         }
+        const nextWsPolicy = resolveStepWorkspacePolicy(st, agentMap);
+        if (
+          !nextAgents.length ||
+          (nextWsPolicy.mode !== "preserved_unknown" &&
+            (nextWsPolicy.automatic ||
+              nextWsPolicy.blocked ||
+              nextWsPolicy.mode === "hidden" ||
+              (st.workspace && !nextWsPolicy.workspaces.includes(st.workspace))))
+        ) {
+          st.workspace = "";
+        }
         // 误触多选再取消回到原 Agent 时保留原 inputs；仅在最终切换为不同的单个 Agent 时才清理旧 inputs（最终多目标在保存时丢弃）。
         if (nextAgents.length === 1) {
           if (st._inputsOwnerAgent && st._inputsOwnerAgent !== nextAgents[0]) {
@@ -2770,6 +2941,11 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
         if (hintEl) {
           hintEl.textContent = `${tr("自动并行 ×", "Parallel ×")}${nextAgents.length}`;
           hintEl.classList?.toggle?.("hidden", nextAgents.length <= 1);
+        }
+        const wsSlot = root.querySelector(`[data-sch-step-workspace-slot="${idx}"]`);
+        if (wsSlot) {
+          wsSlot.innerHTML = renderStepWorkspaceHtml(idx, draft.steps[idx], agentMap);
+          bindOneStepWorkspaceEvents(idx);
         }
         const modelSlot = root.querySelector(`[data-sch-step-model-slot="${idx}"]`);
         if (modelSlot) {
@@ -2796,6 +2972,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
     bindOpenAdvButtons(whoSlot);
     if ((draft.steps || []).length <= 1) {
       bindStepAgentChecks(whoSlot);
+      bindOneStepWorkspaceEvents(0);
       bindOneStepInputsEvents(0);
     }
   };
@@ -2906,6 +3083,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
     draft.steps.forEach((_, idx) => {
       bindOneStepModelEvents(idx);
       if (bindWhoInSteps || !(hasSplitWho && idx === 0 && draft.steps.length <= 1)) {
+        bindOneStepWorkspaceEvents(idx);
         bindOneStepInputsEvents(idx);
       }
     });
@@ -3103,6 +3281,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
     bindNotifyRuleEvents(root);
   }
   bindSummarizeModelEvents();
+  bindSummarizeWorkspaceEvents();
   bindOpenAdvButtons(root);
   syncRunAfterToggle();
   syncAdvSummary();
@@ -3126,9 +3305,16 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
     if (!draft.summarizeBy || draft.summarizeBy !== prevSum) {
       draft.summarizeModel = "";
       draft.summarizeThinkingLevel = "";
+      draft.summarizeWorkspace = "";
     }
     root.querySelector("[data-sch-summarize-prompt-wrap]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
     root.querySelector("[data-sch-summarize-adv]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
+    const sumWsSlot = root.querySelector("[data-sch-summarize-workspace-slot]");
+    if (sumWsSlot) {
+      sumWsSlot.classList?.toggle?.("hidden", !draft.summarizeBy);
+      sumWsSlot.innerHTML = renderSummarizeWorkspaceHtml(draft, agentMap);
+      bindSummarizeWorkspaceEvents();
+    }
     const sumSlot = root.querySelector("[data-sch-summarize-model-slot]");
     if (sumSlot) {
       sumSlot.classList?.toggle?.("hidden", !draft.summarizeBy);
@@ -3138,6 +3324,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCr
     // 切换收尾人会改变最后一步是否存在后续步骤，同步刷新步骤门禁勾选框显示
     syncStepsFromDom();
     rerenderStepsEditor();
+    syncWhoMultiWarning();
     syncAdvSummary();
   });
   root.querySelector("[data-sch-summarize-prompt]")?.addEventListener("input", (e) => {
@@ -3282,6 +3469,13 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       ? resolveAllowedStepThinking(stepAgents[0], stepModel, st?.thinking_level)
       : String(st?.thinking_level || "").trim();
     const stepWorkspace = String(st?.workspace || "").trim();
+    const wsPolicy = resolveStepWorkspacePolicy({ ...st, agents: stepAgents, workspace: stepWorkspace }, agentsMap);
+    const wsErr = validateWorkspacePolicyValue(wsPolicy, stepWorkspace, {
+      stepLabel: en ? `Step ${idx + 1}` : `第 ${idx + 1} 步`,
+    });
+    if (wsErr) {
+      throw new Error(wsErr);
+    }
     const stepReceiptSchema = parseOptionalJsonObject(
       st?.receiptSchemaText,
       en ? `Step ${idx + 1} receipt_schema` : `第 ${idx + 1} 步 receipt_schema`
@@ -3361,6 +3555,16 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   const sumPrompt = String(draft.summarizePrompt || "").trim();
   const sumModel = sumBy ? String(draft.summarizeModel || "").trim() : "";
   const sumThinking = sumBy ? resolveAllowedStepThinking(sumBy, sumModel, draft.summarizeThinkingLevel) : "";
+  const sumWorkspace = sumBy ? String(draft.summarizeWorkspace || "").trim() : "";
+  if (sumBy) {
+    const sumWsPolicy = resolveSummarizeWorkspacePolicy({ ...draft, summarizeBy: sumBy, summarizeWorkspace: sumWorkspace }, agentsMap);
+    const sumWsErr = validateWorkspacePolicyValue(sumWsPolicy, sumWorkspace, {
+      stepLabel: tr("收尾汇总", "Summary step"),
+    });
+    if (sumWsErr) {
+      throw new Error(sumWsErr);
+    }
+  }
   const sumSchema = sumBy
     ? parseOptionalJsonObject(draft.summarizeReceiptSchemaText, tr("收尾步骤 summarize_receipt_schema", "Summary step summarize_receipt_schema"))
     : null;
@@ -3389,6 +3593,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     ...(sumBy && sumPrompt ? { summarize_prompt: sumPrompt } : {}),
     ...(sumBy && sumModel ? { summarize_model: sumModel } : {}),
     ...(sumBy && sumThinking ? { summarize_thinking_level: sumThinking } : {}),
+    ...(sumBy && sumWorkspace ? { summarize_workspace: sumWorkspace } : {}),
     ...(sumBy && sumSchema ? { summarize_receipt_schema: sumSchema } : {}),
     title: `${isEvent ? tr("[事件]", "[Event]") : tr("[定时]", "[Scheduled]")} ${name}`,
     input_text: inputText,

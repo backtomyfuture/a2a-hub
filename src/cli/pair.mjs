@@ -197,13 +197,15 @@ export async function runDevicePairJoin({
       )
     );
   }
-  const resolvedName = String(name || resolvedDeviceId).trim().slice(0, 80) || resolvedDeviceId;
+  const explicitName = typeof name === "string" ? name.trim().slice(0, 80) : "";
+  const explicitSummary = typeof summary === "string" ? summary.trim().slice(0, 500) : "";
+  const displayName = explicitName || resolvedDeviceId;
 
   const targetConfigDir = explicitConfigDir && configDir
     ? path.resolve(String(configDir))
     : resolvePairConfigDir({ baseUrl, deviceId: resolvedDeviceId, homeDir });
 
-  // 发起配对前先做本地配置目录隔离校验，确保绝不覆盖既有自托管或旧 token 配置。
+  // 发起配对前先做本地配置目录隔离校验，确保绝不覆盖既有自托管或另一台中台配置。
   assertSafePairConfigDir(targetConfigDir, {
     baseUrl,
     deviceId: resolvedDeviceId,
@@ -216,11 +218,11 @@ export async function runDevicePairJoin({
 
   const startBody = {
     device_id: resolvedDeviceId,
-    name: resolvedName,
+    ...(explicitName ? { name: explicitName } : {}),
     secret_hash: secretHash,
     platform: process.platform,
     os_info: `${os.type()} ${os.release()} (${os.arch()})`,
-    ...(summary ? { summary: String(summary).trim() } : {}),
+    ...(explicitSummary ? { summary: explicitSummary } : {}),
     capabilities: {
       cli_version: DAEMON_VERSION,
       platform: process.platform,
@@ -263,13 +265,13 @@ export async function runDevicePairJoin({
   }
 
   if (en) {
-    io.log(`Device pairing initiated for "${resolvedDeviceId}" (${resolvedName})`);
+    io.log(`Device pairing initiated for "${resolvedDeviceId}"${explicitName ? ` (${explicitName})` : " (name omitted; preserves existing name on rebind)"}`);
     io.log(`  Verification URL: ${verificationUrl}`);
     io.log(`  Pairing Code:     ${userCode}`);
     io.log("  Open the verification URL as Hub owner, check the device details, and confirm.");
     io.log("  Waiting for owner confirmation (the pairing secret never leaves this computer until exchange)...");
   } else {
-    io.log(`已发起电脑配对：${resolvedDeviceId}（名称: ${resolvedName}）`);
+    io.log(`已发起电脑配对：${resolvedDeviceId}${explicitName ? `（名称: ${explicitName}）` : "（未指定名称，重配时保留原名称）"}`);
     io.log(`  核对地址: ${verificationUrl}`);
     io.log(`  配对短码: ${userCode}`);
     io.log("  请以机主身份打开上述核对地址，核对设备 ID 与名称后点击确认。");
@@ -283,7 +285,7 @@ export async function runDevicePairJoin({
       verificationUrl,
       expiresAt,
       deviceId: resolvedDeviceId,
-      name: resolvedName,
+      name: displayName,
       configDir: targetConfigDir,
     });
   }
@@ -350,19 +352,23 @@ export async function runDevicePairJoin({
     throw new Error(t("等待机主确认超时，请重新发起配对", "Timed out waiting for owner confirmation; please start pairing again"));
   }
 
-  const finalHubUrl = String(exchangeData.hub_url || baseUrl).replace(/\/+$/, "");
   const exchangedToken = String(exchangeData.token || "").trim();
   const finalDeviceId = String(exchangeData.device_id || resolvedDeviceId).trim();
   if (!exchangedToken) {
     throw new Error(t("兑换成功但未收到有效凭据", "Exchange succeeded but returned no credential"));
   }
 
-  assertSafePairConfigDir(targetConfigDir, { baseUrl, deviceId: resolvedDeviceId, locale: effectiveLocale });
+  // 始终沿用实际连通的规范化 baseUrl 命名目录、落盘 hubUrl 与重配核对，避免被不可达的公网地址覆盖。
+  assertSafePairConfigDir(targetConfigDir, {
+    baseUrl,
+    deviceId: finalDeviceId,
+    locale: effectiveLocale,
+  });
   const setupResult = await runDeviceJoin({
     configDir: targetConfigDir,
-    joinUrl: finalHubUrl,
+    joinUrl: baseUrl,
     deviceId: finalDeviceId,
-    deviceName: resolvedName,
+    deviceName: explicitName || String(exchangeData.device?.name || "").trim(),
     token: exchangedToken,
     paired: true,
     force: false,

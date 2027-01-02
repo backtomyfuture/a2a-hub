@@ -309,6 +309,22 @@ export function isPairedGrantDevice(configDir, { cfg = null, fsImpl = fs } = {})
   return false;
 }
 
+// 区分「本机 Hub 自带授权执行池」与「远程短码配对电脑」：
+// 仅 config.json 显式 mode="hub"（或调用方传入 mode="hub"）且未标记 paired/hosted 视为本机中台电脑；
+// paired=true / hosted=true 始终视为远端配对设备。
+export function isLocalHubGrantDevice(configDir, { cfg = null, mode = "", fsImpl = fs } = {}) {
+  const loaded = cfg && typeof cfg === "object"
+    ? cfg
+    : (configDir && fsImpl ? (() => { try { return loadConfigJson(configDir); } catch { return null; } })() : null);
+  if (loaded?.paired === true || loaded?.hosted === true) return false;
+  return mode === "hub" || loaded?.mode === "hub";
+}
+
+export function isRemotePairedDevice(configDir, { cfg = null, mode = "", fsImpl = fs } = {}) {
+  if (!isPairedGrantDevice(configDir, { cfg, fsImpl })) return false;
+  return !isLocalHubGrantDevice(configDir, { cfg, mode, fsImpl });
+}
+
 export function findForbiddenGrantParamKeys(params) {
   if (!params || typeof params !== "object") return [];
   const found = [];
@@ -466,7 +482,7 @@ function makeUniqueSentinel(raw, label) {
   return token;
 }
 
-function parseStrictWindowsCommand(command) {
+export function parseStrictWindowsCommand(command) {
   const raw = String(command || "").trim();
   if (!raw) return null;
   const parts = [];
@@ -552,59 +568,141 @@ function parseStrictWindowsCommand(command) {
   return { file: bin, args: parts.slice(1) };
 }
 
+function looksLikeWindowsDriveCommand(raw) {
+  return /^['"]?[A-Za-z]:[\\/]/.test(String(raw || "").trim());
+}
+
+function parseGrantCommand(rawCommand, { platform = process.platform, allowDriveHeuristic = false } = {}) {
+  const raw = String(rawCommand || "").trim();
+  if (!raw) return null;
+  const useWin = platform === "win32" || (allowDriveHeuristic && looksLikeWindowsDriveCommand(raw));
+  return useWin ? parseStrictWindowsCommand(raw) : parseDirectPosixCommand(raw);
+}
+
+// 统一查找 node 命令行里的目标脚本下标：仅允许 NODE_SAFE_FLAGS，拒绝任意其他 -flag 以防参数混淆。
+function findNodeScriptArgIndex(args = []) {
+  for (let j = 0; j < args.length; j += 1) {
+    const a = String(args[j] ?? "");
+    if (a.startsWith("-")) {
+      if (!NODE_SAFE_FLAGS.has(a)) {
+        return { scriptIdx: -1, invalidFlag: a };
+      }
+      continue;
+    }
+    return { scriptIdx: j, invalidFlag: "" };
+  }
+  return { scriptIdx: -1, invalidFlag: "" };
+}
+
+function quoteGrantCommandToken(tok, { platform = process.platform } = {}) {
+  const s = String(tok || "");
+  if (!s) return "";
+  if (!/\s/.test(s)) return s;
+  const isWin = platform === "win32" || /^[A-Za-z]:[\\/]/.test(s);
+  if (isWin) {
+    if (s.includes('"') || s.endsWith("\\") || WIN_DQUOTE_META_RE.test(s)) return "";
+    return `"${s}"`;
+  }
+  if (!/[$`\\"]/.test(s)) return `"${s}"`;
+  if (!s.includes("'")) return `'${s}'`;
+  return "";
+}
+
 function isScriptLikeWorker(worker) {
   if (!worker || typeof worker !== "object") return false;
   if (isScriptWorker(worker)) return true;
   return String(worker.type || "").trim().toLowerCase() === "script";
 }
 
-function extractLeadingBinToken(rawCommand) {
-  const parsed = parseDirectPosixCommand(String(rawCommand || "").trim());
-  if (parsed?.file) {
-    const exeBase = stripBaseExeLower(parsed.file);
-    if (exeBase === "node" && parsed.args.length > 0 && !String(parsed.args[0]).startsWith("-")) {
-      const f = /\s/.test(parsed.file) ? `"${parsed.file.replace(/"/g, '\\"')}"` : parsed.file;
-      const s = /\s/.test(parsed.args[0]) ? `"${parsed.args[0].replace(/"/g, '\\"')}"` : parsed.args[0];
-      return `${f} ${s}`;
-    }
-    return parsed.file;
+function parseGrantTemplateCommand(
+  rawCommand,
+  { platform = process.platform, allowDriveHeuristic = false, isRendered = false } = {}
+) {
+  const raw = String(rawCommand || "").trim();
+  if (!raw) return null;
+  let binSentinel = "";
+  let argSentinel = "";
+  let parseInput = raw;
+  if (!isRendered) {
+    binSentinel = makeUniqueSentinel(raw, "BIN");
+    argSentinel = makeUniqueSentinel(raw, "ARG");
+    parseInput = raw.replace(PLACEHOLDER_TOKEN_RE, (_m, prefix, name) =>
+      `${prefix}${name === "bin" ? binSentinel : argSentinel}`
+    );
   }
-  const first = String(rawCommand || "").trim().split(/\s+/)[0] || "";
-  return first.replace(/^['"]|['"]$/g, "");
+  const parsed = parseGrantCommand(parseInput, { platform, allowDriveHeuristic });
+  if (!parsed) return null;
+  return { parsed, binSentinel, argSentinel };
 }
 
-function extractEffectiveBinaryBase(rawCommand) {
+function extractLeadingBinToken(rawCommand, { platform = process.platform } = {}) {
   const trimmed = String(rawCommand || "").trim();
   if (!trimmed) return "";
   if (trimmed.startsWith("{bin}") && (trimmed.length === 5 || /\s/.test(trimmed[5]))) {
     return "{bin}";
   }
-  const parsed = parseDirectPosixCommand(trimmed);
-  if (parsed?.file) {
-    const exeBase = stripBaseExeLower(parsed.file);
-    if (exeBase === "node") {
-      for (const a of parsed.args) {
-        if (!String(a).startsWith("-")) {
-          return stripBaseExeLower(a);
-        }
-      }
-      return "node";
-    }
-    return exeBase;
+  const tpl = parseGrantTemplateCommand(trimmed, { platform, allowDriveHeuristic: true, isRendered: false });
+  if (!tpl?.parsed?.file) return "";
+  const { parsed, binSentinel, argSentinel } = tpl;
+  if (argSentinel && parsed.file === argSentinel) return "";
+  if (binSentinel && parsed.file === binSentinel) return "{bin}";
+  const exeBase = stripBaseExeLower(parsed.file);
+  if (exeBase === "node") {
+    const { scriptIdx } = findNodeScriptArgIndex(parsed.args);
+    if (scriptIdx < 0) return "";
+    const scriptTok = String(parsed.args[scriptIdx] ?? "");
+    if (!scriptTok || ENV_ASSIGN_RE.test(scriptTok) || (argSentinel && scriptTok === argSentinel)) return "";
+    const f = quoteGrantCommandToken(parsed.file, { platform });
+    const s = quoteGrantCommandToken(scriptTok, { platform });
+    if (!f || !s) return "";
+    const safeFlags = parsed.args.slice(0, scriptIdx).map((fl) => String(fl));
+    return [f, ...safeFlags, s].join(" ");
   }
-  return stripBaseExeLower(extractLeadingBinToken(trimmed));
+  return quoteGrantCommandToken(parsed.file, { platform });
 }
 
-function formatBinToken(binToken) {
+function extractEffectiveBinaryBase(rawCommand, { platform = process.platform } = {}) {
+  const trimmed = String(rawCommand || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{bin}") && (trimmed.length === 5 || /\s/.test(trimmed[5]))) {
+    return "{bin}";
+  }
+  const tpl = parseGrantTemplateCommand(trimmed, { platform, allowDriveHeuristic: true, isRendered: false });
+  if (!tpl?.parsed?.file) return "";
+  const { parsed, binSentinel, argSentinel } = tpl;
+  if (argSentinel && parsed.file === argSentinel) return "";
+  if (binSentinel && parsed.file === binSentinel) return "{bin}";
+  const exeBase = stripBaseExeLower(parsed.file);
+  if (exeBase === "node") {
+    const { scriptIdx } = findNodeScriptArgIndex(parsed.args);
+    if (scriptIdx < 0) return "";
+    const scriptTok = String(parsed.args[scriptIdx] ?? "");
+    if (!scriptTok || ENV_ASSIGN_RE.test(scriptTok) || (argSentinel && scriptTok === argSentinel)) return "";
+    return stripBaseExeLower(scriptTok);
+  }
+  return exeBase;
+}
+
+function formatBinToken(binToken, { platform = process.platform } = {}) {
   const s = String(binToken || "").trim();
   if (!s) return "";
-  const parsed = parseDirectPosixCommand(s);
-  if (parsed && stripBaseExeLower(parsed.file) === "node" && parsed.args.length === 1) {
-    const f = /\s/.test(parsed.file) ? `"${parsed.file.replace(/"/g, '\\"')}"` : parsed.file;
-    const sc = /\s/.test(parsed.args[0]) ? `"${parsed.args[0].replace(/"/g, '\\"')}"` : parsed.args[0];
-    return `${f} ${sc}`;
+  if (s === "{bin}") return "{bin}";
+  const parsed = parseGrantCommand(s, { platform, allowDriveHeuristic: true });
+  if (!parsed?.file) return "";
+  const exeBase = stripBaseExeLower(parsed.file);
+  if (exeBase === "node") {
+    const { scriptIdx } = findNodeScriptArgIndex(parsed.args);
+    if (scriptIdx < 0 || scriptIdx !== parsed.args.length - 1) return "";
+    const scriptTok = String(parsed.args[scriptIdx] ?? "");
+    if (!scriptTok || ENV_ASSIGN_RE.test(scriptTok)) return "";
+    const f = quoteGrantCommandToken(parsed.file, { platform });
+    const sc = quoteGrantCommandToken(scriptTok, { platform });
+    if (!f || !sc) return "";
+    const safeFlags = parsed.args.slice(0, scriptIdx).map((fl) => String(fl));
+    return [f, ...safeFlags, sc].join(" ");
   }
-  return /\s/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+  if (parsed.args.length !== 0) return "";
+  return quoteGrantCommandToken(parsed.file, { platform });
 }
 
 function normalizeCliSpecKey(worker) {
@@ -618,20 +716,23 @@ function normalizeCliSpecKey(worker) {
   return raw;
 }
 
-// 评估单个 Worker 在本机授权下的真实沙箱能力：
-// 必须核对实际可执行程序 basename 与内置 CLI 能力一致，避免把未知命令（如 mock-claude）误判为可沙箱化 CLI。
-export function evaluateToolGrantCapabilities(worker) {
+// 评估单个 Worker 在本机授权下的真实沙箱与严格模式能力：
+// 1. 核对实际可执行程序 basename 与内置 CLI 能力一致，避免把未知命令误判为可沙箱化 CLI。
+// 2. 非沙箱化工具同步复用 validateGrantCommandForMode(strict) 校验，保证 UI/能力接口的 strict 选项与实际提交 100% 一致。
+export function evaluateToolGrantCapabilities(worker, { platform = process.platform } = {}) {
   if (!worker || typeof worker !== "object") {
     return {
       specKey: "",
       isScript: false,
       isT3: false,
       sandboxSupported: false,
+      strictSupported: false,
       profile: null,
       supportedAccessLevels: [],
       supportedModes: [],
       defaultAccessLevel: "",
       reason: "invalid_worker",
+      strictBlockedReason: "invalid_worker",
       summaryZh: "Worker 配置无效",
       summaryEn: "Invalid worker configuration",
     };
@@ -642,36 +743,23 @@ export function evaluateToolGrantCapabilities(worker) {
       isScript: true,
       isT3: false,
       sandboxSupported: false,
+      strictSupported: false,
       profile: null,
       supportedAccessLevels: [],
       supportedModes: ["trusted"],
       defaultAccessLevel: "workspace-write",
       reason: "script_worker_trusted_only",
+      strictBlockedReason: "script_worker_trusted_only",
       summaryZh: "快捷脚本无受限沙箱模板，仅可在显式选择「信任模式」时沿用原审批与脚本规则运行",
       summaryEn: "Script workers have no sandbox template and only run under explicit Trusted mode with original approval rules",
     };
   }
   const t3Flag = isT3Worker(worker);
-  if (t3Flag) {
-    return {
-      specKey: "t3",
-      isScript: false,
-      isT3: true,
-      sandboxSupported: false,
-      profile: null,
-      supportedAccessLevels: [],
-      supportedModes: ["strict", "trusted"],
-      defaultAccessLevel: "workspace-write",
-      reason: "sandbox_not_guaranteed",
-      summaryZh: "T3 Code 无法提供 CLI 级只读/写入沙箱约束，不支持受限模式；请选择「严格模式」或显式选择「信任模式」",
-      summaryEn: "T3 Code cannot enforce CLI-level sandbox isolation and does not support Restricted mode; choose Strict or explicit Trusted mode",
-    };
-  }
-
-  const specKey = normalizeCliSpecKey(worker);
-  const profile = GRANT_SANDBOX_PROFILES[specKey] || null;
-  const cmdToCheck = String(worker.command || worker.local_command || "").trim();
-  const binBase = extractEffectiveBinaryBase(cmdToCheck);
+  const specKey = t3Flag ? "t3" : normalizeCliSpecKey(worker);
+  const profile = t3Flag ? null : (GRANT_SANDBOX_PROFILES[specKey] || null);
+  const cmdToCheck = String(worker.command || "").trim();
+  const effectiveCmdToCheck = cmdToCheck || String(worker.local_command || "").trim();
+  const binBase = extractEffectiveBinaryBase(effectiveCmdToCheck, { platform });
   const binMatchesProfile = Boolean(
     profile &&
       (binBase === profile.specKey || (binBase === "{bin}" && specKey === profile.specKey))
@@ -683,13 +771,96 @@ export function evaluateToolGrantCapabilities(worker) {
       isScript: false,
       isT3: false,
       sandboxSupported: true,
+      strictSupported: true,
       profile,
       supportedAccessLevels: [...profile.supportedAccessLevels],
       supportedModes: ["strict", "restricted", "trusted"],
       defaultAccessLevel: profile.defaultAccessLevel,
       reason: "",
+      strictBlockedReason: "",
       summaryZh: profile.summaryZh,
       summaryEn: profile.summaryEn,
+    };
+  }
+
+  const strictCheck = (() => {
+    if (!cmdToCheck) {
+      return {
+        ok: false,
+        code: String(worker.grant_command_blocked_reason || "empty_or_invalid_command"),
+        message: "当前没有可用于严格模式的受控命令",
+      };
+    }
+    const usePlatform = platform === "win32" || looksLikeWindowsDriveCommand(cmdToCheck) ? "win32" : platform;
+    const cmdRes = validateGrantCommandForMode(cmdToCheck, {
+      mode: "strict",
+      accessLevel: "workspace-write",
+      specKey,
+      sandboxRequired: false,
+      platform: usePlatform,
+      isRendered: false,
+    });
+    if (!cmdRes.ok) return cmdRes;
+    const resumeCmd = String(worker.resume_command || "").trim();
+    if (resumeCmd) {
+      const resPlatform = platform === "win32" || looksLikeWindowsDriveCommand(resumeCmd) ? "win32" : platform;
+      const resCheck = validateGrantCommandForMode(resumeCmd, {
+        mode: "strict",
+        accessLevel: "workspace-write",
+        specKey,
+        sandboxRequired: false,
+        platform: resPlatform,
+        isRendered: false,
+      });
+      if (!resCheck.ok) return resCheck;
+    }
+    return { ok: true };
+  })();
+
+  if (!strictCheck.ok) {
+    const blockedCode = String(worker.grant_command_blocked_reason || strictCheck.code || "strict_command_unavailable");
+    const reasonDetailZh = blockedCode === "full_permission_command_forbidden"
+      ? "默认命令包含全权限参数，且暂无已验证的严格模板"
+      : blockedCode === "unsafe_command_forbidden"
+        ? "默认命令无法零壳安全直跑，且暂无已验证的严格模板"
+        : `当前命令未通过严格模式校验（${blockedCode}）`;
+    const reasonDetailEn = blockedCode === "full_permission_command_forbidden"
+      ? "the default command uses full-permission flags and no verified strict template is available"
+      : blockedCode === "unsafe_command_forbidden"
+        ? "the default command cannot run safely without a shell and no verified strict template is available"
+        : `the current command failed strict-mode validation (${blockedCode})`;
+    return {
+      specKey,
+      isScript: false,
+      isT3: t3Flag,
+      sandboxSupported: false,
+      strictSupported: false,
+      profile: null,
+      supportedAccessLevels: [],
+      supportedModes: ["trusted"],
+      defaultAccessLevel: "workspace-write",
+      reason: blockedCode,
+      strictBlockedReason: blockedCode,
+      summaryZh: `${t3Flag ? "T3 Code" : "该工具"}无受限沙箱能力；同时${reasonDetailZh}，因此「严格模式」不可用。如需使用请显式选择「信任模式」（不会自动切换）`,
+      summaryEn: `${t3Flag ? "T3 Code" : "This tool"} has no verified CLI sandbox, and Strict mode is unavailable because ${reasonDetailEn}. Choose Trusted mode explicitly if you trust this Hub (no automatic fallback).`,
+    };
+  }
+
+  if (t3Flag) {
+    return {
+      specKey: "t3",
+      isScript: false,
+      isT3: true,
+      sandboxSupported: false,
+      strictSupported: true,
+      profile: null,
+      supportedAccessLevels: [],
+      supportedModes: ["strict", "trusted"],
+      defaultAccessLevel: "workspace-write",
+      reason: "sandbox_not_guaranteed",
+      strictBlockedReason: "",
+      summaryZh: "T3 Code 无法提供 CLI 级只读/写入沙箱约束，不支持受限模式；请选择「严格模式」或显式选择「信任模式」",
+      summaryEn: "T3 Code cannot enforce CLI-level sandbox isolation and does not support Restricted mode; choose Strict or explicit Trusted mode",
     };
   }
 
@@ -698,34 +869,38 @@ export function evaluateToolGrantCapabilities(worker) {
     isScript: false,
     isT3: false,
     sandboxSupported: false,
+    strictSupported: true,
     profile: null,
     supportedAccessLevels: [],
     supportedModes: ["strict", "trusted"],
     defaultAccessLevel: "workspace-write",
     reason: "sandbox_not_guaranteed",
+    strictBlockedReason: "",
     summaryZh: "该命令无法证实受限沙箱隔离，不支持受限模式；请选择「严格模式」（每轮本机确认）或显式选择「信任模式」",
     summaryEn: "This command cannot verify sandbox isolation and does not support Restricted mode; choose Strict or explicit Trusted mode",
   };
 }
 
-export function buildGrantRestrictedCommand(specKey, binToken, { accessLevel = "read-only" } = {}) {
+export function buildGrantRestrictedCommand(specKey, binToken, { accessLevel = "read-only", platform = process.platform } = {}) {
   const key = String(specKey || "").trim().toLowerCase() === "claude-code" ? "claude" : String(specKey || "").trim().toLowerCase();
   const profile = GRANT_SANDBOX_PROFILES[key] || null;
   if (!profile) return "";
   const tpl = profile.templates[accessLevel];
   if (!tpl) return "";
-  const safeBin = formatBinToken(binToken || profile.specKey);
-  return tpl.replace(/\{bin\}/g, safeBin);
+  const safeBin = formatBinToken(binToken || profile.specKey, { platform });
+  if (!safeBin) return "";
+  return tpl.replace(/\{bin\}/g, () => safeBin);
 }
 
-export function buildGrantRestrictedResumeCommand(specKey, binToken, { accessLevel = "read-only" } = {}) {
+export function buildGrantRestrictedResumeCommand(specKey, binToken, { accessLevel = "read-only", platform = process.platform } = {}) {
   const key = String(specKey || "").trim().toLowerCase() === "claude-code" ? "claude" : String(specKey || "").trim().toLowerCase();
   const profile = GRANT_SANDBOX_PROFILES[key] || null;
   if (!profile) return "";
   const tpl = profile.resumeTemplates?.[accessLevel] || "";
   if (!tpl) return "";
-  const safeBin = formatBinToken(binToken || profile.specKey);
-  return tpl.replace(/\{bin\}/g, safeBin);
+  const safeBin = formatBinToken(binToken || profile.specKey, { platform });
+  if (!safeBin) return "";
+  return tpl.replace(/\{bin\}/g, () => safeBin);
 }
 
 // 校验命令的零壳直跑与安全性；根据 mode / accessLevel / specKey 施加对应约束：
@@ -748,23 +923,11 @@ export function validateGrantCommandForMode(
     return { ok: false, code: "empty_or_invalid_command", message: "执行命令为空或包含非法控制字符" };
   }
 
-  let binSentinel = "";
-  let argSentinel = "";
-  let parseInput = raw;
-  if (!isRendered) {
-    binSentinel = makeUniqueSentinel(raw, "BIN");
-    argSentinel = makeUniqueSentinel(raw, "ARG");
-    parseInput = raw.replace(PLACEHOLDER_TOKEN_RE, (_m, prefix, name) =>
-      `${prefix}${name === "bin" ? binSentinel : argSentinel}`
-    );
-  }
-
-  const parsed = platform === "win32"
-    ? parseStrictWindowsCommand(parseInput)
-    : parseDirectPosixCommand(parseInput);
-  if (!parsed) {
+  const tpl = parseGrantTemplateCommand(raw, { platform, allowDriveHeuristic: false, isRendered });
+  if (!tpl) {
     return { ok: false, code: "unsafe_command_forbidden", message: "命令包含禁止的 Shell 元字符或无法零壳直跑" };
   }
+  const { parsed, binSentinel, argSentinel } = tpl;
 
   const exeTok = String(parsed.file || "");
   const args = parsed.args;
@@ -780,17 +943,9 @@ export function validateGrantCommandForMode(
 
   let argsStartIdx = 0;
   if (exeBase === "node") {
-    let scriptIdx = -1;
-    for (let j = 0; j < args.length; j += 1) {
-      const a = String(args[j] ?? "");
-      if (a.startsWith("-")) {
-        if (!NODE_SAFE_FLAGS.has(a)) {
-          return { ok: false, code: "unsafe_command_forbidden", message: `禁止的 Node 运行参数: ${a}` };
-        }
-        continue;
-      }
-      scriptIdx = j;
-      break;
+    const { scriptIdx, invalidFlag } = findNodeScriptArgIndex(args);
+    if (invalidFlag) {
+      return { ok: false, code: "unsafe_command_forbidden", message: `禁止的 Node 运行参数: ${invalidFlag}` };
     }
     if (scriptIdx < 0) {
       return { ok: false, code: "unsafe_command_forbidden", message: "Node 命令缺少目标脚本" };
@@ -1169,8 +1324,8 @@ export function resolveEffectiveGrantedWorker(worker, grant, { platform = proces
   };
 }
 
-// 扫描本机 CLI 时，为配对受控目录构造「全部禁用 + 保留本地原模板与安全受限模板」的本地条目，绝不自动启用。
-export function buildControlledDiscoveredWorkers(discovered = []) {
+// 扫描本机 CLI 时，为受控目录构造「全部禁用 + 保留本地原模板与安全受限模板」的本地条目，绝不自动启用。
+export function buildControlledDiscoveredWorkers(discovered = [], { platform = process.platform } = {}) {
   const list = Array.isArray(discovered) ? discovered : [];
   const workers = [];
   const seen = new Set();
@@ -1182,15 +1337,28 @@ export function buildControlledDiscoveredWorkers(discovered = []) {
     if (!key || !WORKER_KEY_RE.test(key) || seen.has(key)) continue;
     seen.add(key);
 
-    const caps = evaluateToolGrantCapabilities(item);
-    const binToken = extractLeadingBinToken(item.command) || key;
+    const caps = evaluateToolGrantCapabilities(item, { platform });
+    const binToken = extractLeadingBinToken(item.command, { platform });
+    const scannedModels = normalizeWorkerModelsList(item.models);
+    const modelFields = {
+      models: scannedModels,
+      discovered_models: [...scannedModels],
+      default_model: "",
+      detected_model: String(item.detected_model || ""),
+      default_thinking: "",
+      detected_thinking: String(item.detected_thinking || ""),
+      thinking_levels: Array.isArray(item.thinking_levels) ? [...item.thinking_levels] : [],
+      ...(item.thinking && typeof item.thinking === "object" ? { thinking: { ...item.thinking } } : {}),
+    };
 
     if (caps.sandboxSupported && caps.profile) {
-      const restrictedCmd = buildGrantRestrictedCommand(caps.specKey, binToken, {
+      const restrictedCmd = buildGrantRestrictedCommand(caps.specKey, binToken || key, {
         accessLevel: caps.profile.defaultAccessLevel,
+        platform,
       });
-      const restrictedResume = buildGrantRestrictedResumeCommand(caps.specKey, binToken, {
+      const restrictedResume = buildGrantRestrictedResumeCommand(caps.specKey, binToken || key, {
         accessLevel: caps.profile.defaultAccessLevel,
+        platform,
       });
       workers.push({
         key,
@@ -1198,6 +1366,7 @@ export function buildControlledDiscoveredWorkers(discovered = []) {
         platform: String(item.platform || caps.specKey),
         summary: String(item.summary || caps.profile.summaryZh),
         tools: Array.isArray(item.tools) ? [...item.tools] : [],
+        ...modelFields,
         command: restrictedCmd,
         resume_command: restrictedResume,
         local_command: String(item.command || restrictedCmd),
@@ -1209,17 +1378,22 @@ export function buildControlledDiscoveredWorkers(discovered = []) {
         workspace_root: "",
         enabled: false,
         grant_managed: true,
+        ...(restrictedCmd ? {} : { grant_command_blocked_reason: "unsafe_command_forbidden" }),
       });
     } else {
-      const rawCheck = validateGrantCommandString(item.command);
+      const rawCheck = validateGrantCommandString(item.command, { platform });
+      const resumeCheck = item.resume_command
+        ? validateGrantCommandString(item.resume_command, { platform })
+        : { ok: true };
       workers.push({
         key,
         name: String(item.name || key),
         platform: String(item.platform || key),
         summary: String(item.summary || ""),
         tools: Array.isArray(item.tools) ? [...item.tools] : [],
+        ...modelFields,
         command: rawCheck.ok ? String(item.command) : "",
-        resume_command: rawCheck.ok && item.resume_command && validateGrantCommandString(item.resume_command).ok
+        resume_command: rawCheck.ok && resumeCheck.ok && item.resume_command
           ? String(item.resume_command)
           : "",
         local_command: String(item.command || ""),
@@ -1236,6 +1410,250 @@ export function buildControlledDiscoveredWorkers(discovered = []) {
     }
   }
   return workers;
+}
+
+function normalizeCommandSignatureForMerge(rawCommand, { platform = process.platform } = {}) {
+  const raw = String(rawCommand || "").trim();
+  if (!raw) return "";
+  const placeholderPrefix = makeUniqueSentinel(raw, "PH");
+  const placeholderMap = new Map();
+  const parseInput = raw.replace(PLACEHOLDER_TOKEN_RE, (_m, prefix, name) => {
+    const sentinel = `${placeholderPrefix}_${name.toUpperCase()}_END`;
+    placeholderMap.set(sentinel, `{${name}}`);
+    return `${prefix}${sentinel}`;
+  });
+  const parsed = parseGrantCommand(parseInput, { platform, allowDriveHeuristic: true });
+  if (!parsed?.file) return raw.replace(/\s+/g, " ");
+  const restoreSentinel = (tok) => placeholderMap.get(tok) || tok;
+  const isWin = platform === "win32" || looksLikeWindowsDriveCommand(raw);
+  const normFile = isWin ? restoreSentinel(parsed.file).toLowerCase() : restoreSentinel(parsed.file);
+  const isNode = stripBaseExeLower(parsed.file) === "node";
+  const scriptIdx = isNode ? findNodeScriptArgIndex(parsed.args).scriptIdx : -1;
+  const normArgs = parsed.args.map((a, idx) => {
+    const val = restoreSentinel(a);
+    if (isWin && isNode && idx === scriptIdx && looksLikeWindowsDriveCommand(val)) {
+      return val.toLowerCase();
+    }
+    return val;
+  });
+  return JSON.stringify([normFile, ...normArgs]);
+}
+
+function normalizeWorkerModelsList(list) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(list)) return out;
+  for (const raw of list) {
+    const m = String(raw || "").trim();
+    if (!m || seen.has(m)) continue;
+    seen.add(m);
+    out.push(m);
+  }
+  return out;
+}
+
+// 区分「上轮扫描得到的模型」与「机主手工添加的模型」（最小单字段 discovered_models，不引入逐模型墓碑）：
+// - 空探测保留既有清单与快照，防止临时离线误清空；
+// - 未记录过 discovered_models 的自定义/历史条目绝不误删；
+// - 已记录过 discovered_models 时剔除已下线的扫描模型，避免无限累积，同时保留手工添加项与 default_model。
+function reconcileWorkerModels(prev, scannedModelsRaw) {
+  const prevModels = normalizeWorkerModelsList(prev?.models);
+  const scannedModels = normalizeWorkerModelsList(scannedModelsRaw);
+  const hasPrevDiscovered = Array.isArray(prev?.discovered_models);
+  const prevDiscovered = hasPrevDiscovered ? normalizeWorkerModelsList(prev.discovered_models) : [];
+  const prevDiscoveredSet = new Set(prevDiscovered);
+
+  if (scannedModels.length === 0) {
+    return {
+      models: prevModels,
+      ...(hasPrevDiscovered ? { discovered_models: prevDiscovered } : {}),
+      modelsChanged: false,
+      discoveredChanged: false,
+    };
+  }
+
+  const manualModels = hasPrevDiscovered
+    ? prevModels.filter((m) => !prevDiscoveredSet.has(m))
+    : prevModels;
+  const nextModels = normalizeWorkerModelsList([...manualModels, ...scannedModels]);
+  const modelsChanged =
+    nextModels.length !== prevModels.length ||
+    nextModels.some((m, i) => m !== prevModels[i]);
+  const discoveredChanged =
+    !hasPrevDiscovered ||
+    scannedModels.length !== prevDiscovered.length ||
+    scannedModels.some((m, i) => m !== prevDiscovered[i]);
+  return {
+    models: nextModels,
+    discovered_models: scannedModels,
+    modelsChanged,
+    discoveredChanged,
+  };
+}
+
+// 受控模式重新扫描按稳定 key 增量合并：
+// - 保留未出现在扫描结果中的脚本、自定义工具与全部个性化设置（含空扫描）；
+// - 对同一程序与命令模板保留写入授权、受限/信任模板、自定义模型与个性化字段；
+// - 若程序身份或命令变化，绝不自动覆盖命令或转移既有授权，标记 grant_reconfirm_required 等待本机显式重新确认。
+export function mergeControlledScannedWorkers(
+  existingWorkers = [],
+  discoveredWorkers = [],
+  { grants = {}, platform = process.platform } = {}
+) {
+  const existing = Array.isArray(existingWorkers)
+    ? existingWorkers.filter((w) => w && typeof w === "object" && w.key)
+    : [];
+  const scanned = buildControlledDiscoveredWorkers(discoveredWorkers, { platform });
+  const scannedByKey = new Map(scanned.map((sw) => [sw.key, sw]));
+  const seenKeys = new Set();
+  const workers = [];
+  const added = [];
+  const updated = [];
+  const reconfirmRequired = [];
+
+  for (const prev of existing) {
+    const key = String(prev.key).trim();
+    seenKeys.add(key);
+    const sw = scannedByKey.get(key);
+    if (!sw) {
+      workers.push({ ...prev });
+      continue;
+    }
+    if (isScriptLikeWorker(prev)) {
+      workers.push({ ...prev });
+      continue;
+    }
+
+    const activeGrant = grants && grants[key] && grants[key].enabled !== false ? grants[key] : null;
+    const prevSourceCmd = String(prev.local_command || prev.command || "").trim();
+    const swSourceCmd = String(sw.local_command || sw.command || "").trim();
+    const prevSourceResume = String(
+      prev.local_resume_command !== undefined
+        ? prev.local_resume_command
+        : (prev.local_command ? "" : (prev.resume_command || ""))
+    ).trim();
+    const swSourceResume = String(sw.local_resume_command || "").trim();
+
+    const prevBinSig = normalizeCommandSignatureForMerge(
+      extractLeadingBinToken(prevSourceCmd, { platform }),
+      { platform }
+    );
+    const swBinSig = normalizeCommandSignatureForMerge(
+      extractLeadingBinToken(swSourceCmd, { platform }),
+      { platform }
+    );
+    const prevCmdSig = normalizeCommandSignatureForMerge(prevSourceCmd, { platform });
+    const swCmdSig = normalizeCommandSignatureForMerge(swSourceCmd, { platform });
+    const prevResumeSig = normalizeCommandSignatureForMerge(prevSourceResume, { platform });
+    const swResumeSig = normalizeCommandSignatureForMerge(swSourceResume, { platform });
+
+    const sameExactCommand = Boolean(
+      prevSourceCmd &&
+      swSourceCmd &&
+      prevBinSig &&
+      prevBinSig === swBinSig &&
+      prevCmdSig === swCmdSig &&
+      prevResumeSig === swResumeSig
+    );
+
+    // 程序身份或命令变化时不自动转移既有授权，也无需为未发布的旧受控格式保留兼容分支。
+    if (sameExactCommand) {
+      const modelRecon = reconcileWorkerModels(prev, sw.models);
+      const next = {
+        ...sw,
+        ...prev,
+        models: modelRecon.models,
+        ...(modelRecon.discovered_models !== undefined ? { discovered_models: modelRecon.discovered_models } : {}),
+        detected_model: sw.detected_model || prev.detected_model || "",
+        detected_thinking: sw.detected_thinking || prev.detected_thinking || "",
+        thinking_levels: Array.isArray(prev.thinking_levels) && prev.thinking_levels.length
+          ? [...prev.thinking_levels]
+          : (Array.isArray(sw.thinking_levels) ? [...sw.thinking_levels] : []),
+        enabled: false,
+        workspace_root: "",
+        save_transcript_excerpts: false,
+        grant_managed: true,
+      };
+      const hadReconfirm = Boolean(
+        next.grant_reconfirm_required ||
+        next.grant_pending_command ||
+        next.grant_command_changed_reason
+      );
+      delete next.grant_reconfirm_required;
+      delete next.grant_pending_command;
+      delete next.grant_pending_resume_command;
+      delete next.grant_command_changed_reason;
+      workers.push(next);
+      if (modelRecon.modelsChanged || modelRecon.discoveredChanged || hadReconfirm) updated.push(key);
+      continue;
+    }
+
+    if (activeGrant || !prev.grant_managed) {
+      const reason = prevBinSig && swBinSig && prevBinSig !== swBinSig
+        ? "binary_identity_changed"
+        : "command_changed";
+      const next = {
+        ...prev,
+        enabled: false,
+        workspace_root: "",
+        save_transcript_excerpts: false,
+        grant_reconfirm_required: true,
+        grant_pending_command: swSourceCmd,
+        ...(swSourceResume ? { grant_pending_resume_command: swSourceResume } : {}),
+        grant_command_changed_reason: reason,
+      };
+      if (!swSourceResume) delete next.grant_pending_resume_command;
+      workers.push(next);
+      reconfirmRequired.push(key);
+      continue;
+    }
+
+    const modelRecon = reconcileWorkerModels(prev, sw.models);
+    const next = {
+      ...prev,
+      command: sw.command,
+      resume_command: sw.resume_command,
+      local_command: sw.local_command,
+      local_resume_command: sw.local_resume_command,
+      models: modelRecon.models,
+      ...(modelRecon.discovered_models !== undefined ? { discovered_models: modelRecon.discovered_models } : {}),
+      detected_model: sw.detected_model || prev.detected_model || "",
+      detected_thinking: sw.detected_thinking || prev.detected_thinking || "",
+      thinking_levels: Array.isArray(prev.thinking_levels) && prev.thinking_levels.length
+        ? [...prev.thinking_levels]
+        : (Array.isArray(sw.thinking_levels) ? [...sw.thinking_levels] : []),
+      enabled: false,
+      workspace_root: "",
+      save_transcript_excerpts: false,
+      grant_managed: true,
+    };
+    if (sw.grant_command_blocked_reason) {
+      next.grant_command_blocked_reason = sw.grant_command_blocked_reason;
+    } else {
+      delete next.grant_command_blocked_reason;
+    }
+    delete next.grant_reconfirm_required;
+    delete next.grant_pending_command;
+    delete next.grant_pending_resume_command;
+    delete next.grant_command_changed_reason;
+    workers.push(next);
+    updated.push(key);
+  }
+
+  for (const sw of scanned) {
+    if (seenKeys.has(sw.key)) continue;
+    seenKeys.add(sw.key);
+    workers.push({
+      ...sw,
+      enabled: false,
+      workspace_root: "",
+      save_transcript_excerpts: false,
+      grant_managed: true,
+    });
+    added.push(sw.key);
+  }
+
+  return { workers, added, updated, repaired: [], reconfirm_required: reconfirmRequired };
 }
 
 function isSameOrChildPath(parentReal, candidateReal, pApi = path) {
@@ -1367,8 +1785,12 @@ export function createEmptyDeviceGrants({
 }
 
 function makeFailClosedGrants(configDir, reason = "grants_corrupted") {
+  const binding = resolveBindingFromConfig(configDir);
   return {
     ...createEmptyDeviceGrants({}),
+    grant_controlled: true,
+    paired: binding.paired,
+    is_local_hub: isLocalHubGrantDevice(configDir),
     disabled: true,
     disabled_reason: reason,
     corrupted: true,
@@ -1469,6 +1891,8 @@ export function loadDeviceGrants(configDir, { fsImpl = fs } = {}) {
       ...createEmptyDeviceGrants({ hubUrl: binding.hubUrl, deviceId: binding.deviceId, now: 0 }),
       exists: false,
       paired: binding.paired,
+      grant_controlled: binding.paired,
+      is_local_hub: isLocalHubGrantDevice(configDir, { fsImpl }),
       corrupted: false,
     };
   }
@@ -1494,7 +1918,9 @@ export function loadDeviceGrants(configDir, { fsImpl = fs } = {}) {
     return {
       version: DEVICE_GRANTS_VERSION,
       exists: true,
-      paired: true,
+      paired: binding.paired,
+      grant_controlled: true,
+      is_local_hub: isLocalHubGrantDevice(configDir, { fsImpl }),
       corrupted: false,
       hub_url: normalizeGrantHubUrl(raw.hub_url || binding.hubUrl),
       device_id: String(raw.device_id || binding.deviceId || "").trim(),
@@ -1781,7 +2207,9 @@ export function getDeviceGrants(configDir, { now = Date.now(), fsImpl = fs } = {
 
   return {
     version: DEVICE_GRANTS_VERSION,
-    paired: Boolean(state.paired || state.exists),
+    paired: Boolean(state.paired),
+    grant_controlled: Boolean(state.grant_controlled || state.paired || state.exists),
+    is_local_hub: Boolean(state.is_local_hub),
     corrupted: Boolean(state.corrupted),
     hub_url: state.hub_url || "",
     device_id: state.device_id || "",
@@ -1828,6 +2256,7 @@ export function grantDeviceWorker(
     mode = undefined,
     accessLevel = undefined,
     access_level = undefined,
+    confirmCommandChange = false,
   } = {},
   { homeDir = os.homedir(), platform = process.platform, fsImpl = fs } = {}
 ) {
@@ -1900,7 +2329,22 @@ export function grantDeviceWorker(
     throw makeGrantError("请先在本机扫描并选择已安装的工具", "grant_worker_not_found", 404);
   }
 
-  const caps = evaluateToolGrantCapabilities(existingWorker);
+  const adoptingPendingCommand = Boolean(
+    confirmCommandChange &&
+    existingWorker.grant_reconfirm_required &&
+    existingWorker.grant_pending_command
+  );
+  const effectiveWorkerForCaps = adoptingPendingCommand
+    ? {
+        ...existingWorker,
+        command: String(existingWorker.grant_pending_command || ""),
+        resume_command: String(existingWorker.grant_pending_resume_command || ""),
+        local_command: String(existingWorker.grant_pending_command || ""),
+        local_resume_command: String(existingWorker.grant_pending_resume_command || ""),
+        grant_command_blocked_reason: "",
+      }
+    : existingWorker;
+  const caps = evaluateToolGrantCapabilities(effectiveWorkerForCaps, { platform });
   const prevGrant = state.grants?.[key] || null;
 
   let resolvedMode;
@@ -1928,14 +2372,14 @@ export function grantDeviceWorker(
   }
 
   // 按模式与工具能力强校验
-  let nextDiskCommand = String(existingWorker.command || "");
-  let nextDiskResume = String(existingWorker.resume_command || "");
-  let nextLocalCommand = existingWorker.local_command !== undefined
-    ? String(existingWorker.local_command || "")
-    : String(existingWorker.command || "");
-  let nextLocalResume = existingWorker.local_resume_command !== undefined
-    ? String(existingWorker.local_resume_command || "")
-    : String(existingWorker.resume_command || "");
+  let nextDiskCommand = String(effectiveWorkerForCaps.command || "");
+  let nextDiskResume = String(effectiveWorkerForCaps.resume_command || "");
+  let nextLocalCommand = effectiveWorkerForCaps.local_command !== undefined
+    ? String(effectiveWorkerForCaps.local_command || "")
+    : String(effectiveWorkerForCaps.command || "");
+  let nextLocalResume = effectiveWorkerForCaps.local_resume_command !== undefined
+    ? String(effectiveWorkerForCaps.local_resume_command || "")
+    : String(effectiveWorkerForCaps.resume_command || "");
   let sandboxEnforced = false;
 
   if (resolvedMode === "restricted") {
@@ -1952,10 +2396,10 @@ export function grantDeviceWorker(
         400
       );
     }
-    const binToken = extractLeadingBinToken(existingWorker.command || nextLocalCommand) || caps.specKey;
-    nextDiskCommand = buildGrantRestrictedCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel });
+    const binToken = extractLeadingBinToken(effectiveWorkerForCaps.command || nextLocalCommand, { platform }) || caps.specKey;
+    nextDiskCommand = buildGrantRestrictedCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel, platform });
     nextDiskResume = nextLocalResume
-      ? buildGrantRestrictedResumeCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel })
+      ? buildGrantRestrictedResumeCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel, platform })
       : "";
     const cmdCheck = validateGrantCommandForMode(nextDiskCommand, {
       mode: "restricted",
@@ -1980,10 +2424,10 @@ export function grantDeviceWorker(
           400
         );
       }
-      const binToken = extractLeadingBinToken(existingWorker.command || nextLocalCommand) || caps.specKey;
-      nextDiskCommand = buildGrantRestrictedCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel });
+      const binToken = extractLeadingBinToken(effectiveWorkerForCaps.command || nextLocalCommand, { platform }) || caps.specKey;
+      nextDiskCommand = buildGrantRestrictedCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel, platform });
       nextDiskResume = nextLocalResume
-        ? buildGrantRestrictedResumeCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel })
+        ? buildGrantRestrictedResumeCommand(caps.specKey, binToken, { accessLevel: resolvedAccessLevel, platform })
         : "";
       const cmdCheck = validateGrantCommandForMode(nextDiskCommand, {
         mode: "strict",
@@ -2004,7 +2448,14 @@ export function grantDeviceWorker(
           400
         );
       }
-      const cmdCheck = validateGrantWorkerCommand(existingWorker, {
+      if (!caps.strictSupported) {
+        throw makeGrantError(
+          caps.summaryZh || `工具「${key}」当前没有可用于严格模式的受控命令`,
+          caps.strictBlockedReason || "strict_command_unavailable",
+          400
+        );
+      }
+      const cmdCheck = validateGrantWorkerCommand(effectiveWorkerForCaps, {
         mode: "strict",
         accessLevel: resolvedAccessLevel,
         sandboxRequired: false,
@@ -2020,7 +2471,7 @@ export function grantDeviceWorker(
     if (resolvedAccessLevel !== "workspace-write") {
       throw makeGrantError("信任模式沿用原有工具权限，不能承诺只读", "access_level_unsupported", 400);
     }
-    const restoreCmd = nextLocalCommand || String(existingWorker.command || "");
+    const restoreCmd = nextLocalCommand || String(effectiveWorkerForCaps.command || "");
     const restoreResume = nextLocalResume;
     nextDiskCommand = restoreCmd;
     nextDiskResume = restoreResume;
@@ -2051,6 +2502,13 @@ export function grantDeviceWorker(
           grant_mode: resolvedMode,
           grant_access_level: resolvedAccessLevel,
         };
+        if (adoptingPendingCommand) {
+          delete nextEntry.grant_reconfirm_required;
+          delete nextEntry.grant_pending_command;
+          delete nextEntry.grant_pending_resume_command;
+          delete nextEntry.grant_command_changed_reason;
+          delete nextEntry.grant_command_blocked_reason;
+        }
         return nextEntry;
       }),
     { fsImpl }
@@ -2066,7 +2524,8 @@ export function grantDeviceWorker(
   const prevWs = prevGrant?.workspaces?.[safeWorkspaceName] || null;
   const policyChanged = Boolean(
     prevGrant &&
-      (prevGrant.mode !== resolvedMode ||
+      (adoptingPendingCommand ||
+        prevGrant.mode !== resolvedMode ||
         prevGrant.access_level !== resolvedAccessLevel ||
         (prevWs && prevWs.real_path !== pathCheck.realPath))
   );

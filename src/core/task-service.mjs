@@ -2024,10 +2024,12 @@ export class TaskService {
           }
         }
         const now = Date.now();
-        const isLeaseExpired =
-          rawGuardRow?.lease_until !== null && rawGuardRow?.lease_until !== undefined
-            ? Number(rawGuardRow.lease_until) <= now
-            : Number(rawGuardRow?.updated_at || 0) < now - STALE_MIN * 60_000;
+        const rawLeaseUntil = rawGuardRow?.lease_until;
+        const hasExplicitLease = rawLeaseUntil !== null && rawLeaseUntil !== undefined;
+        const leaseUntilMs = hasExplicitLease ? Number(rawLeaseUntil) : NaN;
+        const isLeaseExpired = hasExplicitLease
+          ? (!Number.isFinite(leaseUntilMs) || leaseUntilMs <= now)
+          : Number(rawGuardRow?.updated_at || 0) < now - STALE_MIN * 60_000;
         if (isLeaseExpired) {
           throw makeHttpError("任务租约已过期，禁止继续执行", 409, "lease_expired");
         }
@@ -2035,6 +2037,7 @@ export class TaskService {
         const out = this.getTaskDetail(task.id, { includeContextHistory: false });
         out.pending_steers = pendingSteers;
         out.verify_only = true;
+        out.server_now = now;
         return out;
       }
       if (armReplayGuard) {
@@ -2304,6 +2307,7 @@ export class TaskService {
         progress: stripPrivateProgressKeys(mergedProgress),
         pending_steers: remainingSteers,
         ...(replayGuardResponse ? { replay_guard: replayGuardResponse } : {}),
+        server_now: now,
         updated_at: now,
       };
     });

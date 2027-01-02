@@ -887,6 +887,7 @@ const TOP_TEMPLATE_KEYS = new Set([
   "summarize_prompt",
   "summarize_model",
   "summarize_thinking_level",
+  "summarize_workspace",
   "coordinator",
   "input_text",
   "goal_text",
@@ -1219,6 +1220,7 @@ export class ScheduleService {
     const summarizePrompt = String(tpl.summarize_prompt || "").trim();
     const summarizeModel = String(tpl.summarize_model || "").trim();
     const summarizeThinking = normalizeThinkingLevel(tpl.summarize_thinking_level ?? "", { strict: false });
+    const summarizeWorkspace = String(tpl.summarize_workspace || "").trim();
     const sumMergedParams = {
       ...safeParamsForSum,
       ...(runtimeParams || {}),
@@ -1236,6 +1238,7 @@ export class ScheduleService {
           gate: false,
           model: summarizeModel,
           thinking_level: summarizeThinking,
+          ...(summarizeWorkspace ? { workspace: summarizeWorkspace } : {}),
           ...(Object.keys(sumMergedParams).length ? { params: sumMergedParams } : {}),
         }
       : null;
@@ -2317,8 +2320,12 @@ export class ScheduleService {
     const rawSumThinking = tpl.summarize_thinking_level !== undefined
       ? normalizeThinkingLevel(tpl.summarize_thinking_level, { strict: true })
       : "";
+    const rawSumWorkspace = tpl.summarize_workspace !== undefined && tpl.summarize_workspace !== null
+      ? validateWorkspaceName(assertOptionalString(tpl.summarize_workspace, "summarize_workspace", "invalid_workspace"))
+      : "";
     const summarizeModel = summarizeBy ? rawSumModel : "";
     const summarizeThinking = summarizeBy ? rawSumThinking : "";
+    const summarizeWorkspace = summarizeBy ? rawSumWorkspace : "";
     const summarizeReceiptSchema =
       summarizeBy && tpl.summarize_receipt_schema !== undefined && tpl.summarize_receipt_schema !== null
         ? normalizeReceiptSchema(tpl.summarize_receipt_schema)
@@ -2364,7 +2371,13 @@ export class ScheduleService {
       checkStepModels(cs.agents, cs.model || "", cs.thinking_level || "", `第 ${i + 1} 步（${cs.name}）`, cs.workspace || "");
     }
     if (summarizeBy) {
-      checkStepModels([summarizeBy], summarizeModel, summarizeThinking, `第 ${canonicalSteps.length + 1} 步（收尾汇总）`);
+      checkStepModels(
+        [summarizeBy],
+        summarizeModel,
+        summarizeThinking,
+        `第 ${canonicalSteps.length + 1} 步（收尾汇总）`,
+        summarizeWorkspace
+      );
     }
 
     let normalizedCoordinator = null;
@@ -2548,6 +2561,7 @@ export class ScheduleService {
       ...(summarizeBy && summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
       ...(summarizeBy && summarizeModel ? { summarize_model: summarizeModel } : {}),
       ...(summarizeBy && summarizeThinking ? { summarize_thinking_level: summarizeThinking } : {}),
+      ...(summarizeBy && summarizeWorkspace ? { summarize_workspace: summarizeWorkspace } : {}),
       ...(summarizeBy && summarizeReceiptSchema ? { summarize_receipt_schema: summarizeReceiptSchema } : {}),
       ...(normalizedCoordinator ? { coordinator: normalizedCoordinator } : {}),
       ...(rawTitle ? { title: rawTitle } : {}),

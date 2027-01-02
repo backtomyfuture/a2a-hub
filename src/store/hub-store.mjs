@@ -62,6 +62,7 @@ export class HubStore {
     this._inTx = false;
     this._pendingNotifies = [];
     this._pendingAfterCommit = [];
+    this._pendingAfterRollback = [];
     this._commitListeners = new Set();
     this._stmtCache = new Map();
     this._seq = null;
@@ -294,6 +295,7 @@ export class HubStore {
       const sp = `sp_${++this._spSeq}`;
       const notifyMark = this._pendingNotifies.length;
       const hookMark = this._pendingAfterCommit.length;
+      const rollbackMark = this._pendingAfterRollback.length;
       this.db.exec(`SAVEPOINT ${sp}`);
       this._txDepth += 1;
       this._inTx = true;
@@ -310,10 +312,12 @@ export class HubStore {
         } catch {}
         this._pendingNotifies.length = notifyMark;
         this._pendingAfterCommit.length = hookMark;
+        const rollbackHooks = this._pendingAfterRollback.splice(rollbackMark);
         this._seq = null;
         this._invalidateAuthCache();
         this._txDepth -= 1;
         this._inTx = this._txDepth > 0;
+        this._runTransactionHooks(rollbackHooks);
         throw err;
       }
     }
@@ -330,6 +334,7 @@ export class HubStore {
       // COMMIT 后立刻把事件与后置钩子队列同时快照移出，防止 notify 回调内开启并回滚新事务时误清 pending afterCommit
       events = this._pendingNotifies.splice(0, this._pendingNotifies.length);
       hooks = this._pendingAfterCommit.splice(0, this._pendingAfterCommit.length);
+      this._pendingAfterRollback.length = 0;
       this._txDepth = 0;
       this._inTx = false;
     } catch (err) {
@@ -338,15 +343,17 @@ export class HubStore {
       } catch {}
       this._pendingNotifies.length = 0;
       this._pendingAfterCommit.length = 0;
+      const rollbackHooks = this._pendingAfterRollback.splice(0);
       this._seq = null;
       this._invalidateAuthCache();
       this._txDepth = 0;
       this._inTx = false;
+      this._runTransactionHooks(rollbackHooks);
       throw err;
     }
     this._runCommitListeners();
     this._runNotifies(events);
-    this._runAfterCommit(hooks);
+    this._runTransactionHooks(hooks);
     return result;
   }
 
@@ -361,7 +368,14 @@ export class HubStore {
     } catch {}
   }
 
-  _runAfterCommit(hooks) {
+  afterRollback(fn) {
+    if (typeof fn !== "function") return;
+    if (this._txDepth > 0) {
+      this._pendingAfterRollback.push(fn);
+    }
+  }
+
+  _runTransactionHooks(hooks) {
     if (!hooks?.length) return;
     for (const hook of hooks) {
       try {

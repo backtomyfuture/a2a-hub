@@ -700,7 +700,7 @@ export function buildEmbeddedRestoreReadme({ cutoffIso, exportedIso, blobCount, 
     "## 4. 重新连接电脑与助手，再启用定时 / Re-Connect Devices & Re-Enable Schedules",
     "",
     "1. **先确认旧中台已停止**，禁止源库与新实例同时运行同一条定时任务。",
-    "2. 重新连接原电脑：在电脑上使用原设备 ID 发起短码配对（`ah join <新Hub地址> --pair --device <id>`）；机主在控制台核对设备身份并明确确认重新绑定。恢复包不包含设备凭据，配对后按需重新授权工具与目录。",
+    "2. 重新连接原电脑：在电脑上使用原设备 ID 发起短码配对（`ah join <新Hub地址> --pair --device <id>`）；机主在控制台核对设备身份并明确确认重新绑定。恢复包不包含设备凭据且已将设备设为暂停，按原 ID 重新绑定会保留暂停状态（以及名称、简介与备注），核对后需在控制台手动恢复启用，再按需重新授权工具与目录。",
     "3. 重新授权外部 MCP / OAuth 助手，并按需补回外部通知（`app.env`）、HTTP 前置检查密钥与事件触发器令牌。",
     "4. 逐项核对被暂停的在途任务与定时任务后再手动重跑或重新启用。",
     "",
@@ -829,6 +829,7 @@ export async function exportHubToArchive({
     const pinnedBlobsRoot = path.join(stagingDir, "blobs");
 
     let cutoffAt = 0;
+    let sourceSchemaVersion = CURRENT_SCHEMA_VERSION;
     const pinnedBlobs = [];
     const validBlobIds = new Set();
 
@@ -855,6 +856,31 @@ export async function exportHubToArchive({
           )
         );
       }
+
+      // 从源库 meta 表核实真实 schema_version，避免盲填 CURRENT_SCHEMA_VERSION 误导恢复校验。
+      const rawSchemaRow = snapDb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+      const parsedSchemaVersion = Number(rawSchemaRow?.value);
+      if (!Number.isInteger(parsedSchemaVersion) || parsedSchemaVersion < 1) {
+        throw makeCodedError(
+          "source_db_schema_invalid",
+          msg(
+            locale,
+            `源数据库缺少有效的 schema_version 元数据: ${rawSchemaRow?.value ?? "missing"}`,
+            `Source database is missing a valid schema_version metadata entry: ${rawSchemaRow?.value ?? "missing"}`
+          )
+        );
+      }
+      if (parsedSchemaVersion > CURRENT_SCHEMA_VERSION) {
+        throw makeCodedError(
+          "source_db_unsupported_schema",
+          msg(
+            locale,
+            `源数据库 Schema 版本 (v${parsedSchemaVersion}) 高于当前程序支持上限 (v${CURRENT_SCHEMA_VERSION})，请升级后再导出`,
+            `Source database schema version (v${parsedSchemaVersion}) exceeds this build's supported max (v${CURRENT_SCHEMA_VERSION}); upgrade before exporting`
+          )
+        );
+      }
+      sourceSchemaVersion = parsedSchemaVersion;
 
       const candidateFiles = snapDb
         .prepare(`
@@ -990,7 +1016,7 @@ export async function exportHubToArchive({
       format: "a2a-hub-export-v1",
       format_version: EXPORT_FORMAT_VERSION,
       app_version: DAEMON_VERSION,
-      schema_version: CURRENT_SCHEMA_VERSION,
+      schema_version: sourceSchemaVersion,
       source: {
         mode: "self-hosted",
         ...(sourceLabel ? { label: String(sourceLabel).slice(0, 64) } : {}),
@@ -1281,6 +1307,19 @@ function validateExtractedStagingDir(stagingDir, extracted, { locale = "zh-CN" }
           msg(locale, `导出库缺少核心数据表: ${tbl}`, `Exported database is missing required table: ${tbl}`)
         );
       }
+    }
+
+    const dbSchemaRow = checkDb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+    const dbSchemaVer = Number(dbSchemaRow?.value);
+    if (!Number.isInteger(dbSchemaVer) || dbSchemaVer !== schemaVer) {
+      throw makeCodedError(
+        "export_manifest_invalid",
+        msg(
+          locale,
+          `manifest.schema_version (v${schemaVer}) 与 hub.db schema_version (v${dbSchemaRow?.value ?? "missing"}) 不一致`,
+          `manifest.schema_version (v${schemaVer}) does not match hub.db schema_version (v${dbSchemaRow?.value ?? "missing"})`
+        )
+      );
     }
 
     // 校验 hub.db files 表与包内 blobs 严格一致

@@ -405,6 +405,7 @@ const ERROR_CODE_EN = {
   script_dry_test_failed: "Quick-command test run failed.",
   invalid_workspace: "Invalid workspace folder.",
   invalid_workspace_root: "Invalid workspace root path.",
+  workspace_required: "Please select an authorized workspace folder for the target computer.",
   workspace_not_found: "Workspace folder was not found on the device.",
   workspace_unavailable: "Workspace directory is unavailable on this device.",
   workspace_escape_forbidden: "Workspace path escapes the allowed root directory.",
@@ -496,6 +497,16 @@ const ERROR_CODE_EN = {
   stopped: "This run has already stopped.",
   no_targets: "Please select at least one target agent.",
 };
+
+export function taskRetryWorkspaceHint(err) {
+  if (!["invalid_workspace", "workspace_required", "workspace_unavailable", "workspace_not_found"].includes(err?.code)) return "";
+  // 保留中台返回的可选目录，再说明如何改用其他目录。
+  const hint = tr(
+    "重试会沿用原目录。请新发任务选择其他目录，或在任务记录里点「···」→「接力给下一位」，从最近结束的任务继续。",
+    "Retry uses the original folder. Choose another folder in a new task, or open the thread and use “⋯” → “Relay to next agent” to continue from the last task that ended."
+  );
+  return [err.message, hint].filter(Boolean).join(" ");
+}
 
 export function translateErrorMessage(errOrMsg, code = "") {
   const rawMsg = typeof errOrMsg === "string" ? errOrMsg : String(errOrMsg?.message || "");

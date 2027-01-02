@@ -48,6 +48,7 @@ function isLoopbackHost(hostname) {
 
 function resolveHubOriginForPair(req, getHubUrl) {
   let configured = "";
+  let configuredPath = "";
   let configuredLoopback = true;
   if (typeof getHubUrl === "function") {
     const raw = String(getHubUrl() || "").trim();
@@ -55,7 +56,8 @@ function resolveHubOriginForPair(req, getHubUrl) {
       try {
         const u = new URL(raw);
         if (u.protocol === "http:" || u.protocol === "https:") {
-          configured = `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+          configuredPath = u.pathname.replace(/\/+$/, "");
+          configured = `${u.origin}${configuredPath}`;
           configuredLoopback = isLoopbackHost(u.hostname);
         }
       } catch {}
@@ -71,7 +73,8 @@ function resolveHubOriginForPair(req, getHubUrl) {
         : "http";
     try {
       const u = new URL(`${proto}://${host}`);
-      if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+      // 回环 AH_PUBLIC_URL 带子路径前缀时保留前缀，使 verification_url 指向反代子路径入口。
+      if (u.protocol === "http:" || u.protocol === "https:") return `${u.origin}${configuredPath}`;
     } catch {}
   }
   return configured;
@@ -224,14 +227,41 @@ function checkCookieWriteCsrf(req, { actor, getHubUrl, serverSecret, curOwnerTok
   return null;
 }
 
+function formatPairHostDisplay(hubOrigin) {
+  try {
+    const u = new URL(hubOrigin);
+    return `${u.host}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return "a2a-hub";
+  }
+}
+
+function getHubSubpath(hubOrigin) {
+  try {
+    return new URL(hubOrigin).pathname.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
 function renderPairLoginPage({ locale, hubOrigin, initialCode = "" }) {
   const en = isEnLocale(locale);
   const t = (zh, enTxt) => (en ? enTxt : zh);
   const nextLang = en ? "zh-CN" : "en";
   const langQuery = initialCode ? `?code=${encodeURIComponent(initialCode)}&lang=${nextLang}` : `?lang=${nextLang}`;
-  const hostDisplay = (() => {
-    try { return new URL(hubOrigin).host; } catch { return "a2a-hub"; }
-  })();
+  const hostDisplay = formatPairHostDisplay(hubOrigin);
+  const loginMessages = JSON.stringify({
+    authFail: t("机主密钥不正确，请重试", "Invalid owner token; please try again"),
+    routeFail: t(
+      "登录接口路径不可用，请检查反向代理是否正确转发子路径",
+      "Login endpoint unavailable; check that your reverse proxy forwards this subpath"
+    ),
+    httpFail: t("登录请求失败，请稍后重试", "Sign-in request failed; please try again later"),
+    networkFail: t(
+      "网络异常，无法连接登录接口，请检查网络或反向代理",
+      "Network error while reaching the login endpoint; check connectivity or proxy config"
+    ),
+  });
 
   return `<!doctype html>
 <html lang="${en ? "en" : "zh-CN"}">
@@ -264,7 +294,7 @@ function renderPairLoginPage({ locale, hubOrigin, initialCode = "" }) {
   <main class="card" data-pair-login="1">
     <div class="top">
       <span class="pill">${escapeHtml(hostDisplay)}</span>
-      <a class="lang" href="/pair${langQuery}">${escapeHtml(en ? "中文" : "English")}</a>
+      <a class="lang" href="${langQuery}">${escapeHtml(en ? "中文" : "English")}</a>
     </div>
     <h1>${escapeHtml(t("请先以机主身份登录", "Sign in as Hub Owner"))}</h1>
     <p>${escapeHtml(t("输入机主密钥后即可继续核对并确认电脑配对短码。", "Enter your Hub owner token to review and confirm the device pairing code."))}</p>
@@ -280,13 +310,16 @@ function renderPairLoginPage({ locale, hubOrigin, initialCode = "" }) {
     const input = document.getElementById("owner-token");
     const btn = document.getElementById("login-btn");
     const errEl = document.getElementById("login-err");
-    const failMsg = ${JSON.stringify(t("机主密钥不正确，请重试", "Invalid owner token; please try again"))};
+    const M = ${loginMessages};
+    const rawBase = location.pathname.replace(/\\/pair\\/?$/, "").replace(/\\/+$/, "");
+    const basePath = rawBase.startsWith("/") ? rawBase.replace(/^\\/+/, "/") : "";
+    const apiUrl = (rel) => basePath + rel;
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       errEl.classList.remove("show");
       btn.disabled = true;
       try {
-        const resp = await fetch("/api/v1/auth/login", {
+        const resp = await fetch(apiUrl("/api/v1/auth/login"), {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -294,13 +327,19 @@ function renderPairLoginPage({ locale, hubOrigin, initialCode = "" }) {
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || !data.ok) {
-          errEl.textContent = data.message || failMsg;
+          if (resp.status === 401 || resp.status === 403) {
+            errEl.textContent = data.message || M.authFail;
+          } else if ((resp.status === 404 || resp.status === 405) && !data.error) {
+            errEl.textContent = M.routeFail + " (HTTP " + resp.status + ")";
+          } else {
+            errEl.textContent = data.message || (M.httpFail + " (HTTP " + resp.status + ")");
+          }
           errEl.classList.add("show");
           return;
         }
         location.reload();
       } catch {
-        errEl.textContent = failMsg;
+        errEl.textContent = M.networkFail;
         errEl.classList.add("show");
       } finally {
         btn.disabled = false;
@@ -317,9 +356,12 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
   const t = (zh, enTxt) => (en ? enTxt : zh);
   const nextLang = en ? "zh-CN" : "en";
   const langQuery = initialCode ? `?code=${encodeURIComponent(initialCode)}&lang=${nextLang}` : `?lang=${nextLang}`;
-  const hostDisplay = (() => {
-    try { return new URL(hubOrigin).host; } catch { return "a2a-hub"; }
-  })();
+  const hostDisplay = formatPairHostDisplay(hubOrigin);
+  const hubSubpath = getHubSubpath(hubOrigin);
+  const subpathConsoleNote = t(
+    "控制台本身仍需根路径部署；子路径反代仅支持 CLI/API 与本独立核对页。",
+    "The web console requires root-path deployment; subpath proxying only supports CLI/API and this verification page."
+  );
 
   const i18nPayload = JSON.stringify({
     en,
@@ -350,6 +392,16 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
     replaceNote: t("此设备 ID 已存在。确认重新绑定将使旧凭据失效，请仔细核对设备。", "This device ID already exists. Confirming will replace its credential; check the device carefully."),
     replaceConfirm: t("确认重新绑定此设备并使旧凭据失效？", "Replace the existing device credential?"),
     errGeneric: t("操作失败，请核对短码或刷新后重试。", "Action failed. Check the code or refresh and try again."),
+    routeErr: t(
+      "配对接口路径不可用，请检查反向代理是否正确转发子路径",
+      "Pairing endpoint unavailable; check that your reverse proxy forwards this subpath"
+    ),
+    httpErr: t("请求失败，请稍后重试。", "Request failed; please try again later."),
+    networkErr: t(
+      "网络异常，无法连接配对接口，请检查网络或反向代理。",
+      "Network error while reaching the pairing endpoint; check connectivity or proxy config."
+    ),
+    subpathConsoleNote,
   });
 
   return `<!doctype html>
@@ -400,7 +452,7 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
   <main class="card" data-pair-page="1">
     <div class="top">
       <span class="pill">${escapeHtml(hostDisplay)}</span>
-      <a class="lang" href="/pair${langQuery}">${escapeHtml(en ? "中文" : "English")}</a>
+      <a class="lang" href="${langQuery}">${escapeHtml(en ? "中文" : "English")}</a>
     </div>
     <h1>${escapeHtml(t("核对电脑配对短码", "Verify Device Pairing Code"))}</h1>
     <p>${escapeHtml(t("请核对下方设备 ID 与名称。确认后仅原电脑可单次兑换凭据，本页面不会显示任何密钥。", "Verify the computer ID and name below. Only the initiating computer can exchange credentials once; no token is displayed here."))}</p>
@@ -422,13 +474,24 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
       </div>
     </section>
 
-    <div class="footer-link"><a href="/">${escapeHtml(t("返回控制台首页", "Back to Console"))}</a></div>
+    <div class="footer-link" id="pair-footer">${
+      hubSubpath
+        ? `<span>${escapeHtml(subpathConsoleNote)}</span>`
+        : `<a href="/">${escapeHtml(t("返回控制台首页", "Back to Console"))}</a>`
+    }</div>
   </main>
 
   <script>
   (() => {
     const CSRF = ${JSON.stringify(String(csrfToken || ""))};
     const T = ${i18nPayload};
+    const rawBase = location.pathname.replace(/\\/pair\\/?$/, "").replace(/\\/+$/, "");
+    const basePath = rawBase.startsWith("/") ? rawBase.replace(/^\\/+/, "/") : "";
+    const apiUrl = (rel) => basePath + rel;
+    const footerEl = document.getElementById("pair-footer");
+    if (basePath && footerEl) {
+      footerEl.textContent = T.subpathConsoleNote;
+    }
     const form = document.getElementById("pair-lookup-form");
     const input = document.getElementById("pair-code-input");
     const lookupBtn = document.getElementById("pair-lookup-btn");
@@ -462,7 +525,7 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
     function renderDetails(pair) {
       currentPair = pair;
       dlEl.innerHTML = "";
-      addRow(T.labelHub, location.host, true);
+      addRow(T.labelHub, location.host + basePath, true);
       addRow(T.labelDeviceId, pair.device_id, true);
       addRow(T.labelName, pair.name || pair.device_id, false);
       addRow(T.labelPlatform, [pair.platform, pair.os_info].filter(Boolean).join(" · ") || "-", true);
@@ -484,18 +547,22 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
       currentPair = null;
       lookupBtn.disabled = true;
       try {
-        const resp = await fetch("/api/v1/pair/lookup?code=" + encodeURIComponent(code), {
+        const resp = await fetch(apiUrl("/api/v1/pair/lookup?code=" + encodeURIComponent(code)), {
           credentials: "same-origin",
           headers: { Accept: "application/json" }
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || !data.ok) {
-          showErr(data.message || T.errGeneric);
+          if ((resp.status === 404 || resp.status === 405) && !data.error) {
+            showErr(T.routeErr + " (HTTP " + resp.status + ")");
+          } else {
+            showErr(data.message || (T.httpErr + " (HTTP " + resp.status + ")"));
+          }
           return;
         }
         renderDetails(data.pair);
       } catch {
-        showErr(T.errGeneric);
+        showErr(T.networkErr);
       } finally {
         lookupBtn.disabled = false;
       }
@@ -508,7 +575,7 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
       confirmBtn.disabled = true;
       rejectBtn.disabled = true;
       try {
-        const resp = await fetch(endpoint, {
+        const resp = await fetch(apiUrl(endpoint), {
           method: "POST",
           credentials: "same-origin",
           headers: {
@@ -525,7 +592,11 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || !data.ok) {
-          showErr(data.message || T.errGeneric);
+          if ((resp.status === 404 || resp.status === 405) && !data.error) {
+            showErr(T.routeErr + " (HTTP " + resp.status + ")");
+          } else {
+            showErr(data.message || (T.httpErr + " (HTTP " + resp.status + ")"));
+          }
           return;
         }
         detailsEl.classList.remove("show");
@@ -541,7 +612,7 @@ function renderPairVerificationPage({ locale, hubOrigin, csrfToken, initialCode 
         resEl.appendChild(span);
         resEl.classList.add("show");
       } catch {
-        showErr(T.errGeneric);
+        showErr(T.networkErr);
       } finally {
         confirmBtn.disabled = false;
         rejectBtn.disabled = false;

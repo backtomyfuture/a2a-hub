@@ -64,12 +64,32 @@ export const isClaimConflictError = (err) =>
   CLAIM_CONFLICT_CODES.has(err?.code) ||
   (err?.status === 409 && (!err?.code || err.code === "http_409"));
 
+// 权威租约剩余毫秒数：统一基于 Hub 同刻 server_now 与 task.lease_until，并用单调时钟保守扣除请求耗时。
+export function computeAuthoritativeLeaseRemainingMs(res, sentMonoMs, nowMonoMs = performance.now()) {
+  const leaseUntil = res?.task?.lease_until;
+  const serverNow = res?.server_now;
+  if (
+    typeof leaseUntil !== "number" ||
+    !Number.isFinite(leaseUntil) ||
+    leaseUntil <= 0 ||
+    typeof serverNow !== "number" ||
+    !Number.isFinite(serverNow) ||
+    serverNow <= 0 ||
+    !Number.isFinite(sentMonoMs) ||
+    !Number.isFinite(nowMonoMs)
+  ) {
+    return NaN;
+  }
+  const elapsedMs = Math.max(0, nowMonoMs - sentMonoMs);
+  return leaseUntil - serverNow - elapsedMs;
+}
+
 // 共享任务心跳守卫：claimTask 已刚设置 lease_until，等待首个 intervalMs 后周期续约，远端终态或认领失效（409/404）时立刻中止本地子进程。
-export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = undefined, intervalMs, baseSignal, onSteers = null }) {
+export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = undefined, intervalMs, baseSignal, onSteers = null, nowFn = () => performance.now() }) {
   const execAbort = new AbortController();
   const signal = baseSignal ? AbortSignal.any([baseSignal, execAbort.signal]) : execAbort.signal;
   let cancelled = false, settled = false, hbTimer = null;
-  let leaseTimer = null, leaseDeadline = 0;
+  let leaseTimer = null, leaseDeadline = null;
   const stop = () => {
     settled = true;
     if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
@@ -83,33 +103,39 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
   };
   // 仅发送前确认成功的任务启用。断网时收不到 Hub 的 409，设备也必须自行中止该任务。
   const checkLease = () => {
-    if (leaseDeadline && Date.now() >= leaseDeadline) abort("lease_expired");
+    if (leaseDeadline !== null && nowFn() >= leaseDeadline) abort("lease_expired");
     return !settled && !signal.aborted;
   };
-  const trackLease = (task, sentAt) => {
-    if (!checkLease() || task?.id !== taskId || task.state !== "working" || !Number.isFinite(task.lease_until)) return;
-    // 用 Hub 的租约时长和本地发包时间计算，避免回包延迟延长执行窗口。
-    const deadline = Number.isFinite(task.updated_at)
-      ? sentAt + (task.lease_until - task.updated_at)
-      : task.lease_until;
-    if (deadline <= leaseDeadline) return;
+  const trackLease = (task, sentMono, serverNow) => {
+    if (!checkLease() || task?.id !== taskId || task.state !== "working") return;
+    if (typeof task.updated_at === "number" && Number.isFinite(task.updated_at) && serverNow < task.updated_at) return;
+    const nowMono = nowFn();
+    const remaining = computeAuthoritativeLeaseRemainingMs({ task, server_now: serverNow }, sentMono, nowMono);
+    if (!Number.isFinite(remaining)) return;
+    if (remaining <= 0) {
+      if (leaseDeadline === null) abort("lease_expired");
+      return;
+    }
+    // 用单调时钟发包时刻 + Hub 权威租约时长（lease_until - server_now）计算截止点，免疫跨机时钟偏差与本机墙钟回拨。
+    const deadline = sentMono + (task.lease_until - serverNow);
+    if (leaseDeadline !== null && deadline <= leaseDeadline) return;
     leaseDeadline = deadline;
     clearTimeout(leaseTimer);
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return abort("lease_expired");
-    leaseTimer = setTimeout(() => abort("lease_expired"), remaining);
+    const timerMs = deadline - nowMono;
+    if (timerMs <= 0) return abort("lease_expired");
+    leaseTimer = setTimeout(() => abort("lease_expired"), timerMs);
     leaseTimer.unref?.();
   };
   const beat = () => {
     if (!checkLease()) return Promise.resolve();
-    const sentAt = Date.now();
+    const sentMono = nowFn();
     try {
       return Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, signal, ...(claimToken ? { claimToken } : {}) }))
         .then((res) => {
           if (!checkLease()) return res;
-          if (leaseDeadline) {
+          if (leaseDeadline !== null) {
             if (res?.ok !== true || res.task?.id !== taskId) return res;
-            trackLease(res.task, sentAt);
+            trackLease(res.task, sentMono, res.server_now);
           }
           const s = res?.task?.state;
           if (s && REMOTE_TERMINAL_STATES.has(s)) {

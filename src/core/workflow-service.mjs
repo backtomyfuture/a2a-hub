@@ -1411,6 +1411,8 @@ export class WorkflowService {
     summarize_model = "",
     summarizeThinkingLevel = "",
     summarize_thinking_level = "",
+    summarizeWorkspace = "",
+    summarize_workspace = "",
   } = {}) {
     const normThinking = normalizeThinkingLevel(
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
@@ -1427,12 +1429,15 @@ export class WorkflowService {
     }
     const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
     const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
+    const rawSumWorkspace = summarizeWorkspace !== "" ? summarizeWorkspace : summarize_workspace;
+    const normSumWorkspace = validateWorkspaceName(rawSumWorkspace);
     return {
       model: cleanModel,
       normThinking,
       normWorkspace,
       effSumModel,
       normSumThinking,
+      normSumWorkspace,
     };
   }
 
@@ -1451,6 +1456,7 @@ export class WorkflowService {
     defaultSummarizePrompt,
     summarizeModel = "",
     summarizeThinking = "",
+    summarizeWorkspace = "",
   }) {
     const sumInstr = String(summarizePrompt || "").trim() || defaultSummarizePrompt;
     return {
@@ -1479,6 +1485,7 @@ export class WorkflowService {
           optional: false,
           ...(summarizeModel ? { model: summarizeModel } : {}),
           ...(summarizeThinking ? { thinking_level: summarizeThinking } : {}),
+          ...(summarizeWorkspace ? { workspace: summarizeWorkspace } : {}),
         },
       ],
     };
@@ -1493,6 +1500,8 @@ export class WorkflowService {
     summarize_model = "",
     summarizeThinkingLevel = "",
     summarize_thinking_level = "",
+    summarizeWorkspace = "",
+    summarize_workspace = "",
     title = "",
     inputText = "",
     params = {},
@@ -1527,6 +1536,7 @@ export class WorkflowService {
       normWorkspace,
       effSumModel,
       normSumThinking,
+      normSumWorkspace,
     } = this._parseSummarizeDispatchOptions({
       model,
       thinkingLevel,
@@ -1536,6 +1546,8 @@ export class WorkflowService {
       summarize_model,
       summarizeThinkingLevel,
       summarize_thinking_level,
+      summarizeWorkspace,
+      summarize_workspace,
     });
 
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
@@ -1575,6 +1587,7 @@ export class WorkflowService {
         "请汇总上一步所有 Agent 的调研/执行结果与附件，进行对比去重与交叉核对，输出一份条理清晰的最终结论。",
       summarizeModel: effSumModel,
       summarizeThinking: normSumThinking,
+      summarizeWorkspace: normSumWorkspace,
     });
 
     const cleanIdemKey = String(idempotencyKey || "").trim();
@@ -1586,6 +1599,7 @@ export class WorkflowService {
           summarizePrompt: sumInstr,
           summarizeModel: effSumModel,
           summarizeThinking: normSumThinking,
+          ...(normSumWorkspace ? { summarizeWorkspace: normSumWorkspace } : {}),
           title: String(title || "").trim(),
           goal,
           params: step0Params,
@@ -1630,6 +1644,8 @@ export class WorkflowService {
       summarize_model = "",
       summarizeThinkingLevel = "",
       summarize_thinking_level = "",
+      summarizeWorkspace = "",
+      summarize_workspace = "",
       attachments = [],
       actor = null,
       priority = 5,
@@ -1650,6 +1666,7 @@ export class WorkflowService {
       normWorkspace,
       effSumModel,
       normSumThinking,
+      normSumWorkspace,
     } = this._parseSummarizeDispatchOptions({
       model,
       thinkingLevel,
@@ -1659,6 +1676,8 @@ export class WorkflowService {
       summarize_model,
       summarizeThinkingLevel,
       summarize_thinking_level,
+      summarizeWorkspace,
+      summarize_workspace,
     });
     let createdHandoffId = null;
     let preRelay = null;
@@ -1713,6 +1732,7 @@ export class WorkflowService {
           this._validateTargets([sumIdPreview], {
             model: effSumModel,
             thinkingLevel: normSumThinking,
+            workspace: normSumWorkspace,
             actor,
             fromNode,
             stepLabel: "第 2 步（综合汇总结论）",
@@ -1806,6 +1826,7 @@ export class WorkflowService {
             defaultSummarizePrompt: "请汇总上一步所有 Agent 的接力结果与附件，对比去重并给出最终结论。",
             summarizeModel: effSumModel,
             summarizeThinking: normSumThinking,
+            summarizeWorkspace: normSumWorkspace,
           });
           const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
           const now = Date.now();

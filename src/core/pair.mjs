@@ -202,15 +202,21 @@ function deviceBindingSnapshot(store, id) {
   return row ? sha256Hex(JSON.stringify([row.token_hash, row.created_at])) : "";
 }
 
-function serializePairPublic(session) {
+function serializePairPublic(session, existingDevice = null) {
+  const displayName = session.name_provided
+    ? (session.name || session.device_id)
+    : (existingDevice?.name || session.device_id);
+  const displaySummary = session.summary_provided
+    ? (session.summary || "")
+    : (existingDevice?.summary || "");
   return {
     pair_id: session.id,
     user_code: session.user_code,
     device_id: session.device_id,
-    name: session.name,
+    name: displayName,
     platform: session.platform || "",
     os_info: session.os_info || "",
-    summary: session.summary || "",
+    summary: displaySummary,
     capabilities: session.capabilities || {},
     status: session.status,
     existing_device: Boolean(session.lookup_binding),
@@ -442,7 +448,9 @@ export class PairService {
     if (payload.name !== undefined && payload.name !== null && typeof payload.name !== "string") {
       return failResult(400, "invalid_name", tMsg(locale, "设备名称 name 必须是字符串", "Device name must be a string"));
     }
-    const name = String(payload.name ?? "").trim().slice(0, 80) || deviceId;
+    const trimmedName = typeof payload.name === "string" ? payload.name.trim().slice(0, 80) : "";
+    const nameProvided = trimmedName.length > 0;
+    const name = nameProvided ? trimmedName : deviceId;
 
     if (!isValidSecretHash(payload.secret_hash)) {
       return failResult(
@@ -458,7 +466,8 @@ export class PairService {
     const secretHash = payload.secret_hash.trim().toLowerCase();
     const platform = typeof payload.platform === "string" ? payload.platform.trim().slice(0, 40) : "";
     const osInfo = typeof payload.os_info === "string" ? payload.os_info.trim().slice(0, 120) : "";
-    const summary = typeof payload.summary === "string" ? payload.summary.trim().slice(0, 500) : "";
+    const summaryProvided = typeof payload.summary === "string";
+    const summary = summaryProvided ? payload.summary.trim().slice(0, 500) : "";
     const capabilities = sanitizeCapabilities(payload.capabilities);
     const ttlMs = this._ttlMs();
 
@@ -517,9 +526,11 @@ export class PairService {
         secret_hash: secretHash,
         device_id: deviceId,
         name,
+        name_provided: nameProvided,
         platform,
         os_info: osInfo,
         summary,
+        summary_provided: summaryProvided,
         capabilities,
         status: "pending",
         failed_attempts: 0,
@@ -625,12 +636,13 @@ export class PairService {
       session.lookup_binding = deviceBindingSnapshot(this.store, session.device_id);
       session.lookup_done = true;
       this._saveSession(session);
+      const existingDevice = typeof this.store.getDevice === "function" ? this.store.getDevice(session.device_id) : null;
       return {
         ok: true,
         statusCode: 200,
         data: {
           ok: true,
-          pair: serializePairPublic(session),
+          pair: serializePairPublic(session, existingDevice),
         },
       };
     });
@@ -767,6 +779,10 @@ export class PairService {
       session.decided_at = ts;
       session.decided_by = String(decidedBy || "owner");
       this._saveSession(session);
+      const existingDevice = typeof this.store.getDevice === "function" ? this.store.getDevice(session.device_id) : null;
+      const confirmName = session.name_provided
+        ? (session.name || session.device_id)
+        : (existingDevice?.name || session.device_id);
       return {
         ok: true,
         statusCode: 200,
@@ -776,7 +792,7 @@ export class PairService {
           pair_id: session.id,
           user_code: session.user_code,
           device_id: session.device_id,
-          name: session.name,
+          name: confirmName,
         },
       };
     });
@@ -925,14 +941,22 @@ export class PairService {
       if (session.device_id === this.hubDeviceId || deviceBindingSnapshot(this.store, session.device_id) !== (session.confirmed_binding || "")) {
         return failResult(409, "device_changed", tMsg(locale, "设备状态已变化，请重新发起配对", "Device changed; start pairing again"));
       }
+      const isRebind = Boolean(session.confirmed_binding);
+      // 区分未提供与显式修改，避免原 ID 重配覆盖机主已有的名称、简介、备注或暂停状态。
+      const nextName = session.name_provided
+        ? (session.name || session.device_id)
+        : (isRebind ? undefined : (session.name || session.device_id));
+      const nextSummary = session.summary_provided
+        ? session.summary
+        : (isRebind ? undefined : "");
       const upserted = this.store.upsertDevice({
         id: session.device_id,
-        name: session.name || session.device_id,
+        ...(nextName !== undefined ? { name: nextName } : {}),
         platform: session.platform || "",
         os_info: session.os_info || "",
         transport: "longpoll",
-        summary: session.summary || "",
-        enabled: session.confirmed_binding ? undefined : true,
+        ...(nextSummary !== undefined ? { summary: nextSummary } : {}),
+        enabled: isRebind ? undefined : true,
         issueToken: true,
       });
 

@@ -1,5 +1,21 @@
 import { sendStrictPublicHttpsRequest } from "./safe-https.mjs";
 
+const NON_RETRYABLE_OUTBOUND_CODES = new Set([
+  "outbound_disabled",
+  "ssrf_blocked",
+  "ssrf_fake_ip_blocked",
+  "invalid_callback_url",
+  "invalid_check_url",
+  "invalid_proxy_config",
+  "redirect_blocked",
+  "response_body_too_large",
+  "CANCELLED_BY_CALLER",
+]);
+
+export function isNonRetryableOutboundError(err) {
+  return NON_RETRYABLE_OUTBOUND_CODES.has(String(err?.code || ""));
+}
+
 export function resolveOutboundPolicy(value) {
   const mode = String(value ?? "default").trim().toLowerCase() || "default";
   if (!["default", "off", "public-https"].includes(mode)) throw new Error("AH_OUTBOUND_POLICY 必须是 default、off 或 public-https");

@@ -265,8 +265,15 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     (agent?.kind === "device-worker" && agent?.device_id
       ? (Array.isArray(devices) ? devices.find((d) => d && d.id === agent.device_id) || null : null)
       : null);
+  const grantUnavailable = Boolean(
+    agent?.grant_unavailable === true || agent?.metadata?.grant_unavailable === true
+  );
   const devicePaused = Boolean(agent?.kind === "device-worker" && dev && dev.enabled === false);
-  const paused = Boolean(agent?.enabled === false || devicePaused);
+  const agentManuallyPaused = Boolean(
+    agent?.manually_paused === true ||
+    (agent?.manually_paused === undefined && agent?.enabled === false && !grantUnavailable)
+  );
+  const paused = Boolean(agentManuallyPaused || devicePaused);
   const commandError = getAgentCommandError(agent);
   const blocking = getAgentBlockingConstraints(agent);
   const live = getAgentLiveTaskSummary(agent, tasks);
@@ -310,6 +317,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       canStartNow: false,
       isAvailable: false,
       isPaused: true,
+      needsGrant: grantUnavailable,
       isBlocked: Boolean(commandError || blocking.length),
       hasLive: live.hasLive,
       live,
@@ -318,6 +326,38 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       restrictions,
       primaryRestriction: restrictions[0] || null,
       statusIcon: "pause",
+    };
+  }
+
+  // 1b) 需要本机授权（与手动暂停严格区分，避免引导用户去「暂停」列表恢复）
+  if (grantUnavailable) {
+    const restrictions = collectAgentRestrictions(agent, {
+      isScript,
+      commandError,
+      blocking,
+      onlineOrUsable: false,
+      pollNoteNeeded: false,
+    });
+    return {
+      code: "grant_unavailable",
+      label: tr("需要本机授权", "Local grant required"),
+      tone: "warning",
+      avatarStatus: "offline",
+      canDispatch: false,
+      canStartNow: false,
+      isAvailable: false,
+      isPaused: false,
+      needsGrant: true,
+      isBlocked: false,
+      hasLive: live.hasLive,
+      live,
+      queueDepth,
+      waitReason: dev?.is_local
+        ? tr("请在中台所在电脑打开本机管理授权", "Open local settings on the Hub computer to authorize")
+        : tr("请在该电脑运行本机授权命令", "Run the local authorization command on that computer"),
+      restrictions,
+      primaryRestriction: restrictions[0] || null,
+      statusIcon: "settings",
     };
   }
 

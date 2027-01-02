@@ -51,21 +51,22 @@ const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
 test("受保护任务仅按有效心跳续租，断网到期主动中止并丢弃迟到纠偏", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
   const task = { id: "guard", state: "working", updated_at: 500_000, lease_until: 530_000 };
-  let reply = async () => ({ ok: true, task });
+  let reply = async () => ({ ok: true, server_now: 500_000, task });
   const steers = [];
   const hb = startTaskHeartbeat({
     client: { heartbeat: () => reply() }, taskId: task.id, intervalMs: 60_000,
     onSteers: (items) => steers.push(...items),
+    nowFn: () => Date.now(),
   });
   t.after(hb.stop);
-  hb.trackLease(task, Date.now());
+  hb.trackLease(task, Date.now(), task.updated_at);
   t.mock.timers.tick(20_000);
   await hb.flush();
   t.mock.timers.tick(11_000);
   assert.equal(hb.signal.aborted, false);
   reply = async () => { throw new Error("offline"); };
   await hb.flush();
-  reply = async () => ({ ok: true, task: { ...task, id: "other" }, pending_steers: [{ steer_id: "other" }] });
+  reply = async () => ({ ok: true, server_now: 500_000, task: { ...task, id: "other" }, pending_steers: [{ steer_id: "other" }] });
   await hb.flush();
   const late = Promise.withResolvers();
   reply = () => late.promise;
@@ -73,7 +74,7 @@ test("受保护任务仅按有效心跳续租，断网到期主动中止并丢�
   t.mock.timers.tick(19_000);
   assert.equal(hb.signal.aborted, true);
   assert.equal(hb.signal.reason.message, "lease_expired");
-  late.resolve({ ok: true, task, pending_steers: [{ steer_id: "late" }] });
+  late.resolve({ ok: true, server_now: 500_000, task, pending_steers: [{ steer_id: "late" }] });
   await pending;
   assert.deepEqual(steers, []);
 });
@@ -1394,12 +1395,14 @@ test("#255 PR5 审查修复：sync_requested 502、未同步直调 executeTask�
       saveWorkersJson(devDir, [makeBuiltinClaudeWorker(claudeBin)]);
       const now = Date.now();
       const badCases = [
-        { name: "wrong_task_id", expectedState: "failed", res: (id) => ({ ok: true, task: { id: "tsk_other", state: "working", lease_until: now + 60_000, updated_at: now }, replay_guard: { armed: true, armed_at: now } }) },
-        { name: "missing_task", expectedState: "failed", res: () => ({ ok: true, replay_guard: { armed: true, armed_at: now } }) },
-        { name: "expired_lease", expectedState: "failed", res: (id) => ({ ok: true, task: { id, state: "working", lease_until: now - 1000, updated_at: now - 2000 }, replay_guard: { armed: true, armed_at: now - 2000 } }) },
-        { name: "lease_before_armed", expectedState: "failed", res: (id) => ({ ok: true, task: { id, state: "working", lease_until: now + 10_000, updated_at: now }, replay_guard: { armed: true, armed_at: now + 20_000 } }) },
-        { name: "lease_before_updated", expectedState: "failed", res: (id) => ({ ok: true, task: { id, state: "working", lease_until: now + 10_000, updated_at: now + 20_000 }, replay_guard: { armed: true, armed_at: now } }) },
-        { name: "non_working_state", expectedState: "working", res: (id) => ({ ok: true, task: { id, state: "canceled", lease_until: now + 60_000, updated_at: now }, replay_guard: { armed: true, armed_at: now } }) },
+        { name: "wrong_task_id", expectedState: "failed", res: (id) => ({ ok: true, server_now: now, task: { id: "tsk_other", state: "working", lease_until: now + 60_000, updated_at: now }, replay_guard: { armed: true, armed_at: now } }) },
+        { name: "missing_task", expectedState: "failed", res: () => ({ ok: true, server_now: now, replay_guard: { armed: true, armed_at: now } }) },
+        { name: "missing_server_now", expectedState: "failed", res: (id) => ({ ok: true, task: { id, state: "working", lease_until: now + 60_000, updated_at: now }, replay_guard: { armed: true, armed_at: now } }) },
+        { name: "stale_server_now_before_armed", expectedState: "failed", res: (id) => ({ ok: true, server_now: now - 1000, task: { id, state: "working", lease_until: now + 60_000, updated_at: now }, replay_guard: { armed: true, armed_at: now } }) },
+        { name: "expired_lease", expectedState: "failed", res: (id) => ({ ok: true, server_now: now, task: { id, state: "working", lease_until: now - 1000, updated_at: now - 2000 }, replay_guard: { armed: true, armed_at: now - 2000 } }) },
+        { name: "lease_before_armed", expectedState: "failed", res: (id) => ({ ok: true, server_now: now, task: { id, state: "working", lease_until: now + 10_000, updated_at: now }, replay_guard: { armed: true, armed_at: now + 20_000 } }) },
+        { name: "lease_before_updated", expectedState: "failed", res: (id) => ({ ok: true, server_now: now, task: { id, state: "working", lease_until: now + 10_000, updated_at: now + 20_000 }, replay_guard: { armed: true, armed_at: now } }) },
+        { name: "non_working_state", expectedState: "working", res: (id) => ({ ok: true, server_now: now, task: { id, state: "canceled", lease_until: now + 60_000, updated_at: now }, replay_guard: { armed: true, armed_at: now } }) },
       ];
       for (const bc of badCases) {
         fs.rmSync(counter, { force: true });

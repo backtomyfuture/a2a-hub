@@ -141,18 +141,32 @@ export function refreshAgentDrawerStatus(root) {
   const title = box.querySelector("div > div:first-child");
   const meta = box.querySelector("div > div:nth-child(2)");
   const btn = box.querySelector("#drawer-toggle-enabled");
-  if (title) title.textContent = avail.isPaused ? (agent.enabled ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused")) : tr("当前已启用接单", "Active");
+  const grantOnlyUnavailable = Boolean(avail.needsGrant && !avail.isPaused);
+  const manuallyPaused = Boolean(
+    agent.manually_paused === true ||
+    (agent.manually_paused === undefined && agent.enabled === false && !avail.needsGrant)
+  );
+  if (title) {
+    title.textContent = grantOnlyUnavailable
+      ? tr("需要本机授权", "Local grant required")
+      : avail.isPaused
+        ? (!manuallyPaused ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused"))
+        : tr("当前已启用接单", "Active");
+  }
   if (meta) {
     const parts = [
       isEn() ? `Last active: ${formatRelativeTime(agent.last_seen_at)}` : `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
       avail.label,
-      avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "",
+      (grantOnlyUnavailable || (avail.canDispatch && !avail.canStartNow)) && avail.waitReason ? avail.waitReason : "",
     ].filter(Boolean);
     meta.textContent = parts.join(" · ");
   }
   if (btn) {
-    btn.textContent = agent.enabled ? tr("暂停 Agent", "Pause agent") : tr("恢复启用", "Resume");
-    btn.className = `btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}`;
+    btn.hidden = grantOnlyUnavailable;
+    if (!grantOnlyUnavailable) {
+      btn.textContent = manuallyPaused ? tr("恢复启用", "Resume") : tr("暂停 Agent", "Pause agent");
+      btn.className = `btn btn-sm ${manuallyPaused ? "btn-primary" : "btn-secondary"}`;
+    }
   }
 }
 
@@ -412,12 +426,27 @@ export function renderAgentDrawer(root, refreshFn) {
 
         <div class="row-between card" style="padding:10px 14px;margin-bottom:14px" data-drawer-status>
           <div>
-            <div style="font-weight:600">${avail.isPaused ? (agent.enabled ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused")) : tr("当前已启用接单", "Active")}</div>
+            <div style="font-weight:600">${
+              avail.needsGrant && !avail.isPaused
+                ? tr("需要本机授权", "Local grant required")
+                : avail.isPaused
+                  ? (!(agent.manually_paused === true || (agent.manually_paused === undefined && agent.enabled === false && !avail.needsGrant))
+                      ? tr("所属电脑已暂停接单", "Host device is paused")
+                      : tr("当前已暂停接单", "Paused"))
+                  : tr("当前已启用接单", "Active")
+            }</div>
             <div class="muted" style="font-size:12px">${escapeHtml(drawerStatusMeta)}</div>
           </div>
-          <button class="btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}" id="drawer-toggle-enabled">
-            ${agent.enabled ? tr("暂停 Agent", "Pause agent") : tr("恢复启用", "Resume")}
-          </button>
+          ${(() => {
+            const grantOnly = Boolean(avail.needsGrant && !avail.isPaused);
+            const manuallyPaused = Boolean(
+              agent.manually_paused === true ||
+              (agent.manually_paused === undefined && agent.enabled === false && !avail.needsGrant)
+            );
+            return `<button class="btn btn-sm ${manuallyPaused ? "btn-primary" : "btn-secondary"}" id="drawer-toggle-enabled"${grantOnly ? " hidden" : ""}>
+            ${manuallyPaused ? tr("恢复启用", "Resume") : tr("暂停 Agent", "Pause agent")}
+          </button>`;
+          })()}
         </div>
 
         ${
@@ -885,8 +914,13 @@ export function renderAgentDrawer(root, refreshFn) {
 
   root.querySelector("#drawer-toggle-enabled")?.addEventListener("click", async () => {
     try {
-      await api.updateAgent(agent.id, { enabled: !agent.enabled });
-      showToast(agent.enabled ? tr("已暂停该 Agent", "Agent paused") : tr("已恢复启用", "Agent resumed"));
+      const grantUnavail = Boolean(agent.grant_unavailable === true || agent.metadata?.grant_unavailable === true);
+      const manuallyPaused = Boolean(
+        agent.manually_paused === true ||
+        (agent.manually_paused === undefined && agent.enabled === false && !grantUnavail)
+      );
+      await api.updateAgent(agent.id, { enabled: manuallyPaused });
+      showToast(manuallyPaused ? tr("已恢复启用", "Agent resumed") : tr("已暂停该 Agent", "Agent paused"));
       await refreshFn();
       renderAgentDrawer(root, refreshFn);
     } catch (err) {

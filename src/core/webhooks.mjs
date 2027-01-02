@@ -4,6 +4,7 @@
 
 import crypto from "node:crypto";
 import { BROWSER_USER_AGENT } from "./config.mjs";
+import { isNonRetryableOutboundError } from "./outbound-policy.mjs";
 
 const BLOCKED_METADATA_HOSTS = new Set([
   "169.254.169.254",
@@ -124,7 +125,7 @@ export class WebhookDispatcher {
         return { ok: false, status: resp.status, latency_ms: Date.now() - startedAt, error: `HTTP ${resp.status}` };
       } catch (err) {
         clearTimeout(timer);
-        if (attempt === 0) continue;
+        if (attempt === 0 && !isNonRetryableOutboundError(err)) continue;
         return { ok: false, status: 0, latency_ms: Date.now() - startedAt, error: err?.message || String(err) };
       }
     }

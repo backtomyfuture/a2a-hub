@@ -803,6 +803,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
         : [];
     return {
       ...a,
+      workspaces: safeAgentWorkspaces(a),
+      ...publicAgentWorkspaceCapabilities(a),
       ...(isScriptWorker(a) ? { approval_policy: normalizeScriptApprovalPolicy(a.approval_policy) } : {}),
       ...modelMeta,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
@@ -1271,6 +1273,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         : [];
     const scriptMetaFields = buildScriptMetaFields(a);
     const isScript = isScriptWorker(a);
+    const grantUnavailable = a.grant_unavailable === true || a.metadata?.grant_unavailable === true;
+    const manuallyPaused = Boolean(a.manually_paused ?? (!a.enabled && !grantUnavailable));
     if (isScript) {
       const cmdErr = actor.kind === "owner" ? rawCommandError : publicCommandError;
       const scriptWorkspaces = safeAgentWorkspaces(a);
@@ -1296,6 +1300,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         provider_cooldowns: providerCooldowns,
         transport: a.transport,
         enabled: a.enabled,
+        manually_paused: manuallyPaused,
         online,
         reachable,
         ...(cmdErr ? { command_error: cmdErr } : {}),
@@ -1307,6 +1312,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       if (actor.kind === "owner") {
         return {
           ...scriptEntry,
+          grant_unavailable: grantUnavailable,
           note: a.note || "",
           poll_interval_min: a.poll_interval_min,
           metadata: a.metadata || {},
@@ -1349,6 +1355,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       workspaces: safeAgentWorkspaces(a),
       transport: a.transport,
       enabled: a.enabled,
+      manually_paused: manuallyPaused,
       online,
       reachable,
       ...(publicCommandError ? { command_error: publicCommandError } : {}),
@@ -1361,6 +1368,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     if (actor.kind === "owner") {
       return {
         ...a,
+        manually_paused: manuallyPaused,
+        grant_unavailable: grantUnavailable,
         workspaces: safeAgentWorkspaces(a),
         ...publicAgentWorkspaceCapabilities(a),
         ...scriptMetaFields,

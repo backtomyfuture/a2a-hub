@@ -103,6 +103,8 @@ export function serializeDevice(row, extra = {}) {
 export function serializeAgent(row, extra = {}) {
   if (!row) return null;
   const metadata = parseJson(row.metadata_json, {});
+  const manuallyEnabled = Boolean(row.enabled);
+  const grantUnavailable = metadata?.grant_unavailable === true;
   return {
     id: row.id,
     kind: row.kind,
@@ -136,7 +138,10 @@ export function serializeAgent(row, extra = {}) {
     has_token: Boolean(row.token_hash),
     token_prefix: row.token_prefix || "",
     metadata,
-    enabled: Boolean(row.enabled) && metadata?.grant_unavailable !== true,
+    // enabled 保持 fail-closed（授权不可用不可派单/不可认领）；同时单独暴露真实暂停态与缺授权态供 UI 区分。
+    enabled: manuallyEnabled && !grantUnavailable,
+    manually_paused: !manuallyEnabled,
+    grant_unavailable: grantUnavailable,
     last_seen_at: row.last_seen_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,

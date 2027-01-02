@@ -138,6 +138,72 @@ async function parseDispatchOptions(flags, { locale = "zh-CN" } = {}) {
   return out;
 }
 
+async function parseSummarizeWorkspaceFlag(flags, { summarizeBy = "", locale = "zh-CN" } = {}) {
+  if (flags["summarize-workspace"] === undefined) return "";
+  const en = isEnLocale(locale);
+  if (flags["summarize-workspace"] === true) {
+    throw new Error(
+      en
+        ? "--summarize-workspace requires a workspace directory name"
+        : "--summarize-workspace 需要指定收尾汇总工作区目录名"
+    );
+  }
+  const { validateWorkspaceName } = await import("../src/core/workspace.mjs");
+  const ws = validateWorkspaceName(String(flags["summarize-workspace"]));
+  if (ws && !summarizeBy) {
+    throw new Error(
+      en
+        ? "--summarize-workspace requires --summarize-by <agent_id>"
+        : "--summarize-workspace 需要同时指定 --summarize-by <agent_id>"
+    );
+  }
+  return ws;
+}
+
+function enrichTaskWorkspaceError(err, { locale = "zh-CN", hasSummarizeBy = false } = {}) {
+  const code = String(err?.code || "").trim();
+  if (!["workspace_required", "invalid_workspace", "workspace_unavailable", "workspace_not_found", "grant_unavailable"].includes(code)) {
+    return err;
+  }
+  const en = isEnLocale(locale);
+  const rawMsg = String(err?.message || err);
+  const isSummaryTarget = hasSummarizeBy && /(收尾|汇总|summary)/i.test(rawMsg);
+  const flagName = isSummaryTarget ? "--summarize-workspace" : "--workspace";
+  const available = Array.isArray(err?.payload?.available_workspaces) ? err.payload.available_workspaces : [];
+  let hint = "";
+  if (code === "workspace_required") {
+    const preview = available.slice(0, 12).join(en ? ", " : "、");
+    const extra = available.length > 12 ? (en ? ` (+${available.length - 12} more)` : ` 等共 ${available.length} 个`) : "";
+    hint = preview
+      ? (en
+          ? `Pass ${flagName} <name>. Available folders: ${preview}${extra}`
+          : `请传入 ${flagName} <目录名>。可选授权目录：${preview}${extra}`)
+      : (en ? `Pass ${flagName} <name> to select an authorized folder.` : `请传入 ${flagName} <目录名> 指定授权目录。`);
+  } else if (code === "invalid_workspace") {
+    hint = available.length
+      ? (en
+          ? `Check ${flagName} <name>; available folders: ${available.slice(0, 12).join(", ")}${available.length > 12 ? ` (+${available.length - 12} more)` : ""}`
+          : `请检查 ${flagName} <目录名>；可选目录：${available.slice(0, 12).join("、")}${available.length > 12 ? ` 等共 ${available.length} 个` : ""}`)
+      : (en
+          ? `Pass a valid single-level folder name via ${flagName} <name>, or authorize/check workspaces on the target computer.`
+          : `请通过 ${flagName} <目录名> 传入合法的一级子目录名，或在目标电脑确认已开启/授权工作区。`);
+  } else if (code === "workspace_unavailable" || code === "workspace_not_found") {
+    hint = en
+      ? `Authorize or confirm the folder exists on the target computer, then retry with ${flagName} <name>.`
+      : `请先在目标电脑授权或确认该目录存在，再使用 ${flagName} <目录名> 重试。`;
+  } else if (code === "grant_unavailable") {
+    hint = en
+      ? "Re-authorize the workspace grant on the target computer before dispatching."
+      : "请先在目标电脑重新完成本机工作区授权后再派发任务。";
+  }
+  if (!hint) return err;
+  const wrapped = new Error(`${rawMsg}\n${en ? "Tip" : "提示"}: ${hint}`);
+  wrapped.code = err.code;
+  wrapped.status = err.status;
+  wrapped.payload = err.payload;
+  return wrapped;
+}
+
 const HELP_COMMANDS = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
@@ -162,7 +228,7 @@ const HELP_COMMANDS = {
   workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
       管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；upgrade 按单个助手预览（--dry-run）并安全升级 claude/codex 内置模板，跳过任何手改并保留个性化设置；auth t3 默认纯本机免浏览器一键配对 T3 MCP（失败自动回退浏览器），也支持查看/撤销`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；retry <task_id> [--confirm-replay]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
+      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；retry <task_id> [--confirm-replay]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
       显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号；retry <run_id> [--confirm-replay]）`,
   schedule: `  ah schedule <register <id> --name <名称> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
@@ -222,7 +288,7 @@ const HELP_COMMANDS_EN = {
   workers: `  ah workers <list | scan [--probe-models] | upgrade [<key>] [--dry-run] [--json] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
       Manage local workers.json (upgrade previews/applies safe per-assistant claude/codex template upgrades while preserving custom settings; supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs; retry <task_id> [--confirm-replay])`,
+      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --summarize-by, --summarize-prompt, --summarize-workspace, --isolation, --coordinator, --inputs; retry <task_id> [--confirm-replay])`,
   workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
       Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based; retry <run_id> [--confirm-replay])`,
   schedule: `  ah schedule <register <id> --name <name> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
@@ -1041,8 +1107,8 @@ async function main() {
       if (!targets.length || (!inputText && !hasInputsFlag)) {
         throw new Error(
           t(
-            "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]",
-            "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
+            "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]",
+            "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
           )
         );
       }
@@ -1127,24 +1193,32 @@ async function main() {
             .filter(Boolean);
         }
       }
+      const summarizeBy = flags["summarize-by"] && flags["summarize-by"] !== true ? String(flags["summarize-by"]).trim() : "";
+      const summarizeWorkspace = await parseSummarizeWorkspaceFlag(flags, { summarizeBy, locale: cliLocale });
       const parentTaskId = flags.parent && flags.parent !== true ? String(flags.parent).trim() : "";
       const attachments = await uploadLocalAttachments(client, flags.attach, { locale: cliLocale });
-      const r = await client.dispatchTask({
-        to: targets,
-        title: flags.title || "",
-        input_text: inputText,
-        ...(scriptInputs !== undefined ? { inputs: scriptInputs } : {}),
-        context_id: flags.context || "",
-        ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
-        ...(coordinator ? { coordinator } : {}),
-        ...(receiptSchema !== undefined ? { receipt_schema: receiptSchema } : {}),
-        model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
-        priority: flags.priority ? Number(flags.priority) : 5,
-        ...dispatchOpts,
-        ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
-        ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      }, idempotencyKey);
+      let r;
+      try {
+        r = await client.dispatchTask({
+          to: targets,
+          title: flags.title || "",
+          input_text: inputText,
+          ...(scriptInputs !== undefined ? { inputs: scriptInputs } : {}),
+          context_id: flags.context || "",
+          ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
+          ...(coordinator ? { coordinator } : {}),
+          ...(receiptSchema !== undefined ? { receipt_schema: receiptSchema } : {}),
+          model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
+          priority: flags.priority ? Number(flags.priority) : 5,
+          ...dispatchOpts,
+          ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
+          ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
+          ...(summarizeBy && summarizeWorkspace ? { summarize_workspace: summarizeWorkspace } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        }, idempotencyKey);
+      } catch (err) {
+        throw enrichTaskWorkspaceError(err, { locale: cliLocale, hasSummarizeBy: Boolean(summarizeBy) });
+      }
       console.log(JSON.stringify(r, null, 2));
       return 0;
     }
@@ -1155,23 +1229,31 @@ async function main() {
       if (!taskId || !targets.length) {
         throw new Error(
           t(
-            "用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]",
-            "Usage: ah task relay <task_id> --to <agent1[,agent2]> [--text <instruction>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]"
+            "用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--attach <file|hub://files/id>]",
+            "Usage: ah task relay <task_id> --to <agent1[,agent2]> [--text <instruction>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--summarize-prompt <text>] [--summarize-workspace <name>] [--attach <file|hub://files/id>]"
           )
         );
       }
       const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
+      const summarizeBy = flags["summarize-by"] && flags["summarize-by"] !== true ? String(flags["summarize-by"]).trim() : "";
+      const summarizeWorkspace = await parseSummarizeWorkspaceFlag(flags, { summarizeBy, locale: cliLocale });
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId, locale: cliLocale });
-      const r = await client.relayTask(taskId, {
-        to: targets,
-        title: flags.title || "",
-        instruction: flags.text || flags.prompt || flags.instruction || "",
-        ...(flags.model && flags.model !== true ? { model: String(flags.model).trim() } : {}),
-        ...dispatchOpts,
-        ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
-        ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      });
+      let r;
+      try {
+        r = await client.relayTask(taskId, {
+          to: targets,
+          title: flags.title || "",
+          instruction: flags.text || flags.prompt || flags.instruction || "",
+          ...(flags.model && flags.model !== true ? { model: String(flags.model).trim() } : {}),
+          ...dispatchOpts,
+          ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
+          ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
+          ...(summarizeBy && summarizeWorkspace ? { summarize_workspace: summarizeWorkspace } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        });
+      } catch (err) {
+        throw enrichTaskWorkspaceError(err, { locale: cliLocale, hasSummarizeBy: Boolean(summarizeBy) });
+      }
       console.log(JSON.stringify(r, null, 2));
       return 0;
     }

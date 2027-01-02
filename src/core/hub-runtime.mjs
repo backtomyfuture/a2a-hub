@@ -276,6 +276,7 @@ export function createInProcessDeviceClient({
         ok: true,
         task: slimTask,
         pending_steers: task.pending_steers || [],
+        ...(Number.isFinite(task.server_now) ? { server_now: task.server_now } : {}),
         ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
         ...(task.verify_only ? { verify_only: true } : {}),
       };
@@ -597,7 +598,7 @@ export async function startHubRuntime({
   const telemetry = new CapabilityTelemetry();
   telemetry.warmup(store);
   store._telemetry = telemetry;
-  const fileStore = new FileStore(store, configDir, { quotaBytes });
+  const fileStore = new FileStore(store, configDir, { quotaBytes, env: appEnv });
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
   const controllerPresence = new ControllerPresence();

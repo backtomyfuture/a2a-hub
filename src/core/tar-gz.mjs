@@ -130,6 +130,57 @@ function writeChunkWithBackpressure(stream, chunk) {
   });
 }
 
+const UNSUPPORTED_LINK_CODES = new Set([
+  "ENOSYS",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "EXDEV",
+  "EINVAL",
+  "EMLINK",
+  "EPERM",
+]);
+
+function copyFileExclusive(srcPath, destPath) {
+  let outFd = null;
+  let inFd = null;
+  let created = false;
+  try {
+    // 无硬链接介质退回 O_CREAT|O_EXCL 独占创建，仍保证绝不覆盖既有目标文件；异常时清理已创建的半成品。
+    outFd = fs.openSync(destPath, "wx", 0o600);
+    created = true;
+    inFd = fs.openSync(srcPath, "r");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const read = fs.readSync(inFd, buf, 0, buf.length, null);
+      if (read <= 0) break;
+      let offset = 0;
+      while (offset < read) {
+        const written = fs.writeSync(outFd, buf, offset, read - offset);
+        if (written <= 0) throw new Error("写入归档文件时返回 0 字节");
+        offset += written;
+      }
+    }
+  } catch (err) {
+    if (inFd !== null) { try { fs.closeSync(inFd); } catch {} inFd = null; }
+    if (outFd !== null) { try { fs.closeSync(outFd); } catch {} outFd = null; }
+    if (created) { try { fs.unlinkSync(destPath); } catch {} }
+    if (err?.code === "EEXIST") {
+      const wrapped = new Error(`归档输出文件已存在，拒绝覆盖: ${destPath}`);
+      wrapped.code = "output_already_exists";
+      throw wrapped;
+    }
+    const wrapped = new Error(
+      `当前文件系统不支持硬链接，无覆盖写入失败 (${err?.message || err})；请先导出到本地目录，再复制到目标盘或 NAS: ${destPath}`
+    );
+    wrapped.code = err?.code || "no_overwrite_write_failed";
+    wrapped.cause = err;
+    throw wrapped;
+  } finally {
+    if (inFd !== null) { try { fs.closeSync(inFd); } catch {} }
+    if (outFd !== null) { try { fs.closeSync(outFd); } catch {} }
+  }
+}
+
 // 流式将条目列表写入 .tar.gz，并返回最终压缩包的字节数与 SHA-256。
 // entries: Array<{ name: string, filePath?: string, buffer?: Buffer | string, mode?: number, mtimeMs?: number }>
 export async function writeTarGzArchive(
@@ -282,7 +333,7 @@ export async function writeTarGzArchive(
     checkAbort();
 
     if (noOverwrite) {
-      // 使用 linkSync 原子无覆盖落位，避免并发创建目标文件时静默覆盖旧文件。
+      // 优先用 linkSync 原子无覆盖落位；不支持硬链接的介质退回 O_CREAT|O_EXCL 独占创建拷贝，绝不覆盖旧文件。
       try {
         fs.linkSync(tmpPath, resolvedOut);
         try {
@@ -294,7 +345,14 @@ export async function writeTarGzArchive(
           err.code = "output_already_exists";
           throw err;
         }
-        throw linkErr;
+        if (UNSUPPORTED_LINK_CODES.has(String(linkErr?.code || ""))) {
+          copyFileExclusive(tmpPath, resolvedOut);
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+        } else {
+          throw linkErr;
+        }
       }
     } else {
       fs.renameSync(tmpPath, resolvedOut);

@@ -84,20 +84,29 @@ export function extractHubFileId(att) {
 const reservations = new WeakMap();
 const liveWrites = new Map();
 
+function resolvePositiveSetting(explicitVal, envVal, fallback) {
+  for (const candidate of [explicitVal, envVal]) {
+    if (candidate === undefined || candidate === null || String(candidate).trim() === "") continue;
+    const n = Number(candidate);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return fallback;
+}
+
 export class FileStore {
-  constructor(store, configDir, { maxFileBytes = DEFAULT_MAX_FILE_BYTES, defaultTtlMs = DEFAULT_FILE_TTL_MS, quotaBytes = null } = {}) {
+  constructor(store, configDir, { maxFileBytes = undefined, defaultTtlMs = undefined, quotaBytes = null, env = process.env } = {}) {
     this.store = store;
     if (quotaBytes !== null && (!Number.isSafeInteger(Number(quotaBytes)) || Number(quotaBytes) <= 0 || !/^\d+$/.test(String(quotaBytes)))) throw new Error("AH_FILE_QUOTA_BYTES 必须是正整数");
     this.quotaBytes = quotaBytes === null ? null : Number(quotaBytes);
-    if (!reservations.has(store)) reservations.set(store, { entries: new Map(), aborted: new Set(), streams: new Set(), limit: null, used: 0 });
+    if (!reservations.has(store)) reservations.set(store, { entries: new Map(), aborted: new Set(), streams: new Set(), limit: null, used: 0, dirty: true });
     const quotaState = reservations.get(store);
     if (this.quotaBytes !== null) quotaState.limit = quotaState.limit === null ? this.quotaBytes : Math.min(quotaState.limit, this.quotaBytes);
     this._quotaState = quotaState;
     this._reservations = quotaState.entries;
     this.configDir = configDir;
     this.blobsDir = path.join(configDir, "files", "blobs");
-    this.maxFileBytes = Number(process.env.AH_FILE_MAX_BYTES || maxFileBytes) || DEFAULT_MAX_FILE_BYTES;
-    this.defaultTtlMs = Number(process.env.AH_FILE_TTL_MS || defaultTtlMs) || DEFAULT_FILE_TTL_MS;
+    this.maxFileBytes = resolvePositiveSetting(maxFileBytes, env?.AH_FILE_MAX_BYTES, DEFAULT_MAX_FILE_BYTES);
+    this.defaultTtlMs = resolvePositiveSetting(defaultTtlMs, env?.AH_FILE_TTL_MS, DEFAULT_FILE_TTL_MS);
     fs.mkdirSync(this.blobsDir, { recursive: true });
     if (!fs.lstatSync(path.join(configDir, "files")).isDirectory() || !fs.lstatSync(this.blobsDir).isDirectory()) throw new Error("非法附件存储目录");
     this.markersDir = path.join(configDir, "files", "pending-writes");
@@ -150,6 +159,26 @@ export class FileStore {
     }
   }
 
+  _markQuotaDirty() {
+    this._quotaState.dirty = true;
+  }
+
+  _fileRecordState(id) {
+    try {
+      return this._stmt("SELECT 1 FROM files WHERE id = ?").get(String(id)) ? "exists" : "missing";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  _syncQuotaUsed() {
+    if (this._quotaState.limit === null) return 0;
+    const total = Number(this._stmt("SELECT COALESCE(SUM(size), 0) AS total FROM files").get().total);
+    this._quotaState.used = total;
+    this._quotaState.dirty = false;
+    return total;
+  }
+
   _reserve(id, size) {
     const limit = this._quotaState.limit;
     if (limit === null) return;
@@ -160,10 +189,19 @@ export class FileStore {
       return err;
     };
     if (this._quotaState.aborted.has(id)) throw rejected();
-    if (!this._reservations.has(id)) this._quotaState.used = Number(this._stmt("SELECT COALESCE(SUM(size), 0) AS total FROM files").get().total);
+    if (!this._reservations.has(id) || this._quotaState.dirty) this._syncQuotaUsed();
+    const calcReserved = () => {
+      let total = 0;
+      for (const [key, value] of this._reservations) if (key !== id) total += value;
+      return total;
+    };
+    let reserved = calcReserved();
+    if (this._quotaState.used + reserved + size > limit) {
+      // 取消其他流或报超额前复查数据库实际用量，避免删文件/回滚后因缓存过期误判。
+      this._syncQuotaUsed();
+      reserved = calcReserved();
+    }
     const used = this._quotaState.used;
-    let reserved = 0;
-    for (const [key, value] of this._reservations) if (key !== id) reserved += value;
     if (used + reserved + size > limit && this._reservations.has(id)) {
       const entries = [...this._reservations];
       const index = entries.findIndex(([key]) => key === id);
@@ -337,9 +375,26 @@ export class FileStore {
 
   _finishWrite(id) {
     this._reservations.delete(id);
-    if (this._quotaState.limit !== null) this._quotaState.used = Number(this._stmt("SELECT COALESCE(SUM(size), 0) AS total FROM files").get().total);
-    if (typeof this.store.afterCommit === "function") this.store.afterCommit(() => this._endWrite(id));
-    else this._endWrite(id);
+    this._markQuotaDirty();
+    if (typeof this.store.afterCommit === "function") {
+      this.store.afterCommit(() => {
+        this._markQuotaDirty();
+        this._endWrite(id);
+      });
+    } else {
+      this._endWrite(id);
+    }
+    if (typeof this.store.afterRollback === "function") {
+      this.store.afterRollback(() => {
+        this._reservations.delete(id);
+        // 仅在确认数据库无已提交记录时才删 Blob 与标记；查询异常时保守保留防误删。
+        if (this._fileRecordState(id) === "missing") {
+          try { fs.unlinkSync(this._blobPath(id)); } catch {}
+          this._endWrite(id);
+        }
+        this._markQuotaDirty();
+      });
+    }
   }
 
   discardStagedBlob(staged) {
@@ -349,6 +404,7 @@ export class FileStore {
       fs.unlinkSync(staged.dest);
     } catch {}
     this._endWrite(staged.id);
+    this._markQuotaDirty();
   }
 
   put({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs } = {}) {
@@ -495,6 +551,7 @@ export class FileStore {
         await fs.promises.unlink(dest);
       } catch {}
       this._endWrite(id);
+      this._markQuotaDirty();
       throw err;
     }
   }
@@ -530,10 +587,30 @@ export class FileStore {
 
   delete(id) {
     if (!FILE_ID_RE.test(String(id || ""))) return false;
+    const blobPath = this._blobPath(id);
     const res = this._stmt("DELETE FROM files WHERE id = ?").run(String(id));
-    try {
-      fs.unlinkSync(this._blobPath(id));
-    } catch {}
+    this._markQuotaDirty();
+    const unlinkIfMissing = () => {
+      if (this._fileRecordState(id) === "missing") {
+        try {
+          fs.unlinkSync(blobPath);
+        } catch {}
+      }
+    };
+    // 事务内删除推迟到顶层 COMMIT 后再删磁盘 Blob，避免回滚后元数据仍在但文件内容丢失。
+    if (typeof this.store.afterCommit === "function") {
+      this.store.afterCommit(() => {
+        unlinkIfMissing();
+        this._markQuotaDirty();
+      });
+    } else {
+      unlinkIfMissing();
+    }
+    if (typeof this.store.afterRollback === "function") {
+      this.store.afterRollback(() => {
+        this._markQuotaDirty();
+      });
+    }
     return res.changes > 0;
   }
 

@@ -157,7 +157,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
   ```
 
 </details>
-> **Upgrading?** Stop the Hub and back up the configuration directory first. Old device credentials will expire. Pair again with the same device ID, confirm the replacement and authorize tools and folders locally. Paused devices stay paused. To roll back, stop the Hub and restore the full backup.
+> **Upgrading?** Stop the Hub and back up the configuration directory. Upgrade and restart the Hub before updating connected computers. Old device credentials will expire. Pair again with the same device ID, confirm the replacement and authorize tools and folders locally. Paused devices stay paused. To roll back, stop the Hub and restore the full backup.
 
 ### Step 2: Plug In Your AI Assistants & Computers
 

@@ -2292,6 +2292,7 @@ test("PR7.14 [P1-5 + P1-6 + P2-3] mock runner 门控、默认关闭摘录仍计�
           const now = Date.now();
           return {
             ok: true,
+            server_now: now,
             task: { id: tid, state: "working", updated_at: now, lease_until: now + 120_000 },
             ...(payload?.replayGuardArm || payload?.replay_guard_arm
               ? { replay_guard: { armed: true, armed_at: now } }

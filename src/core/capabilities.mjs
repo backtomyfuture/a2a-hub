@@ -300,16 +300,16 @@ export function validateAgentWorkspaceDispatch(agent, { workspace = "", stepLabe
   if (!agent) return normWorkspace;
   const available = safeAgentWorkspaces(agent);
   const required = agent.metadata?.workspace_required === true || agent.metadata?.grant_controlled === true;
+  const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
   if (agent.metadata?.grant_unavailable === true) {
-    throw makeHttpError("目标电脑授权不可用，请联系机主重新授权", 409, "grant_unavailable", { agent_id: agent.id, available_workspaces: [] });
+    throw makeHttpError(`${stepPrefix}目标电脑授权不可用，请联系机主重新授权`, 409, "grant_unavailable", { agent_id: agent.id, available_workspaces: [] });
   }
   if (!normWorkspace && required) {
     if (available.length === 1) return available[0];
-    if (!available.length) throw makeHttpError("目标电脑没有可用的授权工作区，请联系机主", 400, "workspace_unavailable", { agent_id: agent.id, available_workspaces: [] });
-    throw makeHttpError("目标电脑需要指定工作区", 400, "workspace_required", { agent_id: agent.id, available_workspaces: available });
+    if (!available.length) throw makeHttpError(`${stepPrefix}目标电脑没有可用的授权工作区，请联系机主`, 400, "workspace_unavailable", { agent_id: agent.id, available_workspaces: [] });
+    throw makeHttpError(`${stepPrefix}目标电脑需要指定工作区`, 400, "workspace_required", { agent_id: agent.id, available_workspaces: available });
   }
   if (!normWorkspace) return "";
-  const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
   const agentLabel = `Agent「${agent.name || agent.id}」(${agent.id})`;
   if (available.length === 0) {
     const isT3 =

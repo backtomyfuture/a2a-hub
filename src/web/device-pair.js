@@ -66,7 +66,7 @@ export function buildDevicePairCommands({
   const assistant = isEn()
     ? [
         `Please pair this computer with my a2a-hub (${cleanUrl}) using short-code pairing:`,
-        `1. Check that the installed ah CLI supports --pair:\n   macOS / Linux: ${unixVersionCheck}\n   Windows PowerShell: ${winVersionCheck}\n   If missing or --pair is not listed yet, install or update from a release or source build that includes device pairing support before continuing.`,
+        `1. Check that the installed ah CLI supports --pair:\n   macOS / Linux: ${unixVersionCheck}\n   Windows PowerShell: ${winVersionCheck}\n   A published release installer with --pair is not available yet; if missing or --pair is not listed, run from a source checkout that includes pairing support until the release ships.`,
         `2. Run the pairing command (do NOT pass any static long-term token in commands or chat):\n   ${unix}`,
         `3. Show me the 8-character pairing code and verification URL (${verifyUrl}).`,
         `4. Wait for me to confirm in my signed-in browser. Credentials will be saved into the isolated directory ${unixConfigDir} with 0 enabled tools.`,
@@ -74,7 +74,7 @@ export function buildDevicePairCommands({
       ].join("\n")
     : [
         `请用短码配对模式把这台电脑接入我的 a2a-hub 中台（${cleanUrl}）：`,
-        `1. 先检查本机 ah CLI 是否已支持 --pair：\n   macOS / Linux：${unixVersionCheck}\n   Windows PowerShell：${winVersionCheck}\n   若未安装或没有 --pair 项，请先从包含配对功能的发行/源码版本安装或更新，再继续下一步。`,
+        `1. 先检查本机 ah CLI 是否已支持 --pair：\n   macOS / Linux：${unixVersionCheck}\n   Windows PowerShell：${winVersionCheck}\n   包含 --pair 的正式发行安装包尚未发布；若未安装或没有 --pair 项，请先从包含配对功能的源码版本运行，待发行包发布后再使用安装包命令。`,
         `2. 执行配对命令（不要在命令或聊天里传入任何长期令牌）：\n   ${unix}`,
         `3. 把终端显示的 8 位配对短码和核对地址（${verifyUrl}）告诉我。`,
         `4. 等待我在已登录的浏览器中核对确认。兑换成功后凭据会写入独立目录 ${unixConfigDir}，默认零工具。`,

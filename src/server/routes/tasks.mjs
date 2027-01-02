@@ -136,6 +136,7 @@ export async function handleTaskRoutes(ctx) {
           body.summarize_thinking_level !== undefined
             ? body.summarize_thinking_level
             : (body.summarizeThinkingLevel ?? ""),
+        summarizeWorkspace: body.summarize_workspace ?? body.summarizeWorkspace ?? "",
         title: body.title || "",
         inputText: body.input_text ?? body.prompt ?? body.input ?? "",
         params: mergedParams,
@@ -253,6 +254,7 @@ export async function handleTaskRoutes(ctx) {
         body.summarize_thinking_level !== undefined
           ? body.summarize_thinking_level
           : (body.summarizeThinkingLevel ?? ""),
+      summarizeWorkspace: body.summarize_workspace ?? body.summarizeWorkspace ?? "",
       attachments: body.attachments || [],
       actor,
       priority: body.priority,
@@ -429,6 +431,7 @@ export async function handleTaskRoutes(ctx) {
           ok: true,
           task: slimTask,
           pending_steers: task.pending_steers || [],
+          ...(Number.isFinite(task.server_now) ? { server_now: task.server_now } : {}),
           ...(task.replay_guard ? { replay_guard: task.replay_guard } : {}),
           ...(task.verify_only ? { verify_only: true } : {}),
         });

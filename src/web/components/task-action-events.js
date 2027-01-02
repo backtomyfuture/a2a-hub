@@ -1,6 +1,6 @@
 // 任务记录页的交互随页面加载。首页有独立的草稿和提交状态，只复用表单渲染。
 import { api } from "../api.js";
-import { isEn, tr } from "../i18n.js";
+import { isEn, taskRetryWorkspaceHint, tr } from "../i18n.js";
 import { showToast, uploadFilesToAttachments } from "../utils.js";
 import { bindTaskReplyFiles } from "./file-upload-list.js";
 
@@ -166,7 +166,7 @@ export function bindTaskActionEvents(
           );
           await reloadFn();
         } catch (err) {
-          showToast(err.message, true);
+          showToast(taskRetryWorkspaceHint(err) || err?.message || tr("重试失败", "Retry failed"), true);
         }
       });
     });

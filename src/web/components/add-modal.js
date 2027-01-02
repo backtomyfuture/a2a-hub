@@ -440,12 +440,12 @@ export function renderAddModal(root, refreshFn) {
     root.querySelector("#pair-hub-url")?.addEventListener("change", (e) => {
       try {
         const url = new URL(String(e.target.value || "").trim());
-        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new Error();
-        pairHubUrl = url.origin;
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
+        pairHubUrl = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
         renderAddModal(root, refreshFn);
       } catch {
         e.target.value = hubUrl;
-        showToast(tr("请输入完整的中台地址，例如 http://192.168.1.2:8787", "Enter a complete Hub address, for example http://192.168.1.2:8787"), true);
+        showToast(tr("请输入完整的中台地址（可带子路径），例如 http://192.168.1.2:8787 或 https://example.com/hub", "Enter a complete Hub URL (subpaths allowed), e.g. http://192.168.1.2:8787 or https://example.com/hub"), true);
       }
     });
     root.querySelector("#pair-device-id")?.addEventListener("input", (e) => {
@@ -703,7 +703,7 @@ function renderDevicePairPanel() {
 
       <label class="field"><span>${tr("目标电脑可访问的中台地址", "Hub address reachable from the target computer")}</span>
         <input id="pair-hub-url" type="url" value="${escapeHtml(hubUrl)}" />
-        <span class="muted">${tr("连接另一台电脑时，请使用它能访问的局域网或公网地址；127.0.0.1 和 localhost 指向目标电脑自身。", "For another computer, use a LAN or public address it can reach; 127.0.0.1 and localhost point to that computer itself.")}</span>
+        <span class="muted">${tr("连接另一台电脑时，请使用它能访问的局域网或公网地址；127.0.0.1 和 localhost 指向目标电脑自身。控制台本身仍需根路径部署；若反向代理挂载在子路径（如 https://example.com/hub）并剥离前缀转发到中台根路径、同步配置 AH_PUBLIC_URL，仅支持 CLI/API 配对与独立核对页（/hub/pair）。", "For another computer, use a LAN or public address it can reach; 127.0.0.1 and localhost point to that computer itself. The web console still requires root-path deployment; if a reverse proxy mounts under a subpath (e.g. https://example.com/hub), strips the prefix when forwarding to the hub root, and matches AH_PUBLIC_URL, only CLI/API pairing and the standalone verification page (/hub/pair) are supported.")}</span>
       </label>
       <div class="dispatch-grid-2">
         <label class="field">
@@ -732,8 +732,8 @@ function renderDevicePairPanel() {
         <div class="code-box" id="pair-version-check-cmd" style="font-size:12px">${escapeHtml(activeVersionCheck)}</div>
         <div class="muted" style="font-size:11px">
           ${tr(
-            "请先确认以上检查能看到 --pair 选项；若无输出，请使用已包含配对能力的源码或发行版本安装/更新。",
-            "Confirm the check above prints the --pair option. If there is no match, install or update from a release or source build that includes pairing support."
+            "请先确认以上检查能看到 --pair 选项；包含短码配对的正式发行安装包尚未发布，新电脑请先从包含配对能力的源码版本运行，待发行包发布后再使用安装包命令。",
+            "Confirm the check above prints the --pair option. A published release installer with short-code pairing is not available yet; on a new computer, run from a source checkout that includes pairing until the release ships."
           )}
         </div>
       </div>

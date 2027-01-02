@@ -55,19 +55,39 @@ function matchesDeviceQuery(dev, qLower) {
 }
 
 function deviceEmptyNote(allDevWorkers, devConn, filterId, device = null) {
-  const pausedCount = allDevWorkers.filter((worker) => worker.enabled === false).length;
-  if (filterId === "paused") return tr("这台电脑已暂停接活。需要时点右上角「更多 → 恢复电脑」。", "This device is paused. Open More → Resume device in the top right to re-enable it.");
+  const isGrantUnavail = (w) => Boolean(w?.grant_unavailable === true || w?.metadata?.grant_unavailable === true);
+  const isManuallyPaused = (w) =>
+    w?.manually_paused === true || (w?.manually_paused === undefined && w?.enabled === false && !isGrantUnavail(w));
+  const pausedCount = allDevWorkers.filter(isManuallyPaused).length;
+  const ungrantedCount = allDevWorkers.filter((w) => isGrantUnavail(w) && !isManuallyPaused(w)).length;
+  if (filterId === "paused") {
+    return devConn.paused
+      ? tr("这台电脑已暂停接活。需要时点右上角「更多 → 恢复电脑」。", "This device is paused. Open More → Resume device in the top right to re-enable it.")
+      : tr("这台电脑上没有已暂停的工具。", "No paused tools on this device.");
+  }
   if (allDevWorkers.length > 0 && pausedCount === allDevWorkers.length) {
     return tr("这台电脑上的工具都已暂停，到「暂停」里可以恢复。", "All tools on this device are paused. Open the Paused tab to resume them.");
+  }
+  if (allDevWorkers.length > 0 && ungrantedCount === allDevWorkers.length) {
+    return isGrantControlledDevice(device)
+      ? ""
+      : tr("这台电脑上的工具需要本机授权，请在该电脑打开本机管理授权。", "Tools on this device require local authorization. Open local settings on that computer to authorize.");
   }
   if (devConn.needsOnboarding) return "";
   if (isGrantControlledDevice(device) && allDevWorkers.length === 0) {
     return "";
   }
   if (filterId === "available" && allDevWorkers.length > 0) {
-    return devConn.code === "offline"
-      ? tr("这台电脑暂时离线，上线后上面的工具会自动恢复可用。", "This device is currently offline. Its tools will become available automatically when it reconnects.")
-      : tr("这台电脑上暂无可用工具，请查看「全部」或「暂停」。", "No available tools on this device. Check All or Paused.");
+    if (devConn.code === "offline") {
+      return tr("这台电脑暂时离线，上线后上面的工具会自动恢复可用。", "This device is currently offline. Its tools will become available automatically when it reconnects.");
+    }
+    if (ungrantedCount > 0 && pausedCount === 0) {
+      return tr("这台电脑上的工具需要本机授权，请查看「全部」并在该电脑完成授权。", "Tools on this device require local authorization. Check All and authorize them on that computer.");
+    }
+    if (ungrantedCount > 0 && pausedCount > 0) {
+      return tr("这台电脑上部分工具需要本机授权，部分工具已暂停；请分别在「全部」和「暂停」中查看。", "Some tools on this device require local authorization and some are paused. Check All and Paused respectively.");
+    }
+    return tr("这台电脑上暂无可用工具，请查看「全部」或「暂停」。", "No available tools on this device. Check All or Paused.");
   }
   return tr("这台电脑还没有添加工具，可在右上角「更多」里扫描或添加。", "No tools added on this device yet. Open More in the top right to scan or add one.");
 }

@@ -77,7 +77,7 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | --- | --- | --- |
 | `a2a_register` | Standalone agents | Sign in and refresh the agent card (name, summary, default model) |
 | `a2a_list_agents` | Leader / Controller | List all agents, capabilities, online presence, and current load — call before dispatching |
-| `a2a_dispatch_task` | Leader / Controller | Dispatch to one or more agents (parallel fan-out, `inputs` for script workers, `summarize_by`, `relay_from_task_id` terminal relay, shared `context_id`, `claim_token` / `triggered_by_activity_id` / `notify_on_complete`, `coordinator.{max_proactive_wakes,wake_policy,wake_on_failure}`, and brief wait) |
+| `a2a_dispatch_task` | Leader / Controller | Dispatch to one or more agents (parallel fan-out, `inputs` for script workers, `summarize_by` + optional `summarize_workspace`, `relay_from_task_id` terminal relay, shared `context_id`, `claim_token` / `triggered_by_activity_id` / `notify_on_complete`, `coordinator.{max_proactive_wakes,wake_policy,wake_on_failure}`, and brief wait) |
 | `a2a_start_workflow` | Leader / Controller | Start a workflow with `goal_text` and explicit [steps](workflow-upgrade.md) |
 | `a2a_check_updates` | Leader / Controller | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
 | `a2a_list_threads` | Leader / Controller | Read-only thread list or full-text search via `query` (`scope=all\|mine`) with `from_node` / `mine`; never advances watermarks |
@@ -85,7 +85,7 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | `a2a_inspect` | Leader / Controller | Single-call read-only inspection (`overview` / `task` / `context` / `workflow`); never advances watermarks |
 | `a2a_reply_task` | Leader / Controller | Reply to `input-required`, send non-destructive mid-execution `instruct` (`action="instruct"`), or cancel an open task — restricted to tasks you initiated |
 | `a2a_list_schedules` | Leader / Controller | Read-only list of all `hub` and `edge` schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
-| `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by`, single-step `to`/`inputs` shorthand, `notify_mode` (`errors_only`\|`always`\|`receipt`\|`rule`), `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
+| `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by` / `summarize_workspace`, single-step `to`/`inputs` shorthand, `notify_mode` (`errors_only`\|`always`\|`receipt`\|`rule`), `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
 | `a2a_delete_schedule` | Leader / Controller | Delete a schedule (leader may delete `hub` schedules with owner audit alert; cannot delete others' `edge` schedules — pause with `enabled: false`) |
 | `a2a_run_schedule_now` | Leader / Controller | Trigger a schedule immediately (leader may trigger `hub` schedules; cannot trigger others' `edge` schedules) |
 | `a2a_schedule_checkin` | Resident Leader / Worker | Report a check-in (`ok` / `fail` / `noop`) for the agent's own self-managed `edge` schedule |
