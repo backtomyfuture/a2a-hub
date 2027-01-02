@@ -2,8 +2,8 @@ FROM node:24-slim
 
 WORKDIR /app
 
-# 零外部 npm 依赖，直接复制源码与协议 Skill 资源即可运行。
-COPY package.json ./
+# 零外部 npm 依赖，直接复制源码、一键安装脚本与协议 Skill 资源即可运行。
+COPY package.json install.sh install.ps1 ./
 COPY bin ./bin
 COPY src ./src
 COPY skills ./skills

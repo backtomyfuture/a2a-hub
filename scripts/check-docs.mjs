@@ -123,7 +123,7 @@ for (const rel of ["README.md", "README.zh-CN.md"]) {
   }
 }
 
-// --- 5. install.ps1 无 UTF-8 BOM ---
+// --- 5. install.ps1 无 UTF-8 BOM & Dockerfile 打包同源安装脚本 ---
 // Windows PowerShell 5.1 执行 irm ... | iex 时带 BOM 的首行注释会解析失败。
 const ps1Path = path.join(root, "install.ps1");
 if (!fs.existsSync(ps1Path)) {
@@ -134,6 +134,23 @@ if (!fs.existsSync(ps1Path)) {
     fail("install.ps1 含有 UTF-8 BOM (EF BB BF)，请存为无 BOM UTF-8");
   } else {
     ok("install.ps1 为无 BOM UTF-8");
+  }
+}
+
+const dockerfilePath = path.join(root, "Dockerfile");
+if (fs.existsSync(dockerfilePath)) {
+  const copyLines = fs
+    .readFileSync(dockerfilePath, "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^COPY\s+/i.test(line));
+  const missingInDocker = ["install.sh", "install.ps1"].filter(
+    (name) => !copyLines.some((line) => new RegExp(`(?:^|\\s)(?:\\./)?${name.replace(".", "\\.")}(?:\\s|$)`).test(line))
+  );
+  if (missingInDocker.length > 0) {
+    fail(`Dockerfile 未 COPY 同源托管脚本：${missingInDocker.join(", ")}（会导致容器内 GET /install.sh /install.ps1 404）`);
+  } else {
+    ok("Dockerfile 已包含 install.sh 与 install.ps1");
   }
 }
 
