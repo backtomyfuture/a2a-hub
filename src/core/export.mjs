@@ -16,6 +16,7 @@ import { CURRENT_SCHEMA_VERSION } from "../store/schema.mjs";
 
 export const EXPORT_FORMAT_VERSION = 1;
 export const EXPORT_FORMAT_NAME = "a2a-hub-export-v1.tar.gz";
+export const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
 export const WORKFLOW_PROTECTED_FILE_GRACE_MS = 30 * 24 * 3600 * 1000;
 
 const ALLOWED_META_KEYS = new Set(["schema_version", "seq"]);
@@ -61,9 +62,9 @@ const REQUIRED_CORE_TABLES = [
 const SENSITIVE_KEY_RE =
   /(?:^|[_-])(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|auth|authorization|cookie|credential|cred|private[_-]?key|bearer|webhook[_-]?secret|webhook[_-]?url|bark[_-]?url|bot[_-]?token|token[_-]?salt|access[_-]?token|refresh[_-]?token|client[_-]?secret|signing[_-]?key|dsn|signature|approval[_-]?link|approval[_-]?token)(?:$|[_-])/i;
 const SENSITIVE_HEADER_RE =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|private-token|x-token|x-secret|x-webhook-secret|x-a2a-signature)$/i;
+  /(?:^|[-_])(?:auth(?:orization)?|cookie|set-cookie|token|secret|api[-_]?key|apikey|key|passwd|password|credential|cred|signature|session)(?:$|[-_])/i;
 const SENSITIVE_QUERY_PARAM_RE =
-  /^(?:token|access_token|refresh_token|api_key|apikey|key|secret|auth|sig|signature|password|passwd|code|session|jwt|bearer)$/i;
+  /(?:^|[_-])(?:token|api[_-]?key|apikey|key|secret|auth|sig|signature|password|passwd|pwd|code|session|jwt|bearer|credential|cred)(?:$|[_-])/i;
 const SECRET_PLACEHOLDER_ONLY_RE =
   /^(?:Bearer\s+|Basic\s+|Token\s+|ApiKey\s+)?\{\s*secret:params\.[A-Za-z0-9_.-]+\s*\}$/i;
 const LITERAL_SECRET_VALUE_RE =
@@ -398,7 +399,7 @@ export function sanitizeExportDatabase(rawSnapshotPath, cleanOutputPath, { cutof
       );
 
       // 5. 清除 Agent 令牌、Webhook 门铃地址与密钥、metadata.wake 等配置并停用
-      const agentRows = db.prepare("SELECT id, token_hash, webhook_url, webhook_secret, transport, metadata_json FROM agents").all();
+      const agentRows = db.prepare("SELECT id, kind, token_hash, webhook_url, webhook_secret, transport, metadata_json FROM agents").all();
       const updAgentStmt = db.prepare(`
         UPDATE agents
         SET token_hash = NULL,
@@ -415,6 +416,9 @@ export function sanitizeExportDatabase(rawSnapshotPath, cleanOutputPath, { cutof
         if (ag.token_hash) stats.cleared_agent_tokens += 1;
         if (ag.webhook_url || ag.webhook_secret) stats.cleared_agent_webhooks += 1;
         const cleanMeta = sanitizeAgentMetadata(safeParseJson(ag.metadata_json, {}), stats);
+        if (ag.kind !== "device-worker" && ag.kind !== "controller") {
+          cleanMeta.migrated_needs_reconnect = true;
+        }
         const nextTransport = ag.transport === "webhook" ? "poll" : String(ag.transport || "poll");
         updAgentStmt.run(nextTransport, JSON.stringify(cleanMeta), ag.id);
         stats.disabled_agents += 1;
@@ -677,33 +681,24 @@ export function buildEmbeddedRestoreReadme({ cutoffIso, exportedIso, blobCount, 
     "2. **任务正文、消息与附件内容由您自行输入或产出，仍可能包含您粘贴过的敏感信息**，请将导出包妥善存放在受保护的私有介质中。",
     "3. 恢复后全部定时任务、设备与助手默认为停用态，所有非终态任务与活跃协作流均已收敛为 `canceled` 防重放，离线打开副本不会自动派单或外发通知。",
     "",
-    "## 1. 校验归档 / Verify Archive",
+    "## 1. 在新中台控制台导入 / Import via New Hub Console",
     "",
-    "```sh",
-    "ah verify-export --from ./a2a-hub-export.tar.gz",
-    "```",
+    "1. 在全新空实例（尚未创建业务任务、定时、协作流、附件、远端电脑或独立助手）上打开 Web 控制台。",
+    "2. 进入右上角「设置 → 数据迁移」，选择本 `.tar.gz` 迁移包并确认导入。",
+    "3. 控制台会流式解包并在临时目录完成校验（`manifest.json`、`SHA256SUMS`、SQLite 完整性、Schema 版本、附件哈希与脱敏不变量）；校验失败不会改动现有数据。",
+    "4. 校验通过后将自动切换数据库与附件并热重载运行时，HTTP 监听端口与当前机主登录会话保持不变。",
     "",
-    "## 2. 恢复到全新空目录 / Restore to a Fresh Empty Directory",
+    "## 2. 离线核对 / Verify Data",
     "",
-    "```sh",
-    "ah restore --config ~/a2a-hub-migrated --from ./a2a-hub-export.tar.gz",
-    "```",
+    "- 导入完成后先在控制台核对历史任务、消息、全文检索、附件下载与已暂停的在途任务/协作流。",
+    "- 本包不含旧 `server.secret` 与 `app.env`，新中台保留自身的机主口令与加密密钥，旧口令、旧 Cookie、旧设备/助手令牌、旧 OAuth 与旧审批链接均自动失效。",
     "",
-    "## 3. 重新设置机主口令并离线只读查验 / Re-Initialize Owner & Verify Offline",
-    "",
-    "```sh",
-    "AH_NOTIFY_ON=off ah up --config ~/a2a-hub-migrated --listen 127.0.0.1:18888 --no-device",
-    "```",
-    "",
-    "- 首次启动会自动生成全新的 `server.secret` 与本机机主口令（写入 `0600 app.env`），旧口令、旧 Cookie、旧设备/助手令牌、旧 OAuth 与旧审批链接均自动失效。如需自定义机主口令，可加 `--token <新口令>` 或运行 `ah setup --mode hub --config ~/a2a-hub-migrated`。",
-    "- 打开 `http://127.0.0.1:18888` 核对历史任务、消息、全文检索、附件下载与已暂停的在途任务/协作流。",
-    "",
-    "## 4. 重新连接电脑与助手，再启用定时 / Re-Connect Devices & Re-Enable Schedules",
+    "## 3. 重新连接电脑与助手，再恢复定时 / Re-Connect Devices & Resume Schedules",
     "",
     "1. **先确认旧中台已停止**，禁止源库与新实例同时运行同一条定时任务。",
-    "2. 重新连接原电脑：在控制台打开对应电脑卡片或详情点击「重新连接」生成一次性接入命令（10 分钟有效），并在该电脑终端粘贴执行；重连会保留原名称、简介与备注、轮换设备凭据并恢复启用，再按需检查工具与工作区根目录。",
-    "3. 重新授权外部 MCP / OAuth 助手，并按需补回外部通知（`app.env`）、HTTP 前置检查密钥与事件触发器令牌。",
-    "4. 逐项核对被暂停的在途任务与定时任务后再手动重跑或重新启用。",
+    "2. 重新连接原电脑：在「助手与电脑」中打开标有「待重新连接」的电脑卡片或详情，点击「重新连接」生成一次性接入命令（10 分钟有效），并在该电脑终端粘贴执行；重连会保留原名称、简介与备注、轮换设备凭据并恢复启用，再按需检查工具与工作区根目录。",
+    "3. 独立/云端助手需重新完成 MCP OAuth 授权或重设访问令牌。",
+    "4. 按需补回外部通知（`app.env`）、HTTP 前置检查密钥与事件触发器令牌，核对被暂停的在途任务后再在「自动化」页点击「全部恢复」或逐项恢复定时任务。",
     "",
   ].join("\n");
 }
@@ -729,21 +724,11 @@ function pinBlobFile(srcPath, destPath) {
   return lst.size;
 }
 
-// 停写导出：复用 daemon-lock 确保源中台未在运行，随后取 SQLite 一致性快照、固定有效附件、脱敏清理并流式打包。
-export async function exportHubToArchive({
-  configDir,
-  outputPath,
-  stagingRoot = null,
-  now = () => Date.now(),
-  signal = null,
-  locale = "zh-CN",
-  sourceLabel = "",
-} = {}) {
-  const resolvedConfigDir = assertSafeConfigDir(configDir, { requireExists: true, locale });
+function validateExportOutputPath(outputPath, locale = "zh-CN") {
   if (!outputPath || typeof outputPath !== "string" || !outputPath.trim()) {
     throw makeCodedError(
       "invalid_output_path",
-      msg(locale, "缺少导出文件路径（请传入 --out <archive.tar.gz>）", "Missing output archive path (pass --out <archive.tar.gz>)")
+      msg(locale, "缺少导出文件路径", "Missing output archive path")
     );
   }
   const resolvedOut = path.resolve(outputPath);
@@ -768,6 +753,362 @@ export async function exportHubToArchive({
       )
     );
   }
+  return resolvedOut;
+}
+
+function collectSnapshotMetadataAndPinBlobs({
+  snapDb,
+  resolvedConfigDir,
+  pinnedBlobsRoot,
+  cutoffAt,
+  locale,
+  checkAbort,
+}) {
+  const integrity = snapDb.prepare("PRAGMA integrity_check").get();
+  if (String(integrity?.integrity_check || "").toLowerCase() !== "ok") {
+    throw makeCodedError(
+      "source_db_corrupt",
+      msg(
+        locale,
+        `源数据库完整性检查失败，无法导出: ${JSON.stringify(integrity)}`,
+        `Source database integrity check failed: ${JSON.stringify(integrity)}`
+      )
+    );
+  }
+
+  // 从源库 meta 表核实真实 schema_version，避免盲填 CURRENT_SCHEMA_VERSION 误导恢复校验。
+  const rawSchemaRow = snapDb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+  const parsedSchemaVersion = Number(rawSchemaRow?.value);
+  if (!Number.isInteger(parsedSchemaVersion) || parsedSchemaVersion < 1) {
+    throw makeCodedError(
+      "source_db_schema_invalid",
+      msg(
+        locale,
+        `源数据库缺少有效的 schema_version 元数据: ${rawSchemaRow?.value ?? "missing"}`,
+        `Source database is missing a valid schema_version metadata entry: ${rawSchemaRow?.value ?? "missing"}`
+      )
+    );
+  }
+  if (parsedSchemaVersion > CURRENT_SCHEMA_VERSION) {
+    throw makeCodedError(
+      "source_db_unsupported_schema",
+      msg(
+        locale,
+        `源数据库 Schema 版本 (v${parsedSchemaVersion}) 高于当前程序支持上限 (v${CURRENT_SCHEMA_VERSION})，请升级后再导出`,
+        `Source database schema version (v${parsedSchemaVersion}) exceeds this build's supported max (v${CURRENT_SCHEMA_VERSION}); upgrade before exporting`
+      )
+    );
+  }
+
+  const candidateFiles = snapDb
+    .prepare(`
+      SELECT f.id, f.name, f.mime, f.size, f.sha256, f.owner_node, f.created_at, f.expires_at
+      FROM files f
+      WHERE f.sha256 != 'pending'
+        AND (
+          f.expires_at > ?
+          OR EXISTS (
+            SELECT 1 FROM workflow_runs w
+            JOIN tasks t ON t.run_id = w.id
+            JOIN file_links fl ON fl.task_id = t.id
+            WHERE w.status IN ('running', 'waiting_confirm', 'paused_error')
+              AND fl.file_id = f.id
+          )
+        )
+      ORDER BY f.created_at ASC, f.id ASC
+    `)
+    .all(cutoffAt);
+
+  const pinnedBlobs = [];
+  const validBlobIds = new Set();
+  const srcBlobsDir = path.join(resolvedConfigDir, "files", "blobs");
+  for (const f of candidateFiles) {
+    checkAbort();
+    const fid = String(f.id || "");
+    if (!FILE_ID_RE.test(fid)) throw makeCodedError("invalid_blob_id", `Invalid attachment ID: ${fid}`);
+    const relBlob = path.posix.join("files", "blobs", fid.slice(0, 2), fid);
+    const srcBlobPath = path.join(srcBlobsDir, fid.slice(0, 2), fid);
+    if (!pathExistsNoFollow(srcBlobPath)) {
+      throw makeCodedError("missing_blob", msg(locale, `源附件缺失: ${fid}`, `Source attachment is missing: ${fid}`));
+    }
+    const destBlobPath = path.join(pinnedBlobsRoot, fid.slice(0, 2), fid);
+    pinBlobFile(srcBlobPath, destBlobPath);
+    validBlobIds.add(fid);
+    pinnedBlobs.push({
+      id: fid,
+      relPath: relBlob,
+      stagedPath: destBlobPath,
+      name: String(f.name || "file.bin"),
+      mime: String(f.mime || "application/octet-stream"),
+      declared_size: Number(f.size || 0),
+      declared_sha256: String(f.sha256 || ""),
+      created_at: Number(f.created_at || 0),
+      expires_at: Number(f.expires_at || 0) <= cutoffAt
+        ? cutoffAt + WORKFLOW_PROTECTED_FILE_GRACE_MS
+        : Number(f.expires_at || 0),
+    });
+  }
+
+  return { sourceSchemaVersion: parsedSchemaVersion, pinnedBlobs, validBlobIds };
+}
+
+async function finalizeAndWriteExportArchive({
+  rawSnapshotPath,
+  cleanDbPath,
+  cutoffAt,
+  sourceSchemaVersion,
+  pinnedBlobs,
+  validBlobIds,
+  resolvedOut,
+  now,
+  signal,
+  locale,
+  sourceLabel,
+  checkAbort,
+}) {
+  checkAbort();
+  const sanitizationStats = sanitizeExportDatabase(rawSnapshotPath, cleanDbPath, {
+    cutoffAt,
+    validBlobIds,
+  });
+  // 立刻清除含原始凭据字节的未脱敏快照
+  removePathSafe(rawSnapshotPath);
+
+  checkAbort();
+  const exportedAt = Math.trunc(Number(now()) || Date.now());
+  const cutoffIso = new Date(cutoffAt).toISOString();
+  const exportedIso = new Date(exportedAt).toISOString();
+
+  const dbHashInfo = await sha256File(cleanDbPath);
+  const blobManifestItems = [];
+  const fileManifestItems = [
+    {
+      path: "hub.db",
+      size_bytes: dbHashInfo.size_bytes,
+      sha256: dbHashInfo.sha256,
+    },
+  ];
+
+  for (const b of pinnedBlobs) {
+    checkAbort();
+    const info = await sha256File(b.stagedPath);
+    if (
+      !Number.isSafeInteger(b.declared_size) || b.declared_size < 0 || info.size_bytes !== b.declared_size ||
+      !SHA256_HEX_RE.test(b.declared_sha256) || info.sha256 !== b.declared_sha256
+    ) {
+      throw makeCodedError(
+        "blob_checksum_mismatch",
+        msg(
+          locale,
+          `源附件内容与数据库哈希不一致，拒绝导出损坏附件: ${b.id}`,
+          `Source attachment checksum/size mismatch with hub.db; refusing to export corrupted blob: ${b.id}`
+        )
+      );
+    }
+    blobManifestItems.push({
+      id: b.id,
+      path: b.relPath,
+      name: b.name,
+      mime: b.mime,
+      size_bytes: info.size_bytes,
+      sha256: info.sha256,
+      created_at: b.created_at,
+      expires_at: b.expires_at,
+    });
+    fileManifestItems.push({
+      path: b.relPath,
+      size_bytes: info.size_bytes,
+      sha256: info.sha256,
+    });
+  }
+
+  const readmeText = buildEmbeddedRestoreReadme({
+    cutoffIso,
+    exportedIso,
+    blobCount: blobManifestItems.length,
+    sanitization: sanitizationStats,
+  });
+  const readmeBuf = Buffer.from(readmeText, "utf8");
+  const readmeSha = crypto.createHash("sha256").update(readmeBuf).digest("hex");
+  fileManifestItems.push({
+    path: "README-RESTORE.md",
+    size_bytes: readmeBuf.byteLength,
+    sha256: readmeSha,
+  });
+  fileManifestItems.sort((a, b) => a.path.localeCompare(b.path));
+
+  const manifest = {
+    format: "a2a-hub-export-v1",
+    format_version: EXPORT_FORMAT_VERSION,
+    app_version: DAEMON_VERSION,
+    schema_version: sourceSchemaVersion,
+    source: {
+      mode: "self-hosted",
+      ...(sourceLabel ? { label: String(sourceLabel).slice(0, 64) } : {}),
+    },
+    cutoff_at: cutoffAt,
+    cutoff_at_iso: cutoffIso,
+    exported_at: exportedAt,
+    exported_at_iso: exportedIso,
+    database: {
+      path: "hub.db",
+      size_bytes: dbHashInfo.size_bytes,
+      sha256: dbHashInfo.sha256,
+    },
+    blobs: blobManifestItems,
+    sanitization: sanitizationStats,
+    security_notice: {
+      zh: "已清理全部中台与节点凭据、OAuth、配对与审批链接并暂停定时与在途任务；任务正文、消息与附件由用户自行写入，仍可能包含您粘贴过的敏感信息，请妥善保管并核对后再重新授权。",
+      en: "All Hub/node credentials, OAuth grants, pairing sessions, approval links, webhooks, and MCP subscriptions have been stripped, and schedules/in-flight tasks have been paused. User-authored task bodies and attachments may still contain secrets you entered; store securely and verify before re-authorizing.",
+    },
+    files: fileManifestItems,
+  };
+
+  const manifestBuf = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  const manifestSha = crypto.createHash("sha256").update(manifestBuf).digest("hex");
+  const shaLines = [
+    ...fileManifestItems.map((f) => `${f.sha256}  ${f.path}`),
+    `${manifestSha}  manifest.json`,
+  ];
+  shaLines.sort();
+  const sha256SumsBuf = Buffer.from(`${shaLines.join("\n")}\n`, "utf8");
+
+  const entries = [
+    { name: "manifest.json", buffer: manifestBuf, mtimeMs: exportedAt },
+    { name: "SHA256SUMS", buffer: sha256SumsBuf, mtimeMs: exportedAt },
+    { name: "README-RESTORE.md", buffer: readmeBuf, mtimeMs: exportedAt },
+    { name: "hub.db", filePath: cleanDbPath, mtimeMs: cutoffAt },
+    ...pinnedBlobs.map((b) => ({
+      name: b.relPath,
+      filePath: b.stagedPath,
+      mtimeMs: b.created_at || cutoffAt,
+    })),
+  ];
+
+  checkAbort();
+  const archive = await writeTarGzArchive(resolvedOut, entries, { signal, noOverwrite: true });
+  return {
+    ok: true,
+    archivePath: archive.path,
+    size_bytes: archive.size_bytes,
+    sha256: archive.sha256,
+    cutoff_at: cutoffAt,
+    exported_at: exportedAt,
+    file_count: entries.length,
+    blob_count: blobManifestItems.length,
+    manifest,
+  };
+}
+
+// 在线热导出（控制台数据迁移）：无需停机或获取 daemon.lock，仅在 SQLite Backup + 固定附件窗口内持有 FileStore exportHold。
+export async function exportLiveHubToArchive({
+  store,
+  fileStore,
+  configDir,
+  outputPath,
+  stagingRoot = null,
+  now = () => Date.now(),
+  signal = null,
+  locale = "zh-CN",
+  sourceLabel = "",
+} = {}) {
+  if (!store?.db) {
+    throw makeCodedError("invalid_store", msg(locale, "缺少可用的数据库实例", "Missing live HubStore database instance"));
+  }
+  const resolvedConfigDir = assertSafeConfigDir(configDir, { requireExists: true, locale });
+  const resolvedOut = validateExportOutputPath(outputPath, locale);
+  const checkAbort = () => {
+    if (signal?.aborted) {
+      throw makeCodedError("ABORT_ERR", msg(locale, "导出已取消", "Export aborted"));
+    }
+  };
+
+  let stagingDir = "";
+  let holdEntered = false;
+  let snapDb = null;
+
+  try {
+    checkAbort();
+    const baseStaging = stagingRoot ? path.resolve(stagingRoot) : os.tmpdir();
+    fs.mkdirSync(baseStaging, { recursive: true, mode: 0o700 });
+    stagingDir = fs.mkdtempSync(path.join(baseStaging, "ah-export-stage-"));
+    const rawSnapshotPath = path.join(stagingDir, "raw-snapshot.db");
+    const cleanDbPath = path.join(stagingDir, "hub.db");
+    const pinnedBlobsRoot = path.join(stagingDir, "blobs");
+
+    let cutoffAt = 0;
+    let sourceSchemaVersion = CURRENT_SCHEMA_VERSION;
+    let pinnedBlobs = [];
+    let validBlobIds = new Set();
+
+    // 仅在快照与附件固定窗口持有 exportHold；随后立刻释放，脱敏/校验/打包完全在 stagingDir 离线完成。
+    if (typeof fileStore?.enterExportHold === "function") {
+      fileStore.enterExportHold();
+      holdEntered = true;
+    }
+    try {
+      checkAbort();
+      cutoffAt = Math.trunc(Number(now()) || Date.now());
+      try { store.flushPresence?.(); } catch {}
+      await sqliteBackup(store.db, rawSnapshotPath);
+
+      snapDb = new DatabaseSync(rawSnapshotPath, { readOnly: true });
+      const collected = collectSnapshotMetadataAndPinBlobs({
+        snapDb,
+        resolvedConfigDir,
+        pinnedBlobsRoot,
+        cutoffAt,
+        locale,
+        checkAbort,
+      });
+      sourceSchemaVersion = collected.sourceSchemaVersion;
+      pinnedBlobs = collected.pinnedBlobs;
+      validBlobIds = collected.validBlobIds;
+    } finally {
+      if (snapDb) {
+        try { snapDb.close(); } catch {}
+        snapDb = null;
+      }
+      if (holdEntered) {
+        holdEntered = false;
+        try { fileStore.leaveExportHold(); } catch {}
+      }
+    }
+
+    return await finalizeAndWriteExportArchive({
+      rawSnapshotPath,
+      cleanDbPath,
+      cutoffAt,
+      sourceSchemaVersion,
+      pinnedBlobs,
+      validBlobIds,
+      resolvedOut,
+      now,
+      signal,
+      locale,
+      sourceLabel,
+      checkAbort,
+    });
+  } finally {
+    if (holdEntered) {
+      try { fileStore.leaveExportHold(); } catch {}
+    }
+    removePathSafe(stagingDir);
+  }
+}
+
+// 停写导出：复用 daemon-lock 确保源中台未在运行，随后取 SQLite 一致性快照、固定有效附件、脱敏清理并流式打包。
+export async function exportHubToArchive({
+  configDir,
+  outputPath,
+  stagingRoot = null,
+  now = () => Date.now(),
+  signal = null,
+  locale = "zh-CN",
+  sourceLabel = "",
+} = {}) {
+  const resolvedConfigDir = assertSafeConfigDir(configDir, { requireExists: true, locale });
+  const resolvedOut = validateExportOutputPath(outputPath, locale);
 
   const sourceDbPath = path.join(resolvedConfigDir, "hub.db");
   if (!pathExistsNoFollow(sourceDbPath)) {
@@ -831,8 +1172,8 @@ export async function exportHubToArchive({
 
     let cutoffAt = 0;
     let sourceSchemaVersion = CURRENT_SCHEMA_VERSION;
-    const pinnedBlobs = [];
-    const validBlobIds = new Set();
+    let pinnedBlobs = [];
+    let validBlobIds = new Set();
 
     // --- 停写锁保护窗口：SQLite 一致性快照 + 固定有效附件 inode ---
     let directDb = null;
@@ -846,87 +1187,17 @@ export async function exportHubToArchive({
       directDb = null;
 
       snapDb = new DatabaseSync(rawSnapshotPath, { readOnly: true });
-      const integrity = snapDb.prepare("PRAGMA integrity_check").get();
-      if (String(integrity?.integrity_check || "").toLowerCase() !== "ok") {
-        throw makeCodedError(
-          "source_db_corrupt",
-          msg(
-            locale,
-            `源数据库完整性检查失败，无法导出: ${JSON.stringify(integrity)}`,
-            `Source database integrity check failed: ${JSON.stringify(integrity)}`
-          )
-        );
-      }
-
-      // 从源库 meta 表核实真实 schema_version，避免盲填 CURRENT_SCHEMA_VERSION 误导恢复校验。
-      const rawSchemaRow = snapDb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
-      const parsedSchemaVersion = Number(rawSchemaRow?.value);
-      if (!Number.isInteger(parsedSchemaVersion) || parsedSchemaVersion < 1) {
-        throw makeCodedError(
-          "source_db_schema_invalid",
-          msg(
-            locale,
-            `源数据库缺少有效的 schema_version 元数据: ${rawSchemaRow?.value ?? "missing"}`,
-            `Source database is missing a valid schema_version metadata entry: ${rawSchemaRow?.value ?? "missing"}`
-          )
-        );
-      }
-      if (parsedSchemaVersion > CURRENT_SCHEMA_VERSION) {
-        throw makeCodedError(
-          "source_db_unsupported_schema",
-          msg(
-            locale,
-            `源数据库 Schema 版本 (v${parsedSchemaVersion}) 高于当前程序支持上限 (v${CURRENT_SCHEMA_VERSION})，请升级后再导出`,
-            `Source database schema version (v${parsedSchemaVersion}) exceeds this build's supported max (v${CURRENT_SCHEMA_VERSION}); upgrade before exporting`
-          )
-        );
-      }
-      sourceSchemaVersion = parsedSchemaVersion;
-
-      const candidateFiles = snapDb
-        .prepare(`
-          SELECT f.id, f.name, f.mime, f.size, f.sha256, f.owner_node, f.created_at, f.expires_at
-          FROM files f
-          WHERE f.sha256 != 'pending'
-            AND (
-              f.expires_at > ?
-              OR EXISTS (
-                SELECT 1 FROM workflow_runs w
-                JOIN tasks t ON t.run_id = w.id
-                JOIN file_links fl ON fl.task_id = t.id
-                WHERE w.status IN ('running', 'waiting_confirm', 'paused_error')
-                  AND fl.file_id = f.id
-              )
-            )
-          ORDER BY f.created_at ASC, f.id ASC
-        `)
-        .all(cutoffAt);
-
-      const srcBlobsDir = path.join(resolvedConfigDir, "files", "blobs");
-      for (const f of candidateFiles) {
-        checkAbort();
-        const fid = String(f.id || "");
-        if (!FILE_ID_RE.test(fid)) throw makeCodedError("invalid_blob_id", `Invalid attachment ID: ${fid}`);
-        const relBlob = path.posix.join("files", "blobs", fid.slice(0, 2), fid);
-        const srcBlobPath = path.join(srcBlobsDir, fid.slice(0, 2), fid);
-        if (!pathExistsNoFollow(srcBlobPath)) throw makeCodedError("missing_blob", msg(locale, `源附件缺失: ${fid}`, `Source attachment is missing: ${fid}`));
-        const destBlobPath = path.join(pinnedBlobsRoot, fid.slice(0, 2), fid);
-        pinBlobFile(srcBlobPath, destBlobPath);
-        validBlobIds.add(fid);
-        pinnedBlobs.push({
-          id: fid,
-          relPath: relBlob,
-          stagedPath: destBlobPath,
-          name: String(f.name || "file.bin"),
-          mime: String(f.mime || "application/octet-stream"),
-          declared_size: Number(f.size || 0),
-          declared_sha256: String(f.sha256 || ""),
-          created_at: Number(f.created_at || 0),
-          expires_at: Number(f.expires_at || 0) <= cutoffAt
-            ? cutoffAt + WORKFLOW_PROTECTED_FILE_GRACE_MS
-            : Number(f.expires_at || 0),
-        });
-      }
+      const collected = collectSnapshotMetadataAndPinBlobs({
+        snapDb,
+        resolvedConfigDir,
+        pinnedBlobsRoot,
+        cutoffAt,
+        locale,
+        checkAbort,
+      });
+      sourceSchemaVersion = collected.sourceSchemaVersion;
+      pinnedBlobs = collected.pinnedBlobs;
+      validBlobIds = collected.validBlobIds;
     } finally {
       if (snapDb) {
         try { snapDb.close(); } catch {}
@@ -942,138 +1213,20 @@ export async function exportHubToArchive({
     }
 
     // --- 离线处理快照副本（不触碰源目录）---
-    checkAbort();
-    const sanitizationStats = sanitizeExportDatabase(rawSnapshotPath, cleanDbPath, {
+    return await finalizeAndWriteExportArchive({
+      rawSnapshotPath,
+      cleanDbPath,
       cutoffAt,
+      sourceSchemaVersion,
+      pinnedBlobs,
       validBlobIds,
+      resolvedOut,
+      now,
+      signal,
+      locale,
+      sourceLabel,
+      checkAbort,
     });
-    // 立刻清除含原始凭据字节的未脱敏快照
-    removePathSafe(rawSnapshotPath);
-
-    checkAbort();
-    const exportedAt = Math.trunc(Number(now()) || Date.now());
-    const cutoffIso = new Date(cutoffAt).toISOString();
-    const exportedIso = new Date(exportedAt).toISOString();
-
-    const dbHashInfo = await sha256File(cleanDbPath);
-    const blobManifestItems = [];
-    const fileManifestItems = [
-      {
-        path: "hub.db",
-        size_bytes: dbHashInfo.size_bytes,
-        sha256: dbHashInfo.sha256,
-      },
-    ];
-
-    for (const b of pinnedBlobs) {
-      checkAbort();
-      const info = await sha256File(b.stagedPath);
-      if (
-        !Number.isSafeInteger(b.declared_size) || b.declared_size < 0 || info.size_bytes !== b.declared_size ||
-        !SHA256_HEX_RE.test(b.declared_sha256) || info.sha256 !== b.declared_sha256
-      ) {
-        throw makeCodedError(
-          "blob_checksum_mismatch",
-          msg(
-            locale,
-            `源附件内容与数据库哈希不一致，拒绝导出损坏附件: ${b.id}`,
-            `Source attachment checksum/size mismatch with hub.db; refusing to export corrupted blob: ${b.id}`
-          )
-        );
-      }
-      blobManifestItems.push({
-        id: b.id,
-        path: b.relPath,
-        name: b.name,
-        mime: b.mime,
-        size_bytes: info.size_bytes,
-        sha256: info.sha256,
-        created_at: b.created_at,
-        expires_at: b.expires_at,
-      });
-      fileManifestItems.push({
-        path: b.relPath,
-        size_bytes: info.size_bytes,
-        sha256: info.sha256,
-      });
-    }
-
-    const readmeText = buildEmbeddedRestoreReadme({
-      cutoffIso,
-      exportedIso,
-      blobCount: blobManifestItems.length,
-      sanitization: sanitizationStats,
-    });
-    const readmeBuf = Buffer.from(readmeText, "utf8");
-    const readmeSha = crypto.createHash("sha256").update(readmeBuf).digest("hex");
-    fileManifestItems.push({
-      path: "README-RESTORE.md",
-      size_bytes: readmeBuf.byteLength,
-      sha256: readmeSha,
-    });
-    fileManifestItems.sort((a, b) => a.path.localeCompare(b.path));
-
-    const manifest = {
-      format: "a2a-hub-export-v1",
-      format_version: EXPORT_FORMAT_VERSION,
-      app_version: DAEMON_VERSION,
-      schema_version: sourceSchemaVersion,
-      source: {
-        mode: "self-hosted",
-        ...(sourceLabel ? { label: String(sourceLabel).slice(0, 64) } : {}),
-      },
-      cutoff_at: cutoffAt,
-      cutoff_at_iso: cutoffIso,
-      exported_at: exportedAt,
-      exported_at_iso: exportedIso,
-      database: {
-        path: "hub.db",
-        size_bytes: dbHashInfo.size_bytes,
-        sha256: dbHashInfo.sha256,
-      },
-      blobs: blobManifestItems,
-      sanitization: sanitizationStats,
-      security_notice: {
-        zh: "已清理全部中台与节点凭据、OAuth、配对与审批链接并暂停定时与在途任务；任务正文、消息与附件由用户自行写入，仍可能包含您粘贴过的敏感信息，请妥善保管并离线核验后再重新授权。",
-        en: "All Hub/node credentials, OAuth grants, pairing sessions, approval links, webhooks, and MCP subscriptions have been stripped, and schedules/in-flight tasks have been paused. User-authored task bodies and attachments may still contain secrets you entered; store securely and verify offline before re-authorizing.",
-      },
-      files: fileManifestItems,
-    };
-
-    const manifestBuf = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    const manifestSha = crypto.createHash("sha256").update(manifestBuf).digest("hex");
-    const shaLines = [
-      ...fileManifestItems.map((f) => `${f.sha256}  ${f.path}`),
-      `${manifestSha}  manifest.json`,
-    ];
-    shaLines.sort();
-    const sha256SumsBuf = Buffer.from(`${shaLines.join("\n")}\n`, "utf8");
-
-    const entries = [
-      { name: "manifest.json", buffer: manifestBuf, mtimeMs: exportedAt },
-      { name: "SHA256SUMS", buffer: sha256SumsBuf, mtimeMs: exportedAt },
-      { name: "README-RESTORE.md", buffer: readmeBuf, mtimeMs: exportedAt },
-      { name: "hub.db", filePath: cleanDbPath, mtimeMs: cutoffAt },
-      ...pinnedBlobs.map((b) => ({
-        name: b.relPath,
-        filePath: b.stagedPath,
-        mtimeMs: b.created_at || cutoffAt,
-      })),
-    ];
-
-    checkAbort();
-    const archive = await writeTarGzArchive(resolvedOut, entries, { signal, noOverwrite: true });
-    return {
-      ok: true,
-      archivePath: archive.path,
-      size_bytes: archive.size_bytes,
-      sha256: archive.sha256,
-      cutoff_at: cutoffAt,
-      exported_at: exportedAt,
-      file_count: entries.length,
-      blob_count: blobManifestItems.length,
-      manifest,
-    };
   } finally {
     if (releaseLock) {
       try { releaseLock(); } catch {}
@@ -1369,8 +1522,20 @@ function validateExtractedStagingDir(stagingDir, extracted, { locale = "zh-CN" }
     if (countOf("SELECT COUNT(*) AS cnt FROM devices WHERE token_hash IS NOT NULL AND token_hash != ''") > 0) {
       unsafeReasons.push("devices.token_hash");
     }
+    if (countOf("SELECT COUNT(*) AS cnt FROM devices WHERE enabled != 0") > 0) {
+      unsafeReasons.push("enabled_devices");
+    }
     if (countOf("SELECT COUNT(*) AS cnt FROM agents WHERE token_hash IS NOT NULL AND token_hash != ''") > 0) {
       unsafeReasons.push("agents.token_hash");
+    }
+    if (countOf("SELECT COUNT(*) AS cnt FROM agents WHERE enabled != 0") > 0) {
+      unsafeReasons.push("enabled_agents");
+    }
+    if (countOf("SELECT COUNT(*) AS cnt FROM agents WHERE webhook_secret IS NOT NULL AND webhook_secret != ''") > 0) {
+      unsafeReasons.push("agents.webhook_secret");
+    }
+    if (countOf("SELECT COUNT(*) AS cnt FROM agents WHERE webhook_url IS NOT NULL AND webhook_url != ''") > 0) {
+      unsafeReasons.push("agents.webhook_url");
     }
     if (countOf("SELECT COUNT(*) AS cnt FROM schedules WHERE enabled != 0") > 0) {
       unsafeReasons.push("enabled_schedules");
@@ -1422,6 +1587,104 @@ function validateExtractedStagingDir(stagingDir, extracted, { locale = "zh-CN" }
     entryCount: extracted.entries.length,
     totalBytes: extracted.total_bytes,
   };
+}
+
+// 检查当前中台是否处于可安全在线导入迁移的空状态（仅忽略本机自动生成的 hubDeviceId 与其下 local device-worker）。
+export function inspectHubEmptyForImport(store, { hubDeviceId = "" } = {}) {
+  const countOf = (sql, ...args) => {
+    const stmt = typeof store.stmt === "function" ? store.stmt(sql) : store.db.prepare(sql);
+    return Number(stmt.get(...args)?.cnt || 0);
+  };
+  const tasks = countOf("SELECT COUNT(*) AS cnt FROM tasks");
+  const schedules = countOf("SELECT COUNT(*) AS cnt FROM schedules");
+  const workflow_runs = countOf("SELECT COUNT(*) AS cnt FROM workflow_runs");
+  const files = countOf("SELECT COUNT(*) AS cnt FROM files");
+  const cleanHubId = String(hubDeviceId || "").trim();
+  const remote_devices = cleanHubId
+    ? countOf("SELECT COUNT(*) AS cnt FROM devices WHERE id != ?", cleanHubId)
+    : countOf("SELECT COUNT(*) AS cnt FROM devices");
+  const standalone_agents = countOf("SELECT COUNT(*) AS cnt FROM agents WHERE kind != 'device-worker'");
+  const blockers = {
+    tasks,
+    schedules,
+    workflow_runs,
+    files,
+    remote_devices,
+    standalone_agents,
+  };
+  const can_import = Object.values(blockers).every((v) => v === 0);
+  return { can_import, blockers };
+}
+
+// 在线导入预检：在临时目录完成解压、清单/哈希/SQLite/脱敏不变量与云配额校验，保留解包产物供热重载直接原子切换。
+export async function validateImportArchiveForLiveHub(
+  archivePath,
+  {
+    stagingDir = null,
+    maxTotalBytes = MAX_ARCHIVE_BYTES,
+    maxEntries = undefined,
+    quotaBytes = null,
+    locale = "zh-CN",
+  } = {}
+) {
+  const resolvedArchive = path.resolve(String(archivePath || ""));
+  const ownsStagingDir = !stagingDir;
+  const targetDir = ownsStagingDir
+    ? fs.mkdtempSync(path.join(os.tmpdir(), "ah-import-validate-"))
+    : path.resolve(stagingDir);
+  if (!ownsStagingDir) {
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  }
+  try {
+    const extracted = await extractTarGzArchive(resolvedArchive, targetDir, {
+      ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
+      ...(maxEntries !== undefined ? { maxEntries } : {}),
+    });
+    const verified = validateExtractedStagingDir(targetDir, extracted, { locale });
+
+    let totalBlobBytes = 0;
+    for (const b of verified.manifest.blobs) {
+      const sz = Number(b.size_bytes);
+      if (!Number.isSafeInteger(sz) || sz < 0) {
+        throw makeCodedError(
+          "export_manifest_invalid",
+          msg(locale, "manifest.blobs 包含非法 size_bytes", "manifest.blobs contains an invalid size_bytes value")
+        );
+      }
+      totalBlobBytes += sz;
+    }
+
+    if (quotaBytes !== null && quotaBytes !== undefined) {
+      const limit = Number(quotaBytes);
+      if (Number.isFinite(limit) && limit >= 0 && totalBlobBytes > limit) {
+        const err = makeCodedError(
+          "file_quota_exceeded",
+          msg(
+            locale,
+            `迁移包附件总大小 (${totalBlobBytes} bytes) 超出当前实例存储配额 (${limit} bytes)`,
+            `Archive attachment size (${totalBlobBytes} bytes) exceeds this instance's storage quota (${limit} bytes)`
+          )
+        );
+        err.statusCode = 413;
+        throw err;
+      }
+    }
+
+    return {
+      ok: true,
+      manifest: verified.manifest,
+      counts: verified.counts,
+      entryCount: verified.entryCount,
+      totalBytes: verified.totalBytes,
+      totalBlobBytes,
+      stagedDbPath: path.join(targetDir, "hub.db"),
+      stagedBlobsDir: path.join(targetDir, "files", "blobs"),
+    };
+  } finally {
+    if (ownsStagingDir) {
+      removePathSafe(targetDir);
+    }
+  }
 }
 
 // 离线校验导出归档（不修改任何业务目录），校验 TAR 安全边界、manifest、SHA256SUMS、附件一致性与 SQLite 完整性。

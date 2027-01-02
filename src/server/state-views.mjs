@@ -743,9 +743,12 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
         }
       : null;
     const doctorReport = typeof broker.getDeviceDoctorReport === "function" ? broker.getDeviceDoctorReport(d.id) : null;
+    const isLocal = Boolean(hubDeviceId && d.id === hubDeviceId);
+    const needsReconnect = Boolean(!isLocal && !d.has_token);
     return {
       ...d,
-      is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
+      is_local: isLocal,
+      needs_reconnect: needsReconnect,
       online: broker.isDeviceOnline(d, now),
       connected: broker.isDeviceConnected(d.id),
       ...(deviceCaps ? { capabilities: deviceCaps } : {}),
@@ -801,8 +804,14 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       telEngine && typeof telEngine.getAgentProviderCooldowns === "function"
         ? telEngine.getAgentProviderCooldowns(a.id, now)
         : [];
+    const isStandaloneAgent = a.kind !== "device-worker" && a.kind !== "controller";
+    const agentOAuthGrants = isStandaloneAgent ? (grantsByAgentId.get(a.id) || []) : [];
+    const agentNeedsReconnect = isStandaloneAgent
+      ? Boolean(a.metadata?.migrated_needs_reconnect === true && !a.has_token && agentOAuthGrants.length === 0)
+      : false;
     return {
       ...a,
+      needs_reconnect: agentNeedsReconnect,
       workspaces: safeAgentWorkspaces(a),
       ...publicAgentWorkspaceCapabilities(a),
       ...(isScriptWorker(a) ? { approval_policy: normalizeScriptApprovalPolicy(a.approval_policy) } : {}),
@@ -823,7 +832,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       readonly_fields: readonlyFieldsFor(a, hubDeviceId),
       ...(commandError ? { command_error: commandError } : {}),
       ...(a.kind !== "device-worker"
-        ? { oauth_grants: grantsByAgentId.get(a.id) || [] }
+        ? { oauth_grants: agentOAuthGrants }
         : {}),
       ...(localCfg
         ? {

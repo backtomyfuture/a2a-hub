@@ -218,7 +218,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`, `workers.json`, workspace roots, `app.env` notifiers |
 | [`docs/standard.md`](docs/standard.md) | Normative A2A 8-state machine, append-only message log, REST API |
 | [`docs/workflow-upgrade.md`](docs/workflow-upgrade.md) | Upgrading legacy saved playbooks & step confirmation workflows |
-| [`docs/data-migration.md`](docs/data-migration.md) | Offline export, verification, restore and rollback |
+| [`docs/data-migration.md`](docs/data-migration.md) | Console online data migration (export, import, hot reload, and recovery) |
 | [`SECURITY.md`](SECURITY.md) | Threat model, command/data separation, owner-only approval gating |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history (pre-v2 history in [`HISTORY.md`](HISTORY.md)) |
 

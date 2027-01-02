@@ -218,7 +218,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`、`workers.json`、工作区白名单与 `app.env` 通知配置 |
 | [`docs/standard.md`](docs/standard.md) | 权威规范：A2A 八态状态机、只追加消息日志与 REST API 总览 |
 | [`docs/workflow-upgrade.md`](docs/workflow-upgrade.md) | 旧版协作模板与步骤确认升级迁移指南 |
-| [`docs/data-migration.md`](docs/data-migration.md) | 停机导出、校验、恢复与回退指南 |
+| [`docs/data-migration.md`](docs/data-migration.md) | 控制台在线数据迁移（导出、导入、热重载与恢复） |
 | [`SECURITY.md`](SECURITY.md) | 信任模型、指令数据分离与机主审批放行边界 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进记录（v1 历史见 [`HISTORY.md`](HISTORY.md)） |
 

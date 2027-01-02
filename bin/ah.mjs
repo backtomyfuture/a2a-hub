@@ -221,9 +221,6 @@ const HELP_COMMANDS = {
       显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号；retry <run_id> [--confirm-replay]）`,
   schedule: `  ah schedule <register <id> --name <名称> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
-  export: `  ah export --config <源目录> --out <archive.tar.gz>\n      停止中台后导出业务数据`,
-  restore: `  ah restore --config <新目录> --from <archive.tar.gz>\n      校验并恢复到空目录`,
-  "verify-export": `  ah verify-export --from <archive.tar.gz>\n      校验迁移归档`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       在任务执行中通过本机代理上报一条工作动态并确认收到的指示（仅在受控任务环境生效，失败不阻断主任务）`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
@@ -236,7 +233,7 @@ const DAILY_HELP_KEYS = ["up", "join", "update", "doctor", "service"];
 const HELP_GROUPS = [
   { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "任务与协作", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
-  { title: "定时与文件", keys: ["schedule", "file", "export", "restore", "verify-export"] },
+  { title: "定时与文件", keys: ["schedule", "file"] },
 ];
 
 const HELP_COMMANDS_ALL = {
@@ -279,9 +276,6 @@ const HELP_COMMANDS_EN = {
       Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based; retry <run_id> [--confirm-replay])`,
   schedule: `  ah schedule <register <id> --name <name> [--every 1d | --cron <expr>] [--disabled] [--agent <id>] | pause <id> | resume <id> | delete <id> | run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
-  export: `  ah export --config <source-dir> --out <archive.tar.gz>\n      Export business data after stopping the Hub`,
-  restore: `  ah restore --config <new-dir> --from <archive.tar.gz>\n      Verify and restore into an empty directory`,
-  "verify-export": `  ah verify-export --from <archive.tar.gz>\n      Verify a migration archive`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
       Report mid-run progress or key findings via the local proxy inside a managed task`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
@@ -292,7 +286,7 @@ const HELP_COMMANDS_EN = {
 const HELP_GROUPS_EN = [
   { title: "Operations", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "Tasks & Orchestration", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
-  { title: "Schedules & Files", keys: ["schedule", "file", "export", "restore", "verify-export"] },
+  { title: "Schedules & Files", keys: ["schedule", "file"] },
 ];
 
 const HELP_COMMANDS_ALL_EN = {
@@ -316,7 +310,7 @@ Usage:`;
       return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS_EN[key]).join("\n")}
 
-Run \`ah --help --all\` to view all commands (local UI, tasks, workflows, schedules, files, migration).
+Run \`ah --help --all\` to view all commands (local UI, tasks, workflows, schedules, files).
 `;
     }
     const groups = HELP_GROUPS_EN.map(
@@ -333,7 +327,7 @@ ${groups}
     return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 
-查看全部命令（含本机节点管理、任务、协作流、定时、文件与迁移），请运行 \`ah --help --all\`。
+查看全部命令（含本机节点管理、任务、协作流、定时与文件），请运行 \`ah --help --all\`。
 `;
   }
   const groups = HELP_GROUPS.map(
@@ -551,27 +545,6 @@ async function main() {
   }
   if (!cmd || flags.help || flags.h || cmd === "help") {
     console.log(helpText({ all: Boolean(flags.all), locale: cliLocale }));
-    return 0;
-  }
-
-  if (["export", "restore", "verify-export"].includes(cmd)) {
-    const en = isEnLocale(cliLocale);
-    const required = (value, flag) => {
-      if (typeof value !== "string" || !value.trim()) throw new Error(en ? `Missing ${flag} path` : `缺少 ${flag} 路径`);
-      return value;
-    };
-    const { exportHubToArchive, restoreExportArchiveToDir, verifyExportArchive } = await import("../src/core/export.mjs");
-    let result;
-    if (cmd === "export") {
-      required(flags.config, "--config");
-      result = await exportHubToArchive({ configDir, outputPath: required(flags.out, "--out"), locale: cliLocale });
-    } else if (cmd === "restore") {
-      required(flags.config, "--config");
-      result = await restoreExportArchiveToDir(required(flags.from, "--from"), configDir, { locale: cliLocale });
-    } else {
-      result = await verifyExportArchive(required(flags.from, "--from"), { locale: cliLocale });
-    }
-    console.log(en ? `Completed: ${result.archivePath || result.targetDir}` : `完成：${result.archivePath || result.targetDir}`);
     return 0;
   }
 

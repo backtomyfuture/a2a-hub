@@ -76,6 +76,12 @@ HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵�
 - **零新表状态机（`src/core/join-codes.mjs` + `src/server/routes/join-codes.mjs`）**：接入码仅以 SHA-256 哈希写入 `meta`（`join:code:<code_id>`），默认 10 分钟有效。`POST /api/v1/join/exchange` 在单笔 `BEGIN IMMEDIATE` 事务内完成校验、防重名自动后缀（`mac` → `mac-2`）或绑定 `target_device_id` 原设备重连（保留名称/简介/备注、轮换令牌并恢复 `enabled = 1`）。断网重试窗（120s）仅凭同一 `client_nonce` 可取回经 `server.secret` AES-256-GCM 加密的相同令牌；首次 `POST /api/v1/devices/:id/sync` 立即抹除密文并推进为 `synced`。
 - **同源脚本与统一目录**：网关按精确白名单免鉴权提供 `GET /install.sh` 与 `GET /install.ps1`（`no-store`、`nosniff`），支持子域名与子路径 Cloud 租户地址。CLI `ah join <url> --code <code>`（`src/cli/join.mjs`）统一使用 `~/.a2a-hub`，兑换前检测本机是否为 Hub 以避免误烧码或覆盖 `hub.db`，原地重连保留自定义 `workers.json` 与 `workspaceRoot`。
 
+## 控制台在线数据迁移与热重载运行时（Issue #310 Phase 3）
+
+- **稳定外壳与可热替换内层运行时（`src/core/hub-runtime.mjs`）**：外层持有绑定端口的 `http.Server`、`serverSecret`、`ownerToken`、单飞 `migrationLock` 与统一 `handleRequest`；内层封装 `HubStore`、`FileStore`、`TaskService`、`WorkflowService`、`LongPollBroker`、定时器及可选本机 `DeviceDaemon`。`swapDatabaseAndReload()` 在切换期间对其他请求返回 `503 hub_reloading`（豁免当前导入响应），仅原子替换 `hub.db` 与 `files/blobs`（保留 `app.env`、`config.json`、`workers.json`、`server.secret` 与会话 Cookie），并在异常时自动回滚至备份并恢复旧内层运行时。
+- **在线导出与流式导入（`src/core/export.mjs` + `src/store/files.mjs` + `src/server/routes/migration.mjs`）**：`POST /api/v1/migration/export` 借助 `FileStore` 引用计数 `exportHold` 在线完成 WAL 安全 SQLite Backup 与附件固定（期间暂停 `sweepExpired()` 并延迟物理删盘）；`POST /api/v1/migration/import` 校验空库状态（仅忽略本机 `hubDeviceId` 与其本机工具），流式落盘（上限 512 MiB）完成完整性/哈希/脱敏/配额校验后触发热重载。旧 `ah export`、`ah verify-export`、`ah restore` CLI 命令已移除，内部库保持复用。
+- **恢复体验**：`/api/v1/state` 与 `/api/v1/devices` 为缺凭据的非本机电脑及缺令牌且无有效 OAuth 授权的独立助手派生 `needs_reconnect: true`（不暴露 `token_hash`），引导一键重连或重新授权；`POST /api/v1/schedules/enable-all`（「全部恢复」）批量恢复有效停用定时并返回注意事项。
+
 ## 远程设备设置与脱敏自检通道（零新表、双层守门）
 
 - **内存信令与无状态自愈**：设备能力快照、`settings_apply`（含 `imessage`、`device_workspace_root`、`worker_workspace_root`、`worker_transcript_excerpts`）及 `doctor` 触发/报告信令均存放在 `LongPollBroker` 内存 Map（带 TTL），不新增 SQLite 表；当 Hub 重启导致在线设备能力快照为空时，`pollDeviceState` 自动下发 `sync_requested: true` 触发设备补同步。

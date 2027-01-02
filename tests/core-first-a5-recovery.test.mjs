@@ -1,19 +1,21 @@
 import { pairTestDevice } from "./join-fixture.mjs";
-// #75 A5 异常功能回归：归档防覆盖、源附件缺失/损坏、空目录恢复、二次迁移一致性。只用临时目录与合成数据。
+// #75 A5 异常功能回归：归档防覆盖、源附件缺失/损坏、空目录恢复、二次迁移一致性。经由 export.mjs 内部库验证，只用临时目录与合成数据。
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { GatewayClient } from "../src/client/gateway-client.mjs";
+import {
+  exportHubToArchive,
+  restoreExportArchiveToDir,
+  verifyExportArchive,
+} from "../src/core/export.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 
-const AH = fileURLToPath(new URL("../bin/ah.mjs", import.meta.url));
 const OWNER_TOKEN = "a5r_owner_token";
 const DEVICE_ID = "a5r-box";
 const ATTACHMENT_NAME = "a5r-handoff.md";
@@ -39,34 +41,43 @@ function mkTmp(t) {
   return dir;
 }
 
-// 隔离 HOME/TMPDIR 与 AH_*、代理变量，确保不触碰真实用户配置。
-function cli(root, args) {
-  const env = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (/^AH_|proxy|^NODE_USE_ENV_PROXY$|^T3CODE_HOME$/i.test(k)) continue;
-    env[k] = v;
-  }
-  const home = path.join(root, "home");
+async function runExportLib(root, args) {
+  const getFlag = (name) => {
+    const idx = args.indexOf(name);
+    return idx >= 0 ? args[idx + 1] : "";
+  };
   const tmp = path.join(root, "tmp");
-  fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(tmp, { recursive: true });
-  Object.assign(env, { HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp });
-  const r = spawnSync(process.execPath, [AH, ...args], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
-  return { status: r.status, out: `${r.stdout || ""}${r.stderr || ""}` };
+  const cmd = args[0];
+  if (cmd === "export") {
+    return await exportHubToArchive({
+      configDir: getFlag("--config"),
+      outputPath: getFlag("--out"),
+      stagingRoot: tmp,
+    });
+  }
+  if (cmd === "restore") {
+    return await restoreExportArchiveToDir(getFlag("--from"), getFlag("--config"));
+  }
+  if (cmd === "verify-export") {
+    return await verifyExportArchive(getFlag("--from"));
+  }
+  throw new Error(`未知操作: ${cmd}`);
 }
 
-function ok(root, args) {
-  const r = cli(root, args);
-  assert.equal(r.status, 0, `ah ${args.join(" ")} 应成功：\n${r.out}`);
-  return r;
+async function ok(root, args) {
+  return await runExportLib(root, args);
 }
 
-function rejected(root, args) {
-  const r = cli(root, args);
-  assert.notEqual(r.status, null, `ah ${args[0]} 超时或被杀死`);
-  assert.notEqual(r.status, 0, `ah ${args.join(" ")} 应失败：\n${r.out}`);
-  assert.doesNotMatch(r.out, /未知命令|unknown command/i, "应是业务拒绝，而不是命令不存在");
-  return r;
+async function rejected(root, args) {
+  let thrown = null;
+  try {
+    await runExportLib(root, args);
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown, `操作 ${args.join(" ")} 应失败`);
+  return { out: String(thrown?.message || thrown) };
 }
 
 function readBusiness(dir) {
@@ -125,26 +136,26 @@ function assertNoResidue(root) {
 test("同名归档与非常规输出路径：拒绝写入且原内容不变", async (t) => {
   const src = await buildSource(t);
   const archive = path.join(src.root, "backup.tar.gz");
-  ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
   const original = fs.readFileSync(archive);
-  rejected(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  await rejected(src.root, ["export", "--config", src.srcDir, "--out", archive]);
   assert.deepEqual(fs.readFileSync(archive), original, "已有归档不得被覆盖");
 
   const foreign = path.join(src.root, "notes.tar.gz");
   fs.writeFileSync(foreign, "not ours");
-  rejected(src.root, ["export", "--config", src.srcDir, "--out", foreign]);
+  await rejected(src.root, ["export", "--config", src.srcDir, "--out", foreign]);
   assert.equal(fs.readFileSync(foreign, "utf8"), "not ours");
 
   const dirOut = path.join(src.root, "dir.tar.gz");
   fs.mkdirSync(dirOut);
-  rejected(src.root, ["export", "--config", src.srcDir, "--out", dirOut]);
+  await rejected(src.root, ["export", "--config", src.srcDir, "--out", dirOut]);
   assert.deepEqual(fs.readdirSync(dirOut), []);
 
   if (process.platform !== "win32") {
     const link = path.join(src.root, "link.tar.gz");
     const pointee = path.join(src.root, "pointee");
     fs.symlinkSync(pointee, link);
-    rejected(src.root, ["export", "--config", src.srcDir, "--out", link]);
+    await rejected(src.root, ["export", "--config", src.srcDir, "--out", link]);
     assert.equal(fs.existsSync(pointee), false, "不得经悬空符号链接写出");
     assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
   }
@@ -158,7 +169,7 @@ test("源目录不存在或没有数据库：失败且不创建任何东西", as
   fs.mkdirSync(empty);
   for (const dir of [missing, empty]) {
     const out = path.join(root, `${path.basename(dir)}.tar.gz`);
-    rejected(root, ["export", "--config", dir, "--out", out]);
+    await rejected(root, ["export", "--config", dir, "--out", out]);
     assert.equal(fs.existsSync(out), false);
   }
   assert.equal(fs.existsSync(missing), false);
@@ -170,7 +181,7 @@ test("源附件缺失：拒绝导出并指明缺失附件，不留残缺归档",
   fs.unlinkSync(blobPath(src.srcDir, src.fileId));
   const before = readBusiness(src.srcDir);
   const archive = path.join(src.root, "missing.tar.gz");
-  const r = rejected(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  const r = await rejected(src.root, ["export", "--config", src.srcDir, "--out", archive]);
   assert.ok(r.out.includes(src.fileId), "应明确指出缺失的附件 ID");
   assert.deepEqual(readBusiness(src.srcDir), before, "源库附件记录不得被清掉");
   assert.equal(fs.existsSync(archive), false);
@@ -186,25 +197,25 @@ test("源附件损坏：导出失败且不留归档；修复后同一路径可�
 
   for (const [label, bytes] of [["等长篡改", flipped], ["截断", PAYLOAD.subarray(0, 10)], ["清空", Buffer.alloc(0)]]) {
     fs.writeFileSync(blob, bytes);
-    rejected(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+    await rejected(src.root, ["export", "--config", src.srcDir, "--out", archive]);
     assert.equal(fs.existsSync(archive), false, `${label}后不应留下归档`);
     assert.deepEqual(fs.readFileSync(blob), Buffer.from(bytes), "导出不得改写源附件");
     assertNoResidue(src.root);
   }
 
   fs.writeFileSync(blob, PAYLOAD);
-  ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
-  ok(src.root, ["verify-export", "--from", archive]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  await ok(src.root, ["verify-export", "--from", archive]);
 });
 
 test("恢复到已有空目录后再次迁移：业务数据与附件逐项一致", async (t) => {
   const src = await buildSource(t);
   const first = path.join(src.root, "first.tar.gz");
-  ok(src.root, ["export", "--config", src.srcDir, "--out", first]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", first]);
 
   const destA = path.join(src.root, "restore-a");
   fs.mkdirSync(destA);
-  ok(src.root, ["restore", "--config", destA, "--from", first]);
+  await ok(src.root, ["restore", "--config", destA, "--from", first]);
   const a = readBusiness(destA);
   for (const key of ["tasks", "messages", "files", "links", "workflows", "schedules", "agents"]) {
     assert.ok(a[key].length > 0, `${key} 恢复后不应为空`);
@@ -212,11 +223,11 @@ test("恢复到已有空目录后再次迁移：业务数据与附件逐项一�
   assert.equal(sha256(fs.readFileSync(blobPath(destA, src.fileId))), sha256(PAYLOAD));
 
   const second = path.join(src.root, "second.tar.gz");
-  ok(src.root, ["export", "--config", destA, "--out", second]);
-  ok(src.root, ["verify-export", "--from", second]);
+  await ok(src.root, ["export", "--config", destA, "--out", second]);
+  await ok(src.root, ["verify-export", "--from", second]);
   const destB = path.join(src.root, "restore-b");
   fs.mkdirSync(destB);
-  ok(src.root, ["restore", "--config", destB, "--from", second]);
+  await ok(src.root, ["restore", "--config", destB, "--from", second]);
 
   assert.deepEqual(readBusiness(destB), a);
   assert.equal(sha256(fs.readFileSync(blobPath(destB, src.fileId))), sha256(PAYLOAD));
@@ -226,15 +237,15 @@ test("恢复到已有空目录后再次迁移：业务数据与附件逐项一�
 test("归档不存在或目标是文件/符号链接：恢复失败且无副作用", async (t) => {
   const src = await buildSource(t);
   const archive = path.join(src.root, "backup.tar.gz");
-  ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
 
   const nested = path.join(src.root, "deep");
-  rejected(src.root, ["restore", "--config", path.join(nested, "a", "b"), "--from", path.join(src.root, "absent.tar.gz")]);
+  await rejected(src.root, ["restore", "--config", path.join(nested, "a", "b"), "--from", path.join(src.root, "absent.tar.gz")]);
   assert.equal(fs.existsSync(nested), false, "归档缺失时不应创建父目录");
 
   const file = path.join(src.root, "a-file");
   fs.writeFileSync(file, "keep");
-  rejected(src.root, ["restore", "--config", file, "--from", archive]);
+  await rejected(src.root, ["restore", "--config", file, "--from", archive]);
   assert.equal(fs.readFileSync(file, "utf8"), "keep");
 
   if (process.platform !== "win32") {
@@ -242,7 +253,7 @@ test("归档不存在或目标是文件/符号链接：恢复失败且无副作�
     const link = path.join(src.root, "link-dir");
     fs.mkdirSync(real);
     fs.symlinkSync(real, link);
-    rejected(src.root, ["restore", "--config", link, "--from", archive]);
+    await rejected(src.root, ["restore", "--config", link, "--from", archive]);
     assert.deepEqual(fs.readdirSync(real), []);
     assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
   }
@@ -260,8 +271,8 @@ test("迁移保留 HTTP 检查去重历史，同时清除设备凭据", async (t
   db.close();
   const archive = path.join(src.root, "seen.tar.gz");
   const dest = path.join(src.root, "seen-restored");
-  ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
-  ok(src.root, ["restore", "--config", dest, "--from", archive]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  await ok(src.root, ["restore", "--config", dest, "--from", archive]);
   const restored = new DatabaseSync(path.join(dest, "hub.db"), { readOnly: true });
   try {
     const schedule = restored.prepare("SELECT enabled, task_template_json FROM schedules WHERE id = ?").get("a5r-sched");

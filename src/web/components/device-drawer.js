@@ -456,11 +456,16 @@ export function renderDeviceDrawer(root, refreshFn) {
           <div style="font-size:12px" data-device-drawer-status>
             ${escapeHtml(devConn.label)} · ${devConn.needsOnboarding ? tr("尚未上线", "Never connected") : en ? `Last seen ${formatRelativeTime(dev.last_seen_at)}` : `最近活跃 ${formatRelativeTime(dev.last_seen_at)}`}
           </div>
-          <span class="pill ${dev.online ? "pill-success" : ""}">${dev.enabled === false ? tr("已暂停", "Paused") : dev.online ? tr("在线", "Online") : tr("离线", "Offline")}</span>
+          <span class="pill ${dev.needs_reconnect ? "pill-warning" : dev.online ? "pill-success" : ""}">${dev.needs_reconnect ? tr("待重新连接", "Reconnect required") : dev.enabled === false ? tr("已暂停", "Paused") : dev.online ? tr("在线", "Online") : tr("离线", "Offline")}</span>
         </div>
 
         ${
-          devConn.needsOnboarding
+          dev.needs_reconnect
+            ? `<div class="card row-between" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);border-color:var(--warn, #b26a00);font-size:12px;gap:10px;flex-wrap:wrap" data-device-needs-reconnect-note>
+                <span>${tr("迁移后设备凭据已清空，请点击「重新连接」生成一次性接入命令恢复连接（保留名称、简介与备注）。", "Device credentials were cleared during migration. Click Reconnect to generate a one-time command (keeps name, summary, and note).")}</span>
+                ${!dev.is_local ? `<button type="button" class="btn btn-primary btn-sm" id="device-reconnect-banner-btn">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
+              </div>`
+            : devConn.needsOnboarding
             ? `<div class="card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);font-size:12px" data-device-first-connect-note>
                 ${tr("这台电脑尚未首次连接，请先在目标电脑运行接入命令完成配对。", "This computer hasn't connected yet. Run the join command on that computer to finish pairing.")}
               </div>`
@@ -604,7 +609,7 @@ export function renderDeviceDrawer(root, refreshFn) {
 
         <section class="row-between card" style="padding:10px 12px;background:var(--bg);gap:8px;flex-wrap:wrap" data-device-actions-footer>
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            ${!dev.is_local ? `<button type="button" class="btn btn-secondary btn-sm" id="device-reconnect-btn">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
+            ${!dev.is_local ? `<button type="button" class="btn ${dev.needs_reconnect ? "btn-primary" : "btn-secondary"} btn-sm" id="device-reconnect-btn">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
             <button type="button" class="btn btn-secondary btn-sm" id="device-toggle-enabled-btn">
               ${dev.enabled === false ? tr("恢复电脑", "Resume device") : tr("暂停电脑", "Pause device")}
             </button>
@@ -862,7 +867,7 @@ export function renderDeviceDrawer(root, refreshFn) {
   });
 
   // 重新连接 / 暂停 / 恢复 / 移除电脑
-  root.querySelector("#device-reconnect-btn")?.addEventListener("click", () => {
+  const openReconnectModal = () => {
     requestModalReset("add-modal", ["device", { reconnectDeviceId: dev.id }]);
     setState({
       selectedDeviceId: null,
@@ -871,7 +876,9 @@ export function renderDeviceDrawer(root, refreshFn) {
       showDispatchModal: false,
       showSettingsDrawer: false,
     });
-  });
+  };
+  root.querySelector("#device-reconnect-btn")?.addEventListener("click", openReconnectModal);
+  root.querySelector("#device-reconnect-banner-btn")?.addEventListener("click", openReconnectModal);
 
   root.querySelector("#device-toggle-enabled-btn")?.addEventListener("click", async () => {
     const nextEnabled = dev.enabled === false;

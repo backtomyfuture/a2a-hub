@@ -10,6 +10,7 @@ const BLOCK_SIZE = 512;
 const ZERO_BLOCK = Buffer.alloc(BLOCK_SIZE);
 const DEFAULT_MAX_EXTRACT_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_EXTRACT_ENTRIES = 50_000;
+const MAX_TRAILING_AFTER_EOF_BYTES = 64 * 1024;
 const MAX_USTAR_FILE_SIZE = 0o77777777777; // ~8 GiB
 
 function pathExistsNoFollow(targetPath) {
@@ -454,8 +455,12 @@ export async function extractTarGzArchive(
   let currentRemaining = 0;
   let currentPad = 0;
   let currentWs = null;
+  let currentWsErr = null;
   let currentHash = null;
   let totalBytes = 0;
+  let totalDecompressedBytes = 0;
+  let trailingAfterEofBytes = 0;
+  const maxDecompressedBytes = maxTotalBytes + Math.max(MAX_TRAILING_AFTER_EOF_BYTES, Math.min(maxTotalBytes, 16 * 1024 * 1024));
   let entryCount = 0;
   let consecutiveZeroBlocks = 0;
   const extracted = [];
@@ -464,14 +469,47 @@ export async function extractTarGzArchive(
   const closeCurrentWs = () =>
     new Promise((resolve, reject) => {
       if (!currentWs) return resolve();
+      if (currentWsErr) {
+        const err = currentWsErr;
+        currentWs = null;
+        currentWsErr = null;
+        return reject(err);
+      }
       const ws = currentWs;
       currentWs = null;
-      ws.once("error", reject);
-      ws.end(resolve);
+      const onErr = (e) => reject(e);
+      ws.once("error", onErr);
+      ws.end(() => {
+        ws.off("error", onErr);
+        if (currentWsErr) {
+          const err = currentWsErr;
+          currentWsErr = null;
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
     });
 
   try {
     for await (const rawChunk of gunzip) {
+      totalDecompressedBytes += rawChunk.byteLength;
+      if (totalDecompressedBytes > maxDecompressedBytes) {
+        const err = new Error(`归档解压总数据量超出安全上限 (${maxDecompressedBytes} bytes)`);
+        err.code = "archive_too_large";
+        err.statusCode = 413;
+        throw err;
+      }
+      if (state === "done") {
+        trailingAfterEofBytes += rawChunk.byteLength;
+        if (trailingAfterEofBytes > MAX_TRAILING_AFTER_EOF_BYTES) {
+          const err = new Error(`归档结束块后存在过多冗余解压数据 (>${MAX_TRAILING_AFTER_EOF_BYTES} bytes)`);
+          err.code = "archive_too_large";
+          err.statusCode = 413;
+          throw err;
+        }
+        continue;
+      }
       buf = buf.length ? Buffer.concat([buf, rawChunk]) : rawChunk;
 
       while (true) {
@@ -488,6 +526,14 @@ export async function extractTarGzArchive(
             consecutiveZeroBlocks += 1;
             if (consecutiveZeroBlocks >= 2) {
               state = "done";
+              trailingAfterEofBytes += buf.byteLength;
+              buf = Buffer.alloc(0);
+              if (trailingAfterEofBytes > MAX_TRAILING_AFTER_EOF_BYTES) {
+                const err = new Error(`归档结束块后存在过多冗余解压数据 (>${MAX_TRAILING_AFTER_EOF_BYTES} bytes)`);
+                err.code = "archive_too_large";
+                err.statusCode = 413;
+                throw err;
+              }
               break;
             }
             continue;
@@ -551,7 +597,11 @@ export async function extractTarGzArchive(
               throw new Error(`文件路径逃逸目标目录: ${cleanRel}`);
             }
             fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+            currentWsErr = null;
             currentWs = fs.createWriteStream(destPath, { mode: 0o600, flags: "wx" });
+            currentWs.on("error", (wsErr) => {
+              if (!currentWsErr) currentWsErr = wsErr;
+            });
           }
 
           if (currentRemaining === 0) {
@@ -578,6 +628,7 @@ export async function extractTarGzArchive(
           currentRemaining -= take;
           currentHash.update(slice);
           if (currentWs) {
+            if (currentWsErr) throw currentWsErr;
             await writeChunkWithBackpressure(currentWs, slice);
           }
           if (currentRemaining === 0) {
@@ -614,7 +665,17 @@ export async function extractTarGzArchive(
       total_bytes: totalBytes,
     };
   } catch (err) {
-    try { currentWs?.destroy(); } catch {}
+    if (currentWs) {
+      const ws = currentWs;
+      currentWs = null;
+      currentWsErr = null;
+      if (!ws.closed) {
+        await new Promise((resolve) => {
+          ws.once("close", resolve);
+          try { ws.destroy(); } catch { resolve(); }
+        });
+      }
+    }
     try { rs.destroy(); } catch {}
     try { gunzip.destroy(); } catch {}
     throw err;

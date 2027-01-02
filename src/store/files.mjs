@@ -103,6 +103,8 @@ export class FileStore {
     if (this.quotaBytes !== null) quotaState.limit = quotaState.limit === null ? this.quotaBytes : Math.min(quotaState.limit, this.quotaBytes);
     this._quotaState = quotaState;
     this._reservations = quotaState.entries;
+    this._exportHoldCount = 0;
+    this._deferredUnlinks = new Map();
     this.configDir = configDir;
     this.blobsDir = path.join(configDir, "files", "blobs");
     this.maxFileBytes = resolvePositiveSetting(maxFileBytes, env?.AH_FILE_MAX_BYTES, DEFAULT_MAX_FILE_BYTES);
@@ -585,12 +587,43 @@ export class FileStore {
     return { meta, buffer: fs.readFileSync(p) };
   }
 
+  enterExportHold() {
+    this._exportHoldCount += 1;
+  }
+
+  isExportHeld() {
+    return this._exportHoldCount > 0;
+  }
+
+  leaveExportHold() {
+    if (this._exportHoldCount <= 0) return;
+    this._exportHoldCount -= 1;
+    if (this._exportHoldCount === 0 && this._deferredUnlinks.size > 0) {
+      const pending = [...this._deferredUnlinks.entries()];
+      this._deferredUnlinks.clear();
+      for (const [id, blobPath] of pending) {
+        // 仅在记录仍确实不存在时才物理删盘，防回滚或重写入误删。
+        if (this._fileRecordState(id) === "missing") {
+          try {
+            fs.unlinkSync(blobPath);
+          } catch {}
+        }
+      }
+      this._markQuotaDirty();
+    }
+  }
+
   delete(id) {
     if (!FILE_ID_RE.test(String(id || ""))) return false;
     const blobPath = this._blobPath(id);
     const res = this._stmt("DELETE FROM files WHERE id = ?").run(String(id));
     this._markQuotaDirty();
     const unlinkIfMissing = () => {
+      if (this.isExportHeld()) {
+        // 在线导出持有快照期间延迟删盘，避免刚拍完快照的附件在 hardlink/拷贝前丢失。
+        this._deferredUnlinks.set(String(id), blobPath);
+        return;
+      }
       if (this._fileRecordState(id) === "missing") {
         try {
           fs.unlinkSync(blobPath);
@@ -615,6 +648,7 @@ export class FileStore {
   }
 
   sweepExpired(now = Date.now()) {
+    if (this.isExportHeld()) return 0;
     const rows = this._stmt("SELECT id FROM files WHERE expires_at <= ?").all(now);
     let removed = 0;
     for (const r of rows) {

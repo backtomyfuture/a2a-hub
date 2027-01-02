@@ -1272,8 +1272,16 @@ export class HubStore {
       }
       const plainToken = generateToken("ah_ag_");
       const now = Date.now();
-      this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
-        .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
+      const meta = parseJson(existing.metadata_json, {});
+      if (meta && typeof meta === "object" && "migrated_needs_reconnect" in meta) {
+        const nextMeta = { ...meta };
+        delete nextMeta.migrated_needs_reconnect;
+        this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, metadata_json = ?, updated_at = ? WHERE id = ?")
+          .run(hashToken(plainToken), tokenPrefix(plainToken), JSON.stringify(nextMeta), now, String(id));
+      } else {
+        this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
+          .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
+      }
       // 轮换 Agent 密钥时同步吊销该 Agent 下所有 OAuth 授权，避免旧客户端继续潜行调用。
       this.revokeOAuthGrantsByActor(String(id), now);
       this._invalidateAuthCache();
@@ -3402,6 +3410,12 @@ export class HubStore {
         ts
       );
       this.stmt("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, cid);
+      if (ag.kind !== "device-worker" && ag.kind !== "controller" && ag.metadata && "migrated_needs_reconnect" in ag.metadata) {
+        const nextMeta = { ...ag.metadata };
+        delete nextMeta.migrated_needs_reconnect;
+        this.stmt("UPDATE agents SET metadata_json = ?, updated_at = ? WHERE id = ?")
+          .run(JSON.stringify(nextMeta), ts, aid);
+      }
       this._dirtyOAuthClients.delete(cid);
       this._seenClientCache.set(cid, ts);
       this._seenGrantCache.set(grantId, ts);

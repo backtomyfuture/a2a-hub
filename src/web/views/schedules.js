@@ -835,6 +835,9 @@ export function renderSchedulesView(container, refreshFn) {
   const collapsedSet = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
   const searched = schedules.filter((sch) => matchesScheduleSearch(sch, rawQuery, agentMap, deviceMap));
   const counts = computeFilterCounts(searched);
+  const disabledRecoverableCount = schedules.filter(
+    (sch) => !sch.enabled && !(sch.driver !== "hub" && sch.cadence_configured === false)
+  ).length;
 
   container.innerHTML = `
     <div class="auto-toolbar">
@@ -850,6 +853,11 @@ export function renderSchedulesView(container, refreshFn) {
           placeholder="${tr("搜索名称、步骤、助手或电脑...", "Search name, steps, agents, or devices...")}"
           aria-label="${tr("搜索自动化任务", "Search automations")}"
         />
+        ${
+          disabledRecoverableCount > 0
+            ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-schedules-enable-all">${uiIcon("play", 12)} ${tr("全部恢复", "Resume All")}</button>`
+            : ""
+        }
         <button type="button" class="btn btn-secondary btn-sm" id="btn-open-edge-modal">${uiIcon("link", 12)} ${tr("接入助手上报", "Connect Check-in")}</button>
         <button type="button" class="btn btn-primary btn-sm" id="btn-open-hub-modal">${uiIcon("plus", 12)} ${tr("新建自动化", "New Automation")}</button>
       </div>
@@ -915,6 +923,47 @@ export function renderSchedulesView(container, refreshFn) {
   container.querySelector("#btn-open-edge-modal")?.addEventListener("click", () => {
     resetScheduleModalState("edge", null);
     setState({ showScheduleModal: "edge", scheduleModalPrefill: null });
+  });
+
+  container.querySelector("#btn-schedules-enable-all")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn.disabled) return;
+    const curSchedules = store.state?.schedules || schedules;
+    const countToResume = curSchedules.filter(
+      (sch) => !sch.enabled && !(sch.driver !== "hub" && sch.cadence_configured === false)
+    ).length;
+    const en = isEn();
+    const confirmFn = globalThis.confirm;
+    if (typeof confirmFn === "function") {
+      const promptMsg = en
+        ? `Resume all ${countToResume} paused schedule${countToResume === 1 ? "" : "s"}? This will also re-enable any schedules you paused manually.`
+        : `确认恢复全部 ${countToResume} 项已暂停的定时任务吗？这也会恢复你此前主动暂停的任务。`;
+      if (!confirmFn(promptMsg)) return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await api.enableAllSchedules();
+      const enabledCount = Number(res?.enabled_count || 0);
+      const skippedCount = Number(res?.skipped_count || 0);
+      const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
+      let msg = en
+        ? `Resumed ${enabledCount} schedule${enabledCount === 1 ? "" : "s"}`
+        : `已恢复 ${enabledCount} 项定时任务`;
+      if (skippedCount > 0) {
+        msg += en ? ` (${skippedCount} skipped)` : `（跳过 ${skippedCount} 项）`;
+      }
+      if (warnings.length > 0) {
+        const preview = warnings.slice(0, 2).map((w) => w.message).join(en ? "; " : "；");
+        msg += en
+          ? `. Notes: ${preview}${warnings.length > 2 ? ` (+${warnings.length - 2} more)` : ""}`
+          : `。注意：${preview}${warnings.length > 2 ? ` 等 ${warnings.length} 项` : ""}`;
+      }
+      showToast(msg, warnings.length > 0 && enabledCount === 0, warnings.length > 0 ? 6000 : 2600);
+      await refreshFn();
+    } catch (err) {
+      showToast(err.message || tr("批量恢复失败", "Failed to resume schedules"), true);
+      btn.disabled = false;
+    }
   });
 
   const initialListRegion = container.querySelector("#schedules-list-region");

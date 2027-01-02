@@ -14,6 +14,7 @@ import {
   normalizeCoordinatorConfig,
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { isEnLocale } from "./i18n.mjs";
 import { normalizeGateRule } from "./gate-rules.mjs";
 import { LEGACY_WORKFLOW_START_FIELDS, resolveWorkflowFinalTaskIds } from "./workflow-review.mjs";
 import { normalizeWorkflowSteps } from "./workflow-steps.mjs";
@@ -5349,6 +5350,205 @@ export class ScheduleService {
         { eventType: "schedule.acknowledged", includeActorScope: false }
       );
       return { schedule: this._presentSchedule(updated), skipped_window: isMissed };
+    });
+  }
+
+  // 机主一键恢复全部有合法周期或事件触发的停用定时（跳过仅记录打卡的无频率 Edge 条目），并返回迁移后注意事项。
+  enableAll({ actor = null, hubDeviceId = "", now = Date.now(), locale = "zh-CN" } = {}) {
+    if (!this._isOwner(actor)) {
+      throw makeHttpError("仅机主可批量恢复定时任务", 403, "owner_required");
+    }
+    const en = isEnLocale(locale);
+    const defaultTz = this.defaultTimezone();
+    const cleanHubDeviceId = String(hubDeviceId || "").trim();
+
+    return this.store.transaction(() => {
+      const allSchedules = this.store.listSchedules();
+      const devMap = new Map(this.store.listDevices().map((d) => [d.id, d]));
+      const agentMap = new Map(this.store.listAgents().map((a) => [a.id, a]));
+      const activeGrants =
+        typeof this.store.listOAuthGrants === "function"
+          ? this.store.listOAuthGrants({ actorKind: "agent" })
+          : [];
+      const activeGrantAgentIds = new Set(activeGrants.map((g) => g.actor_id));
+
+      let enabled_count = 0;
+      let skipped_count = 0;
+      const warnings = [];
+
+      for (const sch of allSchedules) {
+        if (sch.enabled) continue;
+        if (isEdgeUnscheduled(sch)) {
+          skipped_count += 1;
+          continue;
+        }
+        const isEvent = isEventTriggerSchedule(sch);
+        let nextRunAt = null;
+        try {
+          if (!isEvent) {
+            if (sch.cron_expr) {
+              let parsedCron = null;
+              try {
+                parsedCron = parseCronExpr(sch.cron_expr);
+              } catch {
+                parsedCron = null;
+              }
+              if (!parsedCron) {
+                skipped_count += 1;
+                warnings.push({
+                  schedule_id: sch.id,
+                  agent_id: sch.agent_id,
+                  name: sch.name,
+                  code: "invalid_cron",
+                  message: en
+                    ? `Skipped schedule "${sch.name}": invalid cron expression "${sch.cron_expr}"`
+                    : `已跳过定时「${sch.name}」：无效的 Cron 表达式 "${sch.cron_expr}"`,
+                });
+                continue;
+              }
+              nextRunAt = computeNextRunTimestamp({
+                cronExpr: parsedCron,
+                intervalMin: sch.interval_min,
+                timezone: sch.timezone || defaultTz,
+                afterMs: now,
+                preferInterval: false,
+              });
+            } else if (Number.isFinite(Number(sch.interval_min)) && Number(sch.interval_min) > 0) {
+              nextRunAt = computeNextRunTimestamp({
+                cronExpr: null,
+                intervalMin: Number(sch.interval_min),
+                timezone: sch.timezone || defaultTz,
+                afterMs: now,
+                preferInterval: true,
+              });
+            } else {
+              skipped_count += 1;
+              continue;
+            }
+          }
+
+          this.store.upsertSchedule(
+            {
+              id: sch.id,
+              agent_id: sch.agent_id,
+              enabled: true,
+              ...(sch.driver === "hub" ? { triggerable: true } : {}),
+              next_run_at: nextRunAt,
+              alerted_missed_at: null,
+              now,
+            },
+            { eventType: "schedule.updated", includeActorScope: false }
+          );
+          enabled_count += 1;
+        } catch (err) {
+          skipped_count += 1;
+          warnings.push({
+            schedule_id: sch.id,
+            agent_id: sch.agent_id,
+            name: sch.name,
+            code: err?.code || "schedule_enable_failed",
+            message: en
+              ? `Skipped schedule "${sch.name}": ${err?.message || "invalid configuration"}`
+              : `已跳过定时「${sch.name}」：${err?.message || "配置无效"}`,
+          });
+          continue;
+        }
+
+        const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+        if (tpl.check) {
+          const secretKeys = [...extractSecretParamKeys(tpl.check)];
+          const params = tpl.params && typeof tpl.params === "object" ? tpl.params : {};
+          const missingKeys = secretKeys.filter((k) => {
+            const val = params[k];
+            return val === undefined || val === null || String(val).trim() === "";
+          });
+          if (missingKeys.length > 0) {
+            warnings.push({
+              schedule_id: sch.id,
+              agent_id: sch.agent_id,
+              name: sch.name,
+              code: "missing_http_check_secret",
+              missing_keys: missingKeys,
+              message: en
+                ? `Schedule "${sch.name}" is missing HTTP check secret param(s): ${missingKeys.join(", ")}`
+                : `定时「${sch.name}」缺少前置 HTTP 检查密钥参数：${missingKeys.join(", ")}`,
+            });
+          }
+        }
+
+        if (isEvent && !tpl.trigger?.token_salt) {
+          warnings.push({
+            schedule_id: sch.id,
+            agent_id: sch.agent_id,
+            name: sch.name,
+            code: "event_hook_token_reset",
+            message: en
+              ? `Event trigger "${sch.name}" needs a fresh webhook token after migration`
+              : `事件触发「${sch.name}」迁移后需要重新查看或轮换触发令牌`,
+          });
+        }
+
+        const targetIds = new Set();
+        if (sch.driver === "hub") {
+          if (Array.isArray(tpl.steps)) {
+            for (const st of tpl.steps) {
+              for (const aid of Array.isArray(st?.agents) ? st.agents : []) {
+                if (aid) targetIds.add(String(aid));
+              }
+            }
+          }
+          if (tpl.summarize_by) targetIds.add(String(tpl.summarize_by));
+          if (Array.isArray(tpl.to)) {
+            for (const aid of tpl.to) {
+              if (aid) targetIds.add(String(aid));
+            }
+          } else if (typeof tpl.to === "string" && tpl.to.trim()) {
+            targetIds.add(tpl.to.trim());
+          }
+        } else if (sch.agent_id && sch.agent_id !== HUB_SCHEDULE_OWNER) {
+          targetIds.add(String(sch.agent_id));
+        }
+
+        const warnedDevices = new Set();
+        for (const aid of targetIds) {
+          const ag = agentMap.get(aid);
+          if (!ag) continue;
+          if (ag.kind === "device-worker" && ag.device_id) {
+            const dev = devMap.get(ag.device_id);
+            const isLocal = Boolean(cleanHubDeviceId && ag.device_id === cleanHubDeviceId);
+            if (dev && !isLocal && !dev.has_token && !warnedDevices.has(dev.id)) {
+              warnedDevices.add(dev.id);
+              warnings.push({
+                schedule_id: sch.id,
+                agent_id: sch.agent_id,
+                name: sch.name,
+                code: "device_needs_reconnect",
+                device_id: dev.id,
+                device_name: dev.name || dev.id,
+                message: en
+                  ? `Schedule "${sch.name}" targets device "${dev.name || dev.id}", which still needs to be reconnected`
+                  : `定时「${sch.name}」目标电脑「${dev.name || dev.id}」尚未重新连接`,
+              });
+            }
+          } else if (ag.kind !== "device-worker" && ag.kind !== "controller") {
+            if (!ag.has_token && !activeGrantAgentIds.has(ag.id)) {
+              warnings.push({
+                schedule_id: sch.id,
+                agent_id: sch.agent_id,
+                name: sch.name,
+                code: "agent_needs_reconnect",
+                target_agent_id: ag.id,
+                target_agent_name: ag.name || ag.id,
+                message: en
+                  ? `Schedule "${sch.name}" targets agent "${ag.name || ag.id}", which still needs to be re-authorized`
+                  : `定时「${sch.name}」目标助手「${ag.name || ag.id}」尚未重新授权连接`,
+              });
+            }
+          }
+        }
+      }
+
+      return { enabled_count, skipped_count, warnings };
     });
   }
 

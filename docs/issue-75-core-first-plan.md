@@ -2,6 +2,8 @@
 
 2027-01-02 · A 与 B1、B2 在本地集成验收，B3 和 C 待实施 · [需求 #75](https://github.com/backtomyfuture/a2a-hub/issues/75) · [参考实现 #287](https://github.com/backtomyfuture/a2a-hub/pull/287)
 
+> **2027-01-02 架构更新（Issue #310 Phase 3）**：迁移体验收敛为控制台在线迁移（`设置 → 数据迁移`）：新增 `FileStore` `exportHold`、`exportLiveHubToArchive()`、稳定外壳 + 可热替换内层运行时（`swapDatabaseAndReload`）、仅机主 `GET /api/v1/migration/status` / `POST /api/v1/migration/export` / `POST /api/v1/migration/import`、`POST /api/v1/schedules/enable-all`（「全部恢复」）与 `needs_reconnect` 恢复徽标；移除顶层 `ah export`、`ah verify-export`、`ah restore` CLI 命令，保留 `src/core/export.mjs` 与 `src/core/tar-gz.mjs` 作为可复用内部库。
+>
 > **2027-01-02 架构更新（Issue #310 Phase 1）**：根据真实使用反馈，产品收敛为信任 Hub 的单一控制面模型。已删除 `src/core/device-grants.mjs`、本机三档执行策略、本地单次确认与强制多工作区派单拦截（A2/A3 本机授权层下线，A1 配对暂留待 Phase 2 替换为一键接入）。新配对电脑自动发现并启用本机工具；工具 `enabled` 与二元 `approval_policy`（`never | always`）以 Hub 为单一真源并支持离线切换（本机 `workers.json` 规则仅作更严并集）；默认工作区根目录迁至 `~/a2a-workspace`（设备级设置 + 工具级覆盖，T3 无工作区沿用 `~/.t3/scratch`）；远程设备设置统一并入 `POST /api/v1/devices/:id/settings` 并默认常开；所有设备恢复原生 Codex/Claude/T3 通道与过程留痕。保留 A0/A3 执行前取消/`claim_token`/租约核验、`EXEC_CONTROL_KEYS` 拦截、独立设备凭据与撤权、A5 数据迁移、A6 资源/出站边界、B1/B2 多实例运行时以及云端宿主机隔离（无本机设备时隐藏 `/#local-node` 且 `/api/v1/worker-presets` 不探测宿主机文件系统）。
 
 ## 1. 交付目标与范围
@@ -63,7 +65,7 @@
 | A2 本机授权（A1） | 从 hosted-device-policy.mjs 提取本机授权、停用、撤权。复用 node-config.mjs、workspace.mjs、routes/local-node.mjs、local-node-panel.js。按中台和设备隔离配置，原子写入。先完成执行端拒绝与撤权，再开放授权 UI | 授权单个目录和工具，重启后保持。目录失效停止执行。离线暂停可恢复，永久撤权清凭据与会话，重连需重新授权。另一台电脑不受影响 | 停用新连接，保留限制性标记和旧配置备份。旧程序不能把受限配置当作全权限配置加载 |
 | A3 统一执行（A2） | 在 device-daemon.mjs 原审批和工作区流程前合并授权检查，复用 isTaskApproved、claim_token、租约与本机确认。将 #287 的 Codex、Claude 限制做成按工具能力选择的模板。检查冷启动、热复用、恢复、纠偏和格式修复各路径 | 三档逐项验证。普通受限任务无需人在电脑旁，严格模式确认单次有效。授权变化先废弃旧进程和会话。Codex、Claude、T3 各验证原有模式，无法满足限制时明确拒绝。撤权中止在途执行，已产生的副作用不承诺回滚 | 关闭新授权执行并停池，旧设备等待重新配对。不可通过回退绕开审批 |
 | A4 统一接入体验（A1–A3） | 历史短码配对 UI 已在 Issue #310 Phase 2 替换为 `src/web/components/add-modal.js` 的一键接入命令弹窗（macOS/Linux、Windows、AI 助手三页签，SSE + 2.5s 轮询两阶段状态与「派一个任务试试」CTA），非本机卡片与设备详情均提供「重新连接」入口 | 真实接口驱动签发/状态/重连，同源托管 `/install.sh` 与 `/install.ps1` | 停用相关入口并重新生成命令 |
-| A5 数据迁移（A0） | 从 cloud/export.mjs、tar-gz.mjs、RESTORE.md 抽取单户快照、清单、校验和恢复。沿用 HubStore 和 FileStore。先实现停写后一致导出，导入仅落到空临时目录，校验后切换 | 自部署→全新自部署。核对任务、消息、附件哈希、工作流和定时。凭据、会话、审批链接和平台身份不随迁。恢复默认暂停调度，在途任务需核对，避免重跑 | 原库保持可用，失败丢弃临时目录。切回前先停新实例，核对已发生写入 |
+| A5 数据迁移（A0） | 从 cloud/export.mjs、tar-gz.mjs、RESTORE.md 抽取单户快照、清单、校验和恢复。Issue #310 Phase 3 已升级为控制台在线导出/流式导入与运行时热重载，并移除顶层 `ah export` / `ah verify-export` / `ah restore` CLI 命令（保留 `src/core/export.mjs`、`src/core/tar-gz.mjs` 内部库） | 自部署→全新空自部署。核对任务、消息、附件哈希、工作流和定时。凭据、会话、审批链接和平台身份不随迁。恢复后设备/助手标为 `needs_reconnect`，定时默认停用，在途任务标为取消防重跑 | 原库保持可用，失败丢弃临时目录或自动回滚；切回前先停新实例，核对已发生写入 |
 | A6 服务资源边界（A0） | 拆取 hosted-quota.mjs、hosted-policy.mjs，沿用 store/files.mjs、safe-https.mjs、notifier.mjs、webhooks.mjs 和 MCP Events。仅增加实际需要的限额和出站策略参数。额度分配留在平台 | 未配置时自部署行为一致。并发上传、分阶段写入、取消与清理账实相符。通知、事件、Webhook 都走指定策略，拒绝时返回可解释原因 | 自部署撤新配置。托管策略缺失时停止接流量，不得退到无限制 |
 
 **A 阶段实现记录**（按依赖顺序叠放，逐层审查）

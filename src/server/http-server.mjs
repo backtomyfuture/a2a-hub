@@ -66,6 +66,7 @@ import { createHookRouteHandler } from "./routes/hooks.mjs";
 import { handleOAuthRoutes } from "./routes/oauth.mjs";
 import { handleLocalNodeRoutes } from "./routes/local-node.mjs";
 import { handleOwnerJoinCodeRoutes, handlePublicJoinRoutes } from "./routes/join-codes.mjs";
+import { handleMigrationRoutes } from "./routes/migration.mjs";
 import { JoinCodeService } from "../core/join-codes.mjs";
 import {
   LOOPBACK_LOGIN_QUERY,
@@ -77,6 +78,48 @@ import {
 
 const LOCAL_NODE_WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const ALLOWED_LOGIN_NEXT = new Map([["local-node", "/#local-node"]]);
+
+function checkCookieWriteCsrf(req, getHubUrl) {
+  const rawOrigin = req?.headers?.origin !== undefined ? String(req.headers.origin).trim() : "";
+  const rawSecFetchSite = req?.headers?.["sec-fetch-site"] !== undefined
+    ? String(req.headers["sec-fetch-site"]).trim().toLowerCase()
+    : "";
+
+  if (rawSecFetchSite && rawSecFetchSite !== "same-origin" && rawSecFetchSite !== "none") {
+    return { ok: false, error: "拒绝跨站写请求（Sec-Fetch-Site 不允许）" };
+  }
+
+  if (rawOrigin) {
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(rawOrigin);
+    } catch {
+      return { ok: false, error: "拒绝非法 Origin 的写请求" };
+    }
+    if (parsedOrigin.origin === "null") {
+      return { ok: false, error: "拒绝 null Origin 的写请求" };
+    }
+    const allowedOrigins = new Set();
+    const host = String(req?.headers?.host || "").trim();
+    if (host) {
+      const fwdProto = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+      const proto = req?.socket?.encrypted || fwdProto === "https" ? "https" : "http";
+      try {
+        allowedOrigins.add(new URL(`${proto}://${host}`).origin.toLowerCase());
+      } catch {}
+    }
+    const hubUrl = typeof getHubUrl === "function" ? String(getHubUrl() || "").trim() : "";
+    if (hubUrl) {
+      try {
+        allowedOrigins.add(new URL(hubUrl).origin.toLowerCase());
+      } catch {}
+    }
+    if (!allowedOrigins.has(parsedOrigin.origin.toLowerCase())) {
+      return { ok: false, error: "拒绝跨源写请求（Origin 与当前服务不匹配）" };
+    }
+  }
+  return { ok: true };
+}
 
 function isJsonRpcProtocolError(rpcRes) {
   if (!rpcRes || typeof rpcRes !== "object" || Array.isArray(rpcRes)) return false;
@@ -124,6 +167,7 @@ export function createHubRequestHandler({
   controllerPresence = null,
   oauthService = null,
   joinCodeService = null,
+  migrationControl = null,
   telemetry = null,
   env = process.env,
   processEnv = process.env,
@@ -297,6 +341,7 @@ export function createHubRequestHandler({
       controllerPresence: presence,
       oauthService: oaService,
       joinCodeService: activeJoinCodeService,
+      migrationControl,
       env,
       processEnv,
       envResolver,
@@ -681,6 +726,19 @@ export function createHubRequestHandler({
       }
     }
 
+    if (
+      pathname.startsWith("/api/v1/") &&
+      LOCAL_NODE_WRITE_METHODS.has(method) &&
+      actor.viaCookie &&
+      !req.headers.authorization &&
+      !req.headers["x-a2a-token"]
+    ) {
+      const csrfCheck = checkCookieWriteCsrf(req, getHubUrl);
+      if (!csrfCheck.ok) {
+        return sendError(res, 403, csrfCheck.error, "csrf_origin_mismatch");
+      }
+    }
+
     const isWriteMethod = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
     const finalize = () => {
       if (isWriteMethod) invalidateStateCache();
@@ -690,6 +748,7 @@ export function createHubRequestHandler({
     if (await handleWorkflowRoutes(ctx)) { finalize(); return; }
     if (await handleScheduleRoutes(ctx)) { finalize(); return; }
     if (await handleOwnerJoinCodeRoutes(ctx)) { finalize(); return; }
+    if (await handleMigrationRoutes(ctx)) { finalize(); return; }
     if (await handleDeviceRoutes(ctx)) { finalize(); return; }
     if (await handleAgentRoutes(ctx)) { finalize(); return; }
     if (await handleTaskRoutes(ctx)) { finalize(); return; }
@@ -822,10 +881,11 @@ export function createHubRequestHandler({
   };
 
   let disposed = false;
-  const dispose = () => {
+  const dispose = ({ exemptResponses = null } = {}) => {
     if (disposed) return;
     disposed = true;
     for (const res of inFlight) {
+      if (exemptResponses && exemptResponses.has(res)) continue;
       if (res.destroyed || res.writableEnded) continue;
       if (!res.headersSent) sendError(res, 503, "中台实例已关闭", "instance_closed");
       else res.end();
@@ -842,8 +902,8 @@ export function startHubHttpServer(deps = {}) {
   let server;
   const handler = createHubRequestHandler({ ...deps, listeningPort: () => server?.address()?.port });
   server = http.createServer(handler.handleRequest);
-  // 长轮询hold最高 40s，Node HTTP requestTimeout 设充裕但不过长。
-  server.requestTimeout = 90_000;
+  // 关闭全局 requestTimeout 以允许大/慢迁移包流式上传；常规接口由 readRawBody 90s 超时兜底。
+  server.requestTimeout = 0;
   server.keepAliveTimeout = 65_000;
   // headersTimeout 须严格大于 keepAliveTimeout，避免与 Railway/Envoy 等上游代理长连接复用竞态触发 502。
   server.headersTimeout = 66_000;

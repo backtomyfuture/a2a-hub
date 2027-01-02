@@ -6,10 +6,114 @@ import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast 
 let loadedSettings = null;
 let loadingSettings = false;
 let loadedControllers = null;
+let loadedMigrationStatus = null;
+let migrationBusy = "";
+let migrationRecoveryNotice = null;
 
 export function resetSettingsCache() {
   loadedSettings = null;
   loadedControllers = null;
+  loadedMigrationStatus = null;
+  migrationBusy = "";
+  migrationRecoveryNotice = null;
+}
+
+function formatMigrationBlockers(blockers = {}) {
+  const en = isEn();
+  const labels = en
+    ? [
+        ["tasks", "tasks"],
+        ["schedules", "schedules"],
+        ["workflow_runs", "workflows"],
+        ["files", "attachments"],
+        ["remote_devices", "remote computers"],
+        ["standalone_agents", "standalone agents"],
+      ]
+    : [
+        ["tasks", "任务"],
+        ["schedules", "定时任务"],
+        ["workflow_runs", "协作流"],
+        ["files", "附件"],
+        ["remote_devices", "远端电脑"],
+        ["standalone_agents", "独立助手"],
+      ];
+  return labels
+    .map(([key, label]) => {
+      const cnt = Number(blockers?.[key] || 0);
+      return cnt > 0 ? (en ? `${cnt} ${label}` : `${cnt} 个${label}`) : "";
+    })
+    .filter(Boolean)
+    .join(en ? ", " : "、");
+}
+
+function renderDataMigrationSection() {
+  const en = isEn();
+  const status = loadedMigrationStatus;
+  const canImport = Boolean(status?.can_import);
+  const busyNow = Boolean(migrationBusy || status?.busy);
+  const blockerText = status && !canImport ? formatMigrationBlockers(status.blockers) : "";
+  const notice = migrationRecoveryNotice;
+  const counts = notice?.counts || null;
+  const summary = notice?.manifest_summary || null;
+
+  return `
+        <section class="card" style="background:var(--bg);margin-bottom:16px" data-migration-settings-card>
+          <div class="row-between" style="margin-bottom:6px;gap:8px">
+            <h3 class="section-title" style="font-size:14px;margin:0">${tr("数据迁移", "Data Migration")}</h3>
+            <span class="pill">${tr("仅业务数据", "Business data only")}</span>
+          </div>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">${tr(
+            "仅迁移业务数据（任务、消息、协作流、定时配置和有效附件），不含任何凭据或密钥，因此用于迁移而非完整备份。",
+            "Transfers business data only (tasks, messages, workflows, schedules, and valid attachments). Credentials and secrets are excluded — use for migration, not full backups."
+          )}</p>
+          ${
+            notice
+              ? `<div class="card" data-migration-recovery-banner style="padding:10px 12px;margin-bottom:12px;border-color:var(--ok, #16a34a);font-size:12px">
+                  <div style="font-weight:600;margin-bottom:4px">${tr("迁移导入完成，运行时已热重载", "Migration imported and runtime reloaded")}</div>
+                  <div class="muted">${
+                    en
+                      ? `Imported ${Number(counts?.tasks || 0)} tasks, ${Number(counts?.messages || 0)} messages, ${Number(counts?.files || 0)} attachments, ${Number(summary?.disabled_schedules ?? counts?.schedules ?? 0)} paused schedules.`
+                      : `已导入 ${Number(counts?.tasks || 0)} 条任务、${Number(counts?.messages || 0)} 条消息、${Number(counts?.files || 0)} 个附件、${Number(summary?.disabled_schedules ?? counts?.schedules ?? 0)} 项已暂停定时。`
+                  }</div>
+                  <div class="muted" style="margin-top:4px">${tr(
+                    "请前往「助手与电脑」重新连接电脑/助手，核对后再到「自动化」点击「全部恢复」。",
+                    "Next: reconnect computers and re-authorize agents under Agents & Computers, then click Resume All under Automations."
+                  )}</div>
+                </div>`
+              : ""
+          }
+          <div class="stack-sm">
+            <div class="row-between" style="gap:10px;flex-wrap:wrap">
+              <div style="min-width:0;flex:1">
+                <div style="font-size:13px;font-weight:550">${tr("导出迁移包", "Export Migration Archive")}</div>
+                <div class="muted" style="font-size:11px">${tr("在线生成脱敏 .tar.gz（不中断当前服务），导出后请妥善保管。", "Creates a sanitized .tar.gz online without stopping the Hub.")}</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-migration-export" ${busyNow ? "disabled" : ""}>${
+                migrationBusy === "export" ? tr("导出中…", "Exporting…") : tr("导出数据", "Export data")
+              }</button>
+            </div>
+            <div class="mcp-divider"></div>
+            <div class="row-between" style="gap:10px;flex-wrap:wrap">
+              <div style="min-width:0;flex:1">
+                <div style="font-size:13px;font-weight:550">${tr("导入迁移包", "Import Migration Archive")}</div>
+                <div class="muted" style="font-size:11px" data-migration-import-hint>${
+                  !status
+                    ? tr("正在检查当前中台是否为空…", "Checking whether this Hub is empty…")
+                    : canImport
+                      ? tr("当前中台为空，可选择 .tar.gz 迁移包流式导入并自动热重载（上限 512 MiB）。", "This Hub is empty and ready to import a .tar.gz archive (up to 512 MiB).")
+                      : en
+                        ? `Import disabled: existing data found (${escapeHtml(blockerText || "non-empty")}). Import is only supported on a fresh empty Hub.`
+                        : `当前不可导入：检测到已有业务数据（${escapeHtml(blockerText || "非空")}）。仅支持导入到全新空实例。`
+                }</div>
+              </div>
+              <input type="file" id="migration-import-file" accept=".tar.gz,.tgz,application/gzip" style="display:none" ${canImport && !busyNow ? "" : "disabled"} />
+              <button type="button" class="btn btn-primary btn-sm" id="btn-migration-import" ${canImport && !busyNow ? "" : "disabled"}>${
+                migrationBusy === "import" ? tr("导入中…", "Importing…") : tr("导入迁移", "Import migration")
+              }</button>
+            </div>
+          </div>
+        </section>
+  `;
 }
 
 function defaultMcpUrl(state) {
@@ -165,10 +269,12 @@ export function renderSettingsDrawer(root, refreshFn = null) {
     void Promise.all([
       api.getSettings().catch(() => ({ hub_url: s.hub_url, notifier: {} })),
       api.listControllers().catch(() => ({ credentials: [], sessions: [], mcp_url: "" })),
+      api.getMigrationStatus?.().catch(() => null) ?? Promise.resolve(null),
     ])
-      .then(([settingsRes, controllersRes]) => {
+      .then(([settingsRes, controllersRes, migrationRes]) => {
         loadedSettings = settingsRes;
         loadedControllers = controllersRes;
+        loadedMigrationStatus = migrationRes;
       })
       .finally(() => {
         loadingSettings = false;
@@ -232,6 +338,8 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
 
         ${renderMcpOutletSection(s)}
+
+        ${renderDataMigrationSection()}
 
         ${
           s.has_local_device === true
@@ -399,6 +507,76 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   });
   root.querySelector("#btn-open-local-node")?.addEventListener("click", () => {
     setState({ showSettingsDrawer: false, showLocalNodeDrawer: true });
+  });
+
+  root.querySelector("#btn-migration-export")?.addEventListener("click", async () => {
+    if (migrationBusy) return;
+    migrationBusy = "export";
+    renderSettingsDrawer(root, refreshFn);
+    try {
+      const { blob, filename } = await api.exportMigration();
+      if (typeof globalThis.URL?.createObjectURL === "function" && typeof globalThis.document?.createElement === "function") {
+        const objUrl = globalThis.URL.createObjectURL(blob);
+        const a = globalThis.document.createElement("a");
+        a.href = objUrl;
+        a.download = filename || "a2a-hub-migration.tar.gz";
+        globalThis.document.body?.appendChild?.(a);
+        a.click?.();
+        a.remove?.();
+        setTimeout(() => {
+          try { globalThis.URL.revokeObjectURL(objUrl); } catch {}
+        }, 1000);
+      }
+      showToast(tr("迁移包已生成并开始下载", "Migration archive ready and downloading"));
+    } catch (err) {
+      showToast(err.message || tr("导出迁移包失败", "Failed to export migration archive"), true);
+    } finally {
+      migrationBusy = "";
+      if (store.showSettingsDrawer) renderSettingsDrawer(root, refreshFn);
+    }
+  });
+
+  const importFileInput = root.querySelector("#migration-import-file");
+  root.querySelector("#btn-migration-import")?.addEventListener("click", () => {
+    if (migrationBusy || !loadedMigrationStatus?.can_import) return;
+    importFileInput?.click?.();
+  });
+  importFileInput?.addEventListener("change", async () => {
+    const file = importFileInput?.files?.[0];
+    if (!file || migrationBusy) return;
+    const confirmMsg = isEn()
+      ? `Import migration archive "${file.name}" into this Hub? The database and attachments will be replaced after verification, and the Hub will hot-reload without logging you out.`
+      : `确认导入迁移包「${file.name}」吗？校验通过后将替换当前空库数据库与附件并自动热重载（保留当前登录会话）。`;
+    if (typeof globalThis.confirm === "function" && !globalThis.confirm(confirmMsg)) {
+      importFileInput.value = "";
+      return;
+    }
+    migrationBusy = "import";
+    migrationRecoveryNotice = null;
+    renderSettingsDrawer(root, refreshFn);
+    try {
+      const res = await api.importMigration(file);
+      migrationRecoveryNotice = res;
+      if (typeof refreshFn === "function") await refreshFn();
+      const [settingsRes, controllersRes, migrationRes] = await Promise.all([
+        api.getSettings().catch(() => loadedSettings),
+        api.listControllers().catch(() => loadedControllers),
+        api.getMigrationStatus().catch(() => null),
+      ]);
+      loadedSettings = settingsRes;
+      loadedControllers = controllersRes;
+      loadedMigrationStatus = migrationRes;
+      showToast(
+        isEn()
+          ? `Imported ${Number(res?.counts?.tasks || 0)} tasks and ${Number(res?.counts?.files || 0)} attachments. Next: reconnect computers/agents and resume schedules.`
+          : `已导入 ${Number(res?.counts?.tasks || 0)} 条任务与 ${Number(res?.counts?.files || 0)} 个附件；请重新连接电脑/助手并恢复定时任务。`
+      );
+    } catch (err) {
+      showToast(err.message || tr("导入迁移包失败", "Failed to import migration archive"), true);
+    } finally {
+      migrationBusy = "";
+      if (store.showSettingsDrawer) renderSettingsDrawer(root, refreshFn);
+    }
   });
 
   root.querySelector("#btn-test-notifier")?.addEventListener("click", async () => {

@@ -1,21 +1,23 @@
 import { pairTestDevice } from "./join-fixture.mjs";
-// #75 A5 独立回归：导出、校验、恢复的异常场景。只经由 CLI 与 HTTP 黑盒验证，全部使用临时目录和合成样本。
+// #75 A5 独立回归：导出、校验、恢复的异常场景。经由 export.mjs 内部库与 HTTP 黑盒验证，全部使用临时目录和合成样本。
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
+import {
+  exportHubToArchive,
+  restoreExportArchiveToDir,
+  verifyExportArchive,
+} from "../src/core/export.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 
-const AH = fileURLToPath(new URL("../bin/ah.mjs", import.meta.url));
 const OWNER_TOKEN = "a5_owner_tok_SENTINEL";
 const DEVICE_ID = "a5-box";
 const PAYLOAD = "ATTACHMENT-PAYLOAD-a5 附件内容\n".repeat(20);
@@ -42,33 +44,41 @@ function mkTmp(t) {
   return dir;
 }
 
-// 隔离 HOME/TMPDIR 与 AH_*、代理变量，确保不触碰真实用户配置。
-function cli(root, args) {
-  const env = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (/^AH_|proxy|^NODE_USE_ENV_PROXY$|^T3CODE_HOME$/i.test(k)) continue;
-    env[k] = v;
-  }
-  const home = path.join(root, "home");
+function tmpRootFor(root) {
   const tmp = path.join(root, "tmp");
-  fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(tmp, { recursive: true });
-  Object.assign(env, { HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp });
-  const r = spawnSync(process.execPath, [AH, ...args], { env, encoding: "utf8", timeout: 60_000 });
-  return { status: r.status, out: `${r.stdout || ""}${r.stderr || ""}` };
+  return tmp;
 }
 
-function ok(root, args) {
-  const r = cli(root, args);
-  assert.equal(r.status, 0, `ah ${args.join(" ")} 应成功：\n${r.out}`);
-  return r;
+async function runExportLib(root, args) {
+  const getFlag = (name) => {
+    const idx = args.indexOf(name);
+    return idx >= 0 ? args[idx + 1] : "";
+  };
+  const tmp = tmpRootFor(root);
+  const cmd = args[0];
+  if (cmd === "export") {
+    return await exportHubToArchive({
+      configDir: getFlag("--config"),
+      outputPath: getFlag("--out"),
+      stagingRoot: tmp,
+    });
+  }
+  if (cmd === "restore") {
+    return await restoreExportArchiveToDir(getFlag("--from"), getFlag("--config"));
+  }
+  if (cmd === "verify-export") {
+    return await verifyExportArchive(getFlag("--from"));
+  }
+  throw new Error(`未知操作: ${cmd}`);
 }
 
-function rejected(root, args) {
-  const r = cli(root, args);
-  assert.notEqual(r.status, null, `ah ${args[0]} 超时或被杀死`);
-  assert.notEqual(r.status, 0, `ah ${args.join(" ")} 应失败：\n${r.out}`);
-  return r;
+async function ok(root, args) {
+  return await runExportLib(root, args);
+}
+
+async function rejected(root, args) {
+  await assert.rejects(() => runExportLib(root, args), `操作 ${args.join(" ")} 应失败`);
 }
 
 // 目录内全部条目与内容摘要，用于判断“未改动”和“无残留”。
@@ -237,9 +247,9 @@ async function buildSource(t) {
   return src;
 }
 
-function exportArchive(src, name = "backup.tar.gz") {
+async function exportArchive(src, name = "backup.tar.gz") {
   const archive = path.join(src.root, name);
-  ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", archive]);
   assert.ok(fs.statSync(archive).size > 0, "归档文件应非空");
   return archive;
 }
@@ -249,8 +259,8 @@ test("导出与校验：源数据不变，归档不含旧配置和任何凭据",
   const configNames = ["app.env", "config.json", "workers.json", "server.secret", "t3-mcp-auth.json"];
   const before = Object.fromEntries(configNames.map((n) => [n, fs.readFileSync(path.join(src.srcDir, n), "utf8")]));
 
-  const archive = exportArchive(src);
-  ok(src.root, ["verify-export", "--from", archive]);
+  const archive = await exportArchive(src);
+  await ok(src.root, ["verify-export", "--from", archive]);
 
   for (const name of configNames) {
     assert.equal(fs.readFileSync(path.join(src.srcDir, name), "utf8"), before[name], `${name} 不应被导出改写`);
@@ -266,9 +276,9 @@ test("导出与校验：源数据不变，归档不含旧配置和任何凭据",
 
 test("恢复到新目录：任务、消息、附件哈希、协作流和定时一致，凭据与旧配置不随迁", async (t) => {
   const src = await buildSource(t);
-  const archive = exportArchive(src);
+  const archive = await exportArchive(src);
   const dest = path.join(src.root, "restored");
-  ok(src.root, ["restore", "--config", dest, "--from", archive]);
+  await ok(src.root, ["restore", "--config", dest, "--from", archive]);
 
   const restored = allBytes(dest);
   for (const secret of [...CONFIG_SENTINELS, src.deviceToken, src.deviceTokenHash]) {
@@ -323,9 +333,9 @@ test("恢复到新目录：任务、消息、附件哈希、协作流和定时�
 
 test("恢复后接回同名电脑：在途、排队、协作流与到期定时都不自动执行", async (t) => {
   const src = await buildSource(t);
-  const archive = exportArchive(src);
+  const archive = await exportArchive(src);
   const dest = path.join(src.root, "restored");
-  ok(src.root, ["restore", "--config", dest, "--from", archive]);
+  await ok(src.root, ["restore", "--config", dest, "--from", archive]);
   const taskIds = src.rows.tasks.map((r) => r.id);
 
   const env = { AH_API_TOKEN: "a5_new_owner" };
@@ -359,32 +369,32 @@ test("恢复后接回同名电脑：在途、排队、协作流与到期定时�
 
 test("已有目录拒绝恢复：内容逐字节不变", async (t) => {
   const src = await buildSource(t);
-  const archive = exportArchive(src);
+  const archive = await exportArchive(src);
 
   const occupied = path.join(src.root, "occupied");
   fs.mkdirSync(occupied);
   fs.writeFileSync(path.join(occupied, "keep.txt"), "user data");
   fs.writeFileSync(path.join(occupied, "hub.db"), "not a database");
   const before = snapshotDir(occupied);
-  rejected(src.root, ["restore", "--config", occupied, "--from", archive]);
+  await rejected(src.root, ["restore", "--config", occupied, "--from", archive]);
   assert.deepEqual(snapshotDir(occupied), before);
 
   const sourceBefore = snapshotDir(src.srcDir);
-  rejected(src.root, ["restore", "--config", src.srcDir, "--from", archive]);
+  await rejected(src.root, ["restore", "--config", src.srcDir, "--from", archive]);
   assert.deepEqual(snapshotDir(src.srcDir), sourceBefore);
 
   const dest = path.join(src.root, "restored");
-  ok(src.root, ["restore", "--config", dest, "--from", archive]);
+  await ok(src.root, ["restore", "--config", dest, "--from", archive]);
   const restoredBefore = snapshotDir(dest);
-  rejected(src.root, ["restore", "--config", dest, "--from", archive]);
+  await rejected(src.root, ["restore", "--config", dest, "--from", archive]);
   assert.deepEqual(snapshotDir(dest), restoredBefore);
 });
 
 test("损坏、截断或被篡改的归档：校验与恢复失败，不留目标目录和临时文件", async (t) => {
   const src = await buildSource(t);
-  const archive = exportArchive(src);
+  const archive = await exportArchive(src);
   const good = fs.readFileSync(archive);
-  ok(src.root, ["verify-export", "--from", archive]);
+  await ok(src.root, ["verify-export", "--from", archive]);
 
   const flipped = Buffer.from(good);
   flipped[Math.floor(flipped.length / 2)] ^= 0xff;
@@ -406,13 +416,13 @@ test("损坏、截断或被篡改的归档：校验与恢复失败，不留目�
   const workDir = path.join(src.root, "work");
   fs.mkdirSync(workDir);
   for (const [name, bytes] of Object.entries(cases)) {
-    await t.test(name, () => {
+    await t.test(name, async () => {
       const bad = path.join(src.root, `${name}.tar.gz`);
       fs.writeFileSync(bad, bytes);
       const dest = path.join(workDir, name);
-      rejected(src.root, ["verify-export", "--from", bad]);
+      await rejected(src.root, ["verify-export", "--from", bad]);
       const rootBefore = fs.readdirSync(src.root).sort();
-      rejected(src.root, ["restore", "--config", dest, "--from", bad]);
+      await rejected(src.root, ["restore", "--config", dest, "--from", bad]);
       assert.equal(fs.existsSync(dest), false, "失败后不应留下目标目录");
       assert.deepEqual(fs.readdirSync(workDir), [], "目标旁不应留临时目录");
       assert.deepEqual(fs.readdirSync(src.root).sort(), rootBefore);
@@ -423,23 +433,23 @@ test("损坏、截断或被篡改的归档：校验与恢复失败，不留目�
 
 test("守护进程运行中拒绝导出和向该目录恢复，停止后可导出", async (t) => {
   const src = await buildSource(t);
-  const archive = exportArchive(src);
+  const archive = await exportArchive(src);
   const lock = path.join(src.srcDir, "daemon.lock");
   // 测试进程本身是存活 PID，等价于持锁的守护进程。
   fs.writeFileSync(lock, String(process.pid), { mode: 0o600 });
 
   const out = path.join(src.root, "running.tar.gz");
-  rejected(src.root, ["export", "--config", src.srcDir, "--out", out]);
+  await rejected(src.root, ["export", "--config", src.srcDir, "--out", out]);
   assert.equal(fs.existsSync(out), false, "拒绝导出时不应留下归档");
 
   const running = path.join(src.root, "running-dest");
   fs.mkdirSync(running);
   fs.writeFileSync(path.join(running, "daemon.lock"), String(process.pid));
   const before = snapshotDir(running);
-  rejected(src.root, ["restore", "--config", running, "--from", archive]);
+  await rejected(src.root, ["restore", "--config", running, "--from", archive]);
   assert.deepEqual(snapshotDir(running), before);
 
   assert.equal(fs.readFileSync(lock, "utf8"), String(process.pid), "不应移除他人的锁");
   fs.unlinkSync(lock);
-  ok(src.root, ["export", "--config", src.srcDir, "--out", out]);
+  await ok(src.root, ["export", "--config", src.srcDir, "--out", out]);
 });

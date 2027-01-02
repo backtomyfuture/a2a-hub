@@ -145,9 +145,11 @@ export function refreshAgentDrawerStatus(root) {
     (agent.manually_paused === undefined && agent.enabled === false)
   );
   if (title) {
-    title.textContent = avail.isPaused
-      ? (!manuallyPaused ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused"))
-      : tr("当前已启用接单", "Active");
+    title.textContent = agent.kind !== "device-worker" && agent.needs_reconnect
+      ? tr("待重新连接", "Reconnect required")
+      : avail.isPaused
+        ? (!manuallyPaused ? tr("所属电脑已暂停接单", "Host device is paused") : tr("当前已暂停接单", "Paused"))
+        : tr("当前已启用接单", "Active");
   }
   if (meta) {
     const parts = [
@@ -423,11 +425,13 @@ export function renderAgentDrawer(root, refreshFn) {
         <div class="row-between card" style="padding:10px 14px;margin-bottom:14px" data-drawer-status>
           <div>
             <div style="font-weight:600">${
-              avail.isPaused
-                ? (!(agent.manually_paused === true || (agent.manually_paused === undefined && agent.enabled === false))
-                    ? tr("所属电脑已暂停接单", "Host device is paused")
-                    : tr("当前已暂停接单", "Paused"))
-                : tr("当前已启用接单", "Active")
+              !isDeviceWorker && agent.needs_reconnect
+                ? `${tr("待重新连接", "Reconnect required")} <span class="pill pill-warning" style="margin-left:6px">${tr("待重新连接", "Reconnect required")}</span>`
+                : avail.isPaused
+                  ? (!(agent.manually_paused === true || (agent.manually_paused === undefined && agent.enabled === false))
+                      ? tr("所属电脑已暂停接单", "Host device is paused")
+                      : tr("当前已暂停接单", "Paused"))
+                  : tr("当前已启用接单", "Active")
             }</div>
             <div class="muted" style="font-size:12px">${escapeHtml(drawerStatusMeta)}</div>
           </div>
@@ -441,6 +445,25 @@ export function renderAgentDrawer(root, refreshFn) {
           </button>`;
           })()}
         </div>
+
+        ${
+          !isDeviceWorker && agent.needs_reconnect
+            ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);border-color:var(--warn, #b26a00)" data-agent-needs-reconnect-note>
+                <div style="font-weight:600;font-size:12px;color:var(--warn, #b26a00)">${tr("需要重新授权或重设连接密码", "Re-authorization or new token required")}</div>
+                <div class="muted" style="font-size:12px">${
+                  isMcpTemplate
+                    ? tr(
+                        "迁移后原有 OAuth 授权与访问令牌已清空。请在下方查看 MCP 接入说明，让客户端重新完成 OAuth 授权即可恢复连接。",
+                        "Previous OAuth grants and tokens were cleared during migration. Open the MCP setup guide below and re-authorize from your client."
+                      )
+                    : tr(
+                        "迁移后原有访问令牌与 OAuth 授权已清空。请点击下方「重设密码」生成新令牌，或重新完成 MCP OAuth 授权。",
+                        "Previous access tokens and OAuth grants were cleared during migration. Click Reset token below or re-authorize over MCP OAuth."
+                      )
+                }</div>
+              </div>`
+            : ""
+        }
 
         ${
           agent.command_error || agent.metadata?.command_error

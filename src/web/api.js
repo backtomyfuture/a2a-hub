@@ -337,6 +337,61 @@ export const api = {
       method: "POST",
       body: {},
     }),
+  enableAllSchedules: () =>
+    apiFetch("/api/v1/schedules/enable-all", {
+      method: "POST",
+      body: {},
+    }),
+
+  getMigrationStatus: () => apiFetch("/api/v1/migration/status"),
+  exportMigration: async () => {
+    const resp = await fetch("/api/v1/migration/export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "X-AH-Locale": getLocale(),
+      },
+    });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      const rawMsg = data?.message || `HTTP ${resp.status}`;
+      const code = data?.error || "";
+      const err = new Error(translateErrorMessage(rawMsg, code));
+      err.rawMessage = rawMsg;
+      err.status = resp.status;
+      err.code = code;
+      throw err;
+    }
+    const cd = String(resp.headers?.get?.("content-disposition") || "");
+    const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
+    const filename = match ? match[1].trim() : "a2a-hub-migration.tar.gz";
+    const blob = await resp.blob();
+    return { blob, filename };
+  },
+  importMigration: async (file) => {
+    const resp = await fetch("/api/v1/migration/import", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/gzip",
+        "X-AH-Locale": getLocale(),
+      },
+      body: file,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data?.ok === false) {
+      const rawMsg = data?.message || `HTTP ${resp.status}`;
+      const code = data?.error || "";
+      const err = new Error(translateErrorMessage(rawMsg, code));
+      err.rawMessage = rawMsg;
+      err.status = resp.status;
+      err.code = code;
+      if (data?.blockers) err.blockers = data.blockers;
+      throw err;
+    }
+    return data;
+  },
 
   getSettings: () => apiFetch("/api/v1/admin/settings"),
   listControllers: () => apiFetch("/api/v1/admin/controllers"),

@@ -227,11 +227,16 @@ export async function handleDeviceRoutes(ctx) {
   if (method === "GET" && pathname === "/api/v1/devices") {
     if (!requireOwner(res, actor)) return true;
     const now = Date.now();
-    const devices = store.listDevices().map((d) => ({
-      ...d,
-      online: broker.isDeviceOnline(d, now),
-      connected: broker.isDeviceConnected(d.id),
-    }));
+    const devices = store.listDevices().map((d) => {
+      const isLocal = Boolean(hubDeviceId && d.id === hubDeviceId);
+      return {
+        ...d,
+        is_local: isLocal,
+        needs_reconnect: Boolean(!isLocal && !d.has_token),
+        online: broker.isDeviceOnline(d, now),
+        connected: broker.isDeviceConnected(d.id),
+      };
+    });
     return sendJson(res, 200, { ok: true, devices });
   }
 

@@ -28,9 +28,6 @@ const ADVANCED = [
   "report",
   "schedule",
   "file",
-  "export",
-  "restore",
-  "verify-export",
   "present",
   "inbox",
 ];
@@ -62,7 +59,10 @@ test("ah --help --all / -h --all / help --all 列出分组后的全部命令", (
       assert.equal(hasCommandUsage(out, cmd), true, `完整帮助应列出 ah ${cmd}`);
     }
     assert.match(out, /--max-concurrent/, "详细帮助应包含 --max-concurrent 极客参数说明");
-    assert.equal(ALL_COMMANDS.length, 21);
+    assert.equal(ALL_COMMANDS.length, 18);
+    assert.equal(hasCommandUsage(out, "export"), false, "已移除 ah export");
+    assert.equal(hasCommandUsage(out, "restore"), false, "已移除 ah restore");
+    assert.equal(hasCommandUsage(out, "verify-export"), false, "已移除 ah verify-export");
   }
 });
 

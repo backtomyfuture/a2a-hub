@@ -54,6 +54,7 @@ function matchesDeviceQuery(dev, qLower) {
 }
 
 function deviceEmptyNote(allDevWorkers, devConn, filterId) {
+  if (devConn.needsReconnect) return "";
   const isManuallyPaused = (w) =>
     w?.manually_paused === true || (w?.manually_paused === undefined && w?.enabled === false);
   const pausedCount = allDevWorkers.filter(isManuallyPaused).length;
@@ -77,6 +78,20 @@ function deviceEmptyNote(allDevWorkers, devConn, filterId) {
 
 function renderDeviceGuide(d, devConn, allDevWorkers, filterId) {
   if (filterId === "paused" || filterId === "running") return "";
+  if (devConn.needsReconnect) {
+    return `
+      <div class="device-connect-guide is-first-connect" data-device-needs-reconnect="${escapeHtml(d.id)}">
+        <div class="device-connect-guide-text">
+          <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("待重新连接（迁移后凭据已清空）", "Reconnect required (credentials cleared on migration)")}</span></div>
+          <div class="muted" style="font-size:12px">${tr("点击「重新连接」生成一次性命令，在该电脑终端粘贴运行即可保留原名称、简介与备注并恢复连接。", "Click Reconnect to generate a one-time command, then run it on this computer to keep its name, summary, and note and restore connectivity.")}</div>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          ${!d.is_local ? `<button type="button" class="btn btn-sm btn-primary" data-dev-reconnect="${escapeHtml(d.id)}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
+        </div>
+      </div>
+    `;
+  }
   if (devConn.needsOnboarding) {
     return `
       <div class="device-connect-guide is-first-connect" data-device-first-connect="${escapeHtml(d.id)}">
@@ -131,7 +146,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         : "";
   const statusPillTone = devConn.code === "online"
     ? "pill-success"
-    : devConn.code === "paused"
+    : devConn.code === "paused" || devConn.code === "needs_reconnect"
       ? "pill-warning"
       : "";
   const subParts = [
@@ -179,7 +194,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         </div>
 
         <div class="row device-node-actions">
-          ${!d.is_local ? `<button type="button" class="btn btn-sm btn-secondary" data-dev-reconnect="${escapeHtml(d.id)}" title="${tr("生成一次性命令以重新连接该电脑（保留名称、简介与备注）", "Generate a one-time command to reconnect this computer (preserves name, summary, and note)")}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
+          ${!d.is_local ? `<button type="button" class="btn btn-sm ${d.needs_reconnect ? "btn-primary" : "btn-secondary"}" data-dev-reconnect="${escapeHtml(d.id)}" title="${tr("生成一次性命令以重新连接该电脑（保留名称、简介与备注）", "Generate a one-time command to reconnect this computer (preserves name, summary, and note)")}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}" title="${tr("管理该电脑的 iMessage 提醒、Worker 启停与健康自检", "Manage iMessage alerts, worker toggles, and health checks for this device")}">${uiIcon("settings", 12)} ${tr("设备设置", "Device settings")}</button>
           <details class="device-more-menu" data-device-menu="${escapeHtml(d.id)}">
             <summary class="btn btn-sm btn-secondary device-more-trigger" aria-label="${escapeHtml(en ? `More actions (${d.name || d.id})` : `更多操作（${d.name || d.id}）`)}">${uiIcon("more-horizontal", 13)}<span>${tr("更多", "More")}</span></summary>

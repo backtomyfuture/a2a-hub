@@ -14,6 +14,7 @@ export const WEB_ROOT = path.resolve(REPO_ROOT, "src", "web");
 
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_BODY_TIMEOUT_MS = 90_000;
 
 const MIME_BY_EXT = {
   ".html": "text/html; charset=utf-8",
@@ -120,7 +121,7 @@ export function sendJson(res, status, data, extraHeaders = {}, opts = {}) {
   }
   // 请求体未读完时先排空再关闭连接，避免残留字节污染后续请求或响应被 RST 丢弃。
   const drainBeforeClose = (status === 413 || status === 507 || status === 503) && req && !req.readableEnded;
-  if (drainBeforeClose && !headers.Connection && !headers.connection) {
+  if ((drainBeforeClose || status === 408) && !headers.Connection && !headers.connection) {
     headers.Connection = "close";
   }
   const pre = opts?.preSerializedJson;
@@ -170,7 +171,11 @@ export function sendError(res, status, message, code = "error", extra = null) {
   return true;
 }
 
-export function readRawBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+export function readRawBody(
+  req,
+  maxBytes = MAX_JSON_BODY_BYTES,
+  { timeoutMs = DEFAULT_BODY_TIMEOUT_MS } = {}
+) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers?.["content-length"]);
     if (Number.isFinite(declared) && declared > maxBytes) {
@@ -184,9 +189,14 @@ export function readRawBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    let timer = null;
     const done = (fn, value) => {
       if (settled) return;
       settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
@@ -207,6 +217,16 @@ export function readRawBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
     };
     const onEnd = () => done(resolve, Buffer.concat(chunks));
     const onError = (err) => done(reject, err);
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        const err = new Error("请求体读取超时");
+        err.statusCode = 408;
+        err.code = "request_timeout";
+        try { req.pause(); } catch {}
+        done(reject, err);
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    }
     req.on("data", onData);
     req.on("end", onEnd);
     req.on("error", onError);
