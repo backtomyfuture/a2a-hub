@@ -1130,7 +1130,8 @@ test("Suite E-14: local-node-panel.js 4 区块渲染、Daemon/Doctor 字段契�
     assert.match(container.innerHTML, /pill-warning[^>]*>WARN<[\s\S]*Hub 暂时不可达/);
     assert.match(container.innerHTML, /pill-success[^>]*>OK<[\s\S]*config\.json 正常/);
 
-    // 高级卡片：审批策略必须为二元 never/always（不含 risk 或 auto）
+    // 高级卡片：审批策略仅对 script 展示（默认 agent 隐藏），且为二元 never/always（不含 risk 或 auto）
+    assert.match(container.innerHTML, /data-ln-script-approval-field[^>]*display:none/);
     assert.match(container.innerHTML, /<option value="never">/);
     assert.match(container.innerHTML, /<option value="always">/);
     assert.equal(container.innerHTML.includes('<option value="risk">'), false, "不得出现遗留 risk 审批策略");

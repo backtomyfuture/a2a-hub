@@ -5393,7 +5393,7 @@ a.activity-evidence-chip:hover {
 .dev-tool-head,
 .dev-tool-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) auto auto auto;
+  grid-template-columns: minmax(0, 1.8fr) auto auto;
   align-items: center;
   gap: 10px;
 }

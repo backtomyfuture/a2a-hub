@@ -419,12 +419,12 @@ export function mountLocalNodePanel(container, {
                 <span>Preset</span>
                 <input name="preset" type="text" placeholder="claude / codex / t3" ${dis}>
               </label>
-              <label class="field" style="flex:1;min-width:120px">
-                <span>${tr("本机审批策略", "Local approval")}</span>
+              <label class="field" data-ln-script-approval-field style="flex:1;min-width:120px;display:none">
+                <span>${tr("脚本审批策略（执行前问我）", "Script approval (ask first)")}</span>
                 <select name="approval_policy" ${dis}>
-                  <option value="">${tr("默认（never）", "Default (never)")}</option>
-                  <option value="never">never</option>
-                  <option value="always">${tr("always（强制每次确认）", "always (always require)")}</option>
+                  <option value="">${tr("默认（直接执行）", "Default (run directly)")}</option>
+                  <option value="never">${tr("直接执行（never）", "Run directly (never)")}</option>
+                  <option value="always">${tr("每次执行前问我（always）", "Ask before every run (always)")}</option>
                 </select>
               </label>
             </div>
@@ -560,20 +560,31 @@ export function mountLocalNodePanel(container, {
 
     const workerForm = container.querySelector("#ln-worker-form");
     if (workerForm) {
+      const kindSel = workerForm.querySelector?.('select[name="kind"]');
+      const approvalField = workerForm.querySelector?.("[data-ln-script-approval-field]");
+      const syncScriptApprovalVisibility = () => {
+        if (!approvalField?.style) return;
+        const isScriptKind = String(kindSel?.value || "agent") === "script";
+        approvalField.style.display = isScriptKind ? "" : "none";
+      };
+      syncScriptApprovalVisibility();
+      kindSel?.addEventListener?.("change", syncScriptApprovalVisibility);
+
       workerForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         if (effectiveReadOnly) return;
         state.advancedOpen = true;
         const fd = new FormData(workerForm);
         const key = String(fd.get("key") || "").trim();
+        const kind = String(fd.get("kind") || "agent");
         try {
           const res = await reqJson(`/workers/${encodeURIComponent(key)}`, {
             method: "PUT",
             body: {
-              kind: String(fd.get("kind") || "agent"),
+              kind,
               command: String(fd.get("command") || "").trim(),
               preset: String(fd.get("preset") || "").trim(),
-              approval_policy: String(fd.get("approval_policy") || "").trim(),
+              ...(kind === "script" ? { approval_policy: String(fd.get("approval_policy") || "").trim() } : {}),
               description: String(fd.get("description") || "").trim(),
               dry_test: fd.get("dry_test") === "on",
             },

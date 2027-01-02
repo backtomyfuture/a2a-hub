@@ -1,6 +1,6 @@
 // 设备详情抽屉（Issue #310 Phase 1 重设计）：
 // 顶部：电脑级工作区根目录（默认 ~/a2a-workspace / 自定义 / 关闭）
-// 中部：工具矩阵（顶部「全部启用」，含图标与状态、启用开关、执行前问我、更多展开）
+// 中部：工具矩阵（顶部「全部启用」，含图标与状态、启用开关、更多展开；「执行前问我」仅在固定脚本展开项中提供）
 // 底部：Mac iMessage 唤醒（仅 macOS）、健康自检（Doctor）、暂停/恢复/移除设备
 // 安全边界：仅下发 imessage / device_workspace_root / worker_workspace_root / worker_transcript_excerpts 白名单字段，绝不暴露或编辑 EXEC_CONTROL_KEYS。
 import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
@@ -286,15 +286,55 @@ function renderToolMoreSection(w, { dev, cap }) {
   const wk = String(w.worker_key || "");
   const isOnline = Boolean(dev.online);
   if (isScript) {
-  return `
+    const localLocked = w.metadata?.local_approval_policy === "always";
+    const askAlways = localLocked || w.approval_policy === "always";
+    return `
       <div class="dev-tool-more stack-sm" data-tool-more-body="${escapeHtml(wk)}">
-        <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <span class="muted" style="font-size:12px">${tr("快捷命令不使用模型、工作区或执行过程留痕。", "Script shortcuts do not use models, workspaces, or execution excerpts.")}</span>
+        <div class="row-between" style="gap:8px;flex-wrap:wrap" data-script-approval-row="${escapeHtml(wk)}">
+          <div style="min-width:0">
+            <div style="font-size:12px;font-weight:550">${tr("执行前问我", "Ask before running")}</div>
+            <div class="muted" style="font-size:11px">${
+              localLocked
+                ? tr("本机 workers.json 规则要求每次执行前确认", "Required by local workers.json rule")
+                : tr("适用于修改、重启、外发等有副作用的固定脚本（离线同样生效）", "Recommended for scripts with side effects like writes, restarts, or sends (works offline)")
+            }</div>
+          </div>
+          <label class="dev-tool-switch" title="${localLocked ? tr("本机规则要求每次执行前确认", "Required by local workers.json rule") : tr("保存在中台，离线同样生效", "Stored on Hub; works offline")}">
+            <input
+              type="checkbox"
+              data-agent-approval-toggle="${escapeHtml(w.id)}"
+              data-worker-key="${escapeHtml(wk)}"
+              ${askAlways ? "checked" : ""}
+              ${localLocked ? "disabled" : ""}
+            />
+            <span>${localLocked ? tr("本机规则要求", "Local rule") : askAlways ? tr("已开启", "On") : tr("已关闭", "Off")}</span>
+          </label>
+        </div>
+        <div class="row-between" style="gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px dashed var(--border)">
+          <span class="muted" style="font-size:11px">${tr("快捷命令不使用模型、工作区或执行过程留痕。", "Script shortcuts do not use models, workspaces, or execution excerpts.")}</span>
           <button type="button" class="btn btn-secondary btn-sm" data-open-agent-drawer="${escapeHtml(w.id)}">${tr("打开详情", "Open details")}</button>
         </div>
       </div>
     `;
   }
+
+  const legacyHubApproval = w.approval_policy === "always";
+  const legacyLocalApproval = w.metadata?.local_approval_policy === "always";
+  const legacyApprovalBlock = legacyHubApproval || legacyLocalApproval
+    ? `<div class="row-between" style="gap:8px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px dashed var(--border)" data-ai-legacy-approval-row="${escapeHtml(wk)}">
+        <div style="min-width:0">
+          <div style="font-size:12px;font-weight:550;color:var(--warn, #b26a00)">${tr("当前处于「每次执行前确认」状态", "Pre-run approval is active")}</div>
+          <div class="muted" style="font-size:11px">${
+            legacyHubApproval && legacyLocalApproval
+              ? tr("中台与本机 workers.json 均开启了执行前确认；可先关闭中台设置，并清理本机 workers.json 的 approval_policy。", "Both Hub and local workers.json require approval; clear Hub first and remove approval_policy in local workers.json.")
+              : legacyHubApproval
+                ? tr("AI 工具默认直接执行（「执行前问我」仅针对固定脚本）；点击右侧按钮即可恢复。", "AI tools run directly by default (pre-run approval is for fixed scripts). Click to restore.")
+                : tr("本机 workers.json 配置了执行前确认规则；如需取消请在该电脑 workers.json 中移除 approval_policy。", "Local workers.json requires pre-run approval; remove approval_policy on that computer to disable.")
+          }</div>
+        </div>
+        ${legacyHubApproval ? `<button type="button" class="btn btn-secondary btn-sm" data-agent-reset-approval="${escapeHtml(w.id)}">${tr("恢复直接执行", "Restore direct run")}</button>` : ""}
+      </div>`
+    : "";
 
   const wsState = w.metadata?.workspace_state || { root_mode: "inherit", inherited: true, root_path: "", suggestions: [] };
   const overriddenByT3 = Boolean(wsState.trusted_override);
@@ -322,6 +362,7 @@ function renderToolMoreSection(w, { dev, cap }) {
 
   return `
     <div class="dev-tool-more stack-sm" data-tool-more-body="${escapeHtml(wk)}">
+      ${legacyApprovalBlock}
       <div class="stack-sm">
         <div class="row-between" style="gap:8px;flex-wrap:wrap">
           <strong style="font-size:12px">${tr("工作区目录覆盖", "Workspace root override")}</strong>
@@ -490,17 +531,22 @@ export function renderDeviceDrawer(root, refreshFn) {
                   <div class="dev-tool-head">
                     <span>${tr("工具", "Tool")}</span>
                     <span>${tr("启用", "Enabled")}</span>
-                    <span>${tr("执行前问我", "Ask first")}</span>
                     <span>${tr("更多", "More")}</span>
                   </div>
                   ${devWorkers
                     .map((w) => {
                       const wk = String(w.worker_key || "");
+                      const isScript = isScriptAgent(w);
                       const isEnabled = w.enabled !== false;
                       const localLocked = w.metadata?.local_approval_policy === "always";
                       const askAlways = localLocked || w.approval_policy === "always";
                       const badge = resolveWorkerStatusBadge(w, loginWarnings);
                       const isExpanded = expandedWorkerKeys.has(wk);
+                      const approvalPill = askAlways
+                        ? isScript
+                          ? `<span class="pill pill-warning" title="${escapeHtml(localLocked ? tr("本机规则要求每次执行前确认", "Required by local workers.json rule") : tr("每次执行前需机主确认", "Requires approval before every run"))}">${tr("执行前问我", "Ask first")}</span>`
+                          : `<span class="pill pill-warning" title="${escapeHtml(localLocked ? tr("本机 workers.json 规则要求执行前确认", "Required by local workers.json rule") : tr("历史开启了执行前确认，可点「更多」恢复直接执行", "Legacy pre-run approval active; click More to restore direct execution"))}">${tr("执行前确认", "Approval on")}</span>`
+                        : "";
   return `
                         <div class="dev-tool-card" data-device-tool-row="${escapeHtml(wk)}">
                           <div class="dev-tool-row">
@@ -510,6 +556,7 @@ export function renderDeviceDrawer(root, refreshFn) {
                                 <div class="row" style="gap:6px;flex-wrap:wrap">
                                   <strong class="truncate" style="font-size:13px">${escapeHtml(w.name || wk)}</strong>
                                   <span class="pill ${badge.cls}"${badge.title ? ` title="${escapeHtml(badge.title)}"` : ""}>${escapeHtml(badge.text)}</span>
+                                  ${approvalPill}
                                 </div>
                                 <div class="muted mono truncate" style="font-size:11px">${escapeHtml(wk)}</div>
                               </div>
@@ -523,19 +570,6 @@ export function renderDeviceDrawer(root, refreshFn) {
                                   data-worker-key="${escapeHtml(wk)}"
                                   ${isEnabled ? "checked" : ""}
                                 />
-                              </label>
-                            </div>
-                            <div class="dev-tool-cell">
-                              <span class="dev-tool-cell-label">${tr("执行前问我", "Ask first")}</span>
-                              <label class="dev-tool-switch" title="${localLocked ? tr("本机规则要求每次执行前确认", "Required by local workers.json rule") : tr("保存在中台，离线同样生效", "Stored on Hub; works offline")}">
-                                <input
-                                  type="checkbox"
-                                  data-agent-approval-toggle="${escapeHtml(w.id)}"
-                                  data-worker-key="${escapeHtml(wk)}"
-                                  ${askAlways ? "checked" : ""}
-                                  ${localLocked ? "disabled" : ""}
-                                />
-                                ${localLocked ? `<span class="muted" style="font-size:11px">${tr("本机规则要求", "Local rule")}</span>` : ""}
                               </label>
                             </div>
                             <div class="dev-tool-cell">
@@ -720,7 +754,7 @@ export function renderDeviceDrawer(root, refreshFn) {
     });
   });
 
-  // 单工具执行前问我（Hub SSOT 二元开关，离线可用）
+  // 固定脚本执行前问我（Hub SSOT 二元开关，离线可用）
   root.querySelectorAll("[data-agent-approval-toggle]").forEach((chk) => {
     chk.addEventListener("change", async () => {
       const agentId = chk.getAttribute("data-agent-approval-toggle") || "";
@@ -735,6 +769,24 @@ export function renderDeviceDrawer(root, refreshFn) {
         chk.checked = !chk.checked;
         chk.disabled = false;
         showToast(err.message || tr("更新审批策略失败", "Failed to update approval policy"), true);
+      }
+    });
+  });
+
+  // AI 工具历史开启的「每次执行前确认」一键恢复直接执行
+  root.querySelectorAll("[data-agent-reset-approval]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agentId = btn.getAttribute("data-agent-reset-approval") || "";
+      if (!agentId) return;
+      btn.disabled = true;
+      try {
+        await api.updateAgent(agentId, { approval_policy: "never" });
+        await refreshFn();
+        showToast(tr("已恢复直接执行", "Restored direct execution"));
+        renderDeviceDrawer(root, refreshFn);
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || tr("恢复直接执行失败", "Failed to restore direct execution"), true);
       }
     });
   });

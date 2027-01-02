@@ -188,19 +188,10 @@ export function renderAddWorkerModal(root, refreshFn) {
                 <textarea name="summary" rows="2" placeholder="${escapeHtml(tr("用大白话说明它负责哪个目录、项目或特长...", "Describe which repo, folder, or specialty this tool handles..."))}"></textarea>
               </label>
 
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-                <label class="field">
-                  <span>${tr("启动命令 *", "Launch Command *")}</span>
-                  <input type="text" name="command" placeholder="${escapeHtml(tr("例如：claude -p --dangerously-skip-permissions {model_args} {prompt}", "e.g. claude -p --dangerously-skip-permissions {model_args} {prompt}"))}" required />
-                </label>
-                <label class="field">
-                  <span>${tr("安全确认策略", "Approval Policy")}</span>
-                  <select name="approval_policy">
-                    <option value="never">${tr("直接执行（不额外确认）", "Run directly (no extra approval)")}</option>
-                    <option value="always">${tr("每次执行前都问我", "Ask before every run")}</option>
-                  </select>
-                </label>
-              </div>
+              <label class="field">
+                <span>${tr("启动命令 *", "Launch Command *")}</span>
+                <input type="text" name="command" placeholder="${escapeHtml(tr("例如：claude -p --dangerously-skip-permissions {model_args} {prompt}", "e.g. claude -p --dangerously-skip-permissions {model_args} {prompt}"))}" required />
+              </label>
 
               <details class="adv-details">
                 <summary>${tr("高级运行选项（工作目录 / 继续对话命令）", "Advanced runtime options (working dir / resume command)")}</summary>
@@ -304,7 +295,7 @@ export function renderAddWorkerModal(root, refreshFn) {
         summary: String(fd.get("summary") || "").trim(),
         model_flag: isScript ? "" : String(fd.get("model_flag") || "").trim(),
         platform: isScript ? "script" : String(fd.get("platform") || "cli").trim(),
-        approval_policy: String(fd.get("approval_policy") || "never"),
+        ...(isScript ? { approval_policy: String(fd.get("approval_policy") || "never") } : {}),
         ...(isScript ? { output_mode: String(fd.get("output_mode") || "json") } : {}),
         ...(isScript && fd.get("timeout_sec") ? { timeout_sec: Number(fd.get("timeout_sec")) } : {}),
       };
