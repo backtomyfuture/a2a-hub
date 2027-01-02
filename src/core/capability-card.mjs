@@ -192,7 +192,7 @@ export function capabilityCardFromProbe(spec, probe) {
 }
 
 export function capabilityCardFromFiles(spec, homeDir, env, opts = {}) {
-  if (!spec || spec.key === "t3" || spec.modelsCommand?.length) return null;
+  if (!spec || spec.key === "t3" || (spec.modelsCommand?.length && spec.key !== "droid")) return null;
   if (spec.key === "codex") {
     return readCodexCapabilityCard(homeDir, env, opts);
   }

@@ -219,7 +219,7 @@ test("精准探测修复：droid 优先级、codex 只读顶层 TOML、清理过
     assert.equal(droidEntry.model_catalog[0]?.id, "fallback-def");
     assert.deepEqual(
       droidEntry.model_catalog[0]?.thinking_values?.map((v) => v.id),
-      ["off", "low", "medium", "high"]
+      ["off", "low", "medium", "high", "xhigh", "max"]
     );
 
     assert.equal("thinking_levels" in droidEntry, false, "S1: 设备 Worker 同步载荷不再额外输出 thinking_levels");
@@ -998,6 +998,251 @@ test("企业版 cli：只认帮助里的账号模型，思考档位按快照逐�
     assert.ok(watched.some((p) => p.endsWith("settings.json")));
     assert.ok(watched.some((p) => p.endsWith("entry_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.info")));
   } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("多 CLI 模型探测补全：标准版 codebuddy、amp、droid exec --help、agy 默认模型与 pi 默认模型", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-cli-probing-all-"));
+  try {
+    // 1) 标准版 codebuddy：--help 解析 Currently supported，读 ~/.codebuddy/local_storage 思考档位并监听快照
+    const cbStorage = path.join(homeDir, ".codebuddy", "local_storage");
+    fs.mkdirSync(cbStorage, { recursive: true });
+    fs.writeFileSync(path.join(homeDir, ".codebuddy", "settings.json"), JSON.stringify({ model: "glm-5.4" }));
+    fs.writeFileSync(
+      path.join(cbStorage, "entry_21caf7919e993ca71d2c4f280574d575.info"),
+      JSON.stringify([{
+        storedAt: 100,
+        data: {
+          models: [
+            { id: "hy4std", name: "Hy4", supportsReasoning: true, reasoning: { supportedEfforts: ["high"] } },
+            { id: "glm-5.4", name: "GLM 5.4", supportsReasoning: true, reasoning: { supportedEfforts: ["low", "high", "xhigh"] } },
+          ],
+        },
+      }])
+    );
+    const cbRes = await probeCliModelCatalog(findCliSpec("codebuddy"), "/mock/codebuddy", {
+      homeDir,
+      execFileFn: (_bin, args, _opts, cb) => {
+        assert.deepEqual(args, ["--help"]);
+        cb(null, "--model <model>  Currently supported: (hy4std, glm-5.4)\n--effort <level>\n");
+      },
+    });
+    assert.equal(cbRes.authoritative, true);
+    assert.deepEqual(cbRes.models, ["hy4std", "glm-5.4"]);
+    assert.equal(cbRes.detected_model, "glm-5.4");
+    const cbCard = capabilityCardFromProbe(findCliSpec("codebuddy"), cbRes);
+    assert.deepEqual(cbCard.models.find((m) => m.id === "hy4std").thinking_values.map((v) => v.id), ["high"]);
+    assert.deepEqual(cbCard.models.find((m) => m.id === "glm-5.4").thinking_values.map((v) => v.id), ["low", "high", "xhigh"]);
+    const cbWatched = getCliConfigPathsForWorker({ key: "codebuddy", platform: "codebuddy" }, homeDir);
+    assert.ok(cbWatched.some((p) => p.endsWith("entry_21caf7919e993ca71d2c4f280574d575.info")));
+
+    // 2) amp models：解析 provider/model，剥离 · 说明，过滤 [Unavailable:] 与折行续行
+    const ampRes = await probeCliModelCatalog(findCliSpec("amp"), "/mock/amp", {
+      homeDir,
+      execFileFn: (_bin, args, _opts, cb) => {
+        assert.deepEqual(args, ["models"]);
+        cb(
+          null,
+          [
+            "  anthropic/claude-opus-5-5               Opus 5.5 (medium) [Staff Pick] · Long builds",
+            "  openai/gpt-6.3-astra                    GPT-6.3 Astra (medium) [Top Model] · Flagship",
+            "  alibaba/qwen3.8-max                     Qwen3.8 Max (xhigh) · [Unavailable: Amp paused the provider",
+            "                                          Qwen3.8 Max. We'll update this ASAP.]",
+          ].join("\n")
+        );
+      },
+    });
+    assert.equal(ampRes.authoritative, true);
+    assert.deepEqual(ampRes.models, ["anthropic/claude-opus-5-5", "openai/gpt-6.3-astra"]);
+    assert.equal(ampRes.model_catalog[0].label, "Opus 5.5 (medium) [Staff Pick]");
+
+    // 3) droid exec --help：解析 Available + Custom + Model details，优先 settings.json 默认模型，旧版回退建议卡
+    fs.mkdirSync(path.join(homeDir, ".factory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".factory", "settings.json"),
+      JSON.stringify({
+        sessionDefaultSettings: { model: "gpt-6-luna", reasoningEffort: "max" },
+        customModels: [{ id: "custom:openrouter-0" }],
+      })
+    );
+    const droidHelp = [
+      "Usage: droid exec [options]",
+      "Available Models:",
+      "  auto                         Auto Model",
+      "  claude-opus-5-5              Opus 5.5 (default)",
+      "  gpt-6-luna                   GPT-6 Luna",
+      "  old-model                    Old Model [Deprecated]",
+      "",
+      "Custom Models:",
+      "  custom:openrouter-0          openrouter",
+      "",
+      "Model details:",
+      "  - Auto Model: supports reasoning: No; supported: [none]; default: none",
+      "  - Opus 5.5: supports reasoning: Yes; supported: [low, medium, high, xhigh, max]; default: medium",
+      "  - GPT-6 Luna: supports reasoning: No; supported: [none]; default: none",
+    ].join("\n");
+    const droidRes = await probeCliModelCatalog(findCliSpec("droid"), "/mock/droid", {
+      homeDir,
+      execFileFn: (_bin, args, _opts, cb) => {
+        assert.deepEqual(args, ["exec", "--help"]);
+        cb(null, droidHelp);
+      },
+    });
+    assert.equal(droidRes.authoritative, true);
+    assert.deepEqual(droidRes.models, ["claude-opus-5-5", "gpt-6-luna", "custom:openrouter-0"]);
+    assert.equal(droidRes.detected_model, "gpt-6-luna");
+    const droidCard = capabilityCardFromProbe(findCliSpec("droid"), droidRes);
+    assert.deepEqual(
+      droidCard.models.find((m) => m.id === "claude-opus-5-5").thinking_values.map((v) => v.id),
+      ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert.equal(droidCard.models.find((m) => m.id === "gpt-6-luna").options?.thinking, false);
+
+    // 旧版 droid 无 Available Models 时回退 settings.json 建议目录
+    const droidFallback = await probeCliModelCatalog(findCliSpec("droid"), "/mock/droid", {
+      homeDir,
+      execFileFn: (_bin, _args, _opts, cb) => cb(null, "Usage: droid exec [options]\n"),
+    });
+    assert.equal(droidFallback.authoritative, false);
+    assert.equal(droidFallback.catalog_mode, "suggested");
+    assert.equal(droidFallback.detected_model, "gpt-6-luna");
+    assert.deepEqual(droidFallback.models, ["gpt-6-luna", "custom:openrouter-0"]);
+
+    // 4) agy：从 ~/.gemini/antigravity-cli/settings.json 按显示名反查默认模型 ID，且监听该路径
+    fs.mkdirSync(path.join(homeDir, ".gemini", "antigravity-cli"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+      JSON.stringify({ model: "Gemini Helium (XHigh)" })
+    );
+    const agyRes = await probeCliModelCatalog(findCliSpec("agy"), "/mock/agy", {
+      homeDir,
+      env: {},
+      execFileFn: (_bin, _args, _opts, cb) => {
+        cb(
+          null,
+          [
+            "gemini-helium-xhigh\tGemini Helium (XHigh)",
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+          ].join("\n")
+        );
+      },
+    });
+    assert.equal(agyRes.authoritative, true);
+    assert.equal(agyRes.detected_model, "gemini-helium-xhigh");
+    const agyCard = capabilityCardFromProbe(findCliSpec("agy"), agyRes);
+    assert.equal(agyCard.models.find((m) => m.id === "gemini-helium-xhigh").options?.thinking_embedded, true);
+    assert.deepEqual(
+      agyCard.models.find((m) => m.id === "gemini-pro-orchestrator").thinking_values.map((v) => v.id),
+      ["low", "medium", "high", "xhigh", "max"]
+    );
+    const agyWatched = getCliConfigPathsForWorker({ key: "agy", platform: "antigravity" }, homeDir, {});
+    assert.ok(agyWatched.some((p) => p.endsWith(path.join(".gemini", "antigravity-cli", "settings.json"))));
+
+    // 5) pi：从 ~/.pi/agent/settings.json 补全 detected_model
+    fs.mkdirSync(path.join(homeDir, ".pi", "agent"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".pi", "agent", "settings.json"),
+      JSON.stringify({ defaultModel: "api-maas/xing4.1" })
+    );
+    const piRes = await probeCliModelCatalog(findCliSpec("pi"), "/mock/pi", {
+      homeDir,
+      execFileFn: (_bin, _args, _opts, cb) => {
+        cb(null, "provider  model             context  thinking\nmagpie    api-maas/xing4.1  128K     no\n");
+      },
+    });
+    assert.equal(piRes.detected_model, "api-maas/xing4.1");
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("升级场景与热启用自动探测：旧版 enabled=false 首次同步默认启用，中台暂停后再启用自动补探测模型", async () => {
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-enable-probe-hub-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-enable-probe-dev-"));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-enable-probe-home-"));
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "enable_probe_owner" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "enable_probe_owner" });
+    const devReg = await pairTestDevice(owner, { id: "upgrade-mac", name: "Upgrade Mac" });
+
+    // 1) 旧版 PR #308 留下的 workers.json（enabled: false）首次接入新中台时，Hub SSOT 必须默认启用为 true
+    saveWorkersJson(devDir, [
+      {
+        key: "agy",
+        name: "Antigravity CLI",
+        platform: "antigravity",
+        model_flag: "--model",
+        command: "/mock/agy {model_args} -p {prompt}",
+        enabled: false,
+      },
+    ]);
+    let probeCount = 0;
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "upgrade-mac",
+      hubUrl: rt.url,
+      token: devReg.token,
+      homeDir,
+      validateWorker: null,
+      pollTimeoutSec: 5,
+      modelProbeIntervalMs: 0,
+      configWatchIntervalMs: 0,
+      probeModelsFn: async (spec) => {
+        if (spec.key !== "agy") return { models: [], model_catalog: [], detected_model: "", authoritative: false };
+        probeCount += 1;
+        return {
+          models: ["gemini-4-neon-high", "gemini-helium-xhigh"],
+          model_catalog: [
+            { id: "gemini-4-neon-high", label: "Gemini Neon (High)", options: { thinking: false, thinking_embedded: true } },
+            { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)", options: { thinking: false, thinking_embedded: true } },
+          ],
+          detected_model: "gemini-helium-xhigh",
+          authoritative: true,
+        };
+      },
+    });
+
+    await daemon.syncNow();
+    const initialAgy = rt.store.getAgent("upgrade-mac--agy");
+    assert.equal(initialAgy?.enabled, true, "Hub SSOT：旧版 workers.json 的 enabled=false 首次同步后默认启用");
+
+    // 2) 若工具在启动前被机主暂停，启动探测跳过；中台重新启用后经 sync_requested 自动触发补探测并同步模型
+    await owner.patch("/api/v1/agents/upgrade-mac--agy", { enabled: false });
+    const startPromise = daemon.start();
+    const waitUntil = async (pred, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await pred()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error("等待异步状态超时");
+    };
+
+    await waitUntil(() => daemon._hubDisabledWorkerKeys.has("agy"));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(probeCount, 0, "暂停状态的工具在启动探测期应被跳过");
+    assert.deepEqual(rt.store.getAgent("upgrade-mac--agy").models, []);
+
+    await owner.patch("/api/v1/agents/upgrade-mac--agy", { enabled: true });
+    await waitUntil(() => {
+      const ag = rt.store.getAgent("upgrade-mac--agy");
+      return ag?.enabled === true && ag.models.includes("gemini-helium-xhigh") && ag.detected_model === "gemini-helium-xhigh";
+    });
+    assert.ok(probeCount >= 1, "中台重新启用工具后守护进程必须自动补探测其模型目录");
+
+    await daemon.stop({ graceMs: 500 });
+    await startPromise;
+  } finally {
+    await rt.stop();
+    fs.rmSync(hubDir, { recursive: true, force: true });
+    fs.rmSync(devDir, { recursive: true, force: true });
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

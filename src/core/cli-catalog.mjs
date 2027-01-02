@@ -200,6 +200,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["models"],
     thinking: {
       mode: "flag",
       flag: "--effort",
@@ -220,10 +221,11 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["exec", "--help"],
     thinking: {
       mode: "flag",
       flag: "--reasoning-effort",
-      levels: ["off", "low", "medium", "high"],
+      levels: ["off", "low", "medium", "high", "xhigh", "max"],
     },
   },
   {
@@ -246,7 +248,7 @@ export const KNOWN_CLIS = [
     thinking: {
       mode: "flag",
       flag: "--effort",
-      levels: ["low", "medium", "high", "max"],
+      levels: ["low", "medium", "high", "xhigh", "max"],
     },
   },
   {
@@ -299,12 +301,25 @@ export const KNOWN_CLIS = [
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
     outputMode: "json",
-    command: "{bin} -p --output-format json -y {model_args} {prompt}",
-    resumeCommand: "{bin} -p --output-format json -y -r {session} {model_args} {prompt}",
+    command: "{bin} -p --output-format json -y {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} -p --output-format json -y -r {session} {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
-    thinking: { mode: "none", levels: [] },
+    modelsCommand: ["--help"],
+    thinking: {
+      mode: "flag",
+      flag: "--effort",
+      levels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+      labels: {
+        minimal: "Minimal",
+        low: "Low",
+        medium: "Medium",
+        high: "High",
+        xhigh: "Extra High",
+        max: "Max",
+      },
+    },
   },
   {
     // 企业版 CodeBuddy 的可执行文件名是泛化的 cli，不能只凭名字登记。
@@ -1121,6 +1136,26 @@ export function expandWorkerCwdPath(
   return expandHomePath(s, homeDir, isWin);
 }
 
+function resolveAgySettingsPaths(homeDir = os.homedir(), env = process.env) {
+  const paths = [];
+  const geminiHome = String(env?.GEMINI_HOME || "").trim();
+  const primary = geminiHome
+    ? path.join(expandHomePath(geminiHome, homeDir, process.platform === "win32"), "antigravity-cli", "settings.json")
+    : path.join(homeDir, ".gemini", "antigravity-cli", "settings.json");
+  paths.push(primary);
+  const legacy = path.join(homeDir, ".agy", "settings.json");
+  if (legacy !== primary) paths.push(legacy);
+  return paths;
+}
+
+function readAgySettings(homeDir = os.homedir(), env = process.env) {
+  for (const p of resolveAgySettingsPaths(homeDir, env)) {
+    const s = readJsonIfExists(p, null);
+    if (s && typeof s === "object") return s;
+  }
+  return null;
+}
+
 // 返回指定 Worker 依赖的本地 CLI 配置文件路径，供守护进程监听 mtime 变化即时重同步。
 export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env = process.env) {
   const spec = typeof worker === "string" ? findCliSpec(worker) : resolveWorkerCliSpec(worker);
@@ -1130,12 +1165,16 @@ export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env =
   if (spec?.key === "codex") {
     return [resolveCodexConfigPath(homeDir, env), resolveCodexModelsCachePath(homeDir, env)];
   }
+  if (spec?.key === "agy") {
+    return resolveAgySettingsPaths(homeDir, env);
+  }
   const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
   if (!parts) return [];
   const paths = [path.join(homeDir, ...parts)];
-  // 企业版思考档位写在 local_storage 的产品快照里，文件名是内容哈希，按前缀监听即可。
-  if (spec?.key === "cli") {
-    const dir = path.join(homeDir, ".cli", "local_storage");
+  // CodeBuddy（标准版 .codebuddy / 企业版 .cli）思考档位写在 local_storage 的产品快照里，文件名是内容哈希，按前缀监听即可。
+  if (spec?.key === "cli" || spec?.key === "codebuddy") {
+    const dotDir = spec.key === "cli" ? ".cli" : ".codebuddy";
+    const dir = path.join(homeDir, dotDir, "local_storage");
     try {
       for (const name of fs.readdirSync(dir)) {
         if (CODEBUDDY_SNAPSHOT_RE.test(name)) paths.push(path.join(dir, name));
@@ -1227,7 +1266,10 @@ export function detectDefaultModel(key, homeDir = os.homedir(), env = process.en
   const safe = sanitizeDetectedModel;
   try {
     // 仅读取纯字符串模型字段，避免接触任何自定义 API 配置或密钥
-    if (JSON_MODEL_PATHS[key]) {
+    if (key === "agy") {
+      const s = readAgySettings(homeDir, env);
+      if (typeof s?.model === "string") return safe(s.model);
+    } else if (JSON_MODEL_PATHS[key]) {
       const s = readJsonIfExists(path.join(homeDir, ...JSON_MODEL_PATHS[key]), null);
       if (typeof s?.model === "string") return safe(s.model);
     } else if (TOML_MODEL_SPECS[key]) {
@@ -1291,7 +1333,7 @@ export function detectDefaultThinking(key, homeDir = os.homedir(), env = process
       return pickNorm([s?.effortLevel, s?.effort, s?.thinkingLevel]);
     }
     if (key === "agy") {
-      const s = readJsonIfExists(path.join(homeDir, ".agy", "settings.json"), null);
+      const s = readAgySettings(homeDir, env);
       return pickNorm([s?.effort, s?.effortLevel, s?.thinkingLevel]);
     }
     if (key === "opencode") {
@@ -1725,9 +1767,15 @@ export function parseCliModelCatalogStdout(stdout, specOrKey = null) {
   if (!lines.length) {
     return { models: [], model_catalog: [], detected_model: "", authoritative: false };
   }
-  // 企业版帮助只有一行账号模型。先收这一行，避免后面的说明文字被通用规则收成模型名。
-  if (spec?.acceptBinary === "codebuddy-enterprise" || specKey === "cli") {
+  // CodeBuddy（标准版 / 企业版）帮助只有一行账号模型。先收这一行，避免后面的说明文字被通用规则收成模型名。
+  if (spec?.acceptBinary === "codebuddy-enterprise" || specKey === "cli" || specKey === "codebuddy") {
     return parseCodebuddyEnterpriseHelpCatalog(lines.join("\n"));
+  }
+  if (specKey === "amp") {
+    return parseAmpModelsCatalog(stdout);
+  }
+  if (specKey === "droid") {
+    return parseDroidExecHelpCatalog(stdout, spec);
   }
 
   const catalog = [];
@@ -1982,9 +2030,131 @@ function classifyCodebuddyReasoning(model) {
   return { kind: "unknown", efforts: [] };
 }
 
-function readCodebuddyEnterpriseModelFacts(homeDir, fsImpl = fs) {
+function parseAmpModelsCatalog(stdout) {
+  const empty = { models: [], model_catalog: [], detected_model: "", authoritative: false };
+  const rawLines = String(stdout || "").replace(/\r\n/g, "\n").split("\n");
+  const catalog = [];
+  const seen = new Set();
+  for (const rawLine of rawLines) {
+    const segment = rawLine.includes("\r") ? rawLine.split("\r").pop() : rawLine;
+    const clean = String(segment || "")
+      .replace(OSC_ESCAPE_RE, "")
+      .replace(ANSI_ESCAPE_RE, "")
+      .trim();
+    if (!clean || SPINNER_NOISE_RE.test(clean)) continue;
+    // 跳过供应商暂停不可用条目及其折行描述
+    if (/\[Unavailable:/i.test(clean)) continue;
+    const stripped = clean.replace(/^[-*•]\s+/, "");
+    const cols = stripped.split(/\s{2,}|\t+/).map((c) => c.trim()).filter(Boolean);
+    const idToken = cols.length >= 1 ? cols[0].split(/\s+/)[0] : "";
+    // amp --model 接受 <provider>/<name> 格式，严格要求含 / 避免误采折行说明文字
+    if (!idToken || !idToken.includes("/")) continue;
+    const id = extractModelCandidate(idToken);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const rawDesc = cols.length >= 2 ? cols.slice(1).join(" ") : "";
+    const labelPart = rawDesc.split(/\s+·\s+/)[0]?.trim() || "";
+    const label = stripDefaultMarkers(labelPart).slice(0, 120);
+    catalog.push({ id, ...(label && label !== id ? { label } : {}) });
+    if (catalog.length >= 200) break;
+  }
+  if (!catalog.length) return empty;
+  return {
+    models: catalog.map((m) => m.id),
+    model_catalog: catalog,
+    detected_model: "",
+    authoritative: true,
+  };
+}
+
+function parseDroidExecHelpCatalog(stdout, spec = null) {
+  const empty = { models: [], model_catalog: [], detected_model: "", authoritative: false };
+  const rawLines = String(stdout || "").replace(/\r\n/g, "\n").split("\n");
+  const catalog = [];
+  const byId = new Map();
+  const byLabel = new Map();
+  let detectedModel = "";
+  let section = "";
+
+  const register = (rawId, rawLabel = "") => {
+    const id = extractModelCandidate(rawId);
+    if (!id || byId.has(id)) return null;
+    const isDefault = /\(default\)/i.test(rawLabel);
+    const cleanLabel = stripDefaultMarkers(rawLabel).replace(/\s*\[Deprecated\]\s*/gi, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+    const entry = { id, ...(cleanLabel && cleanLabel !== id ? { label: cleanLabel } : {}) };
+    byId.set(id, entry);
+    catalog.push(entry);
+    if (cleanLabel) byLabel.set(cleanLabel.toLowerCase(), entry);
+    if (isDefault && !detectedModel) detectedModel = id;
+    return entry;
+  };
+
+  for (const rawLine of rawLines) {
+    const line = String(rawLine || "").replace(OSC_ESCAPE_RE, "").replace(ANSI_ESCAPE_RE, "");
+    const trimmed = line.trim();
+    if (/^Available Models:\s*$/i.test(trimmed)) {
+      section = "available";
+      continue;
+    }
+    if (/^Custom Models:\s*$/i.test(trimmed)) {
+      section = "custom";
+      continue;
+    }
+    if (/^Model details:\s*$/i.test(trimmed)) {
+      section = "details";
+      continue;
+    }
+    if (!trimmed) {
+      if (section === "details") section = "";
+      continue;
+    }
+    if (!/^\s/.test(line)) {
+      section = "";
+      continue;
+    }
+
+    if (section === "available" || section === "custom") {
+      if (section === "available" && /\[Deprecated\]/i.test(trimmed)) continue;
+      const m = /^(\S+)(?:\s{2,}|\t+)(.+)$/.exec(trimmed) || /^(\S+)\s+(.+)$/.exec(trimmed);
+      if (!m) continue;
+      const rawId = m[1].trim();
+      if (rawId.toLowerCase() === "auto") continue;
+      register(rawId, m[2].trim());
+      if (catalog.length >= 200) break;
+      continue;
+    }
+
+    if (section === "details") {
+      const dm = /^-\s+([^:]+):\s*supports reasoning:\s*(Yes|No)(?:;\s*supported:\s*\[([^\]]*)\])?/i.exec(trimmed);
+      if (!dm) continue;
+      const labelKey = dm[1].replace(/\s*\[Deprecated\]\s*/gi, " ").replace(/\s+/g, " ").trim().toLowerCase();
+      const entry = byLabel.get(labelKey);
+      if (!entry) continue;
+      if (dm[2].toLowerCase() === "no") {
+        entry.options = { ...(entry.options || {}), thinking: false };
+        continue;
+      }
+      const rawLevels = String(dm[3] || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s && s.toLowerCase() !== "none");
+      const values = codebuddyDeclaredThinkingValues(spec, rawLevels);
+      if (values.length > 0) entry.thinking_values = values;
+    }
+  }
+
+  if (!catalog.length) return empty;
+  return {
+    models: catalog.map((m) => m.id),
+    model_catalog: catalog,
+    detected_model: detectedModel,
+    authoritative: true,
+  };
+}
+
+function readCodebuddyEnterpriseModelFacts(homeDir, fsImpl = fs, dotDir = ".cli") {
   const facts = new Map();
-  const dir = path.join(String(homeDir || ""), ".cli", "local_storage");
+  const dir = path.join(String(homeDir || ""), dotDir, "local_storage");
   let names = [];
   try {
     names = fsImpl.readdirSync(dir);
@@ -2080,7 +2250,8 @@ function parseCodebuddyEnterpriseHelpCatalog(stdout) {
 // 快照没声明的模型留空，后面仍盖上清单里的同一套档位。
 function attachCodebuddyEnterpriseThinking(parsed, spec, homeDir, fsImpl) {
   if (!parsed?.authoritative || !Array.isArray(parsed.model_catalog)) return parsed;
-  const facts = readCodebuddyEnterpriseModelFacts(homeDir, fsImpl);
+  const dotDir = spec?.key === "codebuddy" ? ".codebuddy" : ".cli";
+  const facts = readCodebuddyEnterpriseModelFacts(homeDir, fsImpl, dotDir);
   for (const entry of parsed.model_catalog) {
     const fact = facts.get(entry.id);
     if (fact?.label && !entry.label) entry.label = fact.label;
@@ -2094,6 +2265,18 @@ function attachCodebuddyEnterpriseThinking(parsed, spec, homeDir, fsImpl) {
   const detected = detectDefaultModel(spec?.key || "cli", homeDir);
   if (detected && parsed.models.includes(detected)) parsed.detected_model = detected;
   return parsed;
+}
+
+function resolveAgyDetectedModelFromSettings(parsed, homeDir, env) {
+  if (!parsed?.authoritative || parsed.detected_model || !Array.isArray(parsed.model_catalog)) return "";
+  const settings = readAgySettings(homeDir, env);
+  const raw = typeof settings?.model === "string" ? settings.model.trim() : "";
+  if (!raw) return "";
+  const byId = parsed.model_catalog.find((m) => m.id === raw);
+  if (byId) return byId.id;
+  const rawLower = raw.toLowerCase();
+  const byLabel = parsed.model_catalog.find((m) => String(m.label || "").trim().toLowerCase() === rawLower);
+  return byLabel ? byLabel.id : "";
 }
 
 // 默认 15s（上限 30s）：部分 CLI（如 agy models）需联网拉取目录，耗时常达 8~10s，4s 容易误超时。
@@ -2162,9 +2345,48 @@ export async function probeCliModelCatalog(
       );
     });
     const parsed = parseCliModelCatalogStdout(stdout, spec);
-    if (spec.acceptBinary === "codebuddy-enterprise") {
-      const home = String(homeDir || "").trim() || os.homedir();
+    const hasExplicitHome = Boolean(String(homeDir || "").trim());
+    const canReadLocalSettings = !useCustomRunner || hasExplicitHome;
+    const home = hasExplicitHome ? String(homeDir).trim() : os.homedir();
+
+    if (spec.acceptBinary === "codebuddy-enterprise" || spec.key === "codebuddy") {
       return attachCodebuddyEnterpriseThinking(parsed, spec, home, fsImpl || fs);
+    }
+    if (spec.key === "droid" && canReadLocalSettings) {
+      const configured = detectConfiguredModels("droid", home, env);
+      const detected = detectDefaultModel("droid", home, env);
+      if (parsed.authoritative) {
+        const seen = new Set(parsed.models);
+        for (const id of configured) {
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          parsed.models.push(id);
+          parsed.model_catalog.push({ id });
+        }
+        if (detected && seen.has(detected)) parsed.detected_model = detected;
+        return parsed;
+      }
+      // 旧版 droid --help 不含 Available Models 时回退本机 settings.json 建议目录
+      if (configured.length > 0 || detected) {
+        const ids = [...new Set([detected, ...configured].filter(Boolean))];
+        return {
+          models: ids,
+          model_catalog: ids.map((id) => ({ id })),
+          detected_model: detected && ids.includes(detected) ? detected : "",
+          authoritative: false,
+          catalog_mode: "suggested",
+        };
+      }
+      return parsed;
+    }
+    if (parsed.authoritative && !parsed.detected_model && canReadLocalSettings) {
+      if (spec.key === "agy") {
+        const agyDef = resolveAgyDetectedModelFromSettings(parsed, home, env);
+        if (agyDef) parsed.detected_model = agyDef;
+      } else {
+        const detected = detectDefaultModel(spec.key, home, env);
+        if (detected && parsed.models.includes(detected)) parsed.detected_model = detected;
+      }
     }
     return parsed;
   } catch {
@@ -3047,7 +3269,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
         models: Array.isArray(capabilityCard.models) ? capabilityCard.models : [],
         ...(cardMode ? { catalog_mode: cardMode } : {}),
       };
-    } else if (!omitCapabilityCard && spec && spec.key !== "t3" && !spec.modelsCommand?.length) {
+    } else if (!omitCapabilityCard && spec && spec.key !== "t3" && (!spec.modelsCommand?.length || spec.key === "droid")) {
       card = capabilityCardFromFiles(spec, homeDir, env, { fsImpl });
     }
   }

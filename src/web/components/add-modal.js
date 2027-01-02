@@ -30,10 +30,18 @@ function initialJoinState() {
   };
 }
 
+function detectDefaultJoinOs() {
+  if (typeof globalThis.window !== "object" || !globalThis.window) return "unix";
+  const ua = String(globalThis.navigator?.userAgent || "");
+  if (!ua || /node\.js/i.test(ua)) return "unix";
+  const plat = String(globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || "");
+  return /windows/i.test(ua) || /^win/i.test(plat) ? "windows" : "unix";
+}
+
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
-let selectedJoinOs = "unix"; // 'unix' | 'windows' | 'assistant'
+let selectedJoinOs = detectDefaultJoinOs(); // 'unix' | 'windows' | 'assistant'
 let reconnectDeviceId = "";
 let joinState = initialJoinState();
 let createdResult = null;
@@ -69,7 +77,7 @@ export function resetAddModalState(defaultTab = "agent", opts = null) {
   modalTab = defaultTab === "device" ? "device" : "agent";
   selectedTemplateId = "generic";
   selectedJoinPlatform = "unix";
-  selectedJoinOs = "unix";
+  selectedJoinOs = detectDefaultJoinOs();
   reconnectDeviceId = opts && typeof opts === "object" && opts.reconnectDeviceId
     ? String(opts.reconnectDeviceId).trim()
     : "";

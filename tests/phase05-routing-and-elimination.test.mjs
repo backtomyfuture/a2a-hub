@@ -164,10 +164,10 @@ test("5.1 CLI 加速与 ah agents list 能力/队列/遥测完整可见", async 
         key: "paused",
         name: "Paused Worker",
         platform: "generic",
-        enabled: false,
       },
     ]);
     await owner.patch("/api/v1/agents/dev-cli--codex", { default_model: "gpt-5", default_thinking: "high" });
+    await owner.patch("/api/v1/agents/dev-cli--paused", { enabled: false });
     rt.store.touchDeviceSeen("dev-cli");
     rt.store.touchAgentSeen("dev-cli--codex");
     rt.store.touchAgentSeen("dev-cli--claude");

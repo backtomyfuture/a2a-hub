@@ -1588,7 +1588,7 @@ export class HubStore {
             nextTransport,
             sqlInt(dev.poll_interval_min, 5),
             JSON.stringify(meta),
-            sqlBool(w.enabled !== false),
+            1,
             now,
             now,
             now

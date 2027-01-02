@@ -1295,6 +1295,7 @@ export class DeviceDaemon {
     this._slotWaiters = new Set();
     this._lastPollState = { paused: false, candidateCount: 0, started: 0 };
     this._running = false;
+    this._startupProbesTriggered = false;
     this._seq = 0;
     this._pollAbort = new AbortController();
     this._taskAbort = new AbortController();
@@ -1600,21 +1601,39 @@ export class DeviceDaemon {
 
   _updateHubDisabledWorkers(agents) {
     if (!Array.isArray(agents)) return;
+    const prevDisabled = this._hubDisabledWorkerKeys || new Set();
     const nextDisabled = new Set();
+    const seenHubKeys = new Set();
     for (const a of agents) {
       if (!a || typeof a !== "object") continue;
       const wk = String(a.worker_key || "").trim();
       if (!wk) continue;
+      seenHubKeys.add(wk);
       if (a.enabled === false) nextDisabled.add(wk);
     }
     for (const wk of nextDisabled) {
-      if (!this._hubDisabledWorkerKeys.has(wk)) {
+      if (!prevDisabled.has(wk)) {
         try {
           this.warmPool?.evictByWorker?.(wk, "hub_disabled");
         } catch {}
       }
     }
+    const newlyEnabled = [];
+    for (const wk of prevDisabled) {
+      if (!nextDisabled.has(wk) && seenHubKeys.has(wk)) {
+        const w = this.workers.find((item) => item && item.key === wk);
+        if (w && !isScriptWorker(w)) newlyEnabled.push(wk);
+      }
+    }
     this._hubDisabledWorkerKeys = nextDisabled;
+    if (this._running && newlyEnabled.length > 0) {
+      for (const wk of newlyEnabled) {
+        this._probeFailCounts.delete(wk);
+        this._probeNextAllowedAt.delete(wk);
+        this._probeDegradedKeys.delete(wk);
+      }
+      void this.refreshCapabilities({ reason: "worker_enabled", workerKeys: newlyEnabled }).catch(() => {});
+    }
   }
 
   _refreshDeviceWorkspaceRoot() {
@@ -2495,8 +2514,8 @@ export class DeviceDaemon {
             ...nativeSyncOpts,
           });
         }
-        // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡。
-        if (!spec || spec.key === "t3" || spec.modelsCommand?.length) {
+        // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡（droid 允许先用 settings.json 文件卡兜底）。
+        if (!spec || spec.key === "t3" || (spec.modelsCommand?.length && spec.key !== "droid")) {
           return enrichWorkerSyncEntry(w, {
             ...wsOpts,
             commandError,
@@ -3298,6 +3317,7 @@ export class DeviceDaemon {
           const shouldProbeVersion =
             isExplicitRefresh ||
             reason === "startup" ||
+            reason === "worker_enabled" ||
             reason === "workers_changed" ||
             reason === "codex_native_enabled" ||
             reason === "native_enabled";
@@ -3392,6 +3412,7 @@ export class DeviceDaemon {
           const shouldProbeVersion =
             isExplicitRefresh ||
             reason === "startup" ||
+            reason === "worker_enabled" ||
             reason === "workers_changed" ||
             reason === "claude_native_enabled" ||
             reason === "native_enabled";
@@ -3463,6 +3484,17 @@ export class DeviceDaemon {
           this._probeNextAllowedAt.delete(w.key);
           this._probeDegradedKeys.delete(w.key);
           return;
+        }
+        if (spec.key === "droid") {
+          const prevCard = this._capabilityCards.get(w.key);
+          if (!prevCard || prevCard.catalog_mode !== CATALOG_MODES.AUTHORITATIVE) {
+            const fileCard = capabilityCardFromFiles(spec, this.homeDir, cliEnv, { fsImpl: this.fsImpl });
+            if (fileCard && isExplicitCapabilityCard(fileCard)) {
+              this._capabilityCards.set(w.key, fileCard);
+              this._transientCardErrorKeys.delete(w.key);
+              return;
+            }
+          }
         }
         // 探测失败不删上一张卡，也不把空目录同步上去；周期探测按指数退避收敛刷屏。
         const fails = (this._probeFailCounts.get(w.key) || 0) + 1;
@@ -7806,7 +7838,13 @@ export class DeviceDaemon {
         if (deviceChanged) this.deviceId = nextDeviceId;
         this.client = new GatewayClient(this.hubUrl, { token: this.token });
         this._lastSyncedPayloadJson = "";
-        if (hubChanged || deviceChanged) this._seq = 0;
+        if (hubChanged || deviceChanged) {
+          this._seq = 0;
+          this._hubDisabledWorkerKeys = new Set();
+          this._probeFailCounts.clear();
+          this._probeNextAllowedAt.clear();
+          this._probeDegradedKeys.clear();
+        }
 
         const changed = [
           tokenChanged ? "token" : "",
@@ -7817,6 +7855,10 @@ export class DeviceDaemon {
           `[device-daemon] 检测到本地凭据变更 (${changed})，正在使用新配置重新同步`
         );
         await this.syncNow({ onlyIfChanged: false });
+        if (this._running && this._startupProbesTriggered && (hubChanged || deviceChanged)) {
+          void this.refreshCapabilities({ reason: "startup", forceSync: true }).catch(() => {});
+          void this._runAndReportDoctor({ requestId: "startup" }).catch(() => {});
+        }
         return true;
       } finally {
         this._credReloadPromise = null;
@@ -7938,6 +7980,7 @@ export class DeviceDaemon {
 
     if (this._running) {
       // 首次快速上线后异步非阻塞探测模型目录与上报脱敏自检，避免阻塞长轮询启动
+      this._startupProbesTriggered = true;
       void this.refreshCapabilities({ reason: "startup" }).catch(() => {});
       void this._runAndReportDoctor({ requestId: "startup" }).catch(() => {});
       if (this.modelProbeIntervalMs > 0) {
@@ -8139,6 +8182,7 @@ export class DeviceDaemon {
 
   async stop({ graceMs = 3000 } = {}) {
     this._running = false;
+    this._startupProbesTriggered = false;
     if (this._maintenanceTimer) {
       clearInterval(this._maintenanceTimer);
       this._maintenanceTimer = null;
