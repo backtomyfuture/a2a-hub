@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Issue #228 PR 2 (P1) 单元测试、集成测试与对抗回归测试：
 // 覆盖真实 T3 MCP local 格式、严格 runId 归属、微脉搏防串轮、短期单次授权（HTTP + 同进程）、
 // 近 2 MiB 回执、零编排副作用、delivery_hint 仅被当前 claim 真实自报消除、

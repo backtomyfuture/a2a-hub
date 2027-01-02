@@ -976,9 +976,10 @@ export class TaskService {
     now = Date.now(),
   }) {
     const isScript = isScriptWorker(agent);
+    const localApprovalAlways = agent.metadata?.local_approval_policy === "always";
     const isPolicyAlways = isScript
-      ? scriptRequiresApproval(agent)
-      : agent.approval_policy === "always";
+      ? (scriptRequiresApproval(agent) || localApprovalAlways)
+      : (agent.approval_policy === "always" || localApprovalAlways);
     const requirePreflight = isPolicyAlways || Boolean(params?.require_approval);
     const initialState = requirePreflight ? "auth-required" : "submitted";
     const seq = this.store.nextSeq();
@@ -1588,6 +1589,7 @@ export class TaskService {
         AND t.state = 'submitted'
         AND a.enabled = 1
         AND a.kind != 'controller'
+        AND (CASE WHEN json_valid(a.metadata_json) = 1 THEN CASE WHEN json_type(a.metadata_json) = 'object' THEN json_extract(a.metadata_json, '$.local_missing') ELSE NULL END ELSE NULL END) IS NOT 1
         AND (a.device_id IS NULL OR d.enabled = 1)
       ORDER BY t.priority DESC, t.created_at ASC
       LIMIT 1
@@ -1602,6 +1604,7 @@ export class TaskService {
            AND t.state = 'submitted'
            AND a.enabled = 1
            AND a.kind != 'controller'
+           AND (CASE WHEN json_valid(a.metadata_json) = 1 THEN CASE WHEN json_type(a.metadata_json) = 'object' THEN json_extract(a.metadata_json, '$.local_missing') ELSE NULL END ELSE NULL END) IS NOT 1
            AND (a.device_id IS NULL OR d.enabled = 1)
          ORDER BY t.priority DESC, t.created_at ASC
          LIMIT 1`
@@ -1631,6 +1634,9 @@ export class TaskService {
       }
       if (agent && !agent.enabled) {
         throw makeHttpError(`Agent 已暂停: ${agent.name}`, 409, "agent_paused");
+      }
+      if (agent && agent.metadata?.local_missing === true) {
+        throw makeHttpError(`目标工具在本机未找到: ${agent.name || agent.id}`, 409, "worker_missing");
       }
       if (row.state !== "submitted") {
         throw makeHttpError(`任务当前状态为 ${row.state}，不可认领`, 409, "invalid_state");
@@ -2733,7 +2739,7 @@ export class TaskService {
         const rootTask = rootTaskId ? this.store.getTask(rootTaskId) : null;
         const requiresApproval = Boolean(
           ag?.approval_policy === "always" ||
-          ag?.approval_policy === "risk" ||
+          ag?.metadata?.local_approval_policy === "always" ||
           task.params?.require_approval ||
           rootTask?.params?.require_approval ||
           hadAuthRequest
@@ -2856,7 +2862,7 @@ export class TaskService {
         const rootTask = rootTaskId ? this.store.getTask(rootTaskId) : null;
         const requiresApproval = Boolean(
           ag?.approval_policy === "always" ||
-          ag?.approval_policy === "risk" ||
+          ag?.metadata?.local_approval_policy === "always" ||
           task.params?.require_approval ||
           rootTask?.params?.require_approval ||
           hadAuthRequest
@@ -3967,7 +3973,12 @@ export class TaskService {
       const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
       // 安全边界：任务若已走过机主审批或目标策略为 always，非机主（如 Leader）补答可能注入新指令，
       // 必须作废旧审批并重新生成新 request_id 交由机主确认，防止复用旧审批决定绕过审批。
-      const needsReauth = !isOwner && (ag?.approval_policy === "always" || scriptRequiresApproval(ag) || hadAuthRequest);
+      const needsReauth = !isOwner && (
+        ag?.approval_policy === "always" ||
+        ag?.metadata?.local_approval_policy === "always" ||
+        scriptRequiresApproval(ag) ||
+        hadAuthRequest
+      );
       const nextState = needsReauth ? "auth-required" : "submitted";
 
       this._stmt(`

@@ -12,6 +12,7 @@ import {
   BROWSER_USER_AGENT,
   DAEMON_VERSION,
   discoverLocalWorkers,
+  ensureDefaultWorkspaceRoot,
   loadConfigJson,
   loadOwnerToken,
   loadWorkersJson,
@@ -24,7 +25,6 @@ import {
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
 import { normalizeImessageWakeTargetsInput, patchNodeAppEnv } from "../core/node-config.mjs";
-import { initDeviceGrants } from "../core/device-grants.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -169,6 +169,7 @@ export async function runHubSetup({
 
   let workers = [];
   if (!effectiveNoDevice) {
+    ensureDefaultWorkspaceRoot({ env });
     workers = refreshWorkersOnSetup(configDir, { force });
   }
 
@@ -258,7 +259,6 @@ export async function runDeviceJoin({
       mode: "device",
       paired: true,
       pairedAt: Date.now(),
-      autoEnableWorkers: false,
       version: DAEMON_VERSION,
       deviceId: resolvedDeviceId,
       deviceName: resolvedDeviceName,
@@ -268,35 +268,30 @@ export async function runDeviceJoin({
     delete nextCfg.hubPublicKey;
     delete nextCfg.deviceToken;
     delete nextCfg.token;
+    delete nextCfg.autoEnableWorkers;
     saveConfigJson(configDir, nextCfg);
 
-    const envPatch = {
-      // A2 本机授权落地前，新配对电脑禁止远程设置自动修改或启用工具。
-      AH_REMOTE_DEVICE_SETTINGS: "0",
-    };
+    const envPatch = {};
     if (finalToken) envPatch.AH_API_TOKEN = finalToken;
     if (normExplicitLocale) envPatch.AH_LOCALE = normExplicitLocale;
-    writeLockedAppEnvVars(configDir, envPatch);
+    if (Object.keys(envPatch).length > 0) {
+      writeLockedAppEnvVars(configDir, envPatch);
+    }
 
-    const workers = [];
-    saveWorkersJson(configDir, workers);
-    initDeviceGrants(configDir, {
-      hubUrl: parsed.baseUrl,
-      deviceId: resolvedDeviceId,
-      reset: true,
-      clearSessions: true,
-    });
+    ensureDefaultWorkspaceRoot({ env });
+    const workers = refreshWorkersOnSetup(configDir, { force });
 
     const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
+    const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
     if (en) {
       io.log(`✓ Configured paired device connection to Hub: ${parsed.baseUrl}`);
       io.log(`  Isolated config dir: ${configDir}`);
-      io.log(`  Local device ID: ${resolvedDeviceId} (0 tools enabled by default; local CLIs are not auto-enabled)`);
+      io.log(`  Local device ID: ${resolvedDeviceId} (${workers.length} local CLI agents discovered & enabled${discoveredSummary})`);
       if (skills.length) io.log(`  Installed controller skills: ${skills.join(", ")}`);
     } else {
-      io.log(`✓ 已配置短码配对接入 Hub: ${parsed.baseUrl}`);
+      io.log(`✓ 已配置配对接入 Hub: ${parsed.baseUrl}`);
       io.log(`  独立配置目录: ${configDir}`);
-      io.log(`  本机设备 ID: ${resolvedDeviceId}（默认零工具，未自动启用任何本机 CLI）`);
+      io.log(`  本机设备 ID: ${resolvedDeviceId}（已自动发现并启用 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
       if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
     }
 
@@ -510,15 +505,13 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
       });
     }
     if (mode === "device") {
-      const { runDevicePairJoin } = await import("./pair.mjs");
-      return runDevicePairJoin({
+      const { runDeviceCodeJoin } = await import("./join.mjs");
+      return runDeviceCodeJoin({
         configDir,
-        explicitConfigDir: true,
         joinUrl: flags.join || flags.hub,
+        code: typeof flags.code === "string" ? flags.code : "",
         deviceId: flags.device || flags.node || "",
-        token: flags.token || "",
-        tokenFile: flags["token-file"] || "",
-        force: Boolean(flags.force),
+        name: typeof flags.name === "string" ? flags.name : "",
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent,
         locale: explicitLocale,
@@ -561,18 +554,25 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         en ? "Hub URL (without token)" : "请输入 Hub 地址（不要包含 Token）",
         ""
       );
-      const devId = await askPrompt(rl, en ? "Device name / ID" : "本机设备名称/ID", sanitizeSlug(os.hostname()));
-      const { runDevicePairJoin } = await import("./pair.mjs");
-      const joined = await runDevicePairJoin({
+      const joinCode = await askPrompt(
+        rl,
+        en ? "One-time join code from the console" : "请输入控制台生成的一次性接入码",
+        ""
+      );
+      const devId = await askPrompt(rl, en ? "Device name / ID (optional)" : "本机设备名称/ID（可留空使用主机名）", sanitizeSlug(os.hostname()));
+      const { runDeviceCodeJoin } = await import("./join.mjs");
+      const joined = await runDeviceCodeJoin({
         configDir,
-        explicitConfigDir: true,
         joinUrl: url,
+        code: joinCode,
         deviceId: devId,
         maxConcurrent,
         locale: explicitLocale,
         io,
       });
-      await maybeConfigureImessageWake({ configDir, rl, io, locale: resolvedLocale });
+      if (!joined?.alreadyLocalHub) {
+        await maybeConfigureImessageWake({ configDir, rl, io, locale: resolvedLocale });
+      }
       return joined;
     }
     const listen = await askPrompt(rl, en ? "Hub HTTP listen address" : "Hub HTTP 监听地址", "0.0.0.0:8787");

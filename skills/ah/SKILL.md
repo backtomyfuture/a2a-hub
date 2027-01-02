@@ -78,7 +78,7 @@ ah schedule noop <schedule_id> [说明]
 ### 6. 运维与公网暴露
 ```sh
 ah up [--listen 0.0.0.0:8787] [--service]
-ah join http://<device_token>@<hub_host>:8787 --service
+ah join http://<hub_host>:8787 --code <join_code> --service
 ah expose [tailscale | cf <https://domain> | status | off] --auto-token
 ah doctor
 ah service [--ensure | --remove]

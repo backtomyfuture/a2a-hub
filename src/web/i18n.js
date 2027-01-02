@@ -405,7 +405,6 @@ const ERROR_CODE_EN = {
   script_dry_test_failed: "Quick-command test run failed.",
   invalid_workspace: "Invalid workspace folder.",
   invalid_workspace_root: "Invalid workspace root path.",
-  workspace_required: "Please select an authorized workspace folder for the target computer.",
   workspace_not_found: "Workspace folder was not found on the device.",
   workspace_unavailable: "Workspace directory is unavailable on this device.",
   workspace_escape_forbidden: "Workspace path escapes the allowed root directory.",
@@ -464,18 +463,17 @@ const ERROR_CODE_EN = {
   cross_site_forbidden: "Cross-site request rejected.",
   invalid_origin: "Origin mismatch; request rejected.",
   invalid_csrf: "Invalid security token; refresh the page and try again.",
-  pairing_disabled: "Device pairing is disabled on this hub.",
-  invalid_pair_code: "Invalid pairing code format (expected 8 characters like ABCD-EFGH).",
-  missing_pair_code: "Please enter the 8-character pairing code.",
-  pair_not_found: "Pairing code not found on this hub.",
-  pair_expired: "This pairing code has expired; restart pairing on the computer.",
-  pair_rejected: "This pairing request was rejected.",
-  pair_already_processed: "This pairing request has already been processed.",
-  pair_already_exchanged: "This pairing code has already been redeemed.",
-  pair_mismatch: "Pairing details do not match; action rejected.",
-  device_already_exists: "This device ID already exists; choose another ID or revoke the existing device first.",
-  invalid_pair_secret: "Invalid pairing secret.",
-  too_many_pending_pairs: "Too many pending pairing requests; confirm, reject, or wait for existing ones to expire.",
+  device_join_code_required: "Generate a one-time onboarding command from the console (Connect Computer / Reconnect).",
+  cannot_reconnect_hub_device: "This is the local Hub device and does not need a reconnect command.",
+  device_not_found: "Target computer not found.",
+  invalid_hub_url: "Could not resolve a valid Hub URL.",
+  join_code_not_found: "Join code not found.",
+  missing_join_code: "Missing one-time join code.",
+  invalid_client_nonce: "Invalid client nonce.",
+  invalid_join_code: "Invalid join code; generate a new command in the console.",
+  join_code_expired: "This join code has expired; generate a new command in the console.",
+  join_code_used: "This one-time join code has already been used; generate a new command in the console.",
+  device_already_exists: "This device ID already exists; choose another ID or remove the existing device first.",
   hook_rate_limited: "Too many requests; please try again shortly.",
   rate_limited: "Too many requests; please try again shortly.",
   file_too_large: "File exceeds the maximum allowed size.",
@@ -499,7 +497,7 @@ const ERROR_CODE_EN = {
 };
 
 export function taskRetryWorkspaceHint(err) {
-  if (!["invalid_workspace", "workspace_required", "workspace_unavailable", "workspace_not_found"].includes(err?.code)) return "";
+  if (!["invalid_workspace", "workspace_unavailable", "workspace_not_found"].includes(err?.code)) return "";
   // 保留中台返回的可选目录，再说明如何改用其他目录。
   const hint = tr(
     "重试会沿用原目录。请新发任务选择其他目录，或在任务记录里点「···」→「接力给下一位」，从最近结束的任务继续。",
@@ -912,19 +910,6 @@ function localizeZhDoctorMessage(trimmed, original) {
   if (m) return `Recommend restricting hub.db permissions to 0600 (${m[1]})`;
   if (trimmed === "hub.db 尚未创建（将在首次启动 Hub 后初始化）") {
     return "hub.db not created yet (initialized on first Hub start)";
-  }
-
-  m = /^远程设备设置开关已开启（([\s\S]+)）$/.exec(trimmed);
-  if (m) {
-    const src = m[1] === "本机 Hub 默认开启" ? "enabled by default on local Hub" : m[1].replace(/^来源:\s*/, "source: ");
-    return `Remote device settings enabled (${src})`;
-  }
-  m = /^远程设备设置开关未开启（([\s\S]+)）$/.exec(trimmed);
-  if (m) {
-    const src = m[1].startsWith("远端设备默认关闭")
-      ? "disabled by default on remote devices; set AH_REMOTE_DEVICE_SETTINGS=1 in app.env to enable"
-      : m[1].replace(/^来源:\s*/, "source: ");
-    return `Remote device settings disabled (${src})`;
   }
 
   if (trimmed.startsWith("本机 iMessage 任务提醒未开启")) {

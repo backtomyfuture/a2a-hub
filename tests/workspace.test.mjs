@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import { verifiedClaim } from "./claim-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -272,7 +272,7 @@ test("workspace: 功能关闭（显式空串/目录不存在）、名称合法�
   const tmpRoot = makeTempDir("ah-ws-fs-");
   try {
     const homeDir = path.join(tmpRoot, "home");
-    const docsDir = path.join(homeDir, "Documents");
+    const docsDir = path.join(homeDir, "a2a-workspace");
     const outsideDir = path.join(tmpRoot, "outside-secret");
     fs.mkdirSync(path.join(docsDir, "agent-skills"), { recursive: true });
     fs.mkdirSync(path.join(docsDir, "beta-proj"), { recursive: true });
@@ -603,7 +603,7 @@ test("workspace: DeviceDaemon 同步、cwd/{cwd} 注入、T3 project add、会�
   try {
     const hubDir = path.join(tmpDir, "hub");
     const homeDir = path.join(tmpDir, "home");
-    const docsDir = path.join(homeDir, "Documents");
+    const docsDir = path.join(homeDir, "a2a-workspace");
     const defaultCwdDir = path.join(tmpDir, "default-cwd");
     const outsideDir = path.join(tmpDir, "outside-evil");
     fs.mkdirSync(path.join(docsDir, "agent-skills"), { recursive: true });
@@ -1014,12 +1014,12 @@ test("workspace: CLI ah task create --workspace 与 Web dispatch-modal 下拉框
     assert.ok(withoutWsRoot.innerHTML.includes('id="dispatch-workspace-box" class="field hidden"'));
     resetDispatchModalState();
     const pair = ["home", "office"].map((id) => ({
-      ...agents[0], id, name: id, workspace_required: true, workspaces: [id + "-files"],
+      ...agents[0], id, name: id, workspaces: [id + "-files"],
     }));
     setState({ dispatchPreselect: pair.map((a) => a.id), state: { agents: pair, devices: [], tasks: [], threads: [] } });
     const fanout = makeContainer();
     renderDispatchModal(fanout, async () => {});
-    assert.match(fanout.innerHTML, /每台电脑将使用各自唯一的授权目录|Each computer will use its own authorized folder/);
+    assert.equal(fanout.innerHTML.includes("每台电脑将使用各自唯一的授权目录"), false);
   } finally {
     resetDispatchModalState();
     setState({ showDispatchModal: false, dispatchPreselect: [], state: null });
@@ -1208,7 +1208,7 @@ test("T03 & T04: 显式空清单关闭暴露不回退 vs 文件不存在平滑�
   const tmpDir = makeTempDir("ah-t3-tf-t03-t04-");
   try {
     const homeDir = path.join(tmpDir, "home");
-    const docsProj = path.join(homeDir, "Documents", "doc-proj");
+    const docsProj = path.join(homeDir, "a2a-workspace", "doc-proj");
     const customRoot = path.join(tmpDir, "custom-root");
     const customProj = path.join(customRoot, "custom-proj");
     const t3Home = path.join(tmpDir, "t3home");
@@ -1362,8 +1362,8 @@ test("T05: D6 优先级覆盖 workspace_root（含空串与本机 Hub POST /sync
         workers: [{ key: "t3", workspaces: ["forged-ws"] }],
       });
       const t3Agent = syncRes.agents.find((a) => a.worker_key === "t3");
-      assert.deepEqual(t3Agent.workspaces, [], "T3 可信清单不能替代本机授权");
-      assert.equal(t3Agent.enabled, false);
+      assert.deepEqual(t3Agent.workspaces, ["alpha-trusted"]);
+      assert.equal(t3Agent.enabled, true);
     } finally {
       await rt.stop();
     }
@@ -1815,7 +1815,7 @@ test("T14 & T15 & T16: 热监听与日志去重、200 上限截断、同别名�
     // T14: 热监听签名变化（无->有->编辑->权限/坏软链->删除）与日志去重 + 恢复 INFO
     const devCfgDir = path.join(tmpDir, "dev14");
     const homeDir = path.join(tmpDir, "home14");
-    const docsDir = path.join(homeDir, "Documents");
+    const docsDir = path.join(homeDir, "a2a-workspace");
     const t3Home = path.join(tmpDir, "t3home14");
     const dirA = path.join(tmpDir, "repo-a");
     const dirB = path.join(tmpDir, "repo-b");
@@ -2018,7 +2018,7 @@ test("T17 & T18: 非 T3 CLI 零影响与 EXEC_CONTROL_KEYS 400 回归 + ah docto
   const tmpDir = makeTempDir("ah-t3-tf-t17-t18-");
   try {
     const homeDir = path.join(tmpDir, "home");
-    const docsDir = path.join(homeDir, "Documents");
+    const docsDir = path.join(homeDir, "a2a-workspace");
     const docRepo = path.join(docsDir, "claude-doc-proj");
     const t3Repo = path.join(tmpDir, "t3-only-repo");
     const t3Home = path.join(tmpDir, "t3home");

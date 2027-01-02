@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Script Worker 通知链路修复与 receipt.notify 回归套件（含红队对抗回归）
 
 import assert from "node:assert/strict";

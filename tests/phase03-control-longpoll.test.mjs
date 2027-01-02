@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -453,10 +453,13 @@ test("3. 满载期间 refresh_capabilities(带 refresh_worker_key + forceSync) �
         "应精确只探测 refresh_worker_key 指定的 opencode"
       );
 
-      // 3b) 满载下修改工作区根目录，验证 control_only 正确执行 _applyWorkspaceRequests
-      const wsRes = await owner.post("/api/v1/devices/box-ctrl/workers/claude/workspace-root", {
-        mode: "custom",
-        path: customRoot,
+      // 3b) 满载下通过统一 /settings 修改单工具工作区根目录，验证 control_only 正确执行
+      const wsRes = await owner.post("/api/v1/devices/box-ctrl/settings", {
+        worker_workspace_root: {
+          worker_key: "claude",
+          mode: "custom",
+          path: customRoot,
+        },
       });
       assert.equal(wsRes.pending, true);
 
@@ -465,7 +468,7 @@ test("3. 满载期间 refresh_capabilities(带 refresh_worker_key + forceSync) �
         const ag = rt.store.getAgent("box-ctrl--claude");
         return w?.workspace_root === customRoot && Array.isArray(ag?.workspaces) && ag.workspaces.includes("repo-alpha");
       }, 2000, 15);
-      assert.equal(applied, true, "满载下经 control_only 应立即将 workspace_apply 落盘并同步 repo-alpha 到中台");
+      assert.equal(applied, true, "满载下经 control_only 应立即将 worker_workspace_root 落盘并同步 repo-alpha 到中台");
     } finally {
       releaseBusy?.();
       await daemon.stop({ graceMs: 300 });

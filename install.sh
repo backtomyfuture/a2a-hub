@@ -2,8 +2,8 @@
 # a2a-hub 一行安装与部署（无需事先 git clone / 安装 Node）：
 #   1) 全新 Mac / Linux 一键安装并启动独立 Hub：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --hub
-#   2) 全新电脑一键安装并接入已有 Hub（自动装 Node 24 + ah + 短码配对 + 后台自启）：
-#      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "http://<hub-ip>:8787" --device mac-mini
+#   2) 全新电脑一键安装并接入已有 Hub（从控制台「接入电脑」复制含一次性接入码的命令）：
+#      curl -fsSL "https://<hub-url>/install.sh" | sh -s -- --join "https://<hub-url>" --code "<one-time-code>"
 #   3) 仅安装命令行工具（不立即配置）：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh
 # 布局：~/.a2a-hub/ 是配置目录（可用 AH_HOME 改），~/.a2a-hub/app/ 是程序本体，
@@ -14,6 +14,7 @@ set -eu
 SKIP_SKILL="${AH_SKIP_SKILL:-0}"
 BOOTSTRAP_MODE=""
 JOIN_URL=""
+JOIN_CODE="${AH_CODE:-}"
 USE_SERVICE=1
 
 n=$#
@@ -39,13 +40,23 @@ while [ "$n" -gt 0 ]; do
       BOOTSTRAP_MODE="join"
       JOIN_URL=${arg#--join=}
       ;;
+    --code)
+      [ "$n" -gt 0 ] || { echo "install.sh: --code 需要一次性接入码参数" >&2; exit 2; }
+      JOIN_CODE=$1
+      shift
+      n=$((n - 1))
+      ;;
+    --code=*)
+      JOIN_CODE=${arg#--code=}
+      ;;
     --no-service)
       USE_SERVICE=0
       ;;
     -h|--help)
-      echo "用法: install.sh [--hub | --join <url>] [--device <id>] [--no-service] [--skip-skill] [setup flags...]"
+      echo "用法: install.sh [--hub | --join <url> --code <code>] [--device <id>] [--no-service] [--skip-skill] [setup flags...]"
       echo "  --hub         一键安装并启动独立 SQLite Hub（默认注册开机自启，等价于 ah up --service）"
-      echo "  --join <url>  一键安装并挂载当前电脑到已有 Hub（等价于 ah join <url> --service）"
+      echo "  --join <url>  一键安装并挂载当前电脑到已有 Hub（等价于 ah join <url> --code <code> --service）"
+      echo "  --code <code> 一次性接入码（也可通过环境变量 AH_CODE 传入）"
       echo "  --no-service  仅生成配置并在前台运行，不注册开机自启"
       echo "  --skip-skill  跳过自动安装 ~/.agents/skills/ah（也可设置环境变量 AH_SKIP_SKILL=1）"
       echo "配置目录：AH_HOME，缺省 \$HOME/.a2a-hub。"
@@ -261,6 +272,9 @@ if [ "$BOOTSTRAP_MODE" = "hub" ]; then
   exec node "$APP/bin/ah.mjs" up "$@"
 elif [ "$BOOTSTRAP_MODE" = "join" ]; then
   [ -n "$JOIN_URL" ] || { echo "install.sh: --join 缺少 Hub URL" >&2; exit 2; }
+  if [ -n "$JOIN_CODE" ]; then
+    set -- "--code" "$JOIN_CODE" "$@"
+  fi
   if [ "$USE_SERVICE" = "1" ]; then
     set -- "$@" "--service"
   fi
@@ -272,8 +286,8 @@ cat <<EOF
 安装完成（零外部依赖，Node >= 24 即开即用）。接下来只需一条命令：
   1) 本机启动独立中台 Hub（Mac mini / 常驻主机）：
      ah up --service
-  2) 其他机器一行接入已有 Hub：
-     ah join http://<hub-ip>:8787 --device <设备ID> --service
+  2) 其他机器一键接入已有 Hub（从控制台「接入电脑」获取一次性命令）：
+     ah join https://<hub-url> --code <one-time-code> --service
   3) 纯 HTTP Agent（如 Muse / Grok Bot）接入发现端点：
      GET http://<hub-ip>:8787/.well-known/agent.json
 配置目录：${HOME_DIR}（可用 AH_HOME 指定）。

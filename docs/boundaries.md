@@ -32,8 +32,10 @@
 3. **执行对**：本地工作区白名单与 `realpath` 防逃逸、可选 Git Worktree 隔离、同 `(context_id, worker_key)` 会话串行锁、高危 `auth-required` 机主放行校验，以及 `claim_token` 执行轮次隔离。
 4. **收得回**：结构化回执 `receipt_schema` 校验、超 6000 字长文交接附件打包与去重（`hub://files/<id>`）、多 Leader 按 `actor_id` 隔离的增量水位消费。
 5. **断了能恢复**：出站长轮询断线重连、网关瞬断（502/503/504）指数退避重试、崩溃后 `pending_advance` Outbox 幂等重放、租约到期安全回收与不误标机制。
-6. **用户能控制**：机主（`owner`）独占审批决定权、随时暂停/取消/纠偏（`steerTask` / `ah task stop`）、单机工作区根目录开关与一次性审批短链 / 飞书卡片交互。
+6. **用户能控制**：机主（`owner`）独占审批决定权与控制面开关（工具 `enabled` 与二元 `approval_policy: never | always` 以 Hub 为单一真源并可离线调整，本机规则只做更严并集），随时暂停/取消/纠偏（`steerTask` / `ah task stop`）、统一远程设备工作区根目录设置与一次性审批短链 / 飞书卡片交互。
 7. **Trigger 定时触发**：双模式调度（Hub 统一调度与 Edge 外部自管打卡）配合 IANA 时区 Cron 引擎、Leader ≥ 30 分钟防刷护栏与漏报/失败告警。
+
+> **控制面与执行护栏补充（Issue #310 Phase 1，信任 Hub 模型）**：工具启停、二元审批与设备级工作区根目录统一收敛到 Hub 控制台单一控制面（已移除本机 `device-grants.json`、三档执行策略、本地单次确认与强制多工作区派单拦截，所有设备统一恢复原生 Codex/Claude/T3 通道与过程留痕）。同时保留全部确定性执行护栏：执行前取消/`claim_token`/租约核验、`EXEC_CONTROL_KEYS` 硬拒收、按设备独立凭据与 Hub 侧撤权、本机 `workers.json` 审批规则严格并集、以及 `lstat`/`realpath` 工作区防逃逸。
 
 ---
 

@@ -35,6 +35,7 @@ export function classifySseRefresh({
   let shouldRefreshThread = false;
   const skippedTabs = new Set();
   const activityUpdates = [];
+  const joinCodeUpdates = [];
 
   for (const ev of list) {
     const type = String(ev.type || "").trim();
@@ -66,6 +67,13 @@ export function classifySseRefresh({
         skippedTabs.add("home");
       }
     } else if (type.startsWith("agent.") || type.startsWith("device.")) {
+      if (type === "device.joined" || type === "device.join_synced") {
+        joinCodeUpdates.push({
+          type,
+          codeId: String(ev.codeId || ev.code_id || ""),
+          deviceId: String(ev.deviceId || ev.device_id || ""),
+        });
+      }
       if (activeTab !== "schedules" || Boolean(selectedAgentId) || Boolean(selectedDeviceId) || Boolean(showSettingsDrawer)) {
         shouldRefreshState = true;
       } else {
@@ -98,6 +106,7 @@ export function classifySseRefresh({
     shouldRefreshThread,
     skippedForTabs: shouldRefreshState ? [] : [...skippedTabs],
     ...(activityUpdates.length ? { activityUpdates } : {}),
+    ...(joinCodeUpdates.length ? { joinCodeUpdates } : {}),
   };
 }
 

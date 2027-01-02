@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // #254 PR 4 专项回归测试：
 // - runtime-transcript.mjs 共享纯函数抽取与 t3-transcript.mjs 旧导出 100% 兼容；
 // - PR 1 遗留 P2 复核：污染流（损坏 JSONL、截断/超长帧、>1MiB 终稿、混杂协议帧、晚到 final_answer、致命错误）后收到成功帧绝不误报完成，合法回执不受影响；
@@ -967,15 +967,36 @@ test("PR4-6: local-node API、device-drawer 隐私与升级提示、thread-view-
         }],
       };
       setState({ selectedDeviceId: "d1" });
+      const makeExpandRoot = () => {
+        const listeners = new Map();
+        const root = {
+          innerHTML: "",
+          querySelector() { return null; },
+          querySelectorAll(sel) {
+            if (sel === "[data-toggle-tool-more]") {
+              return [...root.innerHTML.matchAll(/data-toggle-tool-more="([^"]+)"/g)].map((m) => ({
+                getAttribute: () => m[1],
+                addEventListener: (_ev, fn) => listeners.set(m[1], fn),
+              }));
+            }
+            return [];
+          },
+          expand(wk) { listeners.get(wk)?.(); },
+        };
+        return root;
+      };
       setLocale("zh-CN", { persist: false, notify: false });
-      const zhRoot = makeFakeRoot();
+      const zhRoot = makeExpandRoot();
       renderDeviceDrawer(zhRoot, async () => {});
+      zhRoot.expand("codex");
       assert.ok(zhRoot.innerHTML.includes("默认关闭"));
       assert.ok(zhRoot.innerHTML.includes("阶段文字可能包含业务信息"));
 
+      clearDeviceDrawerCache();
       setLocale("en", { persist: false, notify: false });
-      const enRoot = makeFakeRoot();
+      const enRoot = makeExpandRoot();
       renderDeviceDrawer(enRoot, async () => {});
+      enRoot.expand("codex");
       assert.ok(enRoot.innerHTML.includes("Off by default"));
       assert.ok(enRoot.innerHTML.includes("business information"));
       assertNoHan(enRoot.innerHTML, "device-drawer EN codex");

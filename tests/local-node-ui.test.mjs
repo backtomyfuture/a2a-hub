@@ -15,7 +15,7 @@ import {
   assertLoopbackBindHost,
   startLocalControlServer,
 } from "../src/client/local-control-server.mjs";
-import { loadAppEnv, loadConfigJson, loadWorkersJson, saveConfigJson, writeLockedAppEnvVars } from "../src/core/config.mjs";
+import { loadAppEnv, loadConfigJson, loadWorkersJson, saveConfigJson, saveWorkersJson, writeLockedAppEnvVars } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import {
   checkStrictLocalControlRequest,
@@ -249,8 +249,8 @@ test("Suite A-4: CSRF 与同源对抗 — 写接口缺/错 Origin、Sec-Fetch-Si
     });
     assert.equal(badCsrf.status, 403);
 
-    // 5. 完整合法写请求放行
-    const okRes = await rawHttpRequest({
+    // 5. 完整合法写请求放行（旧 POST /connection 已移除返回 404；改打跨平台 POST /connection/disconnect 验证同源与 CSRF 放行）
+    const removedConn = await rawHttpRequest({
       port: rt.port,
       method: "POST",
       path: "/local-api/v1/connection",
@@ -261,6 +261,20 @@ test("Suite A-4: CSRF 与同源对抗 — 写接口缺/错 Origin、Sec-Fetch-Si
         "X-AH-Local-CSRF": csrfToken,
       },
       body: { device_id: "mac-a" },
+    });
+    assert.equal(removedConn.status, 404);
+
+    const okRes = await rawHttpRequest({
+      port: rt.port,
+      method: "POST",
+      path: "/local-api/v1/connection/disconnect",
+      headers: {
+        ...baseHeaders,
+        Origin: `http://127.0.0.1:${rt.port}`,
+        "Sec-Fetch-Site": "same-origin",
+        "X-AH-Local-CSRF": csrfToken,
+      },
+      body: {},
     });
     assert.equal(okRes.status, 200);
     assert.equal(okRes.json?.ok, true);
@@ -431,8 +445,8 @@ test("Suite B-6: Hub 宿主机在线时 ah ui 同机合流直达 /#local-node，
 
     const hubConnWrite = await rawHttpRequest({
       port: hubPort,
-      method: "POST",
-      path: "/api/v1/local-node/connection",
+      method: "PUT",
+      path: "/api/v1/local-node/workers/csrf-ok",
       headers: {
         Host: `127.0.0.1:${hubPort}`,
         Cookie: hubCookie,
@@ -441,10 +455,10 @@ test("Suite B-6: Hub 宿主机在线时 ah ui 同机合流直达 /#local-node，
         "X-AH-Local-CSRF": hubSes.json.csrf_token,
         "Content-Type": "application/json",
       },
-      body: { device_id: "hub-host-mac", max_concurrent: 5 },
+      body: { name: "CSRF OK", kind: "script", command: "echo ok", approval_policy: "never" },
     });
     assert.equal(hubConnWrite.status, 200);
-    assert.equal(hubConnWrite.json?.connection?.device_id, "hub-host-mac");
+    assert.equal(typeof hubConnWrite.json?.ok, "boolean");
 
     // 即便持有效机主 Cookie，一旦携带 X-Forwarded-For 或非回环 Host 访问 /api/v1/local-node/* 仍返回 403
     const hubProxied = await rawHttpRequest({
@@ -582,39 +596,19 @@ test("Suite C-9: 连接与重连支持 token@url 原子落盘 0600 app.env，响
       "Content-Type": "application/json",
     };
 
-    const saveRes = await rawHttpRequest({
+    // 预置连接凭据后验证 /connection/test、旧 POST /connection 已移除（404）以及 /connection/disconnect 保留 workers.json
+    saveConfigJson(cfgDir, { mode: "device", hubUrl: `http://127.0.0.1:${mockPort}`, deviceId: "mac-studio", maxConcurrent: 6 });
+    writeLockedAppEnvVars(cfgDir, { AH_API_TOKEN: secretToken });
+    saveWorkersJson(cfgDir, [{ key: "keep-me", name: "Keep", command: "node -v", enabled: true }]);
+
+    const removedSave = await rawHttpRequest({
       port: rt.port,
       method: "POST",
       path: "/local-api/v1/connection",
       headers: writeHeaders,
-      body: {
-        hub_url: `http://${secretToken}@127.0.0.1:${mockPort}`,
-        device_id: "mac-studio",
-        max_concurrent: 6,
-      },
+      body: { hub_url: `http://${secretToken}@127.0.0.1:${mockPort}`, device_id: "mac-studio" },
     });
-    assert.equal(saveRes.status, 200);
-    assert.equal(saveRes.json?.restart_required, true);
-    assert.equal(saveRes.json?.connection?.has_token, true);
-    assert.equal(saveRes.json?.connection?.hub_url, `http://127.0.0.1:${mockPort}`);
-    assert.equal(saveRes.text.includes(secretToken), false, "响应体绝不可回显明文 Token");
-
-    // 校验 app.env 已写入且 config.json 已清理遗留明文 deviceToken
-    assert.equal(loadAppEnv(cfgDir).AH_API_TOKEN, secretToken);
-    assert.equal(loadConfigJson(cfgDir).deviceToken, undefined);
-
-    // 非法 max_concurrent 必须返回 400 invalid_max_concurrent 而非 500
-    for (const badMax of [0, 33, "abc"]) {
-      const badRes = await rawHttpRequest({
-        port: rt.port,
-        method: "POST",
-        path: "/local-api/v1/connection",
-        headers: writeHeaders,
-        body: { max_concurrent: badMax },
-      });
-      assert.equal(badRes.status, 400, `max_concurrent=${badMax} 必须返回 400`);
-      assert.equal(badRes.json?.error, "invalid_max_concurrent");
-    }
+    assert.equal(removedSave.status, 404);
 
     const testRes = await rawHttpRequest({
       port: rt.port,
@@ -623,6 +617,15 @@ test("Suite C-9: 连接与重连支持 token@url 原子落盘 0600 app.env，响
       headers: writeHeaders,
       body: {},
     });
+    assert.equal(testRes.status, 200);
+    assert.equal(testRes.json?.ok, true);
+    assert.equal(testRes.text.includes(secretToken), false, "响应体绝不可回显明文 Token");
+
+    // 校验已移除 /grants/* 与 /confirmations/* 返回 404
+    for (const deadPath of ["/local-api/v1/grants", "/local-api/v1/confirmations"]) {
+      const deadRes = await rawHttpRequest({ port: rt.port, method: "GET", path: deadPath, headers: writeHeaders });
+      assert.equal(deadRes.status, 404, `${deadPath} 必须返回 404`);
+    }
     assert.equal(testRes.status, 200);
     assert.equal(testRes.json?.ok, true);
     assert.equal(testRes.json?.reachable, true);
@@ -1112,43 +1115,37 @@ test("Suite E-14: local-node-panel.js 4 区块渲染、Daemon/Doctor 字段契�
   }
 
   try {
-    // 1. 回环 + macOS（running 锁、launchd 服务、默认并发 4、Doctor 真实 level/category、Workers never 策略、iMessage 卡片）
+    // 1. 回环 + macOS（单页 4 卡片布局：无 Tab、无手动 token/deviceId 表单、无授权日志、二元审批 never|always、darwin 显示 iMessage）
     const { container, handle } = await mountWithEnv({ hostname: "127.0.0.1", platform: "darwin", lockStatus: "running" });
     assert.match(container.innerHTML, /运行中 \(PID 4242\)/);
     assert.match(container.innerHTML, /launchd \(com\.a2ahub\.device\)/);
-    assert.match(container.innerHTML, /name="max_concurrent"[^>]*value="4"/);
+    assert.equal(container.innerHTML.includes('name="hub_url"'), false, "不得保留手动填 Token/Hub URL 表单");
+    assert.equal(container.innerHTML.includes('data-tab='), false, "不得保留 4-tab 导航");
+    assert.equal(container.innerHTML.includes('data-local-grants'), false, "不得保留本机授权面板");
+    assert.match(container.innerHTML, /macOS iMessage/);
 
-    // 切到 Doctor Tab 并点击运行 Doctor
-    await container.clickTab("doctor");
+    // 诊断卡片点击运行 Doctor
     await container.clickSelector("#ln-run-doctor");
-    assert.match(container.innerHTML, /\[FAIL\] worker/);
-    assert.match(container.innerHTML, /\[WARN\] network/);
-    assert.match(container.innerHTML, /\[OK\] config/);
-    assert.equal(container.innerHTML.includes("[info]"), false, "不得降级为 [info]");
+    assert.match(container.innerHTML, /pill-danger[^>]*>FAIL<[\s\S]*未找到可执行命令/);
+    assert.match(container.innerHTML, /pill-warning[^>]*>WARN<[\s\S]*Hub 暂时不可达/);
+    assert.match(container.innerHTML, /pill-success[^>]*>OK<[\s\S]*config\.json 正常/);
 
-    // 切到 Workers Tab：审批策略必须包含 never/risk/always 且不含 auto
-    await container.clickTab("workers");
+    // 高级卡片：审批策略必须为二元 never/always（不含 risk 或 auto）
     assert.match(container.innerHTML, /<option value="never">/);
-    assert.match(container.innerHTML, /<option value="risk">/);
     assert.match(container.innerHTML, /<option value="always">/);
+    assert.equal(container.innerHTML.includes('<option value="risk">'), false, "不得出现遗留 risk 审批策略");
     assert.equal(container.innerHTML.includes('<option value="auto">'), false, "不得出现不存在的 auto 审批策略");
-
-    // 切到 Auth Tab：darwin 展示 iMessage 卡片
-    await container.clickTab("auth");
-    assert.match(container.innerHTML, /macOS iMessage 本机提醒引导/);
     handle.destroy();
 
     // 2. 陈旧锁（stale）与非 darwin（linux）隐藏 iMessage 卡片
     const linuxCase = await mountWithEnv({ hostname: "localhost", platform: "linux", lockStatus: "stale" });
     assert.match(linuxCase.container.innerHTML, /已停止（残留锁）/);
-    await linuxCase.container.clickTab("auth");
-    assert.equal(linuxCase.container.innerHTML.includes("macOS iMessage 本机提醒引导"), false, "非 darwin 不应展示 iMessage 卡片");
+    assert.equal(linuxCase.container.innerHTML.includes("macOS iMessage"), false, "非 darwin 不应展示 iMessage 卡片");
     linuxCase.handle.destroy();
 
     // 3. 非回环域名访问自动进入只读禁用态
     const remoteCase = await mountWithEnv({ hostname: "hub.public.example", platform: "darwin" });
-    assert.match(remoteCase.container.innerHTML, /只读提示/);
-    assert.match(remoteCase.container.innerHTML, /<button type="submit" class="btn primary" disabled>/);
+    assert.match(remoteCase.container.innerHTML, /只读模式/);
     remoteCase.handle.destroy();
   } finally {
     globalThis.window = prevWindow;

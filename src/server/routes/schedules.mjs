@@ -1,6 +1,7 @@
 // 中台与执行端定时任务统一 REST 路由族（通过 agent_id / driver 区分 Hub 与 Edge，保留双模全部能力与权限边界）。
 
 import crypto from "node:crypto";
+import { resolveRequestLocale } from "../../core/i18n.mjs";
 import { readJsonBody, requireOwner, requireOwnerOrLeader, requireSelfOrOwner, sendError, sendJson } from "./helpers.mjs";
 
 function readRequestedAgentId(body, url) {
@@ -118,6 +119,22 @@ export async function handleScheduleRoutes(ctx) {
     const explicitHub = body?.driver === "hub" || reqAgent === "__hub__";
     const resSch = withFullHookUrl(schedules.upsertHubSchedule(body.id || "", body, { actor, explicitHub }), ctx);
     return sendJson(res, 201, { ok: true, ...resSch });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/schedules/enable-all") {
+    if (!requireOwner(res, actor)) return true;
+    const locale = resolveRequestLocale(req, {
+      url,
+      configDir: ctx.configDir,
+      env: ctx.env,
+      processEnv: ctx.processEnv,
+    });
+    const result = schedules.enableAll({
+      actor,
+      hubDeviceId: ctx.hubDeviceId || "",
+      locale,
+    });
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/trigger$/.exec(pathname);

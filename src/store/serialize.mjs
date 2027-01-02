@@ -104,7 +104,8 @@ export function serializeAgent(row, extra = {}) {
   if (!row) return null;
   const metadata = parseJson(row.metadata_json, {});
   const manuallyEnabled = Boolean(row.enabled);
-  const grantUnavailable = metadata?.grant_unavailable === true;
+  const rawApproval = String(row.approval_policy || "never").trim().toLowerCase();
+  const approvalPolicy = rawApproval === "always" || rawApproval === "risk" ? "always" : "never";
   return {
     id: row.id,
     kind: row.kind,
@@ -128,7 +129,7 @@ export function serializeAgent(row, extra = {}) {
     default_thinking: row.default_thinking || "",
     thinking_levels: parseJson(row.thinking_levels_json, []),
     workspaces: parseJson(row.workspaces_json, []),
-    approval_policy: row.approval_policy || "never",
+    approval_policy: approvalPolicy,
     transport: row.transport || "poll",
     poll_interval_min: Number(row.poll_interval_min ?? 5),
     webhook_url: row.webhook_url || "",
@@ -138,10 +139,8 @@ export function serializeAgent(row, extra = {}) {
     has_token: Boolean(row.token_hash),
     token_prefix: row.token_prefix || "",
     metadata,
-    // enabled 保持 fail-closed（授权不可用不可派单/不可认领）；同时单独暴露真实暂停态与缺授权态供 UI 区分。
-    enabled: manuallyEnabled && !grantUnavailable,
+    enabled: manuallyEnabled,
     manually_paused: !manuallyEnabled,
-    grant_unavailable: grantUnavailable,
     last_seen_at: row.last_seen_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,

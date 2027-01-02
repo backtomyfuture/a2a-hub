@@ -1,4 +1,3 @@
-import { grantDeviceWorker } from "../src/core/device-grants.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -313,9 +312,6 @@ test("InProcessDeviceClient: 同进程本机 DeviceDaemon 零拷贝闭环执行"
   });
 
   try {
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ah-granted-"));
-    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
-    grantDeviceWorker(dir, { workerKey: "echoer", mode: "trusted", accessLevel: "workspace-write", workspaceName: "repo", path: fs.realpathSync(workspace) });
     await rt.deviceDaemon.syncNow();
     assert.ok(rt.deviceDaemon, "应启用本机 DeviceDaemon");
     assert.equal(

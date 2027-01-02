@@ -197,7 +197,6 @@ export function renderAddWorkerModal(root, refreshFn) {
                   <span>${tr("安全确认策略", "Approval Policy")}</span>
                   <select name="approval_policy">
                     <option value="never">${tr("直接执行（不额外确认）", "Run directly (no extra approval)")}</option>
-                    <option value="risk">${tr("敏感操作先问我", "Ask before risky actions")}</option>
                     <option value="always">${tr("每次执行前都问我", "Ask before every run")}</option>
                   </select>
                 </label>

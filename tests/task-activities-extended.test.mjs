@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // M1 任务动态（task_activities）扩展测试：边界矩阵、鉴权矩阵、并发幂等、租约回收后的令牌失效、
 // 链视图分页、MCP 与 Loopback 代理对抗、`ah report` 客户端行为。
 import assert from "node:assert/strict";

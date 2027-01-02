@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Issue #197 Phase 1 + Phase 2 红队对抗测试（T3 原生 MCP 通道）。
 // 约定：真实缺陷按“应当满足的正确契约”断言，当前实现下会失败（用例名以 [BUG P0/P1/P2] 标注）；
 // 已通过的防线保留为绿测（用例名以 [OK] 标注）。零外部依赖，仅用 node:test。

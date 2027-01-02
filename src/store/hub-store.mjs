@@ -79,33 +79,33 @@ export class HubStore {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA journal_size_limit = 16777216;");
-    this.db.exec("PRAGMA cache_size = -65536;");
-    this.db.exec("PRAGMA mmap_size = 268435456;");
-    this.db.exec("PRAGMA temp_store = MEMORY;");
-    this.db.exec("PRAGMA wal_autocheckpoint = 4000;");
-    const hadExistingTables = Boolean(
-      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get()
-    );
-    this.db.exec(SCHEMA_SQL);
-    // 仅当未记录 schema_version 或版本落后时执行增量迁移与附件回填，避免已升级库每次启动重复全表扫描。
-    const rawSchemaVersion = Number(this.getMeta("schema_version", "0"));
-    const schemaVersion = Number.isFinite(rawSchemaVersion) ? rawSchemaVersion : 0;
-    if (schemaVersion < CURRENT_SCHEMA_VERSION) {
-      if (dbPath !== ":memory:" && hadExistingTables && fs.existsSync(dbPath)) {
-        // 执行不可逆迁移前先截断 WAL 并留一份 0600 备份，避免迁移异常后无回退点。
-        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        const backupPath = `${dbPath}.bak-v${schemaVersion}-${Date.now()}`;
-        fs.copyFileSync(dbPath, backupPath);
-        try {
-          fs.chmodSync(backupPath, 0o600);
-        } catch {}
-      }
-      try {
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA journal_size_limit = 16777216;");
+      this.db.exec("PRAGMA cache_size = -65536;");
+      this.db.exec("PRAGMA mmap_size = 268435456;");
+      this.db.exec("PRAGMA temp_store = MEMORY;");
+      this.db.exec("PRAGMA wal_autocheckpoint = 4000;");
+      const hadExistingTables = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get()
+      );
+      this.db.exec(SCHEMA_SQL);
+      // 仅当未记录 schema_version 或版本落后时执行增量迁移与附件回填，避免已升级库每次启动重复全表扫描。
+      const rawSchemaVersion = Number(this.getMeta("schema_version", "0"));
+      const schemaVersion = Number.isFinite(rawSchemaVersion) ? rawSchemaVersion : 0;
+      if (schemaVersion < CURRENT_SCHEMA_VERSION) {
+        if (dbPath !== ":memory:" && hadExistingTables && fs.existsSync(dbPath)) {
+          // 执行不可逆迁移前先截断 WAL 并留一份 0600 备份，避免迁移异常后无回退点。
+          this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          const backupPath = `${dbPath}.bak-v${schemaVersion}-${Date.now()}`;
+          fs.copyFileSync(dbPath, backupPath);
+          try {
+            fs.chmodSync(backupPath, 0o600);
+          } catch {}
+        }
         this.migrateAgentsSchema();
         this.migrateV2ControllersSchema();
         this.migrateTasksSchema();
@@ -115,20 +115,21 @@ export class HubStore {
         this.backfillFileLinks();
         this.migrateV6PerfSchema();
         this.setMeta("schema_version", String(CURRENT_SCHEMA_VERSION));
-      } catch (err) {
-        try {
-          this._stmtCache.clear();
-          this.db.close();
-        } catch {}
-        throw err;
       }
-    }
-    ensurePhase7Indexes(this.db);
-    this._seq = Number(this.getMeta("seq", "0")) || 0;
-    if (dbPath !== ":memory:") {
+      ensurePhase7Indexes(this.db);
+      this._seq = Number(this.getMeta("seq", "0")) || 0;
+      if (dbPath !== ":memory:") {
+        try {
+          fs.chmodSync(dbPath, 0o600);
+        } catch {}
+      }
+    } catch (err) {
+      // 任何建表/PRAGMA/迁移异常（例如损坏的 hub.db）都必须立刻关闭句柄，防止 Windows 回滚或清理目录遭遇 EPERM。
       try {
-        fs.chmodSync(dbPath, 0o600);
+        this._stmtCache.clear();
+        this.db.close();
       } catch {}
+      throw err;
     }
   }
 
@@ -841,33 +842,6 @@ export class HubStore {
 
   // ---- Devices ----
 
-  // 启动时在接受请求前收回旧凭据。只迁移尚未配对的设备，保留设备/工具 ID 和机主设置。
-  upgradeDeviceBindings(embeddedId) {
-    const stale = this.stmt(`
-      SELECT d.id FROM devices d LEFT JOIN meta m ON m.key = 'device_paired:' || d.id
-      WHERE coalesce(d.token_hash, '') <> '' AND (d.id = ? OR coalesce(m.value, '') <> d.token_hash)
-    `).all(embeddedId);
-    if (stale.length && this.dbPath !== ":memory:") {
-      const backup = `${this.dbPath}.bak-pre-pair-${Date.now()}`;
-      this.db.prepare("VACUUM INTO ?").run(backup);
-      fs.chmodSync(backup, 0o600);
-    }
-    this.transaction(() => {
-      for (const { id } of stale) {
-        this.stmt("UPDATE devices SET token_hash = NULL, token_prefix = '', last_seen_at = NULL WHERE id = ?").run(id);
-        this.deleteMeta(`device_paired:${id}`);
-        this.suspendDeviceWorkers(id);
-      }
-      if (embeddedId) this.suspendDeviceWorkers(embeddedId);
-      this._invalidateAuthCache();
-    });
-  }
-
-  suspendDeviceWorkers(deviceId) {
-    this.stmt(`UPDATE agents SET metadata_json = json_set(metadata_json, '$.grant_unavailable', json('true')),
-      workspaces_json = '[]', updated_at = ? WHERE device_id = ? AND kind = 'device-worker'`).run(Date.now(), deviceId);
-  }
-
   upsertDevice(input) {
     return this.transaction(() => {
       const now = Date.now();
@@ -1299,8 +1273,16 @@ export class HubStore {
       }
       const plainToken = generateToken("ah_ag_");
       const now = Date.now();
-      this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
-        .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
+      const meta = parseJson(existing.metadata_json, {});
+      if (meta && typeof meta === "object" && "migrated_needs_reconnect" in meta) {
+        const nextMeta = { ...meta };
+        delete nextMeta.migrated_needs_reconnect;
+        this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, metadata_json = ?, updated_at = ? WHERE id = ?")
+          .run(hashToken(plainToken), tokenPrefix(plainToken), JSON.stringify(nextMeta), now, String(id));
+      } else {
+        this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
+          .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
+      }
       // 轮换 Agent 密钥时同步吊销该 Agent 下所有 OAuth 授权，避免旧客户端继续潜行调用。
       this.revokeOAuthGrantsByActor(String(id), now);
       this._invalidateAuthCache();
@@ -1384,9 +1366,23 @@ export class HubStore {
         // I4/I5 安全边界：设备同步载荷严禁写入或篡改仅机主可配的 metadata.wake
         delete incomingMeta.wake;
         const meta = hasIncomingMeta ? { ...prevMeta, ...incomingMeta } : { ...prevMeta };
-        // 有效授权由设备重新上报；暂停开关仍归机主，重连不代替机主开启。
-        if (incomingMeta.grant_unavailable !== true) delete meta.grant_unavailable;
-        if (meta.grant_controlled === true) meta.workspace_required = true;
+        // 清理遗留的授权层字段，避免旧库脏标记阻断派单。
+        delete meta.grant_unavailable;
+        delete meta.grant_controlled;
+        delete meta.workspace_required;
+        delete meta.grant_mode;
+        delete meta.grant_access_level;
+        delete meta.sandbox_enforced;
+        delete meta.remote_settings_forbidden;
+        // 工具重新出现在设备同步清单后清除缺失标记，恢复可派单状态。
+        delete meta.local_missing;
+        // 规范化本地 approval_policy 并存入 metadata.local_approval_policy（"always" | "never"），绝不覆盖 Hub SSOT agents.approval_policy。
+        const rawLocalApproval = w.approval_policy !== undefined
+          ? String(w.approval_policy).trim().toLowerCase()
+          : (incomingMeta.local_approval_policy !== undefined
+              ? String(incomingMeta.local_approval_policy).trim().toLowerCase()
+              : String(prevMeta.local_approval_policy || "").trim().toLowerCase());
+        meta.local_approval_policy = rawLocalApproval === "always" || rawLocalApproval === "risk" ? "always" : "never";
         if (prevMeta.wake !== undefined) {
           meta.wake = prevMeta.wake;
         } else {
@@ -1465,10 +1461,8 @@ export class HubStore {
             ? cardFields.thinking_levels
             : parseJson(prev.thinking_levels_json, []);
           const wWorkspaces = Array.isArray(w.workspaces) ? normalizeWorkspacesList(w.workspaces) : [];
-          const wIsScript = isScriptWorker({ kind: w.kind, worker_kind: meta.worker_kind, metadata: meta });
-          const wApproval = wIsScript
-            ? normalizeScriptApprovalPolicy(w.approval_policy || prev.approval_policy)
-            : sqlStr(w.approval_policy || prev.approval_policy || "never");
+          // Hub SSOT：agents.approval_policy 由中台掌控，设备同步绝不覆盖；本地规则保存在 metadata.local_approval_policy。
+          const wApproval = prev.approval_policy === "always" || prev.approval_policy === "risk" ? "always" : "never";
           const rowChanged =
             wName !== prev.name ||
             wRole !== prev.role ||
@@ -1558,10 +1552,8 @@ export class HubStore {
           const insThinkingLevels = cardFields ? cardFields.thinking_levels : [];
           const insWorkspaces = normalizeWorkspacesList(w.workspaces);
           const insDetectedModel = cardFields ? cardFields.detected_model : "";
-          const insIsScript = isScriptWorker({ kind: w.kind, worker_kind: meta.worker_kind, metadata: meta });
-          const insApproval = insIsScript
-            ? normalizeScriptApprovalPolicy(w.approval_policy)
-            : sqlStr(w.approval_policy || "never");
+          // Hub SSOT：新发现工具默认 agents.approval_policy = "never"、agents.enabled = true；本地规则保存在 metadata.local_approval_policy。
+          const insApproval = "never";
           this.stmt(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
@@ -1605,13 +1597,14 @@ export class HubStore {
         }
       }
 
-      // 空快照也可能是刚配对、撤权或目录暂时离线。只有显式删除才清理工具和 Edge 打卡。
+      // 设备上报中缺失的工具保留历史记录（不删 Edge 定时/备注），仅标记 local_missing 并清空 workspaces。
       for (const prev of existingRows) {
         if (keepIds.has(prev.id)) continue;
         const meta = parseJson(prev.metadata_json, {});
-        if (meta.grant_unavailable === true) continue;
+        if (meta.local_missing === true) continue;
         workersChanged = true;
-        meta.grant_unavailable = true;
+        meta.local_missing = true;
+        delete meta.grant_unavailable;
         this.stmt("UPDATE agents SET metadata_json = ?, workspaces_json = '[]', updated_at = ? WHERE id = ?")
           .run(JSON.stringify(meta), now, prev.id);
       }
@@ -3418,6 +3411,12 @@ export class HubStore {
         ts
       );
       this.stmt("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, cid);
+      if (ag.kind !== "device-worker" && ag.kind !== "controller" && ag.metadata && "migrated_needs_reconnect" in ag.metadata) {
+        const nextMeta = { ...ag.metadata };
+        delete nextMeta.migrated_needs_reconnect;
+        this.stmt("UPDATE agents SET metadata_json = ?, updated_at = ? WHERE id = ?")
+          .run(JSON.stringify(nextMeta), ts, aid);
+      }
       this._dirtyOAuthClients.delete(cid);
       this._seenClientCache.set(cid, ts);
       this._seenGrantCache.set(grantId, ts);

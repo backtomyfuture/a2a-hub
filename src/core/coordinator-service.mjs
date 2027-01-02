@@ -1415,7 +1415,6 @@ export class CoordinatorService {
             capParts.push(`思考: ${[defThink, lvStr].filter(Boolean).join(", ")}`);
           }
         }
-        if (a.workspace_required) capParts.push("必须使用授权工作区：唯一时自动选择，多个时需指定");
         if (a.workspaces?.length) {
           const shownWs = a.workspaces.slice(0, 8).join(", ");
           const moreWs = a.workspaces.length > 8 ? ` 等共 ${a.workspaces.length} 个` : "";

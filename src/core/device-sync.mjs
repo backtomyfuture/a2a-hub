@@ -8,13 +8,13 @@ import {
   isStandardBuiltinWorkerTemplate,
   isT3TrustedFoldersPresent,
   isT3Worker,
+  loadConfigJsonCached,
   loadWorkersJsonCached,
   resolveWorkerCliSpec,
 } from "./config.mjs";
 import { resolveCodexAppServerPolicy } from "./codex-app-server-transport.mjs";
 import { resolveClaudeStreamEligibility } from "./claude-stream-transport.mjs";
 import { readNodeAppEnvState, resolveNativeClaudeEnabled, resolveNativeCodexEnabled } from "./node-config.mjs";
-import { isPairedGrantDevice, loadDeviceGrants, resolveEffectiveGrantedWorker, listGrantedWorkspacesForWorker } from "./device-grants.mjs";
 import { inspectT3McpStatus } from "./t3-mcp-auth.mjs";
 
 // 解析设备 sync 应落库的 Worker 列表；本机 Hub 设备严格只信磁盘 workers.json，远端设备直接采用上报清单。
@@ -35,6 +35,10 @@ export function resolveDeviceSyncWorkers({
       .map((w) => [String(w.key).trim(), w])
   );
   const diskWorkers = loadWorkersJsonCached(configDir);
+  const diskCfg = loadConfigJsonCached(configDir);
+  const deviceWorkspaceRoot = Object.prototype.hasOwnProperty.call(diskCfg, "workspaceRoot")
+    ? diskCfg.workspaceRoot
+    : undefined;
   const hasAnyT3 = diskWorkers.some((w) => isT3Worker(w));
   const t3TrustedPresent = hasAnyT3 ? isT3TrustedFoldersPresent({ env }) : false;
   const localAppEnv = readNodeAppEnvState(configDir, { processEnv: env }).mergedEnv;
@@ -98,6 +102,7 @@ export function resolveDeviceSyncWorkers({
     if (inc?.capability_card_included && isExplicitCapabilityCard(incomingCard, { isT3: diskIsT3 })) {
       return enrichWorkerSyncEntry(diskW, {
         env,
+        deviceWorkspaceRoot,
         ...errOpt,
         ...wsOpt,
         ...editOpt,
@@ -107,34 +112,12 @@ export function resolveDeviceSyncWorkers({
         capabilityCard: incomingCard,
       });
     }
-    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, ...codexOpt, ...claudeOpt, omitCapabilityCard: true });
+    return enrichWorkerSyncEntry(diskW, { env, deviceWorkspaceRoot, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, ...codexOpt, ...claudeOpt, omitCapabilityCard: true });
   });
-  return applyEmbeddedGrants(configDir, entries, diskWorkers);
+  return entries;
 }
 
-// 本机仍展示已发现工具及模型目录。能否派单、可用目录只由本机授权决定。
-export function applyEmbeddedGrants(configDir, entries, workers = loadWorkersJsonCached(configDir)) {
-  if (!isPairedGrantDevice(configDir)) return entries;
-  const state = loadDeviceGrants(configDir);
-  const byKey = new Map(workers.map((w) => [w.key, w]));
-  return entries.map((entry) => {
-    const worker = byKey.get(entry.key);
-    const workspaces = listGrantedWorkspacesForWorker(state, entry.key, { configDir });
-    const resolved = worker && workspaces.length ? resolveEffectiveGrantedWorker(worker, state.grants[entry.key]) : null;
-    const allowed = Boolean(resolved?.ok);
-    const metadata = {
-      ...entry.metadata, grant_controlled: true, workspace_required: true, grant_unavailable: !allowed,
-      grant_mode: allowed ? resolved.mode : "", grant_access_level: allowed ? resolved.accessLevel : "",
-      sandbox_enforced: Boolean(resolved?.sandboxEnforced), remote_settings_forbidden: true,
-      workspace_edit: { remote_edit: false }, transcript_excerpts_supported: false, save_transcript_excerpts: false,
-    };
-    delete metadata.workspace_state;
-    return { ...entry, enabled: worker?.grant_managed || entry.enabled !== false, metadata,
-      workspaces: allowed ? workspaces : [], workspace_state: { root_mode: "grant_allowlist", root_path: "", suggestions: [] } };
-  });
-}
-
-function refreshFields(reqObj, applyList = [], wakeList = [], { settingsApplyList = [], doctorRefresh = null, syncRequested = false } = {}) {
+function refreshFields(reqObj, wakeList = [], { settingsApplyList = [], doctorRefresh = null, syncRequested = false } = {}) {
   return {
     ...(reqObj
       ? {
@@ -142,7 +125,6 @@ function refreshFields(reqObj, applyList = [], wakeList = [], { settingsApplyLis
           ...(reqObj.worker_key ? { refresh_worker_key: reqObj.worker_key } : {}),
         }
       : {}),
-    ...(applyList.length ? { workspace_apply: applyList } : {}),
     ...(wakeList.length ? { pending_wakes: wakeList } : {}),
     ...(settingsApplyList.length ? { device_settings_apply: settingsApplyList } : {}),
     ...(doctorRefresh ? { doctor_refresh: doctorRefresh } : {}),
@@ -182,11 +164,14 @@ export async function pollDeviceState({
   // 必须在写入 imessageWake 前检查内存能力快照是否为空：Hub 重启后内存快照清空，
   // 仅对携带 imessage_wake 探测参数的活跃 DeviceDaemon（且非暂停态）触发一次 sync_requested: true 补同步；
   // 随后立即写入 imessageWake 防止旧版不识别该字段的设备 0ms 空转，且不打断暂停态长轮询挂起。
-  const syncRequested =
+  const capsSyncRequested =
     Boolean(dev.enabled) &&
     typeof imessageWake === "boolean" &&
     typeof broker?.getDeviceCapabilities === "function" &&
     broker.getDeviceCapabilities(deviceId) === null;
+  const explicitSyncRequested =
+    typeof broker?.consumeDeviceSync === "function" && Boolean(broker.consumeDeviceSync(deviceId));
+  const syncRequested = capsSyncRequested || explicitSyncRequested;
   if (typeof imessageWake === "boolean" && typeof broker?.setDeviceCapabilities === "function") {
     broker.setDeviceCapabilities(deviceId, { imessage_wake_enabled: imessageWake });
   }
@@ -194,8 +179,6 @@ export async function pollDeviceState({
   const activeIdsList = normalizePollIdList(activeTaskIds, 64);
   const seenSteerList = normalizePollIdList(seenSteerIds, 128);
   const pendingRefresh = broker.consumeDeviceRefresh(deviceId);
-  // 机主在控制台勾选的可信工作区（只含 name）；设备在本机校验并落盘，路径不经过 Hub
-  const pendingApply = broker.consumeWorkspaceApply(deviceId);
   // 门铃唤醒控制信号（仅内存 TTL 队列，用于 Mac iMessage 等设备侧提醒）
   const pendingWakes = typeof broker.consumeDeviceWakes === "function" ? broker.consumeDeviceWakes(deviceId) : [];
   // 远程设备设置与按需 doctor 诊断控制信号（仅内存 TTL 队列，设备端做二次白名单校验）
@@ -215,18 +198,18 @@ export async function pollDeviceState({
       seenSteerIds: seenSteerList,
     });
     const hasSignalsNow = hasControlSignalWake(signalsNow);
-    if (timeout <= 0 || pendingRefresh || pendingApply.length > 0 || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow) {
+    if (timeout <= 0 || pendingRefresh || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow) {
       return {
         status: "ok",
         payload: {
           ok: true,
           seq: broker.currentSeq(),
-          woke: Boolean(pendingRefresh) || pendingApply.length > 0 || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow,
+          woke: Boolean(pendingRefresh) || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow,
           ...(pollMode === "control_only" ? { mode: "control_only" } : {}),
           paused: true,
           pending_count: 0,
           tasks: [],
-          ...refreshFields(pendingRefresh, pendingApply, pendingWakes, extraNow),
+          ...refreshFields(pendingRefresh, pendingWakes, extraNow),
           ...controlSignalFields(signalsNow),
         },
       };
@@ -248,12 +231,12 @@ export async function pollDeviceState({
     if (!freshDev) return { status: "not_found" };
     store.touchDeviceSeen(deviceId);
     const refreshAfterPause = broker.consumeDeviceRefresh(deviceId);
-    const applyAfterPause = broker.consumeWorkspaceApply(deviceId);
     const wakesAfterPause = typeof broker.consumeDeviceWakes === "function" ? broker.consumeDeviceWakes(deviceId) : [];
     const settingsAfterPause = typeof broker.consumeDeviceSettingsApply === "function" ? broker.consumeDeviceSettingsApply(deviceId) : [];
     const doctorAfterPause = typeof broker.consumeDeviceDoctor === "function" ? broker.consumeDeviceDoctor(deviceId) : null;
-    const extraAfterPause = { settingsApplyList: settingsAfterPause, doctorRefresh: doctorAfterPause };
-    const hasExtraAfterPause = settingsAfterPause.length > 0 || Boolean(doctorAfterPause);
+    const syncAfterPause = typeof broker?.consumeDeviceSync === "function" && Boolean(broker.consumeDeviceSync(deviceId));
+    const extraAfterPause = { settingsApplyList: settingsAfterPause, doctorRefresh: doctorAfterPause, syncRequested: syncAfterPause };
+    const hasExtraAfterPause = settingsAfterPause.length > 0 || Boolean(doctorAfterPause) || syncAfterPause;
     const pausedAgentsAfter = store.listAgents({ device_id: deviceId });
     const signalsAfterPause = collectDeviceControlSignals({
       store,
@@ -268,17 +251,17 @@ export async function pollDeviceState({
         payload: {
           ok: true,
           seq: pausedWait.seq || broker.currentSeq(),
-          woke: Boolean(refreshAfterPause) || applyAfterPause.length > 0 || wakesAfterPause.length > 0 || hasExtraAfterPause || hasControlSignalWake(signalsAfterPause),
+          woke: Boolean(refreshAfterPause) || wakesAfterPause.length > 0 || hasExtraAfterPause || hasControlSignalWake(signalsAfterPause),
           ...(pollMode === "control_only" ? { mode: "control_only" } : {}),
           paused: !freshDev || !freshDev.enabled,
           pending_count: 0,
           tasks: [],
-          ...refreshFields(refreshAfterPause, applyAfterPause, wakesAfterPause, extraAfterPause),
+          ...refreshFields(refreshAfterPause, wakesAfterPause, extraAfterPause),
           ...controlSignalFields(signalsAfterPause),
         },
       };
     }
-    const resumedEnabledIds = pausedAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
+    const resumedEnabledIds = pausedAgentsAfter.filter((a) => a.enabled && a.metadata?.local_missing !== true).map((a) => a.id);
     const resumedTasks = resumedEnabledIds.length
       ? store.listTasks({ to_agent_ids: resumedEnabledIds, state: "submitted", order: "asc", limit: 50 })
       : [];
@@ -287,11 +270,11 @@ export async function pollDeviceState({
       payload: {
         ok: true,
         seq: pausedWait.seq || broker.currentSeq(),
-        woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || applyAfterPause.length > 0 || wakesAfterPause.length > 0 || hasExtraAfterPause || hasControlSignalWake(signalsAfterPause),
+        woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || wakesAfterPause.length > 0 || hasExtraAfterPause || hasControlSignalWake(signalsAfterPause),
         paused: false,
         pending_count: resumedTasks.length,
         tasks: resumedTasks,
-        ...refreshFields(refreshAfterPause, applyAfterPause, wakesAfterPause, extraAfterPause),
+        ...refreshFields(refreshAfterPause, wakesAfterPause, extraAfterPause),
         ...controlSignalFields(signalsAfterPause),
       },
     };
@@ -309,17 +292,17 @@ export async function pollDeviceState({
   const hasSignalsNow = hasControlSignalWake(signalsNow);
 
   if (pollMode === "control_only") {
-    if (pendingRefresh || pendingApply.length > 0 || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow || timeout <= 0) {
+    if (pendingRefresh || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow || timeout <= 0) {
       return {
         status: "ok",
         payload: {
           ok: true,
           seq: broker.currentSeq(),
-          woke: Boolean(pendingRefresh) || pendingApply.length > 0 || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow,
+          woke: Boolean(pendingRefresh) || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow,
           mode: "control_only",
           pending_count: 0,
           tasks: [],
-          ...refreshFields(pendingRefresh, pendingApply, pendingWakes, extraNow),
+          ...refreshFields(pendingRefresh, pendingWakes, extraNow),
           ...controlSignalFields(signalsNow),
         },
       };
@@ -338,12 +321,12 @@ export async function pollDeviceState({
 
     store.touchDeviceSeen(deviceId);
     const refreshAfter = broker.consumeDeviceRefresh(deviceId);
-    const applyAfter = broker.consumeWorkspaceApply(deviceId);
     const wakesAfter = typeof broker.consumeDeviceWakes === "function" ? broker.consumeDeviceWakes(deviceId) : [];
     const settingsAfter = typeof broker.consumeDeviceSettingsApply === "function" ? broker.consumeDeviceSettingsApply(deviceId) : [];
     const doctorAfter = typeof broker.consumeDeviceDoctor === "function" ? broker.consumeDeviceDoctor(deviceId) : null;
-    const extraAfter = { settingsApplyList: settingsAfter, doctorRefresh: doctorAfter };
-    const hasExtraAfter = settingsAfter.length > 0 || Boolean(doctorAfter);
+    const syncAfter = typeof broker?.consumeDeviceSync === "function" && Boolean(broker.consumeDeviceSync(deviceId));
+    const extraAfter = { settingsApplyList: settingsAfter, doctorRefresh: doctorAfter, syncRequested: syncAfter };
+    const hasExtraAfter = settingsAfter.length > 0 || Boolean(doctorAfter) || syncAfter;
     const devAgentsAfter = store.listAgents({ device_id: deviceId });
     const signalsAfter = collectDeviceControlSignals({
       store,
@@ -357,30 +340,30 @@ export async function pollDeviceState({
       payload: {
         ok: true,
         ...controlWait,
-        woke: Boolean(controlWait.woke) || Boolean(refreshAfter) || applyAfter.length > 0 || wakesAfter.length > 0 || hasExtraAfter || hasControlSignalWake(signalsAfter),
+        woke: Boolean(controlWait.woke) || Boolean(refreshAfter) || wakesAfter.length > 0 || hasExtraAfter || hasControlSignalWake(signalsAfter),
         mode: "control_only",
         pending_count: 0,
         tasks: [],
-        ...refreshFields(refreshAfter, applyAfter, wakesAfter, extraAfter),
+        ...refreshFields(refreshAfter, wakesAfter, extraAfter),
         ...controlSignalFields(signalsAfter),
       },
     };
   }
 
-  const enabledIds = devAgents.filter((a) => a.enabled).map((a) => a.id);
+  const enabledIds = devAgents.filter((a) => a.enabled && a.metadata?.local_missing !== true).map((a) => a.id);
   const pendingNow = enabledIds.length
     ? store.listTasks({ to_agent_ids: enabledIds, state: "submitted", order: "asc", limit: 50 })
     : [];
-  if (pendingNow.length > 0 || pendingRefresh || pendingApply.length > 0 || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow || timeout <= 0) {
+  if (pendingNow.length > 0 || pendingRefresh || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow || timeout <= 0) {
     return {
       status: "ok",
       payload: {
         ok: true,
         seq: broker.currentSeq(),
-        woke: pendingNow.length > 0 || Boolean(pendingRefresh) || pendingApply.length > 0 || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow,
+        woke: pendingNow.length > 0 || Boolean(pendingRefresh) || pendingWakes.length > 0 || hasExtraNow || hasSignalsNow,
         pending_count: pendingNow.length,
         tasks: pendingNow,
-        ...refreshFields(pendingRefresh, pendingApply, pendingWakes, extraNow),
+        ...refreshFields(pendingRefresh, pendingWakes, extraNow),
         ...controlSignalFields(signalsNow),
       },
     };
@@ -400,14 +383,14 @@ export async function pollDeviceState({
 
   store.touchDeviceSeen(deviceId);
   const refreshAfter = broker.consumeDeviceRefresh(deviceId);
-  const applyAfter = broker.consumeWorkspaceApply(deviceId);
   const wakesAfter = typeof broker.consumeDeviceWakes === "function" ? broker.consumeDeviceWakes(deviceId) : [];
   const settingsAfter = typeof broker.consumeDeviceSettingsApply === "function" ? broker.consumeDeviceSettingsApply(deviceId) : [];
   const doctorAfter = typeof broker.consumeDeviceDoctor === "function" ? broker.consumeDeviceDoctor(deviceId) : null;
-  const extraAfter = { settingsApplyList: settingsAfter, doctorRefresh: doctorAfter };
-  const hasExtraAfter = settingsAfter.length > 0 || Boolean(doctorAfter);
+  const syncAfter = typeof broker?.consumeDeviceSync === "function" && Boolean(broker.consumeDeviceSync(deviceId));
+  const extraAfter = { settingsApplyList: settingsAfter, doctorRefresh: doctorAfter, syncRequested: syncAfter };
+  const hasExtraAfter = settingsAfter.length > 0 || Boolean(doctorAfter) || syncAfter;
   const devAgentsAfter = store.listAgents({ device_id: deviceId });
-  const enabledAfter = devAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
+  const enabledAfter = devAgentsAfter.filter((a) => a.enabled && a.metadata?.local_missing !== true).map((a) => a.id);
   const tasksAfter = enabledAfter.length
     ? store.listTasks({ to_agent_ids: enabledAfter, state: "submitted", order: "asc", limit: 50 })
     : [];
@@ -423,10 +406,10 @@ export async function pollDeviceState({
     payload: {
       ok: true,
       ...waitRes,
-      woke: Boolean(waitRes.woke) || tasksAfter.length > 0 || Boolean(refreshAfter) || applyAfter.length > 0 || wakesAfter.length > 0 || hasExtraAfter || hasControlSignalWake(signalsAfter),
+      woke: Boolean(waitRes.woke) || tasksAfter.length > 0 || Boolean(refreshAfter) || wakesAfter.length > 0 || hasExtraAfter || hasControlSignalWake(signalsAfter),
       pending_count: tasksAfter.length,
       tasks: tasksAfter,
-      ...refreshFields(refreshAfter, applyAfter, wakesAfter, extraAfter),
+      ...refreshFields(refreshAfter, wakesAfter, extraAfter),
       ...controlSignalFields(signalsAfter),
     },
   };

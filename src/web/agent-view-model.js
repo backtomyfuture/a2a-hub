@@ -108,6 +108,22 @@ export function resolveDeviceConnectionStatus(device, allDevWorkers = [], { now 
       detail: "",
     };
   }
+  if (device.needs_reconnect) {
+    return {
+      code: "needs_reconnect",
+      label: en ? "Reconnect required" : "待重新连接",
+      tone: "warning",
+      avatarStatus: "offline",
+      needsOnboarding: true,
+      needsReconnect: true,
+      zeroWorkers: workers.length === 0,
+      paused: false,
+      pollOverdue: false,
+      detail: en
+        ? "Credentials were cleared during migration. Click Reconnect to generate a one-time command."
+        : "迁移后设备凭据已清空，请点击「重新连接」生成一次性接入命令恢复连接。",
+    };
+  }
   if (device.enabled === false) {
     return {
       code: "paused",
@@ -265,13 +281,10 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     (agent?.kind === "device-worker" && agent?.device_id
       ? (Array.isArray(devices) ? devices.find((d) => d && d.id === agent.device_id) || null : null)
       : null);
-  const grantUnavailable = Boolean(
-    agent?.grant_unavailable === true || agent?.metadata?.grant_unavailable === true
-  );
   const devicePaused = Boolean(agent?.kind === "device-worker" && dev && dev.enabled === false);
   const agentManuallyPaused = Boolean(
     agent?.manually_paused === true ||
-    (agent?.manually_paused === undefined && agent?.enabled === false && !grantUnavailable)
+    (agent?.manually_paused === undefined && agent?.enabled === false)
   );
   const paused = Boolean(agentManuallyPaused || devicePaused);
   const commandError = getAgentCommandError(agent);
@@ -299,6 +312,66 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
   const pollMin = resolveEffectivePollMinutes(agent);
   const transport = String(agent?.transport || "poll");
 
+  // 0) 迁移后凭据已清空：独立助手优先显示「待重新连接」，避免被归入「已暂停」而漏掉重授权入口
+  if (!isDeviceWorker && agent?.needs_reconnect) {
+    const restrictions = collectAgentRestrictions(agent, {
+      isScript,
+      commandError,
+      blocking,
+      onlineOrUsable: false,
+      pollNoteNeeded: false,
+    });
+    return {
+      code: "needs_reconnect",
+      label: tr("待重新连接", "Reconnect required"),
+      tone: "warning",
+      avatarStatus: "offline",
+      canDispatch: false,
+      canStartNow: false,
+      isAvailable: false,
+      isPaused: false,
+      isBlocked: false,
+      needsReconnect: true,
+      hasLive: live.hasLive,
+      live,
+      queueDepth,
+      waitReason: tr("请重新授权 MCP 或重设访问令牌", "Re-authorize MCP or reset token"),
+      restrictions,
+      primaryRestriction: restrictions[0] || null,
+      statusIcon: "link",
+    };
+  }
+
+  // 0.5) 设备工具所属电脑待重连：保持可见并引导机主先重连所属电脑
+  if (isDeviceWorker && dev?.needs_reconnect) {
+    const restrictions = collectAgentRestrictions(agent, {
+      isScript,
+      commandError,
+      blocking,
+      onlineOrUsable: false,
+      pollNoteNeeded: false,
+    });
+    return {
+      code: "needs_reconnect",
+      label: tr("电脑待重新连接", "Host reconnect required"),
+      tone: "warning",
+      avatarStatus: "offline",
+      canDispatch: false,
+      canStartNow: false,
+      isAvailable: false,
+      isPaused: false,
+      isBlocked: false,
+      needsReconnect: true,
+      hasLive: live.hasLive,
+      live,
+      queueDepth,
+      waitReason: tr("请先重新连接所属电脑", "Reconnect the host computer first"),
+      restrictions,
+      primaryRestriction: restrictions[0] || null,
+      statusIcon: "link",
+    };
+  }
+
   // 1) 暂停优先级最高
   if (paused) {
     const restrictions = collectAgentRestrictions(agent, {
@@ -317,7 +390,6 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       canStartNow: false,
       isAvailable: false,
       isPaused: true,
-      needsGrant: grantUnavailable,
       isBlocked: Boolean(commandError || blocking.length),
       hasLive: live.hasLive,
       live,
@@ -326,38 +398,6 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       restrictions,
       primaryRestriction: restrictions[0] || null,
       statusIcon: "pause",
-    };
-  }
-
-  // 1b) 需要本机授权（与手动暂停严格区分，避免引导用户去「暂停」列表恢复）
-  if (grantUnavailable) {
-    const restrictions = collectAgentRestrictions(agent, {
-      isScript,
-      commandError,
-      blocking,
-      onlineOrUsable: false,
-      pollNoteNeeded: false,
-    });
-    return {
-      code: "grant_unavailable",
-      label: tr("需要本机授权", "Local grant required"),
-      tone: "warning",
-      avatarStatus: "offline",
-      canDispatch: false,
-      canStartNow: false,
-      isAvailable: false,
-      isPaused: false,
-      needsGrant: true,
-      isBlocked: false,
-      hasLive: live.hasLive,
-      live,
-      queueDepth,
-      waitReason: dev?.is_local
-        ? tr("请在中台所在电脑打开本机管理授权", "Open local settings on the Hub computer to authorize")
-        : tr("请在该电脑运行本机授权命令", "Run the local authorization command on that computer"),
-      restrictions,
-      primaryRestriction: restrictions[0] || null,
-      statusIcon: "settings",
     };
   }
 

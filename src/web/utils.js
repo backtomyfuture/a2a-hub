@@ -326,14 +326,15 @@ export function coordinatorStatusTone(status) {
   return "";
 }
 
-export function showToast(msg, isError = false) {
+export function showToast(msg, isError = false, durationMs = 2600) {
   const root = document.getElementById("toast-root");
   if (!root) return;
   const el = document.createElement("div");
   el.className = `toast${isError ? " is-error" : ""}`;
   el.textContent = msg;
   root.appendChild(el);
-  setTimeout(() => el.remove(), 2600);
+  const ms = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Number(durationMs) : 2600;
+  setTimeout(() => el.remove(), ms);
 }
 
 export async function copyText(text, label = null) {

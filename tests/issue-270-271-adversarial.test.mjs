@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Issue #270 & #271 对抗回归测试（真实 DeviceDaemon + 默认 runner + 隔离 HOME + 最小替身，兼容 POSIX/Win32）。
 import assert from "node:assert/strict";
 import fs from "node:fs";

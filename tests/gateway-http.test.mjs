@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -583,7 +583,7 @@ test("POST /api/v1/devices: 禁用手动凭据、保护既有配对与 max_concu
     const reg = await pairTestDevice(owner, { id: "device", name: "家里的电脑" });
     const remote = new GatewayClient(rt.url, { token: reg.token });
     for (const endpoint of ["/api/v1/devices", "/api/v1/devices/device/rotate-token"]) {
-      await assert.rejects(owner.post(endpoint, { id: "device", rotate: true }), (e) => e.status === 410 && e.code === "device_pairing_required");
+      await assert.rejects(owner.post(endpoint, { id: "device", rotate: true }), (e) => e.status === 410 && e.code === "device_join_code_required");
     }
     for (const [n, expected] of [[-5, 1], [1000, 32], [6, 6]]) {
       await remote.syncDevice("device", [], { max_concurrent: n });

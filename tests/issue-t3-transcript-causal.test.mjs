@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR 2 专项测试：T3 多轮过程留痕、正向因果链防串轮、双层结构化里程碑与三层预算。
 
 import assert from "node:assert/strict";

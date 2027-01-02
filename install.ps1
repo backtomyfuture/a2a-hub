@@ -3,8 +3,8 @@
 #      irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 #   2) 安装并一键启动独立 Hub：
 #      $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
-#   3) 安装并一键挂载当前电脑到已有 Hub：
-#      $env:AH_DEVICE="win-pc"; $env:AH_JOIN="http://<hub-ip>:8787"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
+#   3) 安装并一键挂载当前电脑到已有 Hub（从控制台「接入电脑」复制含一次性接入码的命令）：
+#      $env:AH_JOIN="https://<hub-url>"; $env:AH_CODE="<one-time-code>"; irm "https://<hub-url>/install.ps1" | iex
 # 布局：%USERPROFILE%\.a2a-hub\ 是配置目录（可用 AH_HOME 改），其下 app\ 是程序本体，
 #       bin\ah.cmd 是命令入口（加入当前用户 PATH）。
 #       ah.cmd 优先使用 PATH 中版本 >= 24 的 node，不满足时回退到 %USERPROFILE%\.local\node-v24\node.exe。
@@ -24,6 +24,8 @@
   $showHelp = $false
   $bootstrapMode = ""
   $joinUrl = $env:AH_JOIN
+  $joinCode = $env:AH_CODE
+  Remove-Item Env:AH_CODE -ErrorAction SilentlyContinue
   $deviceId = $env:AH_DEVICE
   $useService = $true
   if ($env:AH_NO_SERVICE -eq "1" -or $env:AH_NO_SERVICE -eq "true") {
@@ -53,6 +55,13 @@
         $bootstrapMode = "join"
         $joinUrl = $Matches[1]
       }
+      "^(--code|-Code)$" {
+        if ($idx + 1 -ge $args.Length) { throw "--code 需要一次性接入码参数" }
+        $joinCode = [string]$args[++$idx]
+      }
+      "^--code=(.+)$" {
+        $joinCode = $Matches[1]
+      }
       "^(--device|-Device)$" {
         if ($idx + 1 -ge $args.Length) { throw "--device 需要设备 ID 参数" }
         $deviceId = [string]$args[++$idx]
@@ -64,10 +73,11 @@
   }
 
   if ($showHelp) {
-    Write-Host "用法: install.ps1 [-Hub | -Join <url>] [-Device <id>] [-NoService] [-SkipSkill]"
+    Write-Host "用法: install.ps1 [-Hub | -Join <url> -Code <code>] [-Device <id>] [-NoService] [-SkipSkill]"
     Write-Host "      irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex"
     Write-Host "  -Hub, --hub               安装后立即启动独立 SQLite Hub 并注册开机任务（也可用 `$env:AH_HUB='1'）"
     Write-Host "  -Join, --join <url>       安装后立即接入已有 Hub 并注册开机任务（也可用 `$env:AH_JOIN）"
+    Write-Host "  -Code, --code <code>      一次性接入码（也可用 `$env:AH_CODE）"
     Write-Host "  -Device, --device <id>    指定设备 ID（也可用 `$env:AH_DEVICE）"
     Write-Host "  -NoService, --no-service  仅配置与前台运行，不注册开机任务（也可用 `$env:AH_NO_SERVICE='1'）"
     Write-Host "  -SkipSkill, --skip-skill  跳过安装 %USERPROFILE%\.agents\skills\ah"
@@ -395,6 +405,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   if ($bootstrapMode -eq "join") {
     if ([string]::IsNullOrWhiteSpace($joinUrl)) { throw "-Join 缺少 Hub URL" }
     $setupArgs = @($entryMjs, "join", $joinUrl)
+    if (-not [string]::IsNullOrWhiteSpace($joinCode)) { $setupArgs += @("--code", $joinCode) }
     if (-not [string]::IsNullOrWhiteSpace($deviceId)) { $setupArgs += @("--device", $deviceId) }
     if ($useService) { $setupArgs += "--service" }
     if ($skipSkill) { $setupArgs += "--skip-skill" }
@@ -405,7 +416,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   Write-Host ""
   Write-Host "安装完成（零外部依赖）。接下来只需一条命令："
   Write-Host "  1) 本机启动独立中台 Hub：         ah up --service"
-  Write-Host "  2) 接入已有 Hub：                 ah join http://<hub-ip>:8787 --device <设备ID> --service"
+  Write-Host "  2) 接入已有 Hub：                 ah join https://<hub-url> --code <one-time-code> --service"
   Write-Host "  3) 自定义交互配置向导：           ah setup"
   Write-Host "命令入口：$binDir"
   Write-Host "配置目录：$configHome（可用 AH_HOME 指定）。"

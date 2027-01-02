@@ -388,7 +388,7 @@ test("自托管首单响应体丢失时保留幂等键，重试不重复创建�
   }
 });
 
-test("受控助手首单：工作区为空时阻止派发，唯一工作区自动发送，多工作区必须选择且幂等键随选择变化", async () => {
+test("首页首单可选工作区：为空或不选可直接发送，选定子目录时透传 workspace 且幂等键随选择变化", async () => {
   const oldDoc = globalThis.document, oldFetch = globalThis.fetch;
   const oldSession = globalThis.sessionStorage, oldLocal = globalThis.localStorage;
   globalThis.document = makeToastDoc().doc;
@@ -405,19 +405,14 @@ test("受控助手首单：工作区为空时阻止派发，唯一工作区自�
     const ws = makeControl({}, { value: "" });
     const root = makeMockContainer({ "#home-onboarding-form": form, "#home-onboarding-target": target, "#home-onboarding-prompt": prompt, "#home-onboarding-workspace": ws, "#home-onboarding-send": makeControl() });
     const render = (workspaces) => {
-      setState({ session: { authenticated: true }, pollConnected: true, hasSyncedOnce: true, state: { agents: [{ id: "worker", name: "Worker", role: "worker", online: true, workspace_required: true, workspaces }], devices: [], tasks: [], threads: [], schedules: [] } });
+      setState({ session: { authenticated: true }, pollConnected: true, hasSyncedOnce: true, state: { agents: [{ id: "worker", name: "Worker", role: "worker", online: true, workspaces }], devices: [], tasks: [], threads: [], schedules: [] } });
       renderHomeView(root, async () => {});
     };
     render([]);
-    assert.match(root.innerHTML, /请先在目标电脑本机授权工作区/);
-    await form.fire("submit");
-    assert.equal(sent.length, 0);
-    render(["one"]);
-    await form.fire("submit");
-    assert.equal(sent[0].workspace, "one");
-    render(["one", "two"]);
     await form.fire("submit");
     assert.equal(sent.length, 1);
+    assert.equal(sent[0].workspace, undefined);
+    render(["one", "two"]);
     ws.value = "two";
     await form.fire("submit");
     assert.equal(sent[1].workspace, "two");

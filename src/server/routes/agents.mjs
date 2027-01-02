@@ -145,6 +145,14 @@ export async function handleAgentRoutes(ctx) {
     }
     const defaultThinking = normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
     const thinkingLevels = body.thinking_levels !== undefined ? normalizeThinkingLevelsList(body.thinking_levels) : [];
+    let approvalPolicy = "never";
+    if (body.approval_policy !== undefined && body.approval_policy !== "") {
+      const rawAp = String(body.approval_policy).trim().toLowerCase();
+      if (rawAp !== "never" && rawAp !== "always") {
+        return sendError(res, 400, "approval_policy 仅支持 never 或 always", "invalid_approval_policy");
+      }
+      approvalPolicy = rawAp;
+    }
 
     const connectMode = resolveTemplateConnectMode(tpl);
     const { agent, token } = store.createAgent({
@@ -165,7 +173,7 @@ export async function handleAgentRoutes(ctx) {
       detected_model: String(body.detected_model || "").trim(),
       default_thinking: defaultThinking,
       thinking_levels: thinkingLevels,
-      approval_policy: ["never", "always", "risk"].includes(body.approval_policy) ? body.approval_policy : "never",
+      approval_policy: approvalPolicy,
       transport: body.transport || tpl.transport || "poll",
       poll_interval_min: Number(body.poll_interval_min || tpl.poll_interval_min || 5),
       webhook_url: webhookUrl,
@@ -394,14 +402,21 @@ export async function handleAgentRoutes(ctx) {
       if (existing.kind === "controller") {
         return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
       }
-      if (isScriptWorker(existing) && patch.approval_policy !== undefined) {
-        try {
-          patch.approval_policy = normalizeScriptApprovalPolicy(patch.approval_policy, {
-            strict: true,
-            allowEmpty: false,
-          });
-        } catch (err) {
-          return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_approval_policy");
+      if (patch.approval_policy !== undefined) {
+        const rawAp = String(patch.approval_policy ?? "").trim().toLowerCase();
+        if (isScriptWorker(existing)) {
+          try {
+            patch.approval_policy = normalizeScriptApprovalPolicy(rawAp, {
+              strict: true,
+              allowEmpty: false,
+            });
+          } catch (err) {
+            return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_approval_policy");
+          }
+        } else if (rawAp !== "never" && rawAp !== "always") {
+          return sendError(res, 400, "approval_policy 仅支持 never 或 always", "invalid_approval_policy");
+        } else {
+          patch.approval_policy = rawAp;
         }
       }
       if (existing.kind === "device-worker" && (patch.default_model !== undefined || patch.default_thinking !== undefined)) {
@@ -433,7 +448,7 @@ export async function handleAgentRoutes(ctx) {
       }
       const localWorkerPatch = Boolean(hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId);
       const updated = store.updateAgent(agentId, patch);
-      // SSOT 边界：default_model / default_thinking 仅写中台 agents 表，不再回写本机 workers.json，消除本机与远端分裂。
+      // SSOT 边界：default_model / default_thinking / enabled / approval_policy 仅写中台 agents 表，绝不回写本机 workers.json。
       if (localWorkerPatch) {
         const workers = loadWorkersJson(configDir);
         const idx = workers.findIndex((w) => w && w.key === existing.worker_key);
@@ -445,8 +460,6 @@ export async function handleAgentRoutes(ctx) {
           if (patch.role !== undefined) { cur.role = String(patch.role); localChanged = true; }
           if (Array.isArray(patch.models)) { cur.models = updated.models; localChanged = true; }
           if (patch.thinking_levels !== undefined) { cur.thinking_levels = updated.thinking_levels; localChanged = true; }
-          if (patch.approval_policy !== undefined) { cur.approval_policy = String(patch.approval_policy); localChanged = true; }
-          if (patch.enabled !== undefined) { cur.enabled = Boolean(patch.enabled); localChanged = true; }
           if (patch.command !== undefined && String(patch.command).trim()) { cur.command = String(patch.command).trim(); localChanged = true; }
           if (patch.resume_command !== undefined) { cur.resume_command = String(patch.resume_command).trim(); localChanged = true; }
           if (patch.cwd !== undefined && String(patch.cwd).trim()) { cur.cwd = String(patch.cwd).trim(); localChanged = true; }
@@ -466,6 +479,14 @@ export async function handleAgentRoutes(ctx) {
             }
           }
         }
+      }
+      if (
+        existing.kind === "device-worker" &&
+        existing.device_id &&
+        patch.enabled !== undefined &&
+        Boolean(updated.enabled) !== Boolean(existing.enabled)
+      ) {
+        broker.requestDeviceSync?.(existing.device_id);
       }
       return sendJson(res, 200, { ok: true, agent: updated });
     }

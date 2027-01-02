@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -496,9 +496,7 @@ test("setup.mjs: ah up --force / ah join --force 使用 mergeDiscoveredWorkers �
       io: silentIo,
     });
     const afterJoin = JSON.parse(fs.readFileSync(path.join(joinDir, "workers.json"), "utf8"));
-    assert.deepEqual(afterJoin, [], "重新配对后须重新授权");
-    const backup = fs.readdirSync(joinDir).find((file) => file.startsWith("workers.pre-pair-"));
-    assert.equal(JSON.parse(fs.readFileSync(path.join(joinDir, backup), "utf8"))[0].key, "custom-deploy");
+    assert.ok(afterJoin.some((w) => w.key === "custom-deploy"), "runDeviceJoin --force 应保留已有自定义 Worker");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -778,7 +776,8 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
       const localCodex = localRt.store.getAgent("local-hub-n2--codex");
       assert.equal(localCodex.name, "Local Disk Codex", "N2: 本机 /sync 严禁篡改磁盘 Worker 名称");
       assert.equal(localCodex.role, "worker", "N2: 本机 /sync 严禁将磁盘 Worker 提权为 leader");
-      assert.equal(localCodex.approval_policy, "always", "N2: 本机 /sync 严禁降级审批策略");
+      assert.equal(localCodex.approval_policy, "never", "N2: Hub SSOT agents.approval_policy 保持不被同步覆盖");
+      assert.equal(localCodex.metadata?.local_approval_policy, "always", "N2: 本地 always 规则保留在 metadata.local_approval_policy");
       assert.deepEqual(localCodex.skills, [], "N2: 本机 /sync 已停用 skills，始终返回空数组");
       assert.equal(localCodex.capabilities_reported, true, "N2: 文件卡落地后 capabilities_reported 为 true");
       assert.deepEqual(localCodex.models, ["disk-only-model"], "N2: 没有 capability_card_included 的请求体目录不得覆盖文件卡");

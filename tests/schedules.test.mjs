@@ -1,5 +1,4 @@
-import { grantDeviceWorker } from "../src/core/device-grants.mjs";
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -597,9 +596,6 @@ test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and
       platform: "generic-http",
     });
     const peer = new GatewayClient(rt.url, { token: peerCreated.token });
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ah-granted-"));
-    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
-    grantDeviceWorker(configDir, { workerKey: "cronbot", mode: "trusted", accessLevel: "workspace-write", workspaceName: "repo", path: fs.realpathSync(workspace) });
     await rt.deviceDaemon.syncNow();
     const workerId = "localbox--cronbot";
 

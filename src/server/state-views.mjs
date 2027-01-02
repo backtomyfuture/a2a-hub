@@ -743,9 +743,12 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
         }
       : null;
     const doctorReport = typeof broker.getDeviceDoctorReport === "function" ? broker.getDeviceDoctorReport(d.id) : null;
+    const isLocal = Boolean(hubDeviceId && d.id === hubDeviceId);
+    const needsReconnect = Boolean(!isLocal && !d.has_token);
     return {
       ...d,
-      is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
+      is_local: isLocal,
+      needs_reconnect: needsReconnect,
       online: broker.isDeviceOnline(d, now),
       connected: broker.isDeviceConnected(d.id),
       ...(deviceCaps ? { capabilities: deviceCaps } : {}),
@@ -801,8 +804,14 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       telEngine && typeof telEngine.getAgentProviderCooldowns === "function"
         ? telEngine.getAgentProviderCooldowns(a.id, now)
         : [];
+    const isStandaloneAgent = a.kind !== "device-worker" && a.kind !== "controller";
+    const agentOAuthGrants = isStandaloneAgent ? (grantsByAgentId.get(a.id) || []) : [];
+    const agentNeedsReconnect = isStandaloneAgent
+      ? Boolean(a.metadata?.migrated_needs_reconnect === true && !a.has_token && agentOAuthGrants.length === 0)
+      : false;
     return {
       ...a,
+      needs_reconnect: agentNeedsReconnect,
       workspaces: safeAgentWorkspaces(a),
       ...publicAgentWorkspaceCapabilities(a),
       ...(isScriptWorker(a) ? { approval_policy: normalizeScriptApprovalPolicy(a.approval_policy) } : {}),
@@ -823,7 +832,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       readonly_fields: readonlyFieldsFor(a, hubDeviceId),
       ...(commandError ? { command_error: commandError } : {}),
       ...(a.kind !== "device-worker"
-        ? { oauth_grants: grantsByAgentId.get(a.id) || [] }
+        ? { oauth_grants: agentOAuthGrants }
         : {}),
       ...(localCfg
         ? {
@@ -1198,6 +1207,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     version: DAEMON_VERSION,
     hub_url: getHubUrl(),
     hub_device_id: hubDeviceId,
+    has_local_device: Boolean(hubDeviceId),
     hub_timezone: schedules ? schedules.defaultTimezone() : DEFAULT_TIMEZONE,
     auth_required: Boolean(getOwnerToken()),
     notifier: notifier ? notifier.configuredChannels() : { notify_on: "action", notify_muted: false, notify_on_source: "default" },
@@ -1273,8 +1283,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         : [];
     const scriptMetaFields = buildScriptMetaFields(a);
     const isScript = isScriptWorker(a);
-    const grantUnavailable = a.grant_unavailable === true || a.metadata?.grant_unavailable === true;
-    const manuallyPaused = Boolean(a.manually_paused ?? (!a.enabled && !grantUnavailable));
+    const manuallyPaused = Boolean(a.manually_paused ?? !a.enabled);
     if (isScript) {
       const cmdErr = actor.kind === "owner" ? rawCommandError : publicCommandError;
       const scriptWorkspaces = safeAgentWorkspaces(a);
@@ -1312,7 +1321,6 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       if (actor.kind === "owner") {
         return {
           ...scriptEntry,
-          grant_unavailable: grantUnavailable,
           note: a.note || "",
           poll_interval_min: a.poll_interval_min,
           metadata: a.metadata || {},
@@ -1369,7 +1377,6 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       return {
         ...a,
         manually_paused: manuallyPaused,
-        grant_unavailable: grantUnavailable,
         workspaces: safeAgentWorkspaces(a),
         ...publicAgentWorkspaceCapabilities(a),
         ...scriptMetaFields,

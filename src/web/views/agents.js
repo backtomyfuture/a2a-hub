@@ -5,7 +5,6 @@ import {
   resolveDeviceConnectionStatus,
 } from "../agent-view-model.js";
 import { api } from "../api.js";
-import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair.js";
 import { renderAgentCard } from "../components/agent-card.js";
 import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
@@ -54,12 +53,11 @@ function matchesDeviceQuery(dev, qLower) {
   return parts.filter(Boolean).join(" ").toLowerCase().includes(qLower);
 }
 
-function deviceEmptyNote(allDevWorkers, devConn, filterId, device = null) {
-  const isGrantUnavail = (w) => Boolean(w?.grant_unavailable === true || w?.metadata?.grant_unavailable === true);
+function deviceEmptyNote(allDevWorkers, devConn, filterId) {
+  if (devConn.needsReconnect) return "";
   const isManuallyPaused = (w) =>
-    w?.manually_paused === true || (w?.manually_paused === undefined && w?.enabled === false && !isGrantUnavail(w));
+    w?.manually_paused === true || (w?.manually_paused === undefined && w?.enabled === false);
   const pausedCount = allDevWorkers.filter(isManuallyPaused).length;
-  const ungrantedCount = allDevWorkers.filter((w) => isGrantUnavail(w) && !isManuallyPaused(w)).length;
   if (filterId === "paused") {
     return devConn.paused
       ? tr("这台电脑已暂停接活。需要时点右上角「更多 → 恢复电脑」。", "This device is paused. Open More → Resume device in the top right to re-enable it.")
@@ -68,24 +66,10 @@ function deviceEmptyNote(allDevWorkers, devConn, filterId, device = null) {
   if (allDevWorkers.length > 0 && pausedCount === allDevWorkers.length) {
     return tr("这台电脑上的工具都已暂停，到「暂停」里可以恢复。", "All tools on this device are paused. Open the Paused tab to resume them.");
   }
-  if (allDevWorkers.length > 0 && ungrantedCount === allDevWorkers.length) {
-    return isGrantControlledDevice(device)
-      ? ""
-      : tr("这台电脑上的工具需要本机授权，请在该电脑打开本机管理授权。", "Tools on this device require local authorization. Open local settings on that computer to authorize.");
-  }
   if (devConn.needsOnboarding) return "";
-  if (isGrantControlledDevice(device) && allDevWorkers.length === 0) {
-    return "";
-  }
   if (filterId === "available" && allDevWorkers.length > 0) {
     if (devConn.code === "offline") {
       return tr("这台电脑暂时离线，上线后上面的工具会自动恢复可用。", "This device is currently offline. Its tools will become available automatically when it reconnects.");
-    }
-    if (ungrantedCount > 0 && pausedCount === 0) {
-      return tr("这台电脑上的工具需要本机授权，请查看「全部」并在该电脑完成授权。", "Tools on this device require local authorization. Check All and authorize them on that computer.");
-    }
-    if (ungrantedCount > 0 && pausedCount > 0) {
-      return tr("这台电脑上部分工具需要本机授权，部分工具已暂停；请分别在「全部」和「暂停」中查看。", "Some tools on this device require local authorization and some are paused. Check All and Paused respectively.");
     }
     return tr("这台电脑上暂无可用工具，请查看「全部」或「暂停」。", "No available tools on this device. Check All or Paused.");
   }
@@ -94,45 +78,36 @@ function deviceEmptyNote(allDevWorkers, devConn, filterId, device = null) {
 
 function renderDeviceGuide(d, devConn, allDevWorkers, filterId) {
   if (filterId === "paused" || filterId === "running") return "";
-  const hubUrl = resolveHubUrlForOnboarding(store.state);
-  const grantControlled = isGrantControlledDevice(d);
-  if (devConn.needsOnboarding) {
+  if (devConn.needsReconnect) {
     return `
-      <div class="device-connect-guide is-first-connect" data-device-first-connect="${escapeHtml(d.id)}">
+      <div class="device-connect-guide is-first-connect" data-device-needs-reconnect="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
-          <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("这台电脑还没有连上中台", "This device hasn't connected yet")}</span></div>
-          <div class="muted" style="font-size:12px">${tr("请在目标电脑运行接入命令，确认短码后再选择工具与目录。", "Run the join command on this computer, confirm its code, then choose tools and folders.")}</div>
+          <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("待重新连接（迁移后凭据已清空）", "Reconnect required (credentials cleared on migration)")}</span></div>
+          <div class="muted" style="font-size:12px">${tr("点击「重新连接」生成一次性命令，在该电脑终端粘贴运行即可保留原名称、简介与备注并恢复连接。", "Click Reconnect to generate a one-time command, then run it on this computer to keep its name, summary, and note and restore connectivity.")}</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
+          ${!d.is_local ? `<button type="button" class="btn btn-sm btn-primary" data-dev-reconnect="${escapeHtml(d.id)}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
         </div>
       </div>
     `;
   }
-  if (grantControlled && allDevWorkers.every((w) => w.grant_unavailable || w.metadata?.grant_unavailable)) {
-    if (d.is_local) {
-      return `<div class="device-connect-guide is-zero-workers" data-device-grant-guide="1">
-        <div class="device-connect-guide-text">${tr("本机无需配对。在中台所在电脑打开本机管理，选择工具和允许访问的目录。", "On the Hub computer, open local settings to choose tools and folders. No pairing is needed.")}</div>
-        <a class="btn btn-sm btn-primary" href="#local-node">${tr("本机管理", "Local settings")}</a>
-      </div>`;
-    }
-    const uiCmd = buildDeviceUiCommand(d, { hubUrl });
+  if (devConn.needsOnboarding) {
     return `
-      <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}" data-device-grant-guide="1">
-        <div class="device-connect-guide-text" style="flex:1;min-width:0">
-          <div class="device-connect-guide-title">${uiIcon("settings", 13)} <span>${tr("已配对，尚未在本机授权任何工具", "Paired — no local tools authorized yet")}</span></div>
-          <div class="muted" style="font-size:12px;margin-bottom:6px">${tr("新配对电脑默认零工具，不会自动开放本机 CLI 或目录。请在该电脑终端运行下方命令（带正确的独立配置目录），在本地浏览器授权工具与目录：", "Newly paired computers start with zero enabled tools and do not expose local CLIs or folders automatically. Run this command (with the isolated config directory) on that computer to authorize tools and directories locally:")}</div>
-          <div class="code-box" style="font-size:12px" data-device-ui-cmd-box="${escapeHtml(d.id)}">${escapeHtml(uiCmd)}</div>
+      <div class="device-connect-guide is-first-connect" data-device-first-connect="${escapeHtml(d.id)}">
+        <div class="device-connect-guide-text">
+          <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>${tr("这台电脑还没有连上中台", "This device hasn't connected yet")}</span></div>
+          <div class="muted" style="font-size:12px">${tr("点击「重新连接」生成一次性接入命令，在该电脑终端粘贴运行即可自动发现工具。", "Click Reconnect to generate a one-time command, then paste and run it on this computer to discover tools automatically.")}</div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm btn-primary" data-copy-device-ui-cmd="${escapeHtml(d.id)}" data-ui-cmd="${escapeHtml(uiCmd)}">${tr("复制授权命令", "Copy command")}</button>
+          ${!d.is_local ? `<button type="button" class="btn btn-sm btn-primary" data-dev-reconnect="${escapeHtml(d.id)}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}">${tr("查看设备设置", "Device settings")}</button>
         </div>
       </div>
     `;
   }
   if (devConn.code === "online" && allDevWorkers.length === 0) {
-    const uiCmd = buildDeviceUiCommand(d, { hubUrl });
+    const uiCmd = "ah ui";
     return `
       <div class="device-connect-guide is-zero-workers" data-device-zero-workers="${escapeHtml(d.id)}">
         <div class="device-connect-guide-text">
@@ -171,7 +146,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         : "";
   const statusPillTone = devConn.code === "online"
     ? "pill-success"
-    : devConn.code === "paused"
+    : devConn.code === "paused" || devConn.code === "needs_reconnect"
       ? "pill-warning"
       : "";
   const subParts = [
@@ -183,11 +158,8 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         : `最近活跃 ${formatRelativeTime(d.last_seen_at)}`,
     d.summary || "",
   ].filter(Boolean);
-  const hubUrl = resolveHubUrlForOnboarding(store.state);
-  const grantControlled = isGrantControlledDevice(d);
-  const uiCmd = buildDeviceUiCommand(d, { hubUrl });
   const guideHtml = renderDeviceGuide(d, devConn, allDevWorkers, filterId);
-  const emptyText = deviceEmptyNote(allDevWorkers, devConn, filterId, d);
+  const emptyText = deviceEmptyNote(allDevWorkers, devConn, filterId);
 
   return `
     <section class="device-node-card ${isFocused ? "is-focused" : ""} ${devConn.needsOnboarding ? "is-first-connect" : ""}" data-device-card="${escapeHtml(d.id)}" data-device-status="${escapeHtml(devConn.code)}">
@@ -205,7 +177,6 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
             <div class="row" style="flex-wrap:wrap;gap:8px">
               <strong class="device-name">${escapeHtml(d.name || d.id)}</strong>
               ${d.is_local ? `<span class="pill pill-primary">${tr("这台电脑", "This computer")}</span>` : ""}
-              ${grantControlled ? `<span class="pill" data-device-grant-pill>${tr("本机授权受控", "Local grants")}</span>` : ""}
               <span class="pill ${statusPillTone}" data-device-status-pill>${escapeHtml(devConn.label)}</span>
               ${onlineLabel && devConn.code !== "paused" ? `<span class="pill">${escapeHtml(onlineLabel)}</span>` : ""}
               ${capBadge}
@@ -223,17 +194,14 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         </div>
 
         <div class="row device-node-actions">
+          ${!d.is_local ? `<button type="button" class="btn btn-sm ${d.needs_reconnect ? "btn-primary" : "btn-secondary"}" data-dev-reconnect="${escapeHtml(d.id)}" title="${tr("生成一次性命令以重新连接该电脑（保留名称、简介与备注）", "Generate a one-time command to reconnect this computer (preserves name, summary, and note)")}">${uiIcon("link", 12)} ${tr("重新连接", "Reconnect")}</button>` : ""}
           <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}" title="${tr("管理该电脑的 iMessage 提醒、Worker 启停与健康自检", "Manage iMessage alerts, worker toggles, and health checks for this device")}">${uiIcon("settings", 12)} ${tr("设备设置", "Device settings")}</button>
           <details class="device-more-menu" data-device-menu="${escapeHtml(d.id)}">
             <summary class="btn btn-sm btn-secondary device-more-trigger" aria-label="${escapeHtml(en ? `More actions (${d.name || d.id})` : `更多操作（${d.name || d.id}）`)}">${uiIcon("more-horizontal", 13)}<span>${tr("更多", "More")}</span></summary>
             <div class="device-more-popover" role="menu">
-              ${
-                grantControlled
-                  ? `<button type="button" class="device-menu-item" role="menuitem" data-copy-device-ui-cmd="${escapeHtml(d.id)}" data-ui-cmd="${escapeHtml(uiCmd)}">${uiIcon("settings", 13)} <span>${tr("复制本机授权命令 (ah ui)", "Copy local auth command (ah ui)")}</span></button>`
-                  : `<button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 13)} <span>${tr("添加本地工具", "Add local tool")}</span></button>
+              <button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 13)} <span>${tr("添加本地工具", "Add local tool")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="script">${uiIcon("plus", 13)} <span>${tr("添加快捷命令", "Add script shortcut")}</span></button>
-              <button type="button" class="device-menu-item" role="menuitem" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 13)} <span>${tr("扫描本机工具", "Scan local tools")}</span></button>`
-              }
+              <button type="button" class="device-menu-item" role="menuitem" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 13)} <span>${tr("扫描本机工具", "Scan local tools")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-refresh-models="${escapeHtml(d.id)}" title="${tr("刷新该电脑上各工具的可用模型与默认配置", "Refresh available models and default settings on this device")}">${uiIcon("retry", 13)} <span>${tr("刷新模型", "Refresh models")}</span></button>
               <button type="button" class="device-menu-item" role="menuitem" data-dev-toggle="${escapeHtml(d.id)}" data-dev-enabled="${d.enabled ? "1" : "0"}">
                 ${d.enabled ? `${uiIcon("pause", 13)} <span>${tr("暂停电脑", "Pause device")}</span>` : `${uiIcon("play", 13)} <span>${tr("恢复电脑", "Resume device")}</span>`}
@@ -469,7 +437,7 @@ function bindAgentListEvents(listRoot, refreshFn) {
 
   listRoot.querySelector("#agents-empty-onboard-btn")?.addEventListener("click", () => {
     resetAddModalState("agent");
-    setState({ showAddModal: "agent" });
+    setState({ showAddModal: "agent", addModalTargetId: "" });
   });
 
   listRoot.querySelectorAll("[data-open-add-device]").forEach((btn) => {
@@ -477,7 +445,23 @@ function bindAgentListEvents(listRoot, refreshFn) {
       e.stopPropagation();
       closeClosestMenu(btn);
       resetAddModalState("device");
-      setState({ showAddModal: "device" });
+      setState({ showAddModal: "device", addModalTargetId: "" });
+    });
+  });
+
+  listRoot.querySelectorAll("[data-dev-reconnect]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeClosestMenu(btn);
+      const id = btn.getAttribute("data-dev-reconnect") || "";
+      if (!id) return;
+      resetAddModalState("device", { reconnectDeviceId: id });
+      setState({
+        showAddModal: "device",
+        addModalTargetId: id,
+        showDispatchModal: false,
+        showSettingsDrawer: false,
+      });
     });
   });
 
@@ -486,7 +470,7 @@ function bindAgentListEvents(listRoot, refreshFn) {
       e.stopPropagation();
       closeClosestMenu(btn);
       const cmd = btn.getAttribute("data-ui-cmd") || "";
-      if (cmd) void copyText(cmd, tr("已复制本机授权命令", "Copied local authorization command"));
+      if (cmd) void copyText(cmd, tr("已复制本机管理命令", "Copied local management command"));
     });
   });
 

@@ -674,9 +674,11 @@ export {
 } from "./cli-catalog.mjs";
 
 export {
+  DEFAULT_WORKSPACE_DIR_NAME,
   MAX_TRUSTED_FOLDERS_FILE_BYTES,
   T3_TRUSTED_FOLDERS_FILENAME,
   T3_TRUSTED_FOLDERS_VERSION,
+  ensureDefaultWorkspaceRoot,
   isSafeWorkspaceName,
   isT3TrustedFoldersPresent,
   isT3Worker,
@@ -684,6 +686,7 @@ export {
   loadT3TrustedFolders,
   normalizeWorkspacesList,
   resolveDefaultDocumentsDir,
+  resolveDefaultWorkspaceRoot,
   resolveT3TrustedFoldersPath,
   resolveWorkerWorkspaceRoot,
   resolveWorkspaceDir,

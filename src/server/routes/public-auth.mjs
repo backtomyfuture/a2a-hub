@@ -13,7 +13,7 @@ import { readJsonBody, sendError, sendJson } from "./helpers.mjs";
 export async function handlePublicAuthRoutes(ctx) {
   const {
     req, res, url, method, pathname,
-    store, broker, pairService, serverSecret, curOwnerToken, configDir, env, processEnv,
+    store, broker, joinCodeService, serverSecret, curOwnerToken, configDir, env, processEnv,
   } = ctx;
   if (method === "GET" && pathname === "/api/v1/health") {
     return sendJson(res, 200, {
@@ -43,20 +43,14 @@ export async function handlePublicAuthRoutes(ctx) {
     const reqLocale = resolveRequestLocale(req, { url, env, configDir, processEnv });
     let capabilities = undefined;
     if (isOwner) {
-      const pairingStatus =
-        pairService && typeof pairService.getCapabilityStatus === "function"
-          ? pairService.getCapabilityStatus({ locale: reqLocale })
-          : {
-              device_pairing: Boolean(pairService?.isEnabled?.()),
-              device_pairing_reason: pairService?.isEnabled?.()
-                ? ""
-                : isEnLocale(reqLocale)
-                  ? "Device pairing is not enabled on this hub."
-                  : "当前中台未启用设备短码配对。",
-            };
+      const enabled = Boolean(joinCodeService);
       capabilities = {
-        device_pairing: Boolean(pairingStatus.device_pairing),
-        device_pairing_reason: String(pairingStatus.device_pairing_reason || ""),
+        device_pairing: enabled,
+        device_pairing_reason: enabled
+          ? ""
+          : isEnLocale(reqLocale)
+            ? "One-command device onboarding is not enabled on this hub."
+            : "当前中台未启用一键接入电脑功能。",
       };
     }
     return sendJson(res, 200, {

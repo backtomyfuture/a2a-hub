@@ -29,8 +29,8 @@ function applyStaticTexts() {
         : `模式: ${s.mode || "device"} · 配置目录: ${s.config_dir} · 仅本机回环`;
     } else {
       subtitle.textContent = tr(
-        "仅限本机回环访问 · 覆盖连接、体检/日志、本机 Workers 与 T3/Mac 授权",
-        "Loopback only · Connection, Doctor/Logs, Local Workers & T3/Mac Auth"
+        "仅限本机回环访问 · 连接状态、本机授权、诊断与高级",
+        "Loopback only · Connection, Local Auth, Diagnostics & Advanced"
       );
     }
   }

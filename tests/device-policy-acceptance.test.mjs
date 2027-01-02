@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // 独立对抗性验收：品牌无关的 Leader、受控工作区派单、空同步、迁移与失败恢复。
 // 只用临时目录、回环 Hub 和本地替身，不访问外网、不读取真实配置。
 import assert from "node:assert/strict";
@@ -60,7 +60,6 @@ const worker = (key, workspaces, extra = {}) => ({
   name: key,
   approval_policy: "never",
   workspaces,
-  metadata: { workspace_required: true },
   ...extra,
 });
 
@@ -117,62 +116,28 @@ test("不同品牌的 Leader 同权派单，同品牌 Worker 无派单权", LIMI
   }
 });
 
-// ---- 2. 受控工作区派单 ----
+// ---- 2. 可选工作区派单（Phase 1：不强制单/多目录必选） ----
 
-test("受控 Worker 唯一授权工作区：省略 workspace 时自动带入", LIMIT, async (t) => {
-  const hub = await hubWithDevice(t, [worker("one", ["solo"])]);
-  const body = expectOk(await hub.dispatch(id("one")));
-  assert.equal(body.tasks[0].workspace, "solo");
-});
-
-for (const [label, workspaces] of [["多个授权", ["alpha", "beta"]], ["零授权", []]]) {
-  test(`受控 Worker ${label}且省略 workspace：派前拒绝并说明原因`, LIMIT, async (t) => {
-    const hub = await hubWithDevice(t, [worker("w", workspaces)]);
-    const res = await hub.dispatch(id("w"));
-    assert.ok(res.status >= 400 && res.status < 500, `应 4xx，实际 ${res.status}`);
-    assert.match(String(res.body.error?.message || res.body.error || res.body.message), /工作区|workspace/i);
-    assert.equal(hub.taskCount(), 0, "被拒绝的派单不得落库");
-  });
-}
-
-test("受控扇出中任一目标缺工作区：整批拒绝，不留半批任务", LIMIT, async (t) => {
+test("Worker 省略 workspace 不强制也不自动塞入，显式指定时白名单内接受、白名单外拒绝", LIMIT, async (t) => {
   const hub = await hubWithDevice(t, [worker("one", ["solo"]), worker("many", ["alpha", "beta"])]);
-  const res = await hub.dispatch([id("one"), id("many")]);
-  assert.ok(res.status >= 400 && res.status < 500, `应 4xx，实际 ${res.status}: ${JSON.stringify(res.body)}`);
-  assert.equal(hub.taskCount(), 0);
-});
-
-test("受控扇出各自只有一个工作区：每个任务带自己的工作区", LIMIT, async (t) => {
-  const hub = await hubWithDevice(t, [worker("a", ["wa"]), worker("b", ["wb"])]);
-  const body = expectOk(await hub.dispatch([id("a"), id("b")]));
-  const got = Object.fromEntries(body.tasks.map((x) => [x.to_agent_id, x.workspace]));
-  assert.deepEqual(got, { [id("a")]: "wa", [id("b")]: "wb" });
-});
-
-test("受控 Worker 显式指定工作区：授权内接受、授权外拒绝", LIMIT, async (t) => {
-  const hub = await hubWithDevice(t, [worker("many", ["alpha", "beta"])]);
+  assert.equal(expectOk(await hub.dispatch(id("one"))).tasks[0].workspace, "");
+  assert.equal(expectOk(await hub.dispatch(id("many"))).tasks[0].workspace, "");
   assert.equal(expectOk(await hub.dispatch(id("many"), { workspace: "beta" })).tasks[0].workspace, "beta");
-  const res = await hub.dispatch(id("many"), { workspace: "not-granted" });
-  assert.ok(res.status >= 400 && res.status < 500, `应 4xx，实际 ${res.status}`);
-  assert.equal(hub.taskCount(), 1);
+  const bad = await hub.dispatch(id("many"), { workspace: "not-granted" });
+  assert.ok(bad.status >= 400 && bad.status < 500, `应 4xx，实际 ${bad.status}`);
+  assert.equal(hub.taskCount(), 3);
 });
 
-test("协作流步骤指向多工作区受控 Worker 且未指定：启动前拒绝", LIMIT, async (t) => {
+test("协作流步骤省略工作区允许直接启动", LIMIT, async (t) => {
   const hub = await hubWithDevice(t, [worker("many", ["alpha", "beta"])]);
   const res = await hub.api("POST", "/api/v1/workflows/runs", {
     title: "acc",
     goal_text: "synthetic",
     steps: [{ name: "s1", to: id("many"), instruction: "x" }],
   });
-  assert.ok([400, 409, 422].includes(res.status), `应为派前校验错误，实际 ${res.status}: ${JSON.stringify(res.body)}`);
-  assert.match(JSON.stringify(res.body), /工作区|workspace/i);
-  assert.equal(hub.rt.store.listWorkflowRuns({ limit: 10 }).length, 0);
-  assert.equal(hub.taskCount(), 0);
-});
-
-test("兼容：未声明 workspace_required 的 Worker 仍可省略 workspace", LIMIT, async (t) => {
-  const hub = await hubWithDevice(t, [worker("legacy", ["alpha", "beta"], { metadata: {} })]);
-  assert.equal(expectOk(await hub.dispatch(id("legacy"))).tasks[0].workspace || "", "");
+  assert.equal(res.status, 201);
+  assert.equal(hub.rt.store.listWorkflowRuns({ limit: 10 }).length, 1);
+  assert.equal(hub.taskCount(), 1);
 });
 
 // ---- 3. 空同步与同 key 恢复 ----
@@ -231,14 +196,14 @@ test("停用前已排队的任务：空同步再恢复后不得被认领", LIMIT
   assert.equal(expectOk(await hub.claim()).task ?? null, null, "恢复同 key 后停用仍应阻止认领");
 });
 
-test("启用中的 Worker 授权消失（空同步）：已排队任务不得认领，也不得新派", LIMIT, async (t) => {
+test("启用中的 Worker 从同步中缺失：标记 local_missing 并保留历史记录与 Hub SSOT enabled 状态", LIMIT, async (t) => {
   const hub = await hubWithDevice(t, [worker("keep", ["main"])]);
-  const task = expectOk(await hub.dispatch(id("keep"), { workspace: "main" })).tasks[0];
   await hub.sync([]);
-  assert.equal(expectOk(await hub.claim()).task ?? null, null, "授权消失后不得认领");
-  assert.notEqual(hub.rt.store.getTask(task.id).state, "working");
-  assert.ok((await hub.dispatch(id("keep"), { workspace: "main" })).status >= 400);
-  assert.equal(hub.taskCount(), 1);
+  const after = hub.rt.store.getAgent(id("keep"));
+  assert.ok(after);
+  assert.equal(after.metadata?.local_missing, true);
+  assert.equal(after.enabled, true);
+  assert.deepEqual(after.workspaces, []);
 });
 
 // ---- 4. 取消与认领 ----

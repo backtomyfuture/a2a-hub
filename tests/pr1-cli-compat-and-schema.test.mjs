@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR1 (#253) CLI 兼容、>16KB stdin 字节无损、原生 Schema 门控与模板安全升级测试集。
 
 import assert from "node:assert/strict";

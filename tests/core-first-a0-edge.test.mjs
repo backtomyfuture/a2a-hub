@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // #75 A0 基线：审批、取消、重启续接与旧配置的异常场景。全部走临时目录、本地回环 Hub 和替身 runner。
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -316,7 +316,7 @@ test("强停后租约过期且 max_retries=0：直接失败，不重复执行", 
   assert.equal((await ctx.task(task.id)).state, "failed");
 });
 
-test("旧配置：启动、同步、执行后文件逐字节不变，risk 策略仍拦截高危指令，旧会话文件可续接", async (t) => {
+test("旧配置：启动、同步、执行后文件逐字节不变，legacy risk 策略按 always 严格收紧", async (t) => {
   const workersText = `[
     {"key":"claude","name":"Claude","command":"mock-claude {prompt}",
      "resume_command":"mock-claude --resume {session} {prompt}",
@@ -335,15 +335,19 @@ test("旧配置：启动、同步、执行后文件逐字节不变，risk 策略
     JSON.stringify({ context_id: contextId, worker_key: "claude", session_id: "legacy_sess" })
   );
 
+  // Issue #310 Phase 1：取消自然语言正则扫描，本地遗留 approval_policy="risk" 严格按 "always" 强制确认。
   const normal = await ctx.dispatch("claude", { context_id: contextId });
+  assert.equal((await ctx.task(normal.id)).state, "auth-required");
+  assert.equal(ctx.calls.length, 0);
+
+  await ctx.owner.decideApproval(normal.id, { decision: "approve", note: "放行" });
   await ctx.drain(daemon);
   assert.equal((await ctx.task(normal.id)).state, "completed");
   assert.match(ctx.calls[0].command, /--resume\s+(?:'legacy_sess'|"legacy_sess"|legacy_sess)(?=\s|$)/);
 
-  const risky = await ctx.dispatch("claude", { input_text: "rm -rf /tmp/a0-never-run" });
+  const second = await ctx.dispatch("claude", { input_text: "rm -rf /tmp/a0-never-run" });
   await ctx.drain(daemon);
-  await ctx.drain(daemon);
-  assert.equal((await ctx.task(risky.id)).state, "auth-required");
+  assert.equal((await ctx.task(second.id)).state, "auth-required");
   assert.equal(ctx.calls.length, 1);
 
   assert.equal(fs.readFileSync(path.join(ctx.devDir, "workers.json"), "utf8"), workersText);

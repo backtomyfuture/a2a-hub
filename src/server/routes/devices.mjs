@@ -39,7 +39,7 @@ import {
   sanitizeSettingsApplyResult,
   validateRemoteDeviceSettingsPatch,
 } from "../../core/device-settings.mjs";
-import { applyEmbeddedGrants, pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
+import { pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
 import {
   normalizeScriptApprovalPolicy,
@@ -49,7 +49,6 @@ import {
   VALID_SCRIPT_OUTPUT_MODES,
 } from "../../core/script-worker.mjs";
 import { validateImessageTarget } from "../../core/wake-channels.mjs";
-import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
@@ -137,11 +136,13 @@ async function probeLocalWorkersCapabilities({
 const WORKER_PRESETS_TTL_MS = 60_000;
 let _workerPresetsCache = { key: "", expiresAt: 0, presets: null };
 
-function computeWorkerPresets({ env = process.env, homeDir = os.homedir() } = {}) {
+function computeWorkerPresets({ env = process.env, homeDir = os.homedir(), probeHost = true } = {}) {
   return KNOWN_CLIS.map((spec) => {
-    const binPath = resolveSpecBinary(spec, (name) => whichBinary(name, { env, homeDir })) || "";
-    const detected = detectDefaultModel(spec.key, homeDir, env);
-    const configured = detectConfiguredModels(spec.key, homeDir, env);
+    const binPath = probeHost
+      ? (resolveSpecBinary(spec, (name) => whichBinary(name, { env, homeDir })) || "")
+      : "";
+    const detected = probeHost ? detectDefaultModel(spec.key, homeDir, env) : "";
+    const configured = probeHost ? detectConfiguredModels(spec.key, homeDir, env) : [];
     const binExpr = binPath || spec.bin;
     const models = [
       ...new Set(
@@ -160,7 +161,7 @@ function computeWorkerPresets({ env = process.env, homeDir = os.homedir() } = {}
       default_model: "",
       detected_model: detected,
       default_thinking: "",
-      detected_thinking: detectDefaultThinking(spec.key, homeDir, env),
+      detected_thinking: probeHost ? detectDefaultThinking(spec.key, homeDir, env) : "",
       thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
       has_model_probe: Boolean(spec.modelsCommand?.length),
       model_flag: spec.modelFlag,
@@ -172,7 +173,7 @@ function computeWorkerPresets({ env = process.env, homeDir = os.homedir() } = {}
         ? expandCliCommandTemplate(spec.resumeCommand, { bin: binExpr, specKey: spec.key, expandHome: false })
         : "",
       timeout_sec: spec.timeoutSec,
-      approval_policy: spec.approvalPolicy,
+      approval_policy: spec.approvalPolicy === "always" || spec.approvalPolicy === "risk" ? "always" : "never",
       installed: Boolean(binPath),
     };
   }).sort((a, b) => Number(b.installed) - Number(a.installed));
@@ -226,17 +227,22 @@ export async function handleDeviceRoutes(ctx) {
   if (method === "GET" && pathname === "/api/v1/devices") {
     if (!requireOwner(res, actor)) return true;
     const now = Date.now();
-    const devices = store.listDevices().map((d) => ({
-      ...d,
-      online: broker.isDeviceOnline(d, now),
-      connected: broker.isDeviceConnected(d.id),
-    }));
+    const devices = store.listDevices().map((d) => {
+      const isLocal = Boolean(hubDeviceId && d.id === hubDeviceId);
+      return {
+        ...d,
+        is_local: isLocal,
+        needs_reconnect: Boolean(!isLocal && !d.has_token),
+        online: broker.isDeviceOnline(d, now),
+        connected: broker.isDeviceConnected(d.id),
+      };
+    });
     return sendJson(res, 200, { ok: true, devices });
   }
 
   if (method === "POST" && (pathname === "/api/v1/devices" || /^\/api\/v1\/devices\/[A-Za-z0-9._-]+\/rotate-token$/.test(pathname))) {
     if (!requireOwner(res, actor)) return true;
-    return sendError(res, 410, "请在电脑运行 ah join <中台地址> --device <设备ID>，再由机主确认短码", "device_pairing_required");
+    return sendError(res, 410, "请在控制台点击「接入电脑」生成一次性一键接入命令，或对已有电脑点击「重新连接」", "device_join_code_required");
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)$/.exec(pathname);
@@ -253,6 +259,7 @@ export async function handleDeviceRoutes(ctx) {
       const childAgentIds = store.listAgents({ device_id: devId }).map((a) => a.id);
       const ok = store.deleteDevice(devId);
       if (!ok) return sendError(res, 404, "设备不存在", "not_found");
+      ctx.joinCodeService?.revokeForDevice?.(devId);
       broker.deleteDeviceCapabilities?.(devId, { agentIds: childAgentIds });
       return sendJson(res, 200, { ok: true });
     }
@@ -262,16 +269,43 @@ export async function handleDeviceRoutes(ctx) {
     if (!requireOwner(res, actor)) return true;
     const reqLocale = resolveRequestLocale(req, { url, env: ctx.env, configDir, processEnv: ctx.processEnv });
     const forceRefresh = url.searchParams.get("refresh") === "1";
-    const cacheKey = `${configDir || ""}\0${cliEnv.PATH || process.env.PATH || ""}\0${cliEnv.HOME || os.homedir()}\0${cliEnv.CODEX_HOME || ""}\0${cliEnv.T3CODE_HOME || ""}`;
+    const probeHost = Boolean(hubDeviceId);
+    const cacheKey = `${probeHost ? "1" : "0"}\0${configDir || ""}\0${cliEnv.PATH || process.env.PATH || ""}\0${cliEnv.HOME || os.homedir()}\0${cliEnv.CODEX_HOME || ""}\0${cliEnv.T3CODE_HOME || ""}`;
     const now = Date.now();
     let presets;
     if (!forceRefresh && _workerPresetsCache.presets && _workerPresetsCache.key === cacheKey && now < _workerPresetsCache.expiresAt) {
       presets = _workerPresetsCache.presets;
     } else {
-      presets = computeWorkerPresets({ env: cliEnv, homeDir: os.homedir() });
+      presets = computeWorkerPresets({ env: cliEnv, homeDir: os.homedir(), probeHost });
       _workerPresetsCache = { key: cacheKey, expiresAt: now + WORKER_PRESETS_TTL_MS, presets };
     }
     return sendJson(res, 200, { ok: true, presets: localizeWorkerPresets(presets, reqLocale) });
+  }
+
+  // 一键全部启用指定设备下所有工具（Hub SSOT，离线同样生效）
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/enable-all$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const devId = m[1];
+    const dev = store.getDevice(devId);
+    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
+    const devAgents = store.listAgents({ device_id: devId });
+    let updatedCount = 0;
+    for (const ag of devAgents) {
+      if (!ag.enabled) {
+        store.updateAgent(ag.id, { enabled: true });
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) {
+      broker.requestDeviceSync?.(devId);
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      device_id: devId,
+      updated_count: updatedCount,
+      agents: store.listAgents({ device_id: devId }),
+    });
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/scan$/.exec(pathname);
@@ -303,7 +337,7 @@ export async function handleDeviceRoutes(ctx) {
         synced = refreshed?.synced || { device: store.getDevice(devId), agents: store.listAgents({ device_id: devId }) };
       } else {
         const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers: merged.workers, env: cliEnv, configDir });
-        synced = store.syncDeviceWorkers(devId, applyEmbeddedGrants(configDir, syncEntries), {});
+        synced = store.syncDeviceWorkers(devId, syncEntries, {});
       }
       return sendJson(res, 200, {
         ok: true,
@@ -349,7 +383,7 @@ export async function handleDeviceRoutes(ctx) {
         if (workers.length > 0 || fs.existsSync(path.join(configDir, "workers.json"))) {
           saveWorkersJsonIfChanged(configDir, workers);
         }
-        const synced = store.syncDeviceWorkers(devId, applyEmbeddedGrants(configDir, syncEntries), {});
+        const synced = store.syncDeviceWorkers(devId, syncEntries, {});
         agents = synced?.agents || [];
         refreshedCount = workerKey ? 1 : syncEntries.length;
       }
@@ -377,48 +411,6 @@ export async function handleDeviceRoutes(ctx) {
       online: broker.isDeviceOnline(dev),
       ...(workerKey ? { worker_key: workerKey } : {}),
     });
-  }
-
-  // 机主在控制台设置某个 Worker 的工作区根目录：Hub 只做基本格式校验并转交，设备本机校验后写入 workers.json。
-  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/workspace-root$/.exec(pathname);
-  if (method === "POST" && m) {
-    if (!requireOwner(res, actor)) return true;
-    const [, devId, workerKey] = m;
-    const dev = store.getDevice(devId);
-    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
-    const agent = store.getAgent(`${devId}--${workerKey}`);
-    if (!agent || agent.device_id !== devId) return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
-    const body = await readJsonBody(req);
-    const mode = body.mode;
-    const rootPath = typeof body.path === "string" ? body.path : "";
-    if (!WORKSPACE_ROOT_MODES.includes(mode)) {
-      return sendError(res, 400, "mode 必须是 default / custom / disabled", "invalid_workspace_root");
-    }
-    if (mode === "custom" && (!rootPath.trim() || rootPath.length > MAX_ROOT_PATH_LEN || /[\x00-\x1f\x7f]/.test(rootPath))) {
-      return sendError(res, 400, "自定义目录路径不合法", "invalid_workspace_root");
-    }
-    if (agent.metadata?.workspace_edit?.remote_edit !== true) {
-      return sendError(
-        res,
-        403,
-        "该电脑未开启远程修改工作区根目录：请在该电脑配置目录的 app.env 加入 AH_REMOTE_WORKSPACE_EDIT=1 并重启 ah",
-        "remote_edit_disabled"
-      );
-    }
-    if (!broker.isDeviceOnline(dev)) {
-      return sendError(res, 409, "设备当前离线，修改未提交，请设备上线后重试", "device_offline");
-    }
-    const requestId = crypto.randomUUID();
-    const root = { mode, ...(mode === "custom" ? { path: rootPath.trim() } : {}) };
-    broker.requestWorkspaceApply(devId, { workerKey, root, requestId, operator: actor.kind });
-    console.log(`[a2a-hub] 机主修改工作区根目录 device=${devId} worker=${workerKey} request=${requestId} mode=${mode}${root.path ? ` path=${root.path}` : ""}`);
-    void ctx.notifier
-      ?.sendAlert?.({
-        title: "a2a-hub · 机主修改了工作区根目录",
-        body: `设备: ${dev.name || devId}\nWorker: ${workerKey}\n模式: ${mode}\n路径: ${root.path || "-"}`,
-      })
-      .catch(() => {});
-    return sendJson(res, 202, { ok: true, pending: true, request_id: requestId });
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/probe-models$/.exec(pathname);
@@ -452,7 +444,7 @@ export async function handleDeviceRoutes(ctx) {
     } else {
       const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey, env: cliEnv, configDir });
       saveWorkersJsonIfChanged(configDir, workers);
-      store.syncDeviceWorkers(devId, applyEmbeddedGrants(configDir, syncEntries), {});
+      store.syncDeviceWorkers(devId, syncEntries, {});
       targetEntry = syncEntries.find((e) => e.key === workerKey) || null;
     }
     const updatedAgent = store.getAgent(`${devId}--${workerKey}`);
@@ -542,8 +534,12 @@ export async function handleDeviceRoutes(ctx) {
       } catch (err) {
         return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_approval_policy");
       }
-    } else {
-      approvalPolicy = ["never", "always", "risk"].includes(body.approval_policy) ? body.approval_policy : "never";
+    } else if (body.approval_policy !== undefined && body.approval_policy !== "") {
+      const rawAp = String(body.approval_policy).trim().toLowerCase();
+      if (rawAp !== "never" && rawAp !== "always") {
+        return sendError(res, 400, "approval_policy 仅支持 never 或 always", "invalid_approval_policy");
+      }
+      approvalPolicy = rawAp;
     }
     const defaultThinking = isScript ? "" : normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
     const platform = isScript ? "script" : (String(body.platform || "cli").trim() || "cli");
@@ -668,11 +664,11 @@ export async function handleDeviceRoutes(ctx) {
       saveWorkersJson(configDir, workers);
       let synced = store.syncDeviceWorkers(
         devId,
-        applyEmbeddedGrants(configDir, workers.map((w) =>
+        workers.map((w) =>
           reusedPreviewEntry && w?.key === key
             ? reusedPreviewEntry
             : buildValidatedWorkerSyncEntry(w, { env: cliEnv, ...t3McpSyncOpt(w, { configDir, env: cliEnv }) })
-        ), workers),
+        ),
         {}
       );
       if (explicitDefaultModel || defaultThinking) {
@@ -748,6 +744,7 @@ export async function handleDeviceRoutes(ctx) {
         body.capabilities && typeof body.capabilities === "object" ? body.capabilities : {}
       );
     }
+    ctx.joinCodeService?.markDeviceSynced?.(devId, synced.agents);
     return sendJson(res, 200, {
       ok: true,
       ...synced,
@@ -755,8 +752,8 @@ export async function handleDeviceRoutes(ctx) {
     });
   }
 
-  // 机主在控制台下发远程设备设置（iMessage 开关/白名单、已有 Worker 启停）：
-  // 安全边界：强制 requireOwner，且仅转发白名单字段；设备侧执行前还会二次核验本地开关与载荷。
+  // 机主在控制台下发统一远程设备设置（iMessage 开关/白名单、设备/工具级工作区根目录、执行过程留痕开关）：
+  // 远程设置通道始终开启；强制 requireOwner，且仅转发白名单字段；设备侧执行前会二次校验路径与载荷。
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/settings$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
@@ -768,8 +765,8 @@ export async function handleDeviceRoutes(ctx) {
     if (!validated.ok) {
       return sendError(res, 400, validated.error, validated.code || "invalid_settings_patch");
     }
-    if (validated.patch.worker_enabled) {
-      const wk = validated.patch.worker_enabled.worker_key;
+    if (validated.patch.worker_workspace_root) {
+      const wk = validated.patch.worker_workspace_root.worker_key;
       const agent = store.getAgent(`${devId}--${wk}`);
       if (!agent || agent.device_id !== devId) {
         return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
@@ -788,38 +785,27 @@ export async function handleDeviceRoutes(ctx) {
         platform: agent.platform,
         type: agent.metadata?.worker_kind,
       });
-      if (caps?.remote_settings_enabled === true) {
-        const supportsToggle = caps?.supports_worker_transcript_toggle === true;
-        const supportsSource =
-          targetSource === "t3" ||
-          !targetSource ||
-          (Array.isArray(caps?.transcript_excerpts_sources) && caps.transcript_excerpts_sources.includes(targetSource));
-        if (!supportsToggle || !supportsSource) {
-          return sendError(
-            res,
-            409,
-            "该电脑客户端版本较旧，不支持远程修改该助手的执行过程留痕开关，请先在该电脑运行 ah update 升级",
-            "device_upgrade_required"
-          );
-        }
+      if (caps?.supports_worker_transcript_toggle !== true) {
+        return sendError(
+          res,
+          409,
+          "该电脑客户端版本较旧，不支持远程修改该助手的执行过程留痕开关，请先在该电脑运行 ah update 升级",
+          "device_upgrade_required"
+        );
       }
-    }
-    const caps = broker.getDeviceCapabilities?.(devId) || null;
-    if (caps?.remote_settings_enabled !== true) {
-      return sendError(
-        res,
-        403,
-        "该电脑未开启远程设备设置开关：请在该电脑配置目录的 app.env 加入 AH_REMOTE_DEVICE_SETTINGS=1（无需重启，下轮巡检即生效）",
-        "remote_settings_disabled"
-      );
-    }
-    if (validated.patch.worker_transcript_excerpts && caps?.supports_worker_transcript_toggle !== true) {
-      return sendError(
-        res,
-        409,
-        "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
-        "device_upgrade_required"
-      );
+      if (
+        caps?.supports_worker_transcript_toggle === true &&
+        targetSource &&
+        targetSource !== "t3" &&
+        !(Array.isArray(caps?.transcript_excerpts_sources) && caps.transcript_excerpts_sources.includes(targetSource))
+      ) {
+        return sendError(
+          res,
+          409,
+          "该电脑客户端版本较旧，不支持远程修改该助手的执行过程留痕开关，请先在该电脑运行 ah update 升级",
+          "device_upgrade_required"
+        );
+      }
     }
     if (!broker.isDeviceOnline(dev)) {
       return sendError(res, 409, "设备当前离线，修改未提交，请设备上线后重试", "device_offline");
@@ -833,8 +819,13 @@ export async function handleDeviceRoutes(ctx) {
       if (validated.patch.imessage.targets !== undefined) parts.push(`targets_count=${validated.patch.imessage.targets.length}`);
       changedFields.push(`imessage(${parts.join(",")})`);
     }
-    if (validated.patch.worker_enabled) {
-      changedFields.push(`worker_enabled(${validated.patch.worker_enabled.worker_key}=${validated.patch.worker_enabled.enabled})`);
+    if (validated.patch.device_workspace_root) {
+      const dwr = validated.patch.device_workspace_root;
+      changedFields.push(`device_workspace_root(${dwr.mode}${dwr.path ? `:${dwr.path}` : ""})`);
+    }
+    if (validated.patch.worker_workspace_root) {
+      const wwr = validated.patch.worker_workspace_root;
+      changedFields.push(`worker_workspace_root(${wwr.worker_key}=${wwr.mode}${wwr.path ? `:${wwr.path}` : ""})`);
     }
     if (validated.patch.worker_transcript_excerpts) {
       changedFields.push(`worker_transcript_excerpts(${validated.patch.worker_transcript_excerpts.worker_key}=${validated.patch.worker_transcript_excerpts.enabled})`);
@@ -860,15 +851,6 @@ export async function handleDeviceRoutes(ctx) {
     const body = await readJsonBody(req);
     const sanitized = sanitizeSettingsApplyResult(body || {});
     broker.setDeviceSettingsResult?.(devId, sanitized);
-    if (sanitized && typeof broker.consumeConfirmedWorkerEnabled === "function") {
-      const confirmed = broker.consumeConfirmedWorkerEnabled(devId, sanitized.request_id, { ok: sanitized.ok });
-      if (confirmed) {
-        const agentId = `${devId}--${confirmed.worker_key}`;
-        if (store.getAgent(agentId)) {
-          store.updateAgent(agentId, { enabled: confirmed.enabled });
-        }
-      }
-    }
     const seq = store.nextSeq();
     broker.publish({
       type: "device.settings_applied",

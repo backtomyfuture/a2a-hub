@@ -101,11 +101,11 @@ export function assertTargetDispatchable(
       "controller_cannot_receive_tasks"
     );
   }
-  if (agent.metadata?.grant_unavailable === true) {
-    throw makeHttpError(`${stepPrefix}目标电脑授权不可用，请联系机主重新授权`, 409, "grant_unavailable", { agent_id: id, available_workspaces: [] });
-  }
   if (!agent.enabled) {
     throw makeHttpError(`${stepPrefix}目标 Agent 已暂停: ${agent.name || id}`, 409, "agent_paused");
+  }
+  if (agent.metadata?.local_missing === true) {
+    throw makeHttpError(`${stepPrefix}目标工具在本机未找到: ${agent.name || id}`, 409, "worker_missing");
   }
   const cmdError = String(agent.metadata?.command_error || "").trim().slice(0, 240);
   if (cmdError) {

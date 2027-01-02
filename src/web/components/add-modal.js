@@ -1,36 +1,266 @@
 import { api } from "../api.js";
-import {
-  bindInlinePairVerifyBox,
-  buildDevicePairCommands,
-  renderInlinePairVerifyBox,
-  resolveHubUrlForOnboarding,
-} from "../device-pair.js";
 import { isEn, tr } from "../i18n.js";
-import { getDevicePairingCapability, registerUiModule, setState, store } from "../state.js";
+import { getDeviceById, registerUiModule, requestModalReset, setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
 const MCP_EVENTS_TEMPLATE_IDS = new Set(["chatgpt-dot"]);
 const isMcpEventsPreferredTpl = (tpl) => MCP_EVENTS_TEMPLATE_IDS.has(String(tpl?.id || ""));
+const JOIN_POLL_INTERVAL_MS = 2500;
+
+function initialJoinState() {
+  return {
+    phase: "idle", // 'idle' | 'loading' | 'ready' | 'error'
+    error: "",
+    codeId: "",
+    code: "",
+    hubUrl: "",
+    expiresAt: 0,
+    targetDeviceId: null,
+    commandSh: "",
+    commandPs1: "",
+    aiPrompt: "",
+    liveStatus: "pending", // 'pending' | 'exchanged' | 'synced' | 'expired'
+    deviceId: "",
+    deviceName: "",
+    reconnected: false,
+    workerCount: 0,
+    toolNames: [],
+    agentIds: [],
+  };
+}
 
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
-let selectedPairPlatform = "unix";
-let pairDeviceId = "";
-let pairDeviceName = "";
-let pairHubUrl = "";
+let selectedJoinOs = "unix"; // 'unix' | 'windows' | 'assistant'
+let reconnectDeviceId = "";
+let joinState = initialJoinState();
 let createdResult = null;
+let joinIssueSeq = 0;
+let joinPollTimer = null;
+let joinCountdownTimer = null;
+let joinPollInFlight = false;
+let activeModalRoot = null;
+let activeRefreshFn = null;
 
-export function resetAddModalState(defaultTab = "agent") {
-  modalTab = defaultTab;
+function stopJoinWatchers() {
+  if (joinPollTimer) {
+    clearInterval(joinPollTimer);
+    joinPollTimer = null;
+  }
+  if (joinCountdownTimer) {
+    clearInterval(joinCountdownTimer);
+    joinCountdownTimer = null;
+  }
+  joinPollInFlight = false;
+}
+
+export function cleanupAddModal() {
+  joinIssueSeq += 1;
+  stopJoinWatchers();
+  activeModalRoot = null;
+  activeRefreshFn = null;
+}
+
+export function resetAddModalState(defaultTab = "agent", opts = null) {
+  joinIssueSeq += 1;
+  stopJoinWatchers();
+  modalTab = defaultTab === "device" ? "device" : "agent";
   selectedTemplateId = "generic";
   selectedJoinPlatform = "unix";
-  selectedPairPlatform = "unix";
-  pairDeviceId = "";
-  pairDeviceName = "";
-  pairHubUrl = "";
+  selectedJoinOs = "unix";
+  reconnectDeviceId = opts && typeof opts === "object" && opts.reconnectDeviceId
+    ? String(opts.reconnectDeviceId).trim()
+    : "";
+  joinState = initialJoinState();
   createdResult = null;
+}
+
+function formatCountdown(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return tr("10 分钟有效", "Valid for 10 min");
+  const remSec = Math.max(0, Math.ceil((Number(expiresAt) - nowMs) / 1000));
+  if (remSec <= 0) return tr("正在向中台确认有效期…", "Checking expiry with Hub…");
+  const mins = Math.floor(remSec / 60);
+  const secs = remSec % 60;
+  return isEn()
+    ? `Expires in ${mins}:${String(secs).padStart(2, "0")}`
+    : `剩余 ${mins}:${String(secs).padStart(2, "0")} 有效`;
+}
+
+function extractJoinHubUrl(state = joinState) {
+  if (state?.hubUrl) return String(state.hubUrl).trim();
+  const shMatch = /--join\s+"([^"]+)"/.exec(String(state?.commandSh || ""));
+  if (shMatch) return shMatch[1].trim();
+  const psMatch = /\$env:AH_JOIN="([^"]+)"/.exec(String(state?.commandPs1 || ""));
+  if (psMatch) return psMatch[1].trim();
+  return "";
+}
+
+function isLoopbackJoinUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    const h = String(u.hostname || "").replace(/^\[|\]$/g, "").toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "0.0.0.0" || h === "::";
+  } catch {
+    return false;
+  }
+}
+
+function activeJoinCommandText(state = joinState, osTab = selectedJoinOs) {
+  if (osTab === "windows") return state.commandPs1 || "";
+  if (osTab === "assistant") return state.aiPrompt || "";
+  return state.commandSh || "";
+}
+
+function isJoinTerminal() {
+  return joinState.liveStatus === "synced" || joinState.liveStatus === "expired" || joinState.phase === "error";
+}
+
+function applyJoinStatusPayload(payload, reqSeq) {
+  if (reqSeq !== joinIssueSeq || !payload || typeof payload !== "object") return false;
+  const prevStatus = joinState.liveStatus;
+  const prevCount = joinState.workerCount;
+  const nextStatus = String(payload.status || "pending");
+  const nextDeviceId = String(payload.device_id || joinState.deviceId || "");
+  const nextDeviceName = String(payload.device_name || nextDeviceId || joinState.deviceName || "");
+  const nextWorkerCount = Number(payload.worker_count || 0);
+  const nextToolNames = Array.isArray(payload.tool_names) ? payload.tool_names : [];
+  const nextAgentIds = Array.isArray(payload.agent_ids) ? payload.agent_ids : [];
+  const nextReconnected = Boolean(payload.reconnected);
+
+  joinState = {
+    ...joinState,
+    liveStatus: nextStatus,
+    deviceId: nextDeviceId,
+    deviceName: nextDeviceName,
+    reconnected: nextReconnected,
+    workerCount: nextWorkerCount,
+    toolNames: nextToolNames,
+    agentIds: nextAgentIds,
+  };
+
+  if (nextStatus === "synced" || nextStatus === "expired") {
+    stopJoinWatchers();
+  }
+
+  const changed = nextStatus !== prevStatus || nextWorkerCount !== prevCount;
+  if (changed && activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+    renderAddModal(activeModalRoot, activeRefreshFn);
+  }
+  if ((nextStatus === "exchanged" || nextStatus === "synced") && nextStatus !== prevStatus) {
+    void activeRefreshFn?.();
+  }
+  return true;
+}
+
+async function pollJoinStatusNow(reqSeq = joinIssueSeq) {
+  if (joinPollInFlight || reqSeq !== joinIssueSeq || !joinState.codeId || isJoinTerminal()) return;
+  joinPollInFlight = true;
+  try {
+    const res = await api.getJoinCodeStatus(joinState.codeId);
+    applyJoinStatusPayload(res, reqSeq);
+  } catch (err) {
+    if (reqSeq === joinIssueSeq && err?.status === 404) {
+      joinState = { ...joinState, liveStatus: "expired" };
+      stopJoinWatchers();
+      if (activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+        renderAddModal(activeModalRoot, activeRefreshFn);
+      }
+    }
+  } finally {
+    if (reqSeq === joinIssueSeq) joinPollInFlight = false;
+  }
+}
+
+export function notifyJoinCodeEvent(ev) {
+  if (!ev || store.showAddModal !== "device" || modalTab !== "device" || !joinState.codeId) return;
+  const hitCode = ev.codeId && ev.codeId === joinState.codeId;
+  const hitDevice = ev.deviceId && joinState.deviceId && ev.deviceId === joinState.deviceId;
+  if (hitCode || hitDevice) {
+    void pollJoinStatusNow(joinIssueSeq);
+  }
+}
+
+function startJoinWatchers(reqSeq) {
+  stopJoinWatchers();
+  if (typeof setInterval !== "function") return;
+
+  joinCountdownTimer = setInterval(() => {
+    if (reqSeq !== joinIssueSeq || store.showAddModal !== "device" || modalTab !== "device") {
+      stopJoinWatchers();
+      return;
+    }
+    const cdEl = activeModalRoot?.querySelector?.("#join-countdown");
+    if (cdEl) cdEl.textContent = formatCountdown(joinState.expiresAt);
+  }, 1000);
+  if (typeof joinCountdownTimer?.unref === "function") joinCountdownTimer.unref();
+
+  joinPollTimer = setInterval(() => {
+    if (reqSeq !== joinIssueSeq || store.showAddModal !== "device" || modalTab !== "device" || isJoinTerminal()) {
+      stopJoinWatchers();
+      return;
+    }
+    void pollJoinStatusNow(reqSeq);
+  }, JOIN_POLL_INTERVAL_MS);
+  if (typeof joinPollTimer?.unref === "function") joinPollTimer.unref();
+}
+
+async function issueJoinCode(root, refreshFn) {
+  const reqSeq = ++joinIssueSeq;
+  stopJoinWatchers();
+  joinState = {
+    ...initialJoinState(),
+    phase: "loading",
+    targetDeviceId: reconnectDeviceId || null,
+  };
+  if (root && store.showAddModal === "device" && modalTab === "device") {
+    renderAddModal(root, refreshFn);
+  }
+  try {
+    const payload = reconnectDeviceId ? { device_id: reconnectDeviceId } : {};
+    const res = await api.createJoinCode(payload);
+    if (reqSeq !== joinIssueSeq) return;
+    const rawTtlMs = Number(res.ttl_ms);
+    const localExpiresAt = Number.isFinite(rawTtlMs) && rawTtlMs >= 0
+      ? Date.now() + rawTtlMs
+      : Number(res.expires_at || 0);
+    joinState = {
+      ...initialJoinState(),
+      phase: "ready",
+      codeId: String(res.code_id || ""),
+      code: String(res.code || ""),
+      hubUrl: String(res.hub_url || ""),
+      expiresAt: localExpiresAt,
+      targetDeviceId: res.target_device_id || reconnectDeviceId || null,
+      commandSh: String(res.command_sh || ""),
+      commandPs1: String(res.command_ps1 || ""),
+      aiPrompt: String(res.ai_prompt || ""),
+      liveStatus: "pending",
+    };
+    startJoinWatchers(reqSeq);
+    if (activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+      renderAddModal(activeModalRoot, activeRefreshFn);
+    }
+  } catch (err) {
+    if (reqSeq !== joinIssueSeq) return;
+    joinState = {
+      ...initialJoinState(),
+      phase: "error",
+      targetDeviceId: reconnectDeviceId || null,
+      error: err?.message || tr("生成一次性接入命令失败", "Failed to generate onboarding command"),
+    };
+    if (activeModalRoot && store.showAddModal === "device" && modalTab === "device") {
+      renderAddModal(activeModalRoot, activeRefreshFn);
+    }
+  }
+}
+
+function closeAddModal() {
+  cleanupAddModal();
+  setState({ showAddModal: null, addModalTargetId: "" });
 }
 
 function webhookHelp(tpl) {
@@ -92,55 +322,74 @@ function getFallbackTemplates() {
 
 export function renderAddModal(root, refreshFn) {
   if (!store.showAddModal) {
+    cleanupAddModal();
     root.innerHTML = "";
     return;
   }
 
+  activeModalRoot = root;
+  activeRefreshFn = refreshFn;
+
+  if (store.showAddModal === "device" && modalTab !== "device") {
+    modalTab = "device";
+  }
+
   const templates = store.templates?.length ? store.templates : getFallbackTemplates();
   const activeTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
-  const pairingCap = getDevicePairingCapability(store.session);
+  const isReconnect = Boolean(modalTab === "device" && reconnectDeviceId);
+  const reconnectDev = isReconnect ? getDeviceById(reconnectDeviceId) : null;
 
   root.innerHTML = `
     <div class="modal-backdrop" data-modal-backdrop>
       <div class="modal-card">
         <div class="row-between" style="margin-bottom:14px">
-          <h2 style="margin:0;font-size:18px">${tr("添加新 Agent 或电脑", "Add Agent or Device")}</h2>
+          <h2 style="margin:0;font-size:18px">${
+            isReconnect
+              ? tr("重新连接电脑", "Reconnect Computer")
+              : tr("添加新 Agent 或电脑", "Add Agent or Device")
+          }</h2>
           <button class="btn btn-ghost btn-sm" id="add-modal-close">${tr("关闭", "Close")}</button>
         </div>
 
-        <div class="filter-bar" style="margin-bottom:16px">
-          <button class="filter-chip ${modalTab === "agent" ? "active" : ""}" data-add-tab="agent">
-            ${tr("接入独立 Agent（云端助手 / 机器人）", "Connect Standalone Agent (Cloud / Bot)")}
-          </button>
-          <button class="filter-chip ${modalTab === "device" ? "active" : ""}" data-add-tab="device">
-            ${
-              pairingCap.enabled
-                ? tr("连接一台电脑（短码安全配对）", "Connect a Computer (Short-Code Pairing)")
-                : tr("连接一台电脑（短码配对）", "Connect a Computer (Short-code Pairing)")
-            }
-          </button>
-        </div>
+        ${
+          isReconnect
+            ? ""
+            : `<div class="filter-bar" style="margin-bottom:16px">
+                <button class="filter-chip ${modalTab === "agent" ? "active" : ""}" data-add-tab="agent">
+                  ${tr("接入独立 Agent（云端助手 / 机器人）", "Connect Standalone Agent (Cloud / Bot)")}
+                </button>
+                <button class="filter-chip ${modalTab === "device" ? "active" : ""}" data-add-tab="device">
+                  ${tr("接入电脑", "Connect a Computer")}
+                </button>
+              </div>`
+        }
 
         ${
           createdResult
             ? renderResultStep(createdResult)
             : modalTab === "agent"
               ? renderAgentForm(templates, activeTpl)
-              : renderDeviceTab(pairingCap)
+              : renderDeviceJoinPanel({ isReconnect, reconnectDev })
         }
       </div>
     </div>
   `;
 
-  bindBackdropClose(root.querySelector("[data-modal-backdrop]"), () => {
-    setState({ showAddModal: null });
-  });
-  root.querySelector("#add-modal-close")?.addEventListener("click", () => setState({ showAddModal: null }));
+  bindBackdropClose(root.querySelector("[data-modal-backdrop]"), closeAddModal);
+  root.querySelector("#add-modal-close")?.addEventListener("click", closeAddModal);
 
   root.querySelectorAll("[data-add-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      modalTab = btn.getAttribute("data-add-tab");
+      const nextTab = btn.getAttribute("data-add-tab") === "device" ? "device" : "agent";
+      if (nextTab === modalTab) return;
+      modalTab = nextTab;
       createdResult = null;
+      if (nextTab !== "device") {
+        joinIssueSeq += 1;
+        stopJoinWatchers();
+        reconnectDeviceId = "";
+        joinState = initialJoinState();
+      }
       renderAddModal(root, refreshFn);
     });
   });
@@ -174,11 +423,12 @@ export function renderAddModal(root, refreshFn) {
     });
     root.querySelector("#btn-finish-add")?.addEventListener("click", () => {
       createdResult = null;
-      setState({ showAddModal: null, activeTab: "agents" });
+      cleanupAddModal();
+      setState({ showAddModal: null, addModalTargetId: "", activeTab: "agents" });
     });
     root.querySelector("#btn-skip-add")?.addEventListener("click", () => {
       createdResult = null;
-      setState({ showAddModal: null });
+      closeAddModal();
     });
     return;
   }
@@ -234,7 +484,6 @@ export function renderAddModal(root, refreshFn) {
       if (mcpEventsBox) mcpEventsBox.classList.toggle("hidden", !isEv);
       syncMcpEventsHint();
       if (webhookUrlInput) {
-        // 允许先留空创建拿提示词（例如 Grok Bot 需先用提示词建 routine 再回填 POST to），服务端已支持空 URL。
         webhookUrlInput.required = groupOnly;
         const label = formEl.querySelector("#agent-webhook-url-label");
         if (label) label.textContent = groupOnly
@@ -282,7 +531,6 @@ export function renderAddModal(root, refreshFn) {
       autoAdjustedPollForWake = false;
     });
     idInput?.addEventListener("input", () => {
-      // 用户手动修改过代号才按手输处理（冲突返回 409）；清空后恢复为空 ID 自动生成。
       idManuallyEdited = Boolean(idInput.value.trim());
     });
 
@@ -407,104 +655,62 @@ export function renderAddModal(root, refreshFn) {
     });
   }
 
-  if (modalTab === "device" && pairingCap.enabled) {
-    const hubUrl = pairHubUrl || resolveHubUrlForOnboarding(store.state);
-    const existingDevices = Array.isArray(store.state?.devices) ? store.state.devices : [];
-    const syncPairPreviewDom = () => {
-      const cmds = buildDevicePairCommands({
-        hubUrl,
-        deviceId: pairDeviceId,
-        deviceName: pairDeviceName,
-        existingDevices,
-      });
-      const cmdBox = root.querySelector("#pair-device-cmd-box");
-      if (cmdBox) cmdBox.textContent = cmds[selectedPairPlatform] || cmds.unix;
-      const uiCmdEl = root.querySelector("#pair-device-ui-cmd");
-      if (uiCmdEl) {
-        uiCmdEl.textContent = selectedPairPlatform === "windows" ? cmds.winUiCommand : cmds.unixUiCommand;
-      }
-      const verCmdEl = root.querySelector("#pair-version-check-cmd");
-      if (verCmdEl) {
-        verCmdEl.textContent = selectedPairPlatform === "windows" ? cmds.winVersionCheck : cmds.unixVersionCheck;
-      }
-      return cmds;
-    };
+  if (modalTab === "device") {
+    if (joinState.phase === "idle") {
+      void issueJoinCode(root, refreshFn);
+      return;
+    }
 
-    root.querySelectorAll("[data-pair-plat]").forEach((btn) => {
+    root.querySelectorAll("[data-join-os]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        selectedPairPlatform = btn.getAttribute("data-pair-plat") || "unix";
+        selectedJoinOs = btn.getAttribute("data-join-os") || "unix";
         renderAddModal(root, refreshFn);
       });
     });
 
-    root.querySelector("#pair-hub-url")?.addEventListener("change", (e) => {
-      try {
-        const url = new URL(String(e.target.value || "").trim());
-        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
-        pairHubUrl = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
-        renderAddModal(root, refreshFn);
-      } catch {
-        e.target.value = hubUrl;
-        showToast(tr("请输入完整的中台地址（可带子路径），例如 http://192.168.1.2:8787 或 https://example.com/hub", "Enter a complete Hub URL (subpaths allowed), e.g. http://192.168.1.2:8787 or https://example.com/hub"), true);
-      }
-    });
-    root.querySelector("#pair-device-id")?.addEventListener("input", (e) => {
-      pairDeviceId = String(e.target?.value || "");
-      syncPairPreviewDom();
-    });
-    root.querySelector("#pair-device-name")?.addEventListener("input", (e) => {
-      pairDeviceName = String(e.target?.value || "");
-      syncPairPreviewDom();
-    });
-
-    root.querySelector("#btn-copy-pair-cmd")?.addEventListener("click", () => {
-      const cmds = buildDevicePairCommands({
-        hubUrl,
-        deviceId: pairDeviceId,
-        deviceName: pairDeviceName,
-        existingDevices,
-      });
+    root.querySelector("#btn-copy-join-cmd")?.addEventListener("click", () => {
+      const text = activeJoinCommandText();
+      if (!text) return;
       void copyText(
-        cmds[selectedPairPlatform] || cmds.unix,
-        selectedPairPlatform === "assistant"
-          ? tr("已复制给本机助手的配对说明", "Copied pairing guide for local assistant")
-          : tr("已复制电脑配对命令", "Copied device pairing command")
+        text,
+        selectedJoinOs === "assistant"
+          ? tr("已复制给电脑 AI 助手的接入说明", "Copied instructions for AI assistant")
+          : tr("已复制一键接入命令", "Copied onboarding command")
       );
     });
 
-    root.querySelector("#btn-copy-pair-version-check")?.addEventListener("click", () => {
-      const cmds = buildDevicePairCommands({
-        hubUrl,
-        deviceId: pairDeviceId,
-        deviceName: pairDeviceName,
-        existingDevices,
-      });
-      const verCmd = selectedPairPlatform === "windows" ? cmds.winVersionCheck : cmds.unixVersionCheck;
-      void copyText(verCmd, tr("已复制版本检查命令", "Copied version check command"));
+    root.querySelector("#btn-regenerate-join-code")?.addEventListener("click", () => {
+      void issueJoinCode(root, refreshFn);
     });
 
-    root.querySelector("#btn-copy-pair-ui-cmd")?.addEventListener("click", () => {
-      const cmds = buildDevicePairCommands({
-        hubUrl,
-        deviceId: pairDeviceId,
-        deviceName: pairDeviceName,
-        existingDevices,
+    root.querySelector("#btn-join-dispatch-trial")?.addEventListener("click", () => {
+      const firstAgentId = joinState.agentIds[0];
+      if (!firstAgentId) return;
+      cleanupAddModal();
+      requestModalReset("dispatch-modal", []);
+      setState({
+        showAddModal: null,
+        addModalTargetId: "",
+        showDispatchModal: true,
+        dispatchMode: "quick",
+        dispatchPreselect: [firstAgentId],
+        dispatchContextId: "",
+        dispatchGoalPrefill: "",
       });
-      const uiCmd = selectedPairPlatform === "windows" ? cmds.winUiCommand : cmds.unixUiCommand;
-      void copyText(uiCmd, tr("已复制本机授权命令", "Copied local authorization command"));
     });
 
-    bindInlinePairVerifyBox(root, {
-      prefix: "add-device-pair",
-      hubUrl,
-      existingDevices,
-      onConfirmed: async () => {
-        await refreshFn?.();
-      },
+    root.querySelector("#btn-join-view-device")?.addEventListener("click", () => {
+      const devId = joinState.deviceId || reconnectDeviceId;
+      cleanupAddModal();
+      setState({
+        showAddModal: null,
+        addModalTargetId: "",
+        selectedDeviceId: devId || null,
+        selectedAgentId: null,
+        showSettingsDrawer: false,
+      });
     });
   }
-
-
 }
 
 function renderAgentForm(templates, activeTpl) {
@@ -661,112 +867,160 @@ function renderAgentForm(templates, activeTpl) {
   `;
 }
 
-function renderDeviceTab(pairingCap) {
-  if (pairingCap.status === "enabled") return renderDevicePairPanel();
-  return `<div class="card stack-sm" data-pairing-disabled-notice="1">
-    <strong>${tr("短码配对不可用", "Short-code pairing unavailable")}</strong>
-    <div>${escapeHtml(pairingCap.reason || tr("当前中台不支持短码配对，请升级中台后重试。", "This hub does not support short-code pairing. Update the hub and try again."))}</div>
-    <div>${tr("请确认中台已升级并启用短码配对。", "Ensure the hub is updated and short-code pairing is enabled.")}</div>
-  </div>`;
-}
-
-function renderDevicePairPanel() {
-  const hubUrl = pairHubUrl || resolveHubUrlForOnboarding(store.state);
-  const existingDevices = Array.isArray(store.state?.devices) ? store.state.devices : [];
-  const cmds = buildDevicePairCommands({
-    hubUrl,
-    deviceId: pairDeviceId,
-    deviceName: pairDeviceName,
-    existingDevices,
-  });
-  const plats = [
-    { id: "unix", label: "macOS / Linux" },
-    { id: "windows", label: "Windows PowerShell" },
-    { id: "assistant", label: tr("复制给本机助手", "Copy for Local Assistant") },
-  ];
-  const isWin = selectedPairPlatform === "windows";
-  const activeText = cmds[selectedPairPlatform] || cmds.unix;
-  const activeVersionCheck = isWin ? cmds.winVersionCheck : cmds.unixVersionCheck;
-  const activeUiCmd = isWin ? cmds.winUiCommand : cmds.unixUiCommand;
-
-  return `
-    <div class="stack-md" data-device-pair-panel="1">
-      <div class="card stack-sm" style="background:var(--bg);padding:12px">
-        <div style="font-weight:600">${tr("短码安全配对（推荐 · 零长期令牌暴露）", "Short-Code Pairing (Recommended · Secret-Free)")}</div>
-        <div class="muted" style="font-size:12px">
-          ${tr(
-            "目标电脑发起配对并在终端显示 8 位短码，你在此核对确认后单次兑换凭据。配对完成的电脑使用独立配置目录且默认零工具，需在该电脑本地授权工具与目录。",
-            "Start pairing on the target computer, verify the 8-character code here, and redeem credentials once. Paired computers use an isolated config directory with zero enabled tools until you authorize tools and folders locally."
-          )}
+function renderJoinLiveStatus() {
+  const en = isEn();
+  const displayName = joinState.deviceName || joinState.deviceId || tr("电脑", "Computer");
+  if (joinState.liveStatus === "exchanged") {
+    return `
+      <div class="card stack-sm" id="join-live-status" data-join-status="exchanged" style="padding:12px;background:var(--bg)">
+        <div class="row" style="gap:8px">
+          <span class="status-dot is-run"></span>
+          <strong>${escapeHtml(
+            en
+              ? `Computer connected (${displayName}), scanning local tools…`
+              : `电脑已连接（${displayName}），正在扫描本机工具…`
+          )}</strong>
         </div>
       </div>
-
-      <label class="field"><span>${tr("目标电脑可访问的中台地址", "Hub address reachable from the target computer")}</span>
-        <input id="pair-hub-url" type="url" value="${escapeHtml(hubUrl)}" />
-        <span class="muted">${tr("连接另一台电脑时，请使用它能访问的局域网或公网地址；127.0.0.1 和 localhost 指向目标电脑自身。控制台本身仍需根路径部署；若反向代理挂载在子路径（如 https://example.com/hub）并剥离前缀转发到中台根路径、同步配置 AH_PUBLIC_URL，仅支持 CLI/API 配对与独立核对页（/hub/pair）。", "For another computer, use a LAN or public address it can reach; 127.0.0.1 and localhost point to that computer itself. The web console still requires root-path deployment; if a reverse proxy mounts under a subpath (e.g. https://example.com/hub), strips the prefix when forwarding to the hub root, and matches AH_PUBLIC_URL, only CLI/API pairing and the standalone verification page (/hub/pair) are supported.")}</span>
-      </label>
-      <div class="dispatch-grid-2">
-        <label class="field">
-          <span>${tr("电脑代号（--device）", "Device ID (--device)")}</span>
-          <input type="text" id="pair-device-id" value="${escapeHtml(pairDeviceId)}" placeholder="${escapeHtml(cmds.deviceId)}" />
-        </label>
-        <label class="field">
-          <span>${tr("显示名称（可选，方便区分多台电脑）", "Display name (optional, helps tell computers apart)")}</span>
-          <input type="text" id="pair-device-name" value="${escapeHtml(pairDeviceName)}" placeholder="${escapeHtml(tr("例如：家里的 Mac / 公司电脑", "e.g. Home Mac / Office Laptop"))}" />
-        </label>
+    `;
+  }
+  if (joinState.liveStatus === "synced") {
+    if (joinState.workerCount > 0) {
+      const toolList = joinState.toolNames.join("、");
+      const toolListEn = joinState.toolNames.join(", ");
+      const canDispatch = joinState.agentIds.length > 0;
+      return `
+        <div class="card stack-sm" id="join-live-status" data-join-status="synced" style="padding:12px;background:var(--bg)">
+          <div class="pill pill-success" style="white-space:normal">${escapeHtml(
+            en
+              ? `Online (${displayName}), found ${joinState.workerCount} tool${joinState.workerCount === 1 ? "" : "s"}: ${toolListEn}`
+              : `已上线（${displayName}），发现 ${joinState.workerCount} 个工具：${toolList}`
+          )}</div>
+          <div class="row" style="gap:8px;justify-content:flex-end;flex-wrap:wrap">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-join-view-device">${tr("查看电脑详情", "View computer details")}</button>
+            ${
+              canDispatch
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-join-dispatch-trial">${tr("派一个任务试试", "Send a test task")}</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div class="card stack-sm" id="join-live-status" data-join-status="synced" style="padding:12px;background:var(--bg)">
+        <div class="pill pill-warning" style="white-space:normal">${escapeHtml(
+          en
+            ? `Online (${displayName}), no common AI CLI detected yet`
+            : `已上线（${displayName}），暂未检测到常用 AI CLI`
+        )}</div>
+        <div class="row" style="gap:8px;justify-content:flex-end">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-join-view-device">${tr("查看电脑详情", "View computer details")}</button>
+        </div>
       </div>
+    `;
+  }
+  if (joinState.liveStatus === "expired") {
+    return `
+      <div class="card row-between" id="join-live-status" data-join-status="expired" style="padding:12px;background:var(--bg);gap:10px;flex-wrap:wrap">
+        <span style="color:var(--danger);font-size:13px">${tr("接入命令已过期（超过 10 分钟），请重新生成。", "This command expired (over 10 min). Generate a new one.")}</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-regenerate-join-code">${tr("重新生成命令", "Generate new command")}</button>
+      </div>
+    `;
+  }
+  return `
+    <div class="card row" id="join-live-status" data-join-status="pending" style="padding:12px;background:var(--bg);gap:8px">
+      <span class="status-dot is-idle"></span>
+      <span class="muted" style="font-size:13px">${tr("等待在电脑终端粘贴并运行上方命令…", "Waiting for you to paste and run the command above…")}</span>
+    </div>
+  `;
+}
+
+function renderDeviceJoinPanel({ isReconnect, reconnectDev }) {
+  const osTabs = [
+    { id: "unix", label: "macOS / Linux" },
+    { id: "windows", label: "Windows" },
+    { id: "assistant", label: tr("发给电脑上的 AI 助手", "Send to AI Assistant") },
+  ];
+  const targetLabel = reconnectDev ? `${reconnectDev.name || reconnectDev.id} (${reconnectDev.id})` : reconnectDeviceId;
+
+  if (joinState.phase === "idle" || joinState.phase === "loading") {
+    return `
+      <div class="stack-md" data-device-join-panel="1" data-join-phase="loading">
+        <div class="card" style="padding:16px;background:var(--bg);text-align:center">
+          <span class="muted">${tr("正在生成一次性接入命令…", "Generating one-time onboarding command…")}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (joinState.phase === "error") {
+    return `
+      <div class="stack-md" data-device-join-panel="1" data-join-phase="error">
+        <div class="error-banner">${escapeHtml(joinState.error || tr("生成命令失败", "Failed to generate command"))}</div>
+        <div class="row" style="justify-content:flex-end">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-regenerate-join-code">${tr("重新生成命令", "Generate new command")}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const activeText = activeJoinCommandText();
+  const isExpired = joinState.liveStatus === "expired";
+  const showLoopbackWarning = isLoopbackJoinUrl(extractJoinHubUrl(joinState));
+
+  return `
+    <div class="stack-md" data-device-join-panel="1" data-join-phase="ready"${isReconnect ? ` data-reconnect-device="${escapeHtml(reconnectDeviceId)}"` : ""}>
+      ${
+        showLoopbackWarning
+          ? `<div class="card" data-join-loopback-warning="1" style="padding:10px 12px;font-size:12px;border-color:var(--warning, #d97706);background:var(--bg)">
+              <strong>${tr("当前地址是本机回环地址，其他电脑无法访问", "This command uses a loopback address that other computers cannot reach")}</strong>
+              <div class="muted" style="margin-top:4px">${tr(
+                "请改用局域网 IP 或公网地址打开控制台，或先运行 ah expose 配置公网访问后再重新生成命令。",
+                "Open the console via your LAN IP or public URL, or run ah expose to configure public access, then regenerate this command."
+              )}</div>
+            </div>`
+          : ""
+      }
+      ${
+        isReconnect
+          ? `<div class="card stack-sm" style="background:var(--bg);padding:10px 12px;font-size:12px">
+              <strong>${escapeHtml(
+                isEn()
+                  ? `Reconnecting ${targetLabel}`
+                  : `正在重新连接：${targetLabel}`
+              )}</strong>
+              <span class="muted">${tr(
+                "运行下方命令后将保留原名称、简介与备注，轮换设备凭据并自动恢复启用。",
+                "Running this command preserves name, summary, and note, rotates credentials, and resumes the device."
+              )}</span>
+            </div>`
+          : `<div class="muted" style="font-size:13px">${tr(
+              "复制下面一条命令并在目标电脑终端运行。命令包含 10 分钟有效的一次性接入码，会自动安装 CLI、扫描本机工具并启动后台服务。",
+              "Copy and run this single command on the target computer. It uses a 10-minute one-time code to install the CLI, scan local tools, and start the background service."
+            )}</div>`
+      }
 
       <div class="filter-bar">
-        ${plats
+        ${osTabs
           .map(
-            (p) => `<button type="button" class="filter-chip ${selectedPairPlatform === p.id ? "active" : ""}" data-pair-plat="${p.id}">${escapeHtml(p.label)}</button>`
+            (tab) => `<button type="button" class="filter-chip ${selectedJoinOs === tab.id ? "active" : ""}" data-join-os="${tab.id}">${escapeHtml(tab.label)}</button>`
           )
           .join("")}
       </div>
 
-      <div class="card stack-sm" style="background:var(--bg);padding:10px 12px" data-pair-version-check="1">
-        <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <span style="font-weight:600;font-size:12px">${tr("前置检查：确认目标电脑的 ah CLI 支持 --pair", "Prerequisite: Verify ah CLI supports --pair on the target computer")}</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-pair-version-check">${tr("复制检查命令", "Copy check")}</button>
-        </div>
-        <div class="code-box" id="pair-version-check-cmd" style="font-size:12px">${escapeHtml(activeVersionCheck)}</div>
-        <div class="muted" style="font-size:11px">
-          ${tr(
-            "请先确认以上检查能看到 --pair 选项；包含短码配对的正式发行安装包尚未发布，新电脑请先从包含配对能力的源码版本运行，待发行包发布后再使用安装包命令。",
-            "Confirm the check above prints the --pair option. A published release installer with short-code pairing is not available yet; on a new computer, run from a source checkout that includes pairing until the release ships."
-          )}
-        </div>
-      </div>
-
       <div class="field">
         <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <span>${
-            selectedPairPlatform === "assistant"
-              ? tr("步骤 1：把下面引导发给目标电脑上的 AI 助手", "Step 1: Send this guide to the AI assistant on the target computer")
-              : tr("步骤 1：在目标电脑终端运行配对命令", "Step 1: Run this pairing command in the target computer's terminal")
-          }</span>
-          <button type="button" class="btn btn-sm btn-primary" id="btn-copy-pair-cmd">${tr("复制", "Copy")}</button>
+          <span class="muted" id="join-countdown" style="font-size:12px">${escapeHtml(formatCountdown(joinState.expiresAt))}</span>
+          <div class="row" style="gap:8px">
+            ${isExpired ? "" : `<button type="button" class="btn btn-ghost btn-sm" id="btn-regenerate-join-code">${tr("重新生成", "Regenerate")}</button>`}
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-join-cmd" ${isExpired ? "disabled" : ""}>${tr("复制", "Copy")}</button>
+          </div>
         </div>
-        <div class="code-box" id="pair-device-cmd-box">${escapeHtml(activeText)}</div>
+        <div class="code-box" id="join-command-box" style="white-space:pre-wrap;word-break:break-all">${escapeHtml(activeText)}</div>
       </div>
 
-      ${renderInlinePairVerifyBox({ prefix: "add-device-pair", hubUrl })}
-
-      <div class="card stack-sm" style="background:var(--bg);padding:10px 12px" data-pair-ui-guide="1">
-        <div class="row-between" style="gap:8px;flex-wrap:wrap">
-          <span style="font-weight:600;font-size:12px">${tr("步骤 3：配对完成后，在该电脑打开本机授权（使用独立配置目录）", "Step 3: After pairing, authorize tools locally using the isolated config directory")}</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-pair-ui-cmd">${tr("复制命令", "Copy command")}</button>
-        </div>
-        <div class="code-box" id="pair-device-ui-cmd" style="font-size:12px">${escapeHtml(activeUiCmd)}</div>
-        <div class="muted" style="font-size:11px">
-          ${tr(
-            "配对默认写入独立目录以免影响旧配置；直接运行不带 --config 的 ah ui 只会打开默认目录，不会看到刚配对的电脑。",
-            "Pairing writes to an isolated directory so existing configs stay untouched; running plain `ah ui` without `--config` opens the default directory instead of this paired computer."
-          )}
-        </div>
-      </div>
-
-
+      ${renderJoinLiveStatus()}
     </div>
   `;
 }
@@ -866,4 +1120,8 @@ export function renderResultStep(res) {
   `;
 }
 
-registerUiModule("add-modal", { reset: resetAddModalState });
+registerUiModule("add-modal", {
+  reset: resetAddModalState,
+  cleanup: cleanupAddModal,
+  notifyJoinCodeEvent,
+});

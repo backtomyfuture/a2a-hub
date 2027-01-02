@@ -7,17 +7,17 @@
   <link rel="icon" type="image/png" href="/favicon-32.png">
   <link rel="stylesheet" href="/styles.css">
   <style>
-    body { margin: 0; padding: 24px 16px; max-width: 860px; margin-inline: auto; }
+    body { margin: 0; padding: 24px 16px; max-width: 780px; margin-inline: auto; background: var(--bg); color: var(--fg); }
     .node-ui-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
     .node-ui-header h1 { margin: 0; font-size: 20px; }
-    .node-ui-sub { font-size: 12px; opacity: 0.72; }
+    .node-ui-sub { font-size: 12px; color: var(--muted); }
   </style>
 </head>
 <body>
   <header class="node-ui-header">
     <div>
       <h1>a2a-hub · 本机节点管理</h1>
-      <div id="node-ui-subtitle" class="node-ui-sub">仅限本机回环访问 · 覆盖连接、体检/日志、本机 Workers 与 T3/Mac 授权</div>
+      <div id="node-ui-subtitle" class="node-ui-sub">仅限本机回环访问 · 连接状态、本机授权、诊断与高级</div>
     </div>
     <button type="button" class="btn btn-ghost btn-sm" id="node-ui-lang-toggle">EN</button>
   </header>

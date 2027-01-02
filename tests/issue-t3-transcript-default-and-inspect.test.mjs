@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR 3 专项测试：
 // - 设备侧 T3 过程留痕默认开启、显式 false 关闭、非法非布尔值 fail-closed false，Hub 侧严格 === true 不放宽；
 // - local-node PUT /workers/:key 新增/编辑不传字段不物化 false、显式 false 保留、非法类型 400；
@@ -303,9 +303,12 @@ test("PR3-B1 校验与防注入：validateRemoteDeviceSettingsPatch 拦截 EXEC_
     const r1 = validateRemoteDeviceSettingsPatch({ worker_transcript_excerpts: { worker_key: { toString: 1 }, enabled: true } });
     assert.equal(r1.ok, false);
     assert.equal(r1.code, "invalid_worker_key");
-    const r2 = validateRemoteDeviceSettingsPatch({ worker_enabled: { worker_key: { toString: 1 }, enabled: true } });
+    const r2 = validateRemoteDeviceSettingsPatch({ worker_workspace_root: { worker_key: { toString: 1 }, mode: "inherit" } });
     assert.equal(r2.ok, false);
     assert.equal(r2.code, "invalid_worker_key");
+    const r3 = validateRemoteDeviceSettingsPatch({ worker_enabled: { worker_key: "t3", enabled: true } });
+    assert.equal(r3.ok, false);
+    assert.equal(r3.code, "unknown_settings_key");
   });
   // 非布尔 enabled 拒收
   assert.equal(
@@ -342,27 +345,9 @@ test("PR3-B2 远端设备开关端到端：默认关闭拒绝、开启后改写 
     assert.equal(hub.rt.store.getAgent("mac-pr3--t3")?.metadata?.save_transcript_excerpts, true);
     const caps1 = hub.rt.broker.getDeviceCapabilities("mac-pr3");
     assert.equal(caps1.supports_worker_transcript_toggle, true);
-    assert.equal(caps1.remote_settings_enabled, false);
+    assert.equal(caps1.remote_settings_enabled, true);
 
-    // 1) 默认关闭：Hub 403，且绕过 Hub 强塞信令设备本机也拒绝且不写盘
-    await assert.rejects(
-      () => hub.owner.post("/api/v1/devices/mac-pr3/settings", { worker_transcript_excerpts: { worker_key: "t3", enabled: false } }),
-      (err) => err.status === 403 && err.code === "remote_settings_disabled"
-    );
-    hub.rt.broker.requestDeviceSettingsApply("mac-pr3", {
-      requestId: "req-bypass",
-      patch: { worker_transcript_excerpts: { worker_key: "t3", enabled: false } },
-      operator: "owner",
-    });
-    await daemon.runOnce();
-    assert.equal(hub.rt.broker.getDeviceCapabilities("mac-pr3")?.settings_apply?.request_id, "req-bypass");
-    assert.equal(hub.rt.broker.getDeviceCapabilities("mac-pr3").settings_apply.ok, false);
-    assert.equal(hub.rt.broker.getDeviceCapabilities("mac-pr3").settings_apply.code, "remote_settings_disabled");
-    assert.equal("save_transcript_excerpts" in readWorkersJson(devDir).find((w) => w.key === "t3"), false);
-
-    // 2) 热开启 AH_REMOTE_DEVICE_SETTINGS=1（写 app.env）后远端关闭 t3 留痕，立刻同步到 Hub metadata（不额外调用 syncNow）
-    fs.writeFileSync(path.join(devDir, "app.env"), "AH_REMOTE_DEVICE_SETTINGS=1\n", { mode: 0o600 });
-    await daemon.syncNow();
+    // 1) 远程设置默认常开，可直接远程关闭 t3 留痕并立即同步到 Hub metadata
 
     const offResp = await hub.owner.post("/api/v1/devices/mac-pr3/settings", {
       worker_transcript_excerpts: { worker_key: "t3", enabled: false },
@@ -430,7 +415,7 @@ test("PR3-B2 远端设备开关端到端：默认关闭拒绝、开启后改写 
   }
 });
 
-test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校验", async () => {
+test("PR3-B3 device-drawer 工具行展开后渲染执行过程留痕状态与禁用边界", async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: true,
@@ -438,7 +423,25 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
     json: async () => ({ ok: true, report: null }),
   });
   try {
-    const renderWith = ({ online, remoteEnabled, supportsToggle, transcriptVal, workerKey = "t3", workerKind = undefined, platform = undefined, preset = undefined }) => {
+    const makeClickableRoot = () => {
+      const listeners = new Map();
+      const root = {
+        innerHTML: "",
+        querySelector() { return null; },
+        querySelectorAll(sel) {
+          if (sel === "[data-toggle-tool-more]") {
+            return [...root.innerHTML.matchAll(/data-toggle-tool-more="([^"]+)"/g)].map((m) => ({
+              getAttribute: () => m[1],
+              addEventListener: (_ev, fn) => listeners.set(m[1], fn),
+            }));
+          }
+          return [];
+        },
+        clickMore: (wk) => listeners.get(wk)?.(),
+      };
+      return root;
+    };
+    const renderWith = ({ online, supportsToggle, transcriptVal, workerKey = "t3", workerKind = undefined, platform = undefined, preset = undefined }) => {
       clearDeviceDrawerCache();
       store.state = {
         devices: [
@@ -450,7 +453,7 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
             enabled: true,
             last_seen_at: Date.now(),
             capabilities: {
-              remote_settings_enabled: remoteEnabled,
+              remote_settings_enabled: true,
               ...(supportsToggle !== undefined ? { supports_worker_transcript_toggle: supportsToggle } : {}),
             },
           },
@@ -473,68 +476,42 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
         ],
       };
       setState({ selectedDeviceId: "dev-ui" });
-      const root = makeFakeRoot();
+      const root = makeClickableRoot();
       renderDeviceDrawer(root, async () => {});
+      root.clickMore(workerKey);
       return root.innerHTML;
     };
 
-    // 1) 已开启 + 可远程切换
-    const hOn = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: true });
+    const hOn = renderWith({ online: true, supportsToggle: true, transcriptVal: true });
     assert.ok(hOn.includes("已开启"));
-    assert.ok(hOn.includes("关闭留痕"));
-    assert.ok(hOn.includes("仅保存 T3 公开阶段进展与结构化里程碑"));
+    assert.ok(hOn.includes("默认开启"));
     assert.ok(!/data-device-transcript-toggle="t3"[^>]*disabled/.test(hOn));
 
-    // 2) 已关闭 + 可远程切换
-    const hOff = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: false });
+    const hOff = renderWith({ online: true, supportsToggle: true, transcriptVal: false });
     assert.ok(hOff.includes("已关闭"));
-    assert.ok(hOff.includes("开启留痕"));
     assert.ok(!/data-device-transcript-toggle="t3"[^>]*disabled/.test(hOff));
 
-    // 3) 仅本机管理（在线 + 支持能力位 + 未开 remoteEnabled）
-    const hLocal = renderWith({ online: true, remoteEnabled: false, supportsToggle: true, transcriptVal: true });
-    assert.ok(hLocal.includes("仅本机管理"));
-    assert.ok(hLocal.includes("AH_REMOTE_DEVICE_SETTINGS=1"));
-    assert.ok(/data-device-transcript-toggle="t3"[^>]*disabled/.test(hLocal));
-
-    // 4) 设备离线
-    const hOffline = renderWith({ online: false, remoteEnabled: true, supportsToggle: true, transcriptVal: true });
-    assert.ok(hOffline.includes("设备离线"));
+    const hOffline = renderWith({ online: false, supportsToggle: true, transcriptVal: true });
     assert.ok(hOffline.includes("设备离线，上线后可调整"));
     assert.ok(/data-device-transcript-toggle="t3"[^>]*disabled/.test(hOffline));
 
-    // 5) 需升级（在线 + 不支持 supports_worker_transcript_toggle，且兼容未上报布尔值的老设备）
-    const hUpgrade = renderWith({ online: true, remoteEnabled: true, supportsToggle: false, transcriptVal: undefined });
-    assert.ok(hUpgrade.includes("需升级"));
+    const hUpgrade = renderWith({ online: true, supportsToggle: false, transcriptVal: undefined });
     assert.ok(hUpgrade.includes("ah update"));
     assert.ok(/data-device-transcript-toggle="t3"[^>]*disabled/.test(hUpgrade));
 
-    // script worker 与不支持的 gemini 不展示留痕控件；PR3 老设备上的 claude 提示需升级
-    const hScript = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: true, workerKind: "script" });
+    const hScript = renderWith({ online: true, supportsToggle: true, transcriptVal: true, workerKind: "script" });
     assert.equal(hScript.includes("data-device-transcript-row"), false);
-    const hGemini = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "gemini", platform: "gemini" });
+    const hGemini = renderWith({ online: true, supportsToggle: true, transcriptVal: undefined, workerKey: "gemini", platform: "gemini" });
     assert.equal(hGemini.includes("data-device-transcript-row"), false);
-    const hClaudeOld = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "claude", platform: "claude-code" });
+    const hClaudeOld = renderWith({ online: true, supportsToggle: false, transcriptVal: undefined, workerKey: "claude", platform: "claude-code" });
     assert.ok(hClaudeOld.includes('data-device-transcript-row="claude"'));
-    assert.ok(hClaudeOld.includes("需升级"));
     assert.ok(/data-device-transcript-toggle="claude"[^>]*disabled/.test(hClaudeOld));
 
-    // P1-1 回归：
-    // (a) 老设备（无 supports_worker_transcript_toggle）仅有 platform: "t3"（Hub 序列化无 preset）应展示「需升级」并禁用按钮
-    const hOldPlatform = renderWith({ online: true, remoteEnabled: true, supportsToggle: undefined, transcriptVal: undefined, workerKey: "t3-pro", platform: "t3" });
-    assert.ok(hOldPlatform.includes("data-device-transcript-row=\"t3-pro\""));
-    assert.ok(hOldPlatform.includes("需升级"));
+    const hOldPlatform = renderWith({ online: true, supportsToggle: undefined, transcriptVal: undefined, workerKey: "t3-pro", platform: "t3" });
+    assert.ok(hOldPlatform.includes('data-device-transcript-row="t3-pro"'));
     assert.ok(/data-device-transcript-toggle="t3-pro"[^>]*disabled/.test(hOldPlatform));
-    // (b) 已升级新设备（supports_worker_transcript_toggle: true）上的非标准 key（未上报布尔字段）不得渲染幽灵留痕行
-    const hCustomNew = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "my-custom", platform: "t3", preset: "t3" });
+    const hCustomNew = renderWith({ online: true, supportsToggle: true, transcriptVal: undefined, workerKey: "my-custom", platform: "t3", preset: "t3" });
     assert.equal(hCustomNew.includes("data-device-transcript-row"), false);
-
-    // local-node-panel 文案
-    const panelSrc = fs.readFileSync(path.join(process.cwd(), "src/web/components/local-node-panel.js"), "utf8");
-    assert.ok(panelSrc.includes("（默认开启）"));
-    assert.equal(panelSrc.includes("（默认关闭）"), false);
-    assert.ok(panelSrc.includes("不含思考过程、工具原文或子任务正文"));
-    assert.ok(panelSrc.includes("对有该任务读权限的角色（含 Leader）可见"));
   } finally {
     globalThis.fetch = origFetch;
     setState({ selectedDeviceId: null });

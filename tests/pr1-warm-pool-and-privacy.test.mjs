@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR1 (#253) 热池进程边界与严格流隐私（坏帧/矛盾终态驱逐、禁冷重放、进度净化、单回调）测试集。
 
 import assert from "node:assert/strict";

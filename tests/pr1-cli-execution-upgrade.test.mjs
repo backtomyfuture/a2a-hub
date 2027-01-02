@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // PR 1 综合回归测试：模板升级、stdin 背压/EOF/EPIPE、共享流式事件语义、Codex 原生 Schema 子集、两步流程与本机面板/CLI 安全迁移。
 
 import assert from "node:assert/strict";
@@ -1410,7 +1410,20 @@ rl.on("line", (line) => {
       status: 200,
       json: async () => ({ ok: true, report: { summary: { ok: 1, info: 0, warn: 0, fail: 0 }, checks: [] } }),
     });
-    const fakeRoot = { innerHTML: "", querySelector() { return null; }, querySelectorAll() { return []; } };
+    const listeners = new Map();
+    const fakeRoot = {
+      innerHTML: "",
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (sel === "[data-toggle-tool-more]") {
+          return [...fakeRoot.innerHTML.matchAll(/data-toggle-tool-more="([^"]+)"/g)].map((m) => ({
+            getAttribute: () => m[1],
+            addEventListener: (_ev, fn) => listeners.set(m[1], fn),
+          }));
+        }
+        return [];
+      },
+    };
     try {
       clearDeviceDrawerCache();
       webStore.state = {
@@ -1424,6 +1437,9 @@ rl.on("line", (line) => {
       setWebState({ selectedDeviceId: "rem-box" });
       setLocale("zh-CN");
       renderDeviceDrawer(fakeRoot, async () => {});
+      listeners.get("claude")?.();
+      listeners.get("codex")?.();
+      listeners.get("scr")?.();
       assert.ok(fakeRoot.innerHTML.includes('data-local-template-upgrade-notice="claude"'));
       assert.ok(fakeRoot.innerHTML.includes('data-local-template-upgrade-notice="codex"'));
       assert.equal(fakeRoot.innerHTML.includes('data-local-template-upgrade-notice="scr"'), false);

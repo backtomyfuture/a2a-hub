@@ -81,8 +81,8 @@ test("HubStore: syncDeviceWorkers 保留机主备注与暂停状态并暂停缺�
     assert.equal(after.summary, "升级描述");
     assert.equal(after.note, "机主自定义备注");
     assert.equal(after.enabled, false);
-    assert.equal(store.getAgent("mbp--codex").enabled, false);
-    assert.equal(store.getAgent("mbp--codex").metadata.grant_unavailable, true);
+    assert.equal(store.getAgent("mbp--codex").enabled, true, "Hub SSOT 下缺失工具不覆写 enabled");
+    assert.equal(store.getAgent("mbp--codex").metadata.local_missing, true);
 
     // 再次用完全相同配置同步（设备仍在在线窗口内）：不应自增 seq 或广播 device.synced
     const events = [];
@@ -655,7 +655,8 @@ test("Issue #117 Store 回归: 旧 workers.json 无损同步、忽略 skills、�
     assert.equal(loaded.name, "My Custom Claude");
     assert.equal(loaded.summary, "专门处理前端构建");
     assert.equal(loaded.role, "worker");
-    assert.equal(loaded.approval_policy, "risk");
+    assert.equal(loaded.approval_policy, "never");
+    assert.equal(loaded.metadata?.local_approval_policy, "always");
     assert.deepEqual(loaded.tools, ["bash", "files"]);
     assert.equal(loaded.note, "保留备注");
     assert.equal(loaded.default_model, "sonnet");

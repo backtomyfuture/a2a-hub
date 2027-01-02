@@ -56,7 +56,7 @@
 
 <div align="center">
   <img src="docs/images/demo-connect-zh.gif" alt="a2a-hub 零代码接入演示：选择云端预设生成接入说明，一行命令连接电脑" width="100%" />
-  <p><sub>选择平台预设生成专属接入说明。电脑通过短码配对，工具和目录由你在本机选择。</sub></p>
+  <p><sub>选择平台预设生成专属接入说明。一条命令即可接入电脑，工具和目录直接在控制台统一管理。</sub></p>
 </div>
 
 ---
@@ -157,12 +157,12 @@ docker run -d --name a2a-hub -p 8787:8787 \
   ```
 
 </details>
-> **升级提醒**  停机备份配置目录后，先升级并重启中台，再逐台升级接入的电脑。旧电脑凭据将失效。请用原设备 ID 重新配对，核对后确认重新绑定，再授权工具和目录。已暂停的设备仍保持暂停。回退时需停机并恢复完整备份。
+> **升级提醒**  停机备份配置目录后，先升级并重启中台，再逐台升级接入的电脑。旧电脑凭据将失效；在控制台对应电脑卡片或「设备详情」点击 **「重新连接」** 生成一次性接入命令并在该电脑执行即可。回退时需停机并恢复完整备份。
 
 ### 第二步：把你常用的 AI 助手和电脑接进来
 
 1. **选择总管**。点击「接入助手 / 电脑」，按向导接入你喜欢的助手，如 Dot、Grok Bots 或 Muse。将负责派单的助手设为总管（Leader）。能否派单由角色和连接方式决定。
-2. **连接其他电脑**。在「连接一台电脑」复制命令，到目标电脑运行。在已登录的中台核对短码。配对完成后，另开终端运行提示的 `ah ui --config …` 命令，扫描工具并选择允许访问的目录。
+2. **连接其他电脑**。在「接入电脑」页签复制一条命令（支持 `macOS / Linux`、`Windows` 与 `发给电脑上的 AI 助手`），在目标电脑终端粘贴运行即可自动安装 CLI、接入 `~/.a2a-hub`、扫描本机工具并启动后台服务。已有电脑如需重连，可在卡片或「设备详情」点击 **「重新连接」**。
 3. **让本机 Claude Code / Cursor 直接指挥中台（可选）**：
    ```sh
    claude mcp add --transport http a2a-hub "https://<你的中台地址>/api/v1/mcp"
@@ -218,7 +218,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`、`workers.json`、工作区白名单与 `app.env` 通知配置 |
 | [`docs/standard.md`](docs/standard.md) | 权威规范：A2A 八态状态机、只追加消息日志与 REST API 总览 |
 | [`docs/workflow-upgrade.md`](docs/workflow-upgrade.md) | 旧版协作模板与步骤确认升级迁移指南 |
-| [`docs/data-migration.md`](docs/data-migration.md) | 停机导出、校验、恢复与回退指南 |
+| [`docs/data-migration.md`](docs/data-migration.md) | 控制台在线数据迁移（导出、导入、热重载与恢复） |
 | [`SECURITY.md`](SECURITY.md) | 信任模型、指令数据分离与机主审批放行边界 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进记录（v1 历史见 [`HISTORY.md`](HISTORY.md)） |
 

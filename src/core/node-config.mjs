@@ -28,12 +28,6 @@ export const NODE_ENV_FIELD_SPECS = Object.freeze({
     sensitive: false,
     aliases: Object.freeze([]),
   }),
-  AH_REMOTE_DEVICE_SETTINGS: Object.freeze({
-    reload: "hot",
-    remoteEditable: false,
-    sensitive: false,
-    aliases: Object.freeze(["AH_REMOTE_WORKSPACE_EDIT"]),
-  }),
   AH_API_TOKEN: Object.freeze({
     reload: "restart",
     remoteEditable: false,
@@ -86,7 +80,6 @@ export const REMOTE_EDITABLE_ENV_KEYS = new Set([
 
 // 硬锁死远端可写 Worker 字段白名单：与 EXEC_CONTROL_KEYS 严格互斥，禁止远程触及命令/cwd/审批边界。
 export const REMOTE_EDITABLE_WORKER_FIELDS = new Set([
-  "enabled",
   "workspace_root",
   "save_transcript_excerpts",
 ]);
@@ -192,35 +185,6 @@ export function resolveNativeCodexEnabled(env = {}, defaultValue = true) {
 // 本机 Claude 原生双向流执行路径紧急开关（默认开启，仅本机可控热更新，不影响已运行任务）。
 export function resolveNativeClaudeEnabled(env = {}, defaultValue = true) {
   return parseBoolEnv(env?.AH_NATIVE_CLAUDE, defaultValue);
-}
-
-// 远程设备设置开关解析：新键 AH_REMOTE_DEVICE_SETTINGS 优先于旧键 AH_REMOTE_WORKSPACE_EDIT，均未设则回退 defaultValue。
-export function resolveRemoteDeviceSettingsWithSource(env = {}, defaultValue = false) {
-  const primary = parseBoolSetting(env?.AH_REMOTE_DEVICE_SETTINGS);
-  if (primary !== null) {
-    return {
-      enabled: primary,
-      source: "AH_REMOTE_DEVICE_SETTINGS",
-      key: "AH_REMOTE_DEVICE_SETTINGS",
-    };
-  }
-  const legacy = parseBoolSetting(env?.AH_REMOTE_WORKSPACE_EDIT);
-  if (legacy !== null) {
-    return {
-      enabled: legacy,
-      source: "AH_REMOTE_WORKSPACE_EDIT",
-      key: "AH_REMOTE_WORKSPACE_EDIT",
-    };
-  }
-  return {
-    enabled: Boolean(defaultValue),
-    source: "default",
-    key: "",
-  };
-}
-
-export function resolveRemoteDeviceSettings(env = {}, defaultValue = false) {
-  return resolveRemoteDeviceSettingsWithSource(env, defaultValue).enabled;
 }
 
 // 校验并归一化 iMessage 允许接收人列表：复用 validateImessageTarget，去重且邮箱按小写归一。
@@ -407,8 +371,6 @@ export function patchNodeAppEnv(
     }
 
     if (
-      key === "AH_REMOTE_DEVICE_SETTINGS" ||
-      key === "AH_REMOTE_WORKSPACE_EDIT" ||
       key === "AH_NATIVE_CODEX" ||
       key === "AH_NATIVE_CLAUDE"
     ) {
@@ -467,7 +429,7 @@ export function patchNodeAppEnv(
     else restartKeys.push(k);
   }
   const requestedKeys = Object.keys(normalizedUpdates);
-  // 若修改的是历史别名键（如 AH_REMOTE_WORKSPACE_EDIT），进程级规范键（AH_REMOTE_DEVICE_SETTINGS）同样会优先生效，需一并提示覆写。
+  // 若修改的是历史别名键，进程级规范键同样会优先生效，需一并提示覆写。
   const overriddenByEnv = requestedKeys.filter((k) => {
     if (overrideSet.has(k)) return true;
     const canonical = ALIAS_TO_CANONICAL_KEY.get(k);

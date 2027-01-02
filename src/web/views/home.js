@@ -4,7 +4,6 @@
 
 import { getReliableWorkflowStepTotal, redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import { api } from "../api.js";
-import { buildDeviceUiCommand, isGrantControlledDevice, resolveHubUrlForOnboarding } from "../device-pair-path.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import {
@@ -734,29 +733,21 @@ function renderOnboardingSection(onboarding, agentMap) {
     if (onboarding.reason === "zero_tools") {
       const zeroDevs = Array.isArray(onboarding.zeroToolDevices) ? onboarding.zeroToolDevices : [];
       const primaryDev = zeroDevs[0] || null;
-      const hubUrl = resolveHubUrlForOnboarding(store.state);
-      const isGrant = primaryDev ? isGrantControlledDevice(primaryDev) : false;
-      const uiCmd = primaryDev ? buildDeviceUiCommand(primaryDev, { hubUrl }) : "ah ui";
+      const uiCmd = "ah ui";
       const devLabel = primaryDev ? `${primaryDev.name || primaryDev.id} (${primaryDev.id})` : tr("已连接的电脑", "your connected computer");
-      const desc = primaryDev?.is_local
-        ? tr("中台所在电脑无需配对。在该电脑打开本机管理，选择工具和允许访问的目录。", "No pairing is needed on the Hub computer. Open local settings there to choose tools and folders.")
-        : isGrant
-        ? isEn()
-          ? `Computer "${devLabel}" is connected, and paired devices start with zero enabled tools. Run the command below on that computer to authorize tools and directories locally, then come back to send a test task.`
-          : `电脑「${devLabel}」已连上中台，新配对电脑默认零工具。请在该电脑终端运行下方命令，在本地浏览器授权要开放的工具与目录，完成后即可发送测试任务。`
-        : isEn()
-          ? `Computer "${devLabel}" is online with no local tools configured yet. Scan/add tools in Agents & Devices or open local management on that computer with the command below.`
-          : `电脑「${devLabel}」已在线，但还没有配置可用工具。你可以前往「助手与电脑」扫描或添加工具，也可以在该电脑运行下方命令打开本机管理。`;
+      const desc = isEn()
+        ? `Computer "${devLabel}" is online with no local tools configured yet. Scan/add tools in Agents & Devices or open local management on that computer with the command below.`
+        : `电脑「${devLabel}」已在线，但还没有配置可用工具。你可以前往「助手与电脑」扫描或添加工具，也可以在该电脑运行下方命令打开本机管理。`;
       return `
         <section class="hm-onboarding" id="home-onboarding" data-onboarding="zero-tools" data-onboarding-phase="finish_connect">
           <div class="hm-onboarding-head">
-            <h2 class="hm-onboarding-title">${tr("下一步：在本机授权至少一个工具", "Next step: Authorize at least one tool on your computer")}</h2>
+            <h2 class="hm-onboarding-title">${tr("下一步：添加或扫描至少一个本机工具", "Next step: Add or scan at least one local tool")}</h2>
             ${skipBtn}
           </div>
           <p class="hm-onboarding-desc">${escapeHtml(desc)}</p>
           <div class="card stack-sm" style="background:var(--bg);padding:10px 12px;margin-bottom:10px" data-home-zero-tools-guide="1">
             <div class="row-between" style="gap:8px;flex-wrap:wrap">
-              <span style="font-size:12px;font-weight:600">${tr("在目标电脑终端运行本机授权界面：", "Run local authorization UI on that computer:")}</span>
+              <span style="font-size:12px;font-weight:600">${tr("或在该电脑终端打开本机节点管理：", "Or open local node management on that computer:")}</span>
               <button type="button" class="btn btn-secondary btn-sm" id="home-onboarding-copy-ui-cmd" data-copy-ui-cmd="${escapeHtml(uiCmd)}">${tr("复制命令", "Copy command")}</button>
             </div>
             <div class="code-box" style="font-size:12px">${escapeHtml(uiCmd)}</div>
@@ -943,7 +934,6 @@ function renderOnboardingSection(onboarding, agentMap) {
       : onboarding.defaultTargetId;
   const selectedAgent = onboarding.eligibleAiAgents.find((a) => a.id === selectedTarget);
   const workspaces = Array.isArray(selectedAgent?.workspaces) ? selectedAgent.workspaces : [];
-  const workspaceRequired = selectedAgent?.workspace_required === true;
   const offlineLeaderNote =
     onboarding.hasLeader && onboarding.onlineLeaderCount === 0
       ? tr("当前总管不在线，你可以先直接发给下方其他可用助手。", "Your leader agent is offline right now; you can send directly to another available agent below.")
@@ -991,9 +981,9 @@ function renderOnboardingSection(onboarding, agentMap) {
             })()}
           </select>
         </div>
-        ${workspaceRequired ? `<div class="hm-onboarding-field">
-          <label for="home-onboarding-workspace">${tr("工作区", "Workspace")}</label>
-          ${workspaces.length ? `<select id="home-onboarding-workspace">${workspaces.length > 1 ? `<option value="">${tr("请选择工作区", "Select a workspace")}</option>` : ""}${workspaces.map((ws) => `<option value="${escapeHtml(ws)}">${escapeHtml(ws)}</option>`).join("")}</select>` : `<p>${tr("请先在目标电脑本机授权工作区。", "Authorize a workspace on the target computer first.")}</p>`}
+        ${workspaces.length ? `<div class="hm-onboarding-field">
+          <label for="home-onboarding-workspace">${tr("工作区（可选）", "Workspace (optional)")}</label>
+          <select id="home-onboarding-workspace"><option value="">${tr("默认工作区（不指定）", "Default workspace (unspecified)")}</option>${workspaces.map((ws) => `<option value="${escapeHtml(ws)}">${escapeHtml(ws)}</option>`).join("")}</select>
         </div>` : ""}
         <div class="hm-onboarding-field">
           <label for="home-onboarding-prompt">${tr("测试消息（可编辑）", "Test message (editable)")}</label>
@@ -1708,16 +1698,16 @@ function bindHomeEvents(container, refreshFn, vm) {
   container.querySelector("#home-onboarding-add")?.addEventListener("click", () => {
     saveHomeScrollPosition();
     requestModalReset("add-modal", ["agent"]);
-    setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+    setState({ showAddModal: "agent", addModalTargetId: "", showDispatchModal: false, showSettingsDrawer: false });
   });
   container.querySelector("#home-onboarding-add-device")?.addEventListener("click", () => {
     saveHomeScrollPosition();
     requestModalReset("add-modal", ["device"]);
-    setState({ showAddModal: "device", showDispatchModal: false, showSettingsDrawer: false });
+    setState({ showAddModal: "device", addModalTargetId: "", showDispatchModal: false, showSettingsDrawer: false });
   });
   container.querySelector("#home-onboarding-copy-ui-cmd")?.addEventListener("click", (e) => {
     const cmd = e.currentTarget?.getAttribute?.("data-copy-ui-cmd") || "";
-    if (cmd) void copyText(cmd, tr("已复制本机授权命令", "Copied local authorization command"));
+    if (cmd) void copyText(cmd, tr("已复制本机管理命令", "Copied local management command"));
   });
   container.querySelector("#home-onboarding-retry-waiting")?.addEventListener("click", async (e) => {
     const taskId = e.currentTarget?.getAttribute?.("data-cancel-and-retry") || "";
@@ -1816,9 +1806,9 @@ function bindHomeEvents(container, refreshFn, vm) {
     }
     const targetAgent = vm.onboarding.eligibleAiAgents.find((a) => a.id === targetId);
     const allowedWorkspaces = Array.isArray(targetAgent?.workspaces) ? targetAgent.workspaces : [];
-    const workspace = String(container.querySelector("#home-onboarding-workspace")?.value || (allowedWorkspaces.length === 1 ? allowedWorkspaces[0] : "")).trim();
-    if (targetAgent?.workspace_required === true && !allowedWorkspaces.includes(workspace)) {
-      showToast(allowedWorkspaces.length ? tr("请选择工作区", "Select a workspace") : tr("请先在目标电脑授权工作区", "Authorize a workspace on the target computer first"), true);
+    const workspace = String(container.querySelector("#home-onboarding-workspace")?.value || "").trim();
+    if (workspace && !allowedWorkspaces.includes(workspace)) {
+      showToast(tr("所选工作区不在可用列表中", "Selected workspace is not in the available list"), true);
       return;
     }
     onboardingSending = true;

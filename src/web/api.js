@@ -69,9 +69,9 @@ export const api = {
   },
   templates: () => apiFetch("/api/v1/templates"),
 
-  lookupPair: (code) => apiFetch(`/api/v1/pair/lookup?code=${encodeURIComponent(String(code || "").trim())}`),
-  confirmPair: (payload) => apiFetch("/api/v1/pair/confirm", { method: "POST", body: payload }),
-  rejectPair: (payload) => apiFetch("/api/v1/pair/reject", { method: "POST", body: payload }),
+  createJoinCode: (payload = {}) => apiFetch("/api/v1/devices/join-codes", { method: "POST", body: payload }),
+  getJoinCodeStatus: (codeId) =>
+    apiFetch(`/api/v1/devices/join-codes/${encodeURIComponent(String(codeId || "").trim())}`),
   updateDevice: (id, patch) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteDevice: (id) => apiFetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: "DELETE" }),
   workerPresets: () => apiFetch("/api/v1/worker-presets"),
@@ -84,11 +84,11 @@ export const api = {
       method: "POST",
       body: workerKey ? { worker_key: workerKey } : {},
     }),
-  setWorkspaceRoot: (deviceId, workerKey, root) =>
-    apiFetch(
-      `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/workspace-root`,
-      { method: "POST", body: root }
-    ),
+  enableAllDeviceWorkers: (deviceId) =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/workers/enable-all`, {
+      method: "POST",
+      body: {},
+    }),
   probeWorkerModels: (deviceId, workerKey) =>
     apiFetch(
       `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/probe-models`,
@@ -337,6 +337,61 @@ export const api = {
       method: "POST",
       body: {},
     }),
+  enableAllSchedules: () =>
+    apiFetch("/api/v1/schedules/enable-all", {
+      method: "POST",
+      body: {},
+    }),
+
+  getMigrationStatus: () => apiFetch("/api/v1/migration/status"),
+  exportMigration: async () => {
+    const resp = await fetch("/api/v1/migration/export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "X-AH-Locale": getLocale(),
+      },
+    });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      const rawMsg = data?.message || `HTTP ${resp.status}`;
+      const code = data?.error || "";
+      const err = new Error(translateErrorMessage(rawMsg, code));
+      err.rawMessage = rawMsg;
+      err.status = resp.status;
+      err.code = code;
+      throw err;
+    }
+    const cd = String(resp.headers?.get?.("content-disposition") || "");
+    const match = /filename="?([^";\r\n]+)"?/i.exec(cd);
+    const filename = match ? match[1].trim() : "a2a-hub-migration.tar.gz";
+    const blob = await resp.blob();
+    return { blob, filename };
+  },
+  importMigration: async (file) => {
+    const resp = await fetch("/api/v1/migration/import", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/gzip",
+        "X-AH-Locale": getLocale(),
+      },
+      body: file,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data?.ok === false) {
+      const rawMsg = data?.message || `HTTP ${resp.status}`;
+      const code = data?.error || "";
+      const err = new Error(translateErrorMessage(rawMsg, code));
+      err.rawMessage = rawMsg;
+      err.status = resp.status;
+      err.code = code;
+      if (data?.blockers) err.blockers = data.blockers;
+      throw err;
+    }
+    return data;
+  },
 
   getSettings: () => apiFetch("/api/v1/admin/settings"),
   listControllers: () => apiFetch("/api/v1/admin/controllers"),

@@ -461,7 +461,6 @@ test("4. broker 删除设备/Agent 清理关联内存 Map 与 active-tasks .rece
     rt.broker._deviceSeq.set(devId, 99);
     rt.broker._deviceControlSeq.set(devId, 98);
     rt.broker._pendingDeviceRefresh.set(devId, { requested_at: Date.now(), worker_key: "" });
-    rt.broker._pendingWorkspaceApply.set(`${devId}\u0000wk1`, { requested_at: Date.now() });
     rt.broker._agentDeviceWakeSeq.set(wkId, 77);
     rt.broker._agentControlSeq.set(wkId, 76);
     rt.broker._agentSeq.set(wkId, 75);
@@ -472,7 +471,6 @@ test("4. broker 删除设备/Agent 清理关联内存 Map 与 active-tasks .rece
     assert.equal(rt.broker._deviceSeq.has(devId), false);
     assert.equal(rt.broker._deviceControlSeq.has(devId), false);
     assert.equal(rt.broker._pendingDeviceRefresh.has(devId), false);
-    assert.equal(rt.broker._pendingWorkspaceApply.size, 0);
     assert.equal(rt.broker._agentSeq.has(wkId), false);
     assert.equal(rt.broker._agentControlSeq.has(wkId), false);
     assert.equal(rt.broker._agentDeviceWakeSeq.has(wkId), false);

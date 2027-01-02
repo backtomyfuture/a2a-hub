@@ -1,4 +1,4 @@
-import { pairTestDevice } from "./pair-fixture.mjs";
+import { pairTestDevice } from "./join-fixture.mjs";
 // Issue #218 统一失败协议的对抗性测试：每个用例断言「正确行为」，失败即表示实现存在缺陷。
 import assert from "node:assert/strict";
 import fs from "node:fs";

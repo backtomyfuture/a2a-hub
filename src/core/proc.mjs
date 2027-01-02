@@ -644,6 +644,102 @@ export function parseDirectPosixCommand(command) {
   return { file: bin, args: parts.slice(1) };
 }
 
+const WIN_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const WIN_UNQUOTED_META_RE = /[|&;><$`*?(){}\[\]\n\r#~!%^]/;
+const WIN_DQUOTE_META_RE = /[$`!\n\r%^]/;
+const WIN_SQUOTE_META_RE = /[|&;><%^\n\r]/;
+const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:$/;
+const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WIN_POSIX_ABS_PATH_RE = /^\/(?!\/)[A-Za-z0-9._/+-]+$/;
+const WIN_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
+
+// Windows 严格零壳分词器（提取自原 device-grants.mjs，供受保护轮次 repair_command 复核使用）。
+export function parseStrictWindowsCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return null;
+  const parts = [];
+  let current = "";
+  let hasToken = false;
+  let inQuotes = false;
+  let quoteChar = "";
+  let tokenInWinPath = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (!inQuotes) {
+      if (ch === " " || ch === "\t") {
+        if (hasToken || current.length > 0) {
+          parts.push(current);
+          current = "";
+          hasToken = false;
+        }
+        tokenInWinPath = false;
+        continue;
+      }
+      if (/\s/.test(ch)) return null;
+      if (ch === "'" || ch === '"') {
+        inQuotes = true;
+        quoteChar = ch;
+        hasToken = true;
+        continue;
+      }
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (!next || /\s/.test(next) || next === "'" || next === '"') return null;
+        if (tokenInWinPath) {
+          if (next === "\\") return null;
+          current += ch;
+          hasToken = true;
+          continue;
+        }
+        const seg = current.slice(current.lastIndexOf("=") + 1);
+        if (WIN_DRIVE_PREFIX_RE.test(seg)) {
+          if (next === "\\") return null;
+          tokenInWinPath = true;
+          current += ch;
+          hasToken = true;
+          continue;
+        }
+        return null;
+      }
+      if (WIN_UNQUOTED_META_RE.test(ch)) return null;
+      if (ch === "=") tokenInWinPath = false;
+      current += ch;
+      hasToken = true;
+    } else if (quoteChar === "'") {
+      if (ch === "'") {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (WIN_SQUOTE_META_RE.test(ch)) return null;
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (next === "'" || next === '"' || next === "\\") return null;
+      }
+      current += ch;
+    } else {
+      if (ch === '"') {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (WIN_DQUOTE_META_RE.test(ch)) return null;
+      if (ch === "\\") {
+        const next = i + 1 < raw.length ? raw[i + 1] : "";
+        if (next === '"' || next === "\\") return null;
+      }
+      current += ch;
+    }
+  }
+  if (inQuotes) return null;
+  if (hasToken || current.length > 0) parts.push(current);
+  if (!parts.length) return null;
+  const bin = parts[0];
+  if (!bin || bin.startsWith("~") || WIN_ENV_ASSIGN_RE.test(bin)) return null;
+  if (!WIN_DRIVE_PATH_RE.test(bin) && !WIN_POSIX_ABS_PATH_RE.test(bin) && !WIN_SIMPLE_BIN_RE.test(bin)) return null;
+  return { file: bin, args: parts.slice(1) };
+}
+
 // 构造跨平台 spawn 参数：
 // - Windows 严禁与 windowsHide 混用 detached:true（libuv 会叠加 DETACHED_PROCESS 导致脱离隐藏控制台或弹黑框），
 //   统一 detached:false + windowsHide:true + pipe stdio，让 libuv 精确传递 CREATE_NO_WINDOW | SW_HIDE 并加入全局 Job Object。
