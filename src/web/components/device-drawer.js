@@ -81,10 +81,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let cachedDoctorByDevice = new Map();
 let doctorFetchSeq = 0;
 let expandedWorkerKeys = new Set();
+let lastRenderedDeviceId = "";
 
 export function clearDeviceDrawerCache() {
   cachedDoctorByDevice = new Map();
   expandedWorkerKeys = new Set();
+  lastRenderedDeviceId = "";
   doctorFetchSeq += 1;
 }
 
@@ -455,12 +457,34 @@ export function refreshDeviceDrawerStatus(root) {
   }
 }
 
-export function renderDeviceDrawer(root, refreshFn) {
+function revealExpandedToolCard(panel, workerKey) {
+  if (!panel || !workerKey || typeof panel.getBoundingClientRect !== "function") return;
+  const escWk = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(workerKey) : workerKey;
+  const card = panel.querySelector?.(`[data-device-tool-row="${escWk}"]`);
+  if (!card || typeof card.getBoundingClientRect !== "function") return;
+  const panelRect = panel.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  const overflowBottom = cardRect.bottom - panelRect.bottom;
+  const roomAbove = cardRect.top - panelRect.top;
+  if (overflowBottom > 0 && roomAbove > 0) {
+    panel.scrollTop += Math.min(overflowBottom + 12, roomAbove);
+  }
+}
+
+export function renderDeviceDrawer(root, refreshFn, options = {}) {
   const dev = store.selectedDeviceId ? getDeviceById(store.selectedDeviceId) : null;
   if (!dev) {
+    lastRenderedDeviceId = "";
     root.innerHTML = "";
     return;
   }
+
+  const prevPanel = root.querySelector?.(".drawer-panel");
+  const prevDeviceId = prevPanel?.getAttribute?.("data-device-drawer-panel") || lastRenderedDeviceId;
+  const prevScrollTop =
+    prevPanel && prevDeviceId === dev.id && typeof prevPanel.scrollTop === "number"
+      ? prevPanel.scrollTop
+      : null;
 
   const en = isEn();
   const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
@@ -478,7 +502,7 @@ export function renderDeviceDrawer(root, refreshFn) {
 
   root.innerHTML = `
     <div class="drawer-backdrop" data-drawer-backdrop>
-      <aside class="drawer-panel">
+      <aside class="drawer-panel" data-device-drawer-panel="${escapeHtml(dev.id)}">
         <div class="row-between" style="margin-bottom:14px">
           <div class="row" style="min-width:0;gap:12px">
             ${deviceAvatar(dev, { size: "xl", status: devConn.avatarStatus, title: devConn.label })}
@@ -656,6 +680,12 @@ export function renderDeviceDrawer(root, refreshFn) {
     </div>
   `;
 
+  lastRenderedDeviceId = dev.id;
+  const nextPanel = root.querySelector?.(".drawer-panel");
+  if (prevScrollTop !== null && nextPanel && typeof nextPanel.scrollTop === "number") {
+    nextPanel.scrollTop = prevScrollTop;
+  }
+
   bindBackdropClose(root.querySelector("[data-drawer-backdrop]"), () => {
     setState({ selectedDeviceId: null });
   });
@@ -796,9 +826,15 @@ export function renderDeviceDrawer(root, refreshFn) {
     btn.addEventListener("click", () => {
       const wk = btn.getAttribute("data-toggle-tool-more") || "";
       if (!wk) return;
-      if (expandedWorkerKeys.has(wk)) expandedWorkerKeys.delete(wk);
-      else expandedWorkerKeys.add(wk);
-      renderDeviceDrawer(root, refreshFn);
+      const expanding = !expandedWorkerKeys.has(wk);
+      if (expanding) expandedWorkerKeys.add(wk);
+      else expandedWorkerKeys.delete(wk);
+      renderDeviceDrawer(root, refreshFn, { skipDoctorFetch: true });
+      const panel = root.querySelector?.(".drawer-panel");
+      if (expanding) revealExpandedToolCard(panel, wk);
+      const escWk = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(wk) : wk;
+      const nextBtn = root.querySelector?.(`[data-toggle-tool-more="${escWk}"]`);
+      if (typeof nextBtn?.focus === "function") nextBtn.focus({ preventScroll: true });
     });
   });
 
@@ -1004,7 +1040,9 @@ export function renderDeviceDrawer(root, refreshFn) {
     }
   });
 
-  void loadDoctor();
+  if (!options?.skipDoctorFetch || !cachedDoctorByDevice.has(dev.id)) {
+    void loadDoctor();
+  }
 }
 
 registerUiModule("device-drawer", { clearCache: clearDeviceDrawerCache });
