@@ -10,18 +10,22 @@ import { createHubRuntime } from "../src/core/hub-runtime.mjs";
 const logger = { log() {}, info() {}, warn() {}, error() {} };
 
 test("同进程实例共享宿主监听但隔离状态、凭据和生命周期", async (t) => {
+  // 逆序释放 SSE、监听和两个实例，最后再删除 SQLite 所在目录。
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ah-instance-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanup.defer(() => fs.rmSync(root, { recursive: true, force: true }));
   const a = await createHubRuntime({ configDir: path.join(root, "a"), env: { AH_API_TOKEN: "token-a", AH_NOTIFY_ON: "off" }, logger });
+  cleanup.defer(() => a.stop());
   const b = await createHubRuntime({ configDir: path.join(root, "b"), env: { AH_API_TOKEN: "token-b", AH_NOTIFY_ON: "off" }, logger });
-  t.after(async () => { await a.stop(); await b.stop(); });
+  cleanup.defer(() => b.stop());
   assert.equal(a.server, null);
   assert.equal(b.server, null);
   assert.equal(a.port, null);
   assert.equal(fs.existsSync(path.join(root, "a", "hub_runtime.json")), false);
   const host = http.createServer((req, res) => (req.headers["x-instance"] === "a" ? a : b).handleRequest(req, res));
   await new Promise(resolve => host.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise(resolve => host.close(resolve)));
+  cleanup.defer(() => new Promise(resolve => host.close(resolve)));
   const url = `http://127.0.0.1:${host.address().port}`;
   async function call(instance, token, method, route, body) {
     const response = await fetch(url + route, { method, headers: { "x-instance": instance, authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -52,7 +56,7 @@ test("同进程实例共享宿主监听但隔离状态、凭据和生命周期",
       signal: AbortSignal.timeout(5000),
     });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-    t.after(() => reader.cancel().catch(() => {}));
+    cleanup.defer(() => reader.cancel().catch(() => {}));
     assert.match((await reader.read()).value, /event: ready/);
     return reader;
   }));

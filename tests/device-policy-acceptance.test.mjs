@@ -15,13 +15,16 @@ const DEVICE = "acc-box";
 const LIMIT = { timeout: 30_000 };
 const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 
-function tmpRoot(t) {
+function setup(t) {
+  // t.after 按注册顺序运行，改用逆序清理，避免 Windows 删除仍被 SQLite 占用的目录。
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ah-policy-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  return root;
+  cleanup.defer(() => fs.rmSync(root, { recursive: true, force: true }));
+  return { root, cleanup };
 }
 
-async function boot(t, configDir) {
+async function boot({ root, cleanup }, configDir = path.join(root, "hub")) {
   const rt = await startHubRuntime({
     configDir,
     listen: "127.0.0.1:0",
@@ -35,7 +38,7 @@ async function boot(t, configDir) {
     stopped = true;
     await rt.stop();
   };
-  t.after(stop);
+  cleanup.defer(stop);
   const api = async (method, pathname, body, token = OWNER) => {
     const res = await fetch(`${rt.url}${pathname}`, {
       method,
@@ -62,7 +65,7 @@ const worker = (key, workspaces, extra = {}) => ({
 });
 
 async function hubWithDevice(t, workers) {
-  const hub = await boot(t, path.join(tmpRoot(t), "hub"));
+  const hub = await boot(setup(t));
   const reg = await pairTestDevice({ post: async (path, body) => expectOk(await hub.api("POST", path, body)) }, { id: DEVICE, name: "Acc" });
   hub.deviceToken = reg.token;
   hub.sync = async (list) =>
@@ -307,7 +310,7 @@ async function cancelOpenRuns(hub) {
 }
 
 test("前置检查请求失败不写去重标记，恢复后只派一次", LIMIT, async (t) => {
-  const hub = await boot(t, path.join(tmpRoot(t), "hub"));
+  const hub = await boot(setup(t));
   const net = stubCheck(hub);
   await createCheckSchedule(hub);
   net.status = 500;
@@ -322,7 +325,7 @@ test("前置检查请求失败不写去重标记，恢复后只派一次", LIMIT
 });
 
 test("检查命中但目标暂停导致派单失败：不消费条目，启用后补派一次", LIMIT, async (t) => {
-  const hub = await boot(t, path.join(tmpRoot(t), "hub"));
+  const hub = await boot(setup(t));
   stubCheck(hub);
   await createCheckSchedule(hub);
   expectOk(await hub.api("PATCH", "/api/v1/agents/checker", { enabled: false }));
@@ -334,9 +337,10 @@ test("检查命中但目标暂停导致派单失败：不消费条目，启用�
 });
 
 test("迁移恢复后：旧任务不重放，已处理条目仍去重，新条目正常派单", LIMIT, async (t) => {
-  const root = tmpRoot(t);
+  const fixture = setup(t);
+  const { root } = fixture;
   const srcDir = path.join(root, "src");
-  const src = await boot(t, srcDir);
+  const src = await boot(fixture, srcDir);
   stubCheck(src);
   await createCheckSchedule(src);
   expectOk(await trigger(src));
@@ -349,7 +353,7 @@ test("迁移恢复后：旧任务不重放，已处理条目仍去重，新条�
   await exportHubToArchive({ configDir: srcDir, outputPath: archive });
   await restoreExportArchiveToDir(archive, destDir);
 
-  const dest = await boot(t, destDir);
+  const dest = await boot(fixture, destDir);
   const net = stubCheck(dest);
   assert.equal(dest.rt.store.getTask(oldTask.id).state, "canceled");
   assert.equal(Boolean(dest.rt.store.getSchedule("__hub__", "watch").enabled), false);
