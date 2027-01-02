@@ -103,10 +103,30 @@ function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
+const WIN_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WIN_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200, 400, 600, 1000];
+
+async function renameWithWinRetry(src, dest, { beforeRetry = null } = {}) {
+  const retryable = process.platform === "win32";
+  const maxAttempts = retryable ? WIN_RENAME_RETRY_DELAYS_MS.length + 1 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      if (!retryable || !WIN_TRANSIENT_RENAME_CODES.has(err?.code) || attempt >= WIN_RENAME_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, WIN_RENAME_RETRY_DELAYS_MS[attempt]));
+      if (typeof beforeRetry === "function") beforeRetry();
+    }
+  }
+}
+
 function removePathSafe(targetPath) {
   if (!targetPath) return;
   try {
-    fs.rmSync(targetPath, { recursive: true, force: true });
+    fs.rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch {}
 }
 
@@ -1817,13 +1837,16 @@ export async function restoreExportArchiveToDir(
 
     // 校验全部通过后再做原子切换
     if (!targetExistedEmpty) {
-      if (pathExistsNoFollow(resolvedTarget)) {
-        throw makeCodedError(
-          "target_not_empty",
-          msg(locale, `目标恢复目录在校验期间已被创建，拒绝覆盖: ${resolvedTarget}`, `Restore target directory appeared during verification; refusing to overwrite: ${resolvedTarget}`)
-        );
-      }
-      fs.renameSync(stagingDir, resolvedTarget);
+      const assertTargetStillAbsent = () => {
+        if (pathExistsNoFollow(resolvedTarget)) {
+          throw makeCodedError(
+            "target_not_empty",
+            msg(locale, `目标恢复目录在校验期间已被创建，拒绝覆盖: ${resolvedTarget}`, `Restore target directory appeared during verification; refusing to overwrite: ${resolvedTarget}`)
+          );
+        }
+      };
+      assertTargetStillAbsent();
+      await renameWithWinRetry(stagingDir, resolvedTarget, { beforeRetry: assertTargetStillAbsent });
     } else {
       const lst = fs.lstatSync(resolvedTarget);
       if (lst.isSymbolicLink() || !lst.isDirectory() || fs.readdirSync(resolvedTarget).length > 0) {
@@ -1850,7 +1873,7 @@ export async function restoreExportArchiveToDir(
           }
           fs.rmdirSync(resolvedTarget);
           try {
-            fs.renameSync(stagingDir, resolvedTarget);
+            await renameWithWinRetry(stagingDir, resolvedTarget);
           } catch (retryErr) {
             try {
               fs.mkdirSync(resolvedTarget, { mode: 0o700 });
